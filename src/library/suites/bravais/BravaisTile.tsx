@@ -1,5 +1,6 @@
 import React, { memo, useLayoutEffect, useRef, useState, type MouseEvent, type MutableRefObject } from 'react';
 import { WallTitle } from '../../../components/wall/WallTitle';
+import { LikedCoverArt } from '../../../components/likedCover/LikedCoverArt';
 import { useWallPosterArtwork } from '../../../components/wall/useWallPosterArtwork';
 import { countRender } from '../../../dev/renderCount';
 import {
@@ -247,14 +248,19 @@ function BravaisTile({
         outAnimationRef.current?.cancel();
     }, []);
 
+    // 「我喜欢」不铺平台自带的那张粉心封面，交给共享组件画（铺用户桌面壁纸 + 星点心形）；
+    // 并且不为它取图——省掉一次永远用不上的封面请求。判断只看 core 给的特殊种类，不看显示名。
+    const isLikedSpecial = display?.special === 'liked' || display?.special === 'local-favorites';
     // 透着的磁贴不画封面（2026-10-09 起连封面底条也不画），不取图；聚焦卡与普通磁贴按自己的尺寸取图。
     const coverUrl = useWallPosterArtwork(
-        face.seeThrough ? undefined : display?.coverUrl,
+        face.seeThrough || isLikedSpecial ? undefined : display?.coverUrl,
         Math.max(rect.width, rect.height) * pixelScale,
     );
     const isTrack = display?.kind === 'track';
     const isWindow = face.kind === 'window';
-    const cover = display ? (coverUrl ? `url("${coverUrl}")` : fallbackBackground(display.key)) : undefined;
+    const cover = display
+        ? isLikedSpecial ? undefined : coverUrl ? `url("${coverUrl}")` : fallbackBackground(display.key)
+        : undefined;
     const isCurrent = Boolean(display && nowPlayingKey && display.key === nowPlayingKey);
     const isExpanded = expanded && isTrack;
     const form = display ? resolveBravaisTileForm(display) : 'poster';
@@ -323,6 +329,9 @@ function BravaisTile({
                             >
                                 <i style={{ backgroundImage: cover }} />
                             </span>
+                        )}
+                        {isLikedSpecial && !face.seeThrough && (
+                            <LikedCoverArt className="bravais-liked-cover" />
                         )}
                         <span className="lattice-poster-shade" />
                         {/* 实测反馈 1：熄灯层（wall.css；全透明档的窗与聚焦卡等豁免在 bravais.css）。 */}

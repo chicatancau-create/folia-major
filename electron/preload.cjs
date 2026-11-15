@@ -126,6 +126,12 @@ contextBridge.exposeInMainWorld('electron', {
     saveLocalCoverAsset: (assetId, data, mimeType) => ipcRenderer.invoke('save-local-cover-asset', assetId, data, mimeType),
     removeLocalCoverAsset: (assetId) => ipcRenderer.invoke('remove-local-cover-asset', assetId),
     clearLocalCoverAssets: () => ipcRenderer.invoke('clear-local-cover-assets'),
+    getDesktopWallpaperAsset: () => ipcRenderer.invoke('get-desktop-wallpaper-asset'),
+    onDesktopWallpaperChanged: (callback) => {
+        const listener = (_event, assetId) => callback(assetId);
+        ipcRenderer.on('desktop-wallpaper-changed', listener);
+        return () => ipcRenderer.removeListener('desktop-wallpaper-changed', listener);
+    },
     generateTheme: (lyricsText, options) => ipcRenderer.invoke('generate-theme', lyricsText, options),
     segmentLyrics: (lines) => ipcRenderer.invoke('segment-lyrics', lines),
     testAiConnection: (settings) => ipcRenderer.invoke('ai-test-connection', settings),

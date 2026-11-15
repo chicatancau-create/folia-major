@@ -527,6 +527,7 @@ export const Grid3D: React.FC<Grid3DProps> = (props) => {
                         title={onlineList.title}
                         mapButtonLabel={t('home.allAlbums')}
                         items={onlineList.items}
+                        homeSource="online"
                         focusedIndex={focusedIndex}
                         onFocusedIndexChange={setFocusedIndex}
                         onSelect={item => handleSelectCollectionCard(item as LibraryHomeCard)}

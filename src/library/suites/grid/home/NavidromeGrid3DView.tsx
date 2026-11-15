@@ -139,6 +139,7 @@ export const NavidromeGrid3DView: React.FC<NavidromeGrid3DViewProps> = ({
             title={navidrome.title}
             mapButtonLabel={t('home.allAlbums')}
             items={navidrome.items}
+            homeSource="navidrome"
             focusedIndex={focusedIndex}
             onFocusedIndexChange={setFocusedIndex}
             onSelect={(item) => {

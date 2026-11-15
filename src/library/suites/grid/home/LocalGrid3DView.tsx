@@ -213,6 +213,7 @@ export const LocalGrid3DView: React.FC<LocalGrid3DViewProps> = ({
                 title={String(activeSection.label)}
                 mapButtonLabel={t('home.allAlbums')}
                 items={activeSection.cards}
+                homeSource="local"
                 focusedIndex={activeFocusedIndex}
                 onFocusedIndexChange={setActiveFocusedIndex}
                 onSelect={(_, index) => {

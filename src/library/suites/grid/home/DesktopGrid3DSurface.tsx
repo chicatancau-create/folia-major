@@ -11,6 +11,7 @@ import type { LibraryDeclaredActions } from '../../../core/contracts/suite';
 import { useHiddenCollections } from '../../../core/bindings/useHiddenCollections';
 import { DEFAULT_DIRECTORY_SESSION_ID, hasDirectorySessionState } from '../../../core/model/directorySession';
 import { homeCardToDirectoryItem } from '../../../core/model/directoryItems';
+import type { LibraryHomeCardSource } from '../../../core/model/homeSpecialCards';
 import { getLibraryDirectorySession, useLibraryDirectorySessionStore } from '../../../core/state/useLibraryDirectorySessionStore';
 import { useHomeCardPosition } from '../../../../hooks/useHomeCardPosition';
 
@@ -32,6 +33,8 @@ interface DesktopGrid3DSurfaceProps {
     title: string;
     mapButtonLabel: string;
     items: Grid3DSliderItem[];
+    /** 这批卡来自哪个来源（交给 Grid3DSlider 判特殊集合，见 core 的 resolveLibraryHomeSpecial）。 */
+    homeSource?: LibraryHomeCardSource;
     focusedIndex: number;
     onFocusedIndexChange: (index: number) => void;
     onSelect: (item: Grid3DSliderItem, index: number) => void;
@@ -59,6 +62,7 @@ export const DesktopGrid3DSurface: React.FC<DesktopGrid3DSurfaceProps> = ({
     title,
     mapButtonLabel,
     items,
+    homeSource,
     focusedIndex: legacyFocusedIndex,
     onFocusedIndexChange: onLegacyFocusedIndexChange,
     onSelect,
@@ -189,6 +193,7 @@ export const DesktopGrid3DSurface: React.FC<DesktopGrid3DSurfaceProps> = ({
             <Grid3DSlider
                 key={focusMemoryScope}
                 items={visibleItems}
+                homeSource={homeSource}
                 focusedIndex={visibleFocusedIndex}
                 onFocusedIndexChange={handleVisibleFocusedIndexChange}
                 onSelect={handleVisibleSelect}

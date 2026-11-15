@@ -31,6 +31,7 @@ const { createVoiceInputPauseMonitor } = require('./voiceInputPause.cjs');
 const { createDisplaySleepBlocker } = require('./displaySleepBlocker.cjs');
 const { createLyricApi } = require('./lyricApi.cjs');
 const { createLocalCoverAssetStore, getLocalCoverAssetDirectory } = require('./localCoverAssets.cjs');
+const { createWallpaperEngineBridge } = require('./wallpaperEngineBridge.cjs');
 const {
   compareVersions,
   getReleaseUrl,
@@ -2340,6 +2341,18 @@ const localCoverAssetStore = createLocalCoverAssetStore({
       quality: 'good',
     });
     return { data: resized.toJPEG(84), mimeType: 'image/jpeg' };
+  },
+});
+
+// 桌面壁纸 → 本地封面资产（「我喜欢」磁贴铺用户自己那张星空）。轮询只在渲染层第一次要它时才起来，
+// 所以没装 Wallpaper Engine、或没在 WE 里勾「允许远程请求」的机器上，这里既不发请求也不占定时器。
+const wallpaperEngineBridge = createWallpaperEngineBridge({
+  assetStore: localCoverAssetStore,
+  log: (message) => console.log(`[DesktopWallpaper] ${message}`),
+  onAssetChanged: (assetId) => {
+    for (const target of BrowserWindow.getAllWindows()) {
+      if (!target.isDestroyed()) target.webContents.send('desktop-wallpaper-changed', assetId);
+    }
   },
 });
 
@@ -5929,6 +5942,12 @@ ipcMain.handle('remove-local-cover-asset', async (_event, assetId) => {
 
 ipcMain.handle('clear-local-cover-assets', async () => {
   return localCoverAssetStore.clear();
+});
+
+// 当前桌面壁纸对应的封面资产 id；拿不到（没开 Wallpaper Engine 的远程请求、或场景里没有可抽的贴图）就是 null。
+ipcMain.handle('get-desktop-wallpaper-asset', async () => {
+  wallpaperEngineBridge.start();
+  return wallpaperEngineBridge.getAssetId();
 });
 
 // 内嵌后端的端口、状态、重启、诊断快照与主动自检（electron/loginBackendIpc.cjs）。

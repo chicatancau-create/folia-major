@@ -874,6 +874,9 @@ declare global {
       saveLocalCoverAsset: (assetId: string, data: ArrayBuffer, mimeType: string) => Promise<boolean>;
       removeLocalCoverAsset: (assetId: string) => Promise<boolean>;
       clearLocalCoverAssets: () => Promise<boolean>;
+      /** 当前桌面壁纸对应的本地封面资产 id；Wallpaper Engine 没开远程请求时为 null。 */
+      getDesktopWallpaperAsset: () => Promise<string | null>;
+      onDesktopWallpaperChanged: (callback: (assetId: string | null) => void) => () => void;
       generateTheme: (lyricsText: string, options?: { isPureMusic?: boolean; songTitle?: string }) => Promise<any>;
       /** Word-segments lyric lines with the user's configured model. Resolves to one boundary array per line. */
       segmentLyrics: (lines: string[]) => Promise<string[][]>;

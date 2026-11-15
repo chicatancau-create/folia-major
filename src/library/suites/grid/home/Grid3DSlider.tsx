@@ -3,6 +3,8 @@ import { Disc } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { formatGridMapFolderTitle } from '../../../../utils/gridMapFolderPath';
 import { getSizedCoverUrl } from '../../../../utils/coverUrl';
+import { resolveLibraryHomeSpecial, type LibraryHomeCardSource } from '../../../core/model/homeSpecialCards';
+import { LikedCoverArt } from '../../../../components/likedCover/LikedCoverArt';
 import { useHomeLayoutSettingsStore } from '../../../../stores/useHomeLayoutSettingsStore';
 import { useReducedMotionFor } from '../../../../hooks/useReducedMotionFor';
 
@@ -19,10 +21,14 @@ export interface Grid3DSliderItem {
     trackIds?: string[];
     type?: string;
     isVirtual?: boolean;
+    /** 卡片背后的来源对象（core 的 LibraryHomeCard 一直带着，特殊集合的判定要看它，见下）。 */
+    raw?: unknown;
 }
 
 interface Grid3DSliderProps {
     items: Grid3DSliderItem[];
+    /** 这批卡来自哪个来源；决定 core 用哪一套特殊集合规则。不给就一律按普通卡画。 */
+    homeSource?: LibraryHomeCardSource;
     focusedIndex: number;
     onFocusedIndexChange: (index: number) => void;
     onSelect: (item: Grid3DSliderItem, index: number) => void;
@@ -32,6 +38,14 @@ interface Grid3DSliderProps {
     isDaylight: boolean;
     hasFloatingPlayer?: boolean;
 }
+
+// 「我喜欢」的封面交给共享组件画（铺用户桌面壁纸 + 星点心形，取不到壁纸时它自己退回主题色渐变），
+// 这里只判断该不该换成它。判定一律走 core 的 resolveLibraryHomeSpecial（看身份字段，不看显示名）。
+const isLikedCoverCard = (item: Grid3DSliderItem, homeSource: LibraryHomeCardSource | undefined): boolean => {
+    if (!homeSource) return false;
+    const special = resolveLibraryHomeSpecial(item, homeSource);
+    return special === 'liked' || special === 'local-favorites';
+};
 
 const compactDescription = (description?: string, maxLength = 72) => {
     if (!description) return '';
@@ -214,6 +228,7 @@ export const resolveGrid3DLeapPlan = ({
 
 export const Grid3DSlider: React.FC<Grid3DSliderProps> = ({
     items,
+    homeSource,
     focusedIndex,
     onFocusedIndexChange,
     onSelect,
@@ -810,6 +825,7 @@ export const Grid3DSlider: React.FC<Grid3DSliderProps> = ({
                             const displayName = getGrid3DSliderDisplayName(item);
                             const secondaryText = getGrid3DSliderSecondaryText(item);
                             const summaryText = getGrid3DSliderSummaryText(item);
+                            const isLikedCover = isLikedCoverCard(item, homeSource);
 
                             return (
                                 <div
@@ -833,7 +849,9 @@ export const Grid3DSlider: React.FC<Grid3DSliderProps> = ({
                                             }`}
                                             style={{ width: coverSize, height: coverSize }}
                                         >
-                                            {item.coverUrl && loadedIndices.has(index) ? (
+                                            {isLikedCover ? (
+                                                <LikedCoverArt />
+                                            ) : item.coverUrl && loadedIndices.has(index) ? (
                                                 <img src={getSizedCoverUrl(item.coverUrl, coverSize)} alt={typeof displayName === 'string' ? displayName : ''} loading="lazy" decoding="async" className="w-full h-full object-cover pointer-events-none select-none" />
                                             ) : (
                                                 <div className="w-full h-full bg-zinc-800/20 flex items-center justify-center">
@@ -848,7 +866,9 @@ export const Grid3DSlider: React.FC<Grid3DSliderProps> = ({
                                             style={{ width: coverSize }}
                                         >
                                             <div className="w-full aspect-square rounded-lg overflow-hidden bg-zinc-800/20 relative shadow-inner mb-4 flex items-center justify-center">
-                                                {item.coverUrl && loadedIndices.has(index) ? (
+                                                {isLikedCover ? (
+                                                    <LikedCoverArt />
+                                                ) : item.coverUrl && loadedIndices.has(index) ? (
                                                     <img src={getSizedCoverUrl(item.coverUrl, coverSize)} alt={typeof displayName === 'string' ? displayName : ''} loading="lazy" decoding="async" className="w-full h-full object-cover pointer-events-none select-none" />
                                                 ) : (
                                                     <Disc size={64} className="opacity-20" />
