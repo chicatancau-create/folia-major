@@ -1,0 +1,95 @@
+    // 差别只在这个 `code` 上。不登记的话拒绝会一路变成空歌单，UI 只剩「暂无内容」。
+    song_list_detail: [['response']],
+    artist_songs: [['response'], ['response', 'singer']],
+    artist_albums: [['response'], ['response', 'singer']],
+};
+
+const readNode = (body: any, path: string[]): any => (
+    path.reduce((node, key) => (node === null || node === undefined ? node : node[key]), body)
+);
+
+const assertUpstreamAccepted = (operation: QqOperation, body: any): void => {
+    for (const path of CATALOG_STATUS_NODES[operation] ?? []) {
+        const node = readNode(body, path);
+        const code = Number(node?.code);
+        if (!Number.isFinite(code) || code === 0) continue;
+
+        const subcode = Number(node?.subcode);
+        const message = typeof node?.message === 'string' ? node.message.trim() : '';
+        throw new OnlineProviderError(
+            'invalid-response',
+            `QQMusicApi ${operation} was rejected upstream at ${path.join('.')} (code ${code}`
+            + `${Number.isFinite(subcode) && subcode !== code ? `, subcode ${subcode}` : ''})`
+            + `${message ? `: ${message}` : ''}`,
+            'qq',
+            node,
+        );
+    }
+};
+
+const persistConfirmedSession = (operation: QqOperation, body: any): void => {
+    if (operation !== 'login_qr_check' || Number(body?.code) !== QR_CONFIRMED_CODE) return;
+    const cookie = body?.cookie;
+    if (typeof cookie === 'string' && cookie) writeProviderSessionValue('qq', 'cookie', cookie);
+};
+
+/** 网页版配置的远端 API 地址（自检与诊断报告用）；桌面版走内嵌后端，返回 null。 */
+export const getQqRemoteApiBase = (): string | null => (getElectronQqPortReader() ? null : getWebApiBase() || null);
+
+export const getQqTransportAvailability = () => {
+    if (getElectronQqPortReader()) return { configured: true } as const;
+    return getWebApiBase()
+        ? { configured: true } as const
+        : { configured: false, reason: 'not-configured' as const };
+};
+
+const endpointFor = (operation: QqOperation, params: QqParams): { path: string; query: QqParams } => {
+    const query = { ...params };
+    const takeRequiredPathParam = (name: string): string => {
+        const value = query[name];
+        delete query[name];
+        const pathValue = value === undefined ? '' : String(value).trim();
+        if (!pathValue) {
+            throw new OnlineProviderError(
+                'invalid-response',
+                `QQMusicApi ${operation} requires ${name}`,
+                'qq',
+            );
+        }
+        return encodeURIComponent(pathValue);
+    };
+
+    if (operation === 'music_play') {
+        return { path: `${ENDPOINTS[operation]}/${takeRequiredPathParam('songmid')}`, query };
+    }
+    if (operation === 'song_list_detail') {
+        return { path: `${ENDPOINTS[operation]}/${takeRequiredPathParam('disstid')}`, query };
+    }
+    if (operation === 'song_info') {
+        const songmid = takeRequiredPathParam('songmid');
+        const songid = query.songid;
+        delete query.songid;
+        return {
+            path: `${ENDPOINTS[operation]}/${songmid}${songid === undefined ? '' : `/${encodeURIComponent(String(songid))}`}`,
+            query,
+        };
+    }
+    return { path: ENDPOINTS[operation], query };
+};
+
+// Routes one provider request through the embedded Electron server or the configured Web base URL.
+export const requestQq = async <T = unknown>(operation: QqOperation, params: QqParams = {}): Promise<T> => {
+    const base = await resolveApiBase();
+
+    const endpoint = endpointFor(operation, params);
+    const query = new URLSearchParams();
+    Object.entries(endpoint.query).forEach(([key, value]) => {
+        if (value !== undefined) query.set(key, String(value));
+    });
+    const cookie = getWebSessionCookie();
+    const headers: Record<string, string> = {};
+    if (cookie) {
+        if (isSameOriginBase(base)) {
+            const token = tokenFromCookieString(cookie);
+            // 同源请求不允许把未知格式的 session 放回 URL；清掉无效值，交给后端按未登录处理。
+            if (token) headers[SESSION_HEADER_NAME] = token;

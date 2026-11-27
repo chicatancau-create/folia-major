@@ -1,0 +1,104 @@
+        : EMPTY_SONNET_LINES;
+    const program = useMemo(
+        () => compileSonnetProgram(programLines, committedSeed),
+        [programLines, committedSeed],
+    );
+    const { activeLine, recentCompletedLine, nextLines } = useVisualizerRuntime({
+        currentTime,
+        currentLineIndex,
+        lines,
+        getLineEndTime: getLineRenderEndTime,
+    });
+
+    // Song-scoped inputs, kept as one object so a track change is a single identity change.
+    const songContext = useMemo<SonnetSongContext>(
+        () => ({ seed: committedSeed, program, theme }),
+        [committedSeed, program, theme],
+    );
+
+    const runtimeRef = useVisualizerPixiHost<SonnetPixiRuntime, SonnetSongContext>({
+        hostRef,
+        label: 'Sonnet',
+        // Only inputs that genuinely need a new WebGL context. The song is handed to the live
+        // runtime instead - see SonnetPixiRuntime.swapSong.
+        // Of the tuning, only what shapes the canvas or the icon textures; the rest goes through
+        // setTuning, which rebuilds the scenes on the live context.
+        rebuildKey: [
+            currentTime,
+            lyricsFontScale,
+            sonnetTuning.textureResolution,
+            sonnetTuning.showOnlyText,
+            sonnetTuning.showBackgroundDecor,
+            staticMode,
+            transparentBackground,
+        ],
+        song: songContext,
+        create: async (host, song, signal) => {
+            const { SonnetPixiRuntime } = await import('./createSonnetPixiRuntime');
+            const metadata = latestSongMetadataRef.current;
+            const runtime = await SonnetPixiRuntime.create({
+                host,
+                songSeed: song.seed,
+                program: song.program,
+                theme: song.theme,
+                tuning: sonnetTuningRef.current,
+                currentTime,
+                audioPower,
+                audioBands,
+                lyricsFontScale,
+                staticMode,
+                transparentBackground,
+                paused: pausedRef.current,
+                songTitle: metadata.title,
+                songArtist: metadata.artist,
+                songAlbum: metadata.album,
+                signal,
+                modulation,
+            });
+            runtime.setSongMetadata(latestSongMetadataRef.current);
+            // The tuning may have moved on while Pixi was importing or initializing.
+            runtime.setTuning(sonnetTuningRef.current);
+            // The pause state may have changed while Pixi was importing or initializing.
+            runtime.setPaused(pausedRef.current);
+            return runtime;
+        },
+        swap: (runtime, song, signal) => runtime.swapSong(song, signal),
+        destroy: runtime => runtime.destroy(),
+        onFailedChange: setRuntimeFailed,
+    });
+
+    useEffect(() => {
+        runtimeRef.current?.setSongMetadata(latestSongMetadataRef.current);
+    }, [songAlbum, songArtist, songTitle]);
+
+    useEffect(() => {
+        runtimeRef.current?.setPaused(paused);
+    }, [paused]);
+
+    useEffect(() => {
+        runtimeRef.current?.setTuning(sonnetTuning);
+    }, [sonnetTuning]);
+
+    useEffect(() => {
+        runtimeRef.current?.setModulation(modulation);
+    }, [modulation]);
+
+    useEffect(() => currentTime.on('change', () => {
+        if (paused) runtimeRef.current?.renderOnce();
+    }), [currentTime, paused]);
+
+    const fallbackFontFamily = resolveThemeFontStack(theme);
+    const fallbackFontWeight = resolveThemeFontWeight(theme, 600);
+    const finalLine = lines.at(-1);
+    const creditsRecentCompletedLine = recentCompletedLine === finalLine
+        ? null
+        : recentCompletedLine;
+
+    return (
+        <VisualizerShell
+            theme={theme}
+            audioPower={audioPower}
+            audioBands={audioBands}
+            sharedProps={props}
+        >
+            <div className="pointer-events-none absolute inset-0 z-10 overflow-hidden">

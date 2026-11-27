@@ -1,0 +1,85 @@
+        ...(line.agentId !== undefined ? { agentId: line.agentId } : {}),
+        ...(line.songPart !== undefined ? { songPart: line.songPart } : {}),
+        ...(line.blockIndex !== undefined ? { blockIndex: line.blockIndex } : {}),
+        ...(line.isChorus !== undefined ? { isChorus: line.isChorus } : {}),
+        ...(line.chorusEffect !== undefined ? { chorusEffect: line.chorusEffect } : {}),
+        ...(backgroundVocals.length > 0
+            ? { backgroundVocals: Object.freeze(backgroundVocals.map(freezeBackgroundVocal)) as FoliumBackgroundVocal[] }
+            : {}),
+        ...(line.wordSegments?.length ? { wordSegments: Object.freeze([...line.wordSegments]) as string[] } : {}),
+    });
+};
+
+/*
+ * Lines are projected once per lyric array identity: the host replaces the
+ * array when lyrics change (a saved word split included), so identity is
+ * exactly the invalidation signal, and every mount of the same song shares one
+ * frozen projection.
+ */
+export const toFoliumLines = (lines: readonly Line[] | null | undefined): readonly FoliumLine[] => {
+    if (!lines || lines.length === 0) return Object.freeze([]);
+    const cached = lineCache.get(lines);
+    if (cached) return cached;
+    const projected = Object.freeze(lines.map(toFoliumLine));
+    lineCache.set(lines, projected);
+    return projected;
+};
+
+const DEFAULT_THEME: Theme = {
+    name: 'default',
+    backgroundColor: '#09090b',
+    primaryColor: '#fafafa',
+    accentColor: '#fafafa',
+    secondaryColor: '#a1a1aa',
+    fontStyle: 'sans',
+    animationIntensity: 'normal',
+};
+
+/** The host Theme field for field (see contract.ts), plus isDaylight. */
+export const toFoliumTheme = (theme: Theme | null | undefined, isDaylight: boolean): FoliumTheme => {
+    const source = theme ?? DEFAULT_THEME;
+    return {
+        name: source.name ?? DEFAULT_THEME.name,
+        backgroundColor: source.backgroundColor ?? DEFAULT_THEME.backgroundColor,
+        primaryColor: source.primaryColor ?? DEFAULT_THEME.primaryColor,
+        accentColor: source.accentColor ?? DEFAULT_THEME.accentColor,
+        secondaryColor: source.secondaryColor ?? DEFAULT_THEME.secondaryColor,
+        fontStyle: source.fontStyle ?? DEFAULT_THEME.fontStyle,
+        ...(source.fontFamily ? { fontFamily: source.fontFamily } : {}),
+        ...(source.fontFamilyStack?.length ? { fontFamilyStack: Object.freeze([...source.fontFamilyStack]) as string[] } : {}),
+        ...(source.fontWeight !== undefined ? { fontWeight: source.fontWeight } : {}),
+        animationIntensity: source.animationIntensity ?? DEFAULT_THEME.animationIntensity,
+        ...(source.wordColors?.length
+            ? { wordColors: Object.freeze(source.wordColors.map((entry) => Object.freeze({ word: entry.word, color: entry.color }))) as FoliumTheme['wordColors'] }
+            : {}),
+        ...(source.lyricsIcons?.length ? { lyricsIcons: Object.freeze([...source.lyricsIcons]) as string[] } : {}),
+        ...(source.provider ? { provider: source.provider } : {}),
+        ...(source.description ? { description: source.description } : {}),
+        isDaylight,
+    };
+};
+
+const describeSource = (song: SongResult): string | null => {
+    try {
+        const ref = getPlaybackSourceRef(song);
+        return ref.kind === 'online' ? ref.providerId : ref.kind;
+    } catch {
+        return null;
+    }
+};
+
+/*
+ * Song refs: opaque tokens that let a mod hand a song back to the host
+ * (playSong, enqueue, beforePlay.replaceWith) without ever holding a
+ * SongResult. The same host object always gets the same token; the map is
+ * bounded, so a token for a long-gone song eventually stops resolving.
+ */
+const MAX_SONG_REFS = 2000;
+const refBySong = new WeakMap<SongResult, string>();
+const songByRef = new Map<string, SongResult>();
+let refCounter = 0;
+
+const refFor = (song: SongResult): string => {
+    const existing = refBySong.get(song);
+    if (existing && songByRef.has(existing)) return existing;
+    refCounter += 1;

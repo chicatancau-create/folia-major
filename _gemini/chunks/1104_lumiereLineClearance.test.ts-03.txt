@@ -1,0 +1,84 @@
+    let count = 0;
+    for (const lines of SONGS) {
+        for (const profileIndex of PROFILES) {
+            const stats = measure(profileIndex, typography, lines, 0.2);
+            total.overlap += stats.overlap;
+            total.visibleOverlap += stats.visibleOverlap;
+            total.overlapFrames += stats.overlapFrames;
+            count += 1;
+        }
+    }
+    return { overlap: total.overlap / count, visibleOverlap: total.visibleOverlap / count, overlapFrames: total.overlapFrames / count };
+};
+
+
+/** 换行前后（从开始滑动前 0.5 秒到滑动全部结束）按 60fps 采样，所有字精灵透明度相邻两帧之差的最大值。 */
+const maxAlphaStep = (typography: WindowTypography) => {
+    let worst = 0;
+    for (const profileIndex of [0, 40]) {
+        const { window } = buildWindow(profileIndex, typography, MIXED);
+        for (const item of MIXED.slice(1)) {
+            let previous: Map<string, number> | null = null;
+            for (let frame = 0; frame <= 160; frame += 1) {
+                window.update(frameAt(item.startTime - 1.7 + frame / 60));
+                const alphas = readAlphas(window);
+                if (previous) worst = Math.max(worst, alphaDelta(previous, alphas));
+                previous = alphas;
+            }
+        }
+        window.destroy();
+    }
+    return worst;
+};
+
+/** 看得见的行（整行透明度 ≥ 0.3）里「几乎静止」（每秒不到 9 像素）的帧占比，按 30fps 采样整首。 */
+const stillFraction = (typography: WindowTypography) => {
+    let still = 0, total = 0;
+    for (const profileIndex of PROFILES) {
+        const { window } = buildWindow(profileIndex, typography, MIXED);
+        for (let time = MIXED[0]!.startTime; time < MIXED[MIXED.length - 1]!.endTime; time += 1 / 30) {
+            MIXED.forEach((_, index) => {
+                const a = window.lineAnchor(index, time);
+                if (a.alpha < 0.3) return;
+                const b = window.lineAnchor(index, time + 1 / 30);
+                total += 1;
+                if (Math.hypot(b.x - a.x, b.y - a.y) * 30 < 9) still += 1;
+            });
+        }
+        window.destroy();
+    }
+    return still / Math.max(1, total);
+};
+
+/**
+ * 改动前（漂移不让开当前行、没有保护框）同一组光位与歌词的测量值（lyricWindow.ts 在 fe670509 的版本）。
+ * overlap 与 visibleOverlap 以一个字的面积为 1、按帧平均；overlapFrames 是有重叠的帧占比；
+ * alphaStep 是换行前后相邻两帧透明度之差的最大值，still 是看得见的行里几乎静止的帧占比。
+ */
+const BEFORE: Record<WindowTypography, ClearanceStats & { alphaStep: number; still: number }> = {
+    horizontal: { overlap: 1.7105, visibleOverlap: 0.3664, overlapFrames: 0.521, alphaStep: 0.041, still: 0.105 },
+    vertical: { overlap: 1.3275, visibleOverlap: 0.2428, overlapFrames: 0.566, alphaStep: 0.041, still: 0.105 },
+    crossed: { overlap: 0.5533, visibleOverlap: 0.1167, overlapFrames: 0.332, alphaStep: 0.070, still: 0.104 },
+};
+
+describe('当前行与邻行的间隙', () => {
+    it.skipIf(!REPORT)('测量报告（改动前后对比用）', () => {
+        const rows = TYPOGRAPHIES.map(typography => {
+            const stats = measureAll(typography);
+            return `${typography}: { overlap: ${stats.overlap.toFixed(4)}, visibleOverlap: ${stats.visibleOverlap.toFixed(4)}, overlapFrames: ${stats.overlapFrames.toFixed(3)} }`;
+        });
+        rows.push(...TYPOGRAPHIES.map(typography => `${typography}: alpha step ${maxAlphaStep(typography).toFixed(3)}, still ${(stillFraction(typography) * 100).toFixed(1)}%`));
+        writeFileSync(REPORT!, rows.join('\n'));
+    }, 600_000);
+
+    describe.skipIf(!!REPORT)('画面', () => {
+        it.each(TYPOGRAPHIES)('%s：邻行压进当前行的面积与帧数比改动前少得多，看得见的部分更少', typography => {
+            const stats = measureAll(typography);
+            const before = BEFORE[typography];
+            // 实测：面积 0.4% / 4.8% / 0.04%，帧数 6% / 18% / 1%，看得见的部分 0.03% / 1% / 0%（横 / 竖 / 纵横交错）。
+            expect(stats.overlap).toBeLessThan(before.overlap * 0.1);
+            expect(stats.overlapFrames).toBeLessThan(before.overlapFrames * 0.3);
+            expect(stats.visibleOverlap).toBeLessThan(before.visibleOverlap * 0.02);
+        }, 60_000);
+
+        it.each(TYPOGRAPHIES)('%s：邻行的漂移不朝当前行走，当前行只在槽位附近绕小圈', typography => {

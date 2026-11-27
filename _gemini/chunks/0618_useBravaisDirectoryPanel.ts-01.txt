@@ -1,0 +1,78 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import type {
+    LibraryDirectoryBatchActionId,
+    LibraryDirectoryBatchCapabilities,
+    LibraryDirectoryBatchConfig,
+    LibraryDirectoryBatchContext,
+} from '../../core/contracts/directory';
+import type { LibraryMutationResult } from '../../core/contracts/mutations';
+import { canRunDirectoryBatchAction } from '../../core/model/directoryBatch';
+import type { BravaisDirectoryPanel, BravaisHomeBatch } from './bravaisHomeModels';
+import { projectDirectoryRows, resolveSelectAllState, type BravaisHomeEntry } from './bravaisHomeProjection';
+import type { BravaisSeamForm } from './bravaisSeamModels';
+import { useBravaisMutationNotice } from './useBravaisMutationNotice';
+
+// src/library/suites/bravais/useBravaisDirectoryPanel.ts
+// 目录树面板（GridMap 的批量模式）的模型与动作（设计稿 §5「目录树」、§10.5）：树的行与三态（core 的纯规则，见
+// bravaisHomeProjection）、展开 / 收起、全选、底部批量操作与根节点行的悬停操作；建歌单（输入）、移除所选与移除根（确认）
+// 在面板底部翻成表单态，没做成就停在表单态并显示原因。批量动作经 core 的批量控制器（useLibraryDirectoryActions 给的
+// run），结果判别式在面板底部提示几秒（useBravaisMutationNotice），不走 toast。墙上的批量动作（点卡片切换选中、
+// Insert / Ctrl+A / Ctrl+Enter / Delete）也从这里出。
+
+type DirectoryForm = { id: 'create-playlist' } | { id: 'remove' } | { id: 'remove-root'; path: string };
+type DirectoryFormState = { form: DirectoryForm; error: string | null };
+
+export type BravaisDirectoryPanelInput = {
+    directoryKey: string;
+    batchConfig: LibraryDirectoryBatchConfig | undefined;
+    /** 面板开着（= 批量模式）。 */
+    panelOpen: boolean;
+    title: string;
+    /** 筛选之后显示的条目（墙上与树上同一份）。 */
+    displayItems: readonly BravaisHomeEntry[];
+    query: string;
+    selectedIds: ReadonlySet<string>;
+    context: LibraryDirectoryBatchContext<BravaisHomeEntry>;
+    capabilities: LibraryDirectoryBatchCapabilities | null;
+    run: (action: LibraryDirectoryBatchActionId, arg?: string) => Promise<LibraryMutationResult>;
+    setSelected: (ids: readonly string[], selected: boolean) => void;
+    toggleSelected: (id: string) => void;
+    replaceSelection: (ids: readonly string[]) => void;
+    /** 面板没开时先打开它（命令面板的全选 / 移除可以从关着的面板发起）。 */
+    openPanel: () => void;
+};
+
+const NO_COLLAPSED: ReadonlySet<string> = new Set();
+
+export const useBravaisDirectoryPanel = (input: BravaisDirectoryPanelInput) => {
+    const { t } = useTranslation();
+    const notice = useBravaisMutationNotice();
+    const { directoryKey, batchConfig, panelOpen, displayItems, query, selectedIds, context, capabilities, run } = input;
+    const [formState, setFormState] = useState<DirectoryFormState | null>(null);
+    const [collapsed, setCollapsed] = useState<{ key: string; ids: ReadonlySet<string> }>({ key: directoryKey, ids: NO_COLLAPSED });
+    const collapsedIds = collapsed.key === directoryKey ? collapsed.ids : NO_COLLAPSED;
+    const latest = useRef(input);
+    latest.current = input;
+
+    // 面板关上（退出批量模式）或换了目录：表单态一起收起。
+    useEffect(() => {
+        if (!panelOpen) setFormState(null);
+    }, [panelOpen]);
+    useEffect(() => setFormState(null), [directoryKey]);
+
+    const labels = useMemo(() => ({
+        ignored: t('home.gridFolderIgnored'),
+        direct: (count: number) => t('home.gridFolderTreeDirectSelection', { count }),
+        selection: (selected: number, total: number) => t('home.gridFolderTreeSelectionCount', { selected, total }),
+        tracks: (count: number) => t('home.gridFolderTrackCount', { count }),
+    }), [t]);
+    const selectionType = batchConfig?.selectionType ?? null;
+    const trees = selectionType === 'folders' ? batchConfig?.directoryTrees : undefined;
+    const projected = useMemo(() => (panelOpen && selectionType
+        ? projectDirectoryRows({ displayItems, trees, query, collapsedIds, selectedIds, labels })
+        : null), [collapsedIds, displayItems, labels, panelOpen, query, selectedIds, selectionType, trees]);
+    const projectedRef = useRef(projected);
+    projectedRef.current = projected;
+
+    /** 跑一个批量动作：失败与限制类在面板底部提示。 */

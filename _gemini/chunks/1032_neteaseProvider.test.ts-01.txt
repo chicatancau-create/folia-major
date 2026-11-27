@@ -1,0 +1,108 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { neteaseApi } from '@/services/netease';
+import { neteaseProvider } from '@/services/onlineMusic/neteaseProvider';
+import type { UnifiedSong } from '@/types';
+import { OnlineProviderError } from '@/types/onlineMusic';
+import { parseLyricsAsync } from '@/utils/lyrics/workerClient';
+
+// test/unit/onlineMusic/neteaseProvider.test.ts
+
+vi.mock('@/services/netease', () => ({
+    isSongMarkedUnavailable: (candidate: UnifiedSong) => candidate.privilege?.st === -200,
+    getNeteaseRemoteApiBase: () => null,
+    neteaseApi: {
+        normalizeSongResult: vi.fn((raw: unknown) => raw),
+        getSongUrl: vi.fn(),
+        getLyric: vi.fn(),
+        getUnavailableSongReplacement: vi.fn(),
+        cloudSearch: vi.fn(),
+        getAlbum: vi.fn(),
+        getArtistDetail: vi.fn(),
+        getArtistAlbums: vi.fn(),
+        getPersonalizedPlaylists: vi.fn(),
+        getLikedSongs: vi.fn(),
+        getUserPlaylists: vi.fn(),
+        checkQr: vi.fn(),
+        getQrKey: vi.fn(),
+        createQr: vi.fn(),
+        scrobbleV1: vi.fn(),
+    },
+}));
+
+vi.mock('@/utils/lyrics/workerClient', () => ({
+    parseLyricsAsync: vi.fn(),
+}));
+
+const song: UnifiedSong = {
+    id: 42,
+    name: 'Song',
+    artists: [],
+    album: { id: 1, name: 'Album' },
+    durationMs: 1000,
+    sourceRef: { kind: 'online', providerId: 'netease', mediaId: '42' },
+};
+
+describe('neteaseProvider', () => {
+    beforeEach(() => vi.clearAllMocks());
+
+    it('maps semantic high quality to the NetEase exhigh value', async () => {
+        vi.mocked(neteaseApi.getSongUrl).mockResolvedValue({ data: [{ url: 'http://music.test/song.mp3' }] } as any);
+        await expect(neteaseProvider.playback!.getAudioSource(song, 'high')).resolves.toMatchObject({
+            url: 'https://music.test/song.mp3',
+            quality: 'high',
+        });
+        expect(neteaseApi.getSongUrl).toHaveBeenCalledWith(42, 'exhigh');
+    });
+
+    it('maps NetEase track gain from the URL response and keeps negative dB values', async () => {
+        vi.mocked(neteaseApi.getSongUrl).mockResolvedValue({
+            data: [{ url: 'https://music.test/song.flac', gain: -7.25 }],
+        } as any);
+
+        await expect(neteaseProvider.playback!.getAudioSource(song, 'lossless')).resolves.toMatchObject({
+            replayGain: { trackGain: -7.25 },
+        });
+    });
+
+    it('does not create ReplayGain metadata when NetEase omits gain', async () => {
+        vi.mocked(neteaseApi.getSongUrl).mockResolvedValue({
+            data: [{ url: 'https://music.test/song.mp3' }],
+        } as any);
+
+        const source = await neteaseProvider.playback!.getAudioSource(song, 'high');
+
+        expect(source?.replayGain).toBeUndefined();
+    });
+
+    it('exposes NetEase romanization alongside the parsed lyric result', async () => {
+        vi.mocked(parseLyricsAsync).mockResolvedValue({
+            lines: [{
+                words: [],
+                fullText: '君のことが好き',
+                startTime: 1,
+                endTime: 2,
+                translation: '我喜欢你',
+                romanization: 'Kimi no koto ga suki',
+            }],
+        });
+        vi.mocked(neteaseApi.getLyric).mockResolvedValue({
+            lrc: { lyric: '[00:01.00]君のことが好き' },
+            tlyric: { lyric: '[00:01.00]我喜欢你' },
+            romalrc: { lyric: '[00:01.00]Kimi no koto ga suki' },
+        } as any);
+
+        await expect(neteaseProvider.lyrics!.getLyrics(song)).resolves.toMatchObject({
+            romanizationText: '[00:01.00]Kimi no koto ga suki',
+            lyrics: {
+                lines: [{
+                    translation: '我喜欢你',
+                    romanization: 'Kimi no koto ga suki',
+                }],
+            },
+        });
+    });
+
+    it('normalizes search results and paging metadata', async () => {
+        vi.mocked(neteaseApi.cloudSearch).mockResolvedValue({
+            result: { songs: [{ ...song, sourceRef: undefined }], songCount: 2 },
+        } as any);

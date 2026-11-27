@@ -1,0 +1,72 @@
+            : profile.loudness + 20 * Math.log10(Math.max(chain.replayGain.gain.value, 1e-6))
+    );
+
+    /** Live for exactly one transition. Emptied by settle, which every ending goes through. */
+    let stemChains: AutomixStemChain[] = [];
+    /** The soft limiter both of those sum through. Same lifetime, same reason. */
+    let stemBus: AutomixStemBus | null = null;
+    /** Performance mode's build, if one was rendered. Torn down with the chains it plays beside. */
+    let expansionStop: (() => void) | null = null;
+    /**
+     * What the build did, for the one log line the transition prints.
+     *
+     * Reported through here rather than printed where it happens, because a gesture whose only output is
+     * its own failures is a gesture nobody can confirm ever ran - exactly how the stem handover managed to
+     * run zero times for a day after it shipped. Set on every transition performance mode is on for,
+     * INCLUDING the ones where it could not fit.
+     */
+    let expansionNote: string | null = null;
+
+    /** One bar of a track, in seconds. Null unless both halves of the answer were measured. */
+    const barSecOf = (profile: TrackProfile | null | undefined): number | null =>
+        (profile?.bpm ? (60 / profile.bpm) * (profile.beatsPerBar || 4) : null);
+
+    /**
+     * Puts the round-eleven gesture on the clock, or reports that it could not.
+     *
+     * Everything here is a port of `render11.mts`, which is the harness eight blind listening
+     * rounds were scored from. The one thing this adds is the changeover: the harness had the whole
+     * track as an array, and a player has a stream it has to take over from.
+     */
+    const scheduleStemGesture = (args: {
+        context: AudioContext;
+        tailChain: AutomixDeckChain;
+        activeChain: AutomixDeckChain;
+        fromStems: TrackStems;
+        toStems: TrackStems;
+        /** Media time of the outgoing track where the window opens. */
+        startMedia: number;
+        /**
+         * Media time the INCOMING element will actually be at when the window opens.
+         *
+         * Deliberately not `plan.inStart`. The element is seeked there and then plays, and the
+         * window can be up to a second later - so by the time it opens the element has already
+         * moved on by the length of the hold. Lining the stems up with the plan instead of with the
+         * element leaves them that far apart, which is inaudible while the stems are playing and
+         * a jump at the end of the window when the element takes the track back.
+         */
+        inAt: number;
+        startAt: number;
+        wall: number;
+        outgoingBarSec: number | null;
+        incomingBarSec: number | null;
+        /** The three halves of a bar line, straight off the outgoing track's profile. */
+        outgoingBpm: number | null;
+        outgoingDownbeat: number | null;
+        outgoingBeatsPerBar: number | null;
+        /** The two keys are a semitone or a tritone apart. Stops the voice riding a note out. */
+        keysClash: boolean;
+        /** Media time of the incoming track's first structural boundary, or null if unmeasured. */
+        incomingSectionStart: number | null;
+        /** Performance mode's build strength, or null when the mode is off. See TransitionPlan. */
+        expansion: number | null;
+    }): boolean => {
+        const { context, fromStems, toStems, startMedia, wall } = args;
+        const rate = fromStems.buffers.vocals.sampleRate;
+        const offset = Math.round((startMedia - fromStems.from) * rate);
+        const length = Math.round(wall * rate);
+        // The window has to fit inside what was separated at BOTH ends. A plan made before the
+        // separation finished can ask for a longer overlap than the stems cover, and half a window
+        // of stems followed by silence is far worse than the crossfade this replaces.
+        const inOffset = Math.round((args.inAt - toStems.from) * rate);
+        if (offset < 0 || inOffset < 0

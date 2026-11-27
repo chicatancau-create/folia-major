@@ -1,0 +1,76 @@
+        const controller = createController();
+        void controller.requestSwitch('beta');
+        const { id } = controller.getSnapshot().pendingSwitch!;
+
+        await expect(controller.confirmSwitch(id + 1)).resolves.toEqual({ status: 'stale', requestId: id + 1 });
+        expect(controller.cancelSwitch(id + 1)).toEqual({ status: 'stale', requestId: id + 1 });
+        expect(controller.getSnapshot().pendingSwitch?.id).toBe(id);
+
+        await controller.confirmSwitch(id);
+        // 同一个请求只能结算一次。
+        await expect(controller.confirmSwitch(id)).resolves.toEqual({ status: 'stale', requestId: id });
+        expect(controller.cancelSwitch(id)).toEqual({ status: 'stale', requestId: id });
+        expect(cleanup).toHaveBeenCalledOnce();
+    });
+
+    it('declines the earlier pending request as superseded when a new one arrives', async () => {
+        const controller = createController();
+        const first = controller.requestSwitch('beta');
+        const firstId = controller.getSnapshot().pendingSwitch!.id;
+
+        const second = controller.requestSwitch('modo');
+        const pending = controller.getSnapshot().pendingSwitch!;
+
+        await expect(first).resolves.toEqual({ status: 'declined', providerId: 'beta', reason: 'superseded' });
+        expect(pending.to).toBe('modo');
+        expect(pending.id).toBeGreaterThan(firstId);
+        await expect(controller.confirmSwitch(firstId)).resolves.toEqual({ status: 'stale', requestId: firstId });
+
+        await controller.confirmSwitch(pending.id);
+        await expect(second).resolves.toEqual({ status: 'switched', providerId: 'modo', changed: true });
+    });
+
+    it('still asks before switching to a mod source and leaves its refresh to the host port', async () => {
+        refresh.mockImplementation(async (providerId: OnlineProviderId) => {
+            ops.push(['refresh', providerId]);
+            return undefined;
+        });
+        const controller = createController();
+
+        const selected = controller.selectProvider('modo');
+        const { id, reason } = controller.getSnapshot().pendingSwitch!;
+        expect(reason).toBe('switch');
+        await controller.confirmSwitch(id);
+
+        await expect(selected).resolves.toEqual({
+            action: 'switch',
+            result: { status: 'switched', providerId: 'modo', changed: true },
+        });
+        expect(controller.getSnapshot().activeProviderId).toBe('modo');
+    });
+
+    it('refuses unknown and unconfigured providers without opening a request', async () => {
+        const controller = createController();
+
+        await expect(controller.requestSwitch('off')).resolves.toEqual({ status: 'unavailable', providerId: 'off', reason: 'not-configured' });
+        await expect(controller.requestSwitch('ghost')).resolves.toEqual({ status: 'unavailable', providerId: 'ghost', reason: 'unknown-provider' });
+        await expect(controller.selectProvider('off')).resolves.toEqual({ action: 'unavailable', providerId: 'off', reason: 'not-configured' });
+        await expect(controller.startLogin('ghost')).resolves.toEqual({ status: 'unavailable', providerId: 'ghost', reason: 'unknown-provider' });
+        expect(controller.getSnapshot().pendingSwitch).toBeNull();
+        expect(auth.resolveQrLoginMethods).not.toHaveBeenCalled();
+    });
+
+    it('routes selectProvider: signed-in providers switch, the others start a login', async () => {
+        const controller = createController();
+
+        void controller.selectProvider('beta');
+        expect(controller.getSnapshot().pendingSwitch?.to).toBe('beta');
+        controller.cancelSwitch(controller.getSnapshot().pendingSwitch!.id);
+
+        await expect(controller.selectProvider('gamma')).resolves.toEqual({
+            action: 'login',
+            result: { status: 'started', providerId: 'gamma', sessionId: expect.any(Number), step: 'qr' },
+        });
+        expect(controller.getSnapshot().login?.providerId).toBe('gamma');
+    });
+

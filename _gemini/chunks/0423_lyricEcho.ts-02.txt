@@ -1,0 +1,98 @@
+            if (end <= word.start) return;
+            const holder = new pixi.Container();
+            view.addChild(holder);
+            holders.push(holder);
+            fragments.push({
+                birth: timings[word.start]?.start ?? line.startTime,
+                across: (rng() - 0.5) * 2.8,
+                speed: 0.7 + rng() * 0.7,
+                scale: 0.4 + rng() * 0.6,
+                rotation: (rng() - 0.5) * 0.9,
+                stretch: 0.75 + rng() * 0.7,
+                shear: (rng() - 0.5) * 0.12,
+                spin: (rng() - 0.5) * 0.08,
+                start: word.start,
+                end,
+                glyphs: graphemes.slice(word.start, end).map((char, offsetInWord) => {
+                    const angle = rng() * Math.PI * 2;
+                    return {
+                        sprite: null,
+                        blank: char.trim().length === 0,
+                        offset: 0,
+                        dx: Math.cos(angle),
+                        dy: Math.sin(angle),
+                        speed: 0.3 + rng() * 0.9,
+                        spin: (rng() - 0.5) * 0.5,
+                        keyword: keywordColors?.[word.start + offsetInWord] ?? null,
+                    };
+                }),
+            });
+        });
+        const births = fragments.slice(first).map(fragment => fragment.birth);
+        if (births.length === 0) return;
+        echoLines.push({
+            text: line.fullText,
+            first,
+            last: fragments.length,
+            from: Math.min(...births),
+            to: Math.max(...births),
+            layout: null,
+        });
+    });
+
+    /** 画这一行的空心字，把字形挂到它的碎片上。 */
+    const rasterize = (echoLine: EchoLine) => {
+        const layout = buildGlyphLine(pixi, {
+            text: echoLine.text,
+            fontPx,
+            font: options.font,
+            weight: options.weight,
+            resolution,
+            letterSpacing: 0.04,
+            outline: 0.012,
+            maxCanvasPx: 4096,
+        });
+        echoLine.layout = layout;
+        for (let index = echoLine.first; index < echoLine.last; index += 1) {
+            const fragment = fragments[index]!;
+            const slices = layout.glyphs.slice(fragment.start, fragment.end);
+            const left = slices[0]!.charX;
+            const right = slices[slices.length - 1]!.charX + slices[slices.length - 1]!.charWidth;
+            const middle = (left + right) / 2;
+            fragment.glyphs.forEach((glyph, offsetInWord) => {
+                const slice = slices[offsetInWord]!;
+                const sprite = new pixi.Sprite(slice.texture);
+                sprite.anchor.set(slice.anchorX, slice.anchorY);
+                sprite.visible = !glyph.blank;
+                holders[index]!.addChild(sprite);
+                glyph.sprite = sprite;
+                glyph.offset = slice.charX + slice.charWidth / 2 - middle;
+            });
+        }
+    };
+    /** 释放这一行的空心字（精灵与画布纹理）。 */
+    const release = (echoLine: EchoLine) => {
+        for (let index = echoLine.first; index < echoLine.last; index += 1) {
+            holders[index]!.removeChildren().forEach(child => child.destroy());
+            fragments[index]!.glyphs.forEach(glyph => { glyph.sprite = null; });
+        }
+        echoLine.layout?.destroy();
+        echoLine.layout = null;
+    };
+    /**
+     * 按时间画 / 释放：碎片已经出现的行立刻画；快出现的行一帧最多提前画一行（把画字的开销摊开）；
+     * 碎片全部消失、或时间退回到出现之前的行释放。
+     */
+    const prepare = (time: number) => {
+        let budget = 1;
+        for (const echoLine of echoLines) {
+            if (time < echoLine.from - PREPARE || time > echoLine.to + LIFE) {
+                if (echoLine.layout) release(echoLine);
+            } else if (!echoLine.layout && (time >= echoLine.from || budget-- > 0)) {
+                rasterize(echoLine);
+            }
+        }
+    };
+    // 关键字碎片的颜色按光色缓存（光色通常整个单元不变）。
+    const hasKeywords = fragments.some(fragment => fragment.glyphs.some(glyph => glyph.keyword));
+    const keywordHex = new Map<Rgb, number>();

@@ -1,0 +1,72 @@
+        ]);
+        await expect.poll(() => localSongIds(page)).toEqual(homeLocalSongIds([6, 7, 8]));
+        // 删掉的子目录在扫描快照里记为忽略，目录树里能「恢复并重扫」。
+        await expect.poll(async () => (await page.evaluate(() => window.__homeProbe!.directoryNodes()))
+            .find(node => node.path === 'Music/Alpha')?.ignored).toBe(true);
+    });
+
+    test('All Songs is never removed as a folder; its songs are removed by id', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        await showList(page, 'local');
+        await showBatch(page);
+        await batchSelect(page, [HOME_ALL_SONGS_ID]);
+        await expect.poll(async () => (await batchScope(page))?.itemIds).toEqual([HOME_ALL_SONGS_ID]);
+        await clearLog(page);
+
+        expect(await runBatch(page, 'remove')).toBe(true);
+        expect(await serviceCalls(page)).toEqual([
+            { name: 'deleteSongsByIds', args: [homeLocalSongIds(HOME_LOCAL_SONGS.map(song => song.index))] },
+        ]);
+        await expect.poll(() => localSongIds(page)).toEqual([]);
+    });
+
+    test('a fully selected top-level folder is removed through its root path', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        await showList(page, 'local');
+        await showBatch(page);
+        await batchSelect(page, [homeFolderId('Extra')]);
+        await expect.poll(async () => (await batchScope(page))?.itemIds).toEqual([homeFolderId('Extra')]);
+        await clearLog(page);
+
+        expect(await runBatch(page, 'remove')).toBe(true);
+        expect(await serviceCalls(page)).toEqual([
+            { name: 'deleteFolderSongs', args: ['Extra'] },
+            { name: 'deleteSongsByIds', args: [homeLocalSongIds(homeLocalSongsIn('Extra'))] },
+        ]);
+        await expect.poll(() => localSongIds(page)).toEqual(homeLocalSongIds([1, 2, 3, 4, 5, 6, 7]));
+        await expect.poll(async () => (await page.evaluate(() => window.__homeProbe!.directoryNodes())).map(node => node.path))
+            .not.toContain('Extra');
+    });
+
+    test('rescan root, remove root and clear ignore reach their services and refresh the library', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        await showList(page, 'local');
+        await showBatch(page);
+        expect((await page.evaluate(() => window.__homeProbe!.directoryNodes())).filter(node => node.depth === 0).map(node => node.path))
+            .toEqual(['Extra', 'Music']);
+        expect((await page.evaluate(() => window.__homeProbe!.directoryNodes())).find(node => node.path === HOME_LOCAL_IGNORED_FOLDER)?.ignored)
+            .toBe(true);
+        await clearLog(page);
+
+        expect(await runBatch(page, 'rescan-root', 'Music')).toBe(true);
+        expect(await serviceCalls(page)).toEqual([{ name: 'resyncFolder', args: ['Music'] }]);
+        expect(await calls(page, 'refreshLocalSongs')).toHaveLength(1);
+        await clearLog(page);
+
+        expect(await runBatch(page, 'clear-ignore', HOME_LOCAL_IGNORED_FOLDER)).toBe(true);
+        expect(await serviceCalls(page)).toEqual([{ name: 'clearFolderIgnore', args: [HOME_LOCAL_IGNORED_FOLDER] }]);
+        expect(await calls(page, 'refreshLocalSongs')).toHaveLength(1);
+        await clearLog(page);
+
+        expect(await runBatch(page, 'remove-root', 'Music')).toBe(true);
+        expect((await serviceCalls(page))[0]).toEqual({ name: 'removeImportedRoot', args: ['Music'] });
+        expect(await calls(page, 'refreshLocalSongs')).toHaveLength(1);
+        await expect.poll(() => localSongIds(page)).toEqual(homeLocalSongIds(homeLocalSongsIn('Extra')));
+    });
+});
+
+test.describe(`[${suite}] directory commands`, () => {
+    // 目录命令只在目录可交互时出现（网格：GridMap 打开时注册 directory surface；TUI 的目录列表一直注册），
+    // 能不能做与批量面板的按钮同源。
+    test('directory commands exist only while the directory is open and follow what the section supports', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);

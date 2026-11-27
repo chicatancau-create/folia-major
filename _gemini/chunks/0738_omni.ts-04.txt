@@ -1,0 +1,85 @@
+        const ttlMs = requireOnlineMusicProvider(providerId).auth?.getQrTtlMs?.();
+        return typeof ttlMs === 'number' && ttlMs > 0 ? ttlMs : null;
+    },
+
+    async getUserPlaylists(userId: MediaId, page: PageInput): Promise<OmniPage<OmniCollection>> {
+        return withActiveProvider(async provider => provider.library?.getUserPlaylists?.(userId, page.limit, page.offset) ?? emptyPage(page.offset));
+    },
+
+    async getProviderUserPlaylists(providerId: OmniProviderId, userId: MediaId, page: PageInput): Promise<OmniPage<OmniCollection>> {
+        const library = requireOnlineMusicProvider(providerId).library;
+        if (!library?.getUserPlaylists) return emptyPage(page.offset);
+        return library.getUserPlaylists(userId, page.limit, page.offset);
+    },
+
+    // Refreshes one provider's playlist catalog and keeps the Omni account cache current.
+    async refreshProviderPlaylists(providerId: OmniProviderId): Promise<OmniCollection[]> {
+        const account = useOnlineProviderAccountStore.getState().accounts[providerId];
+        const userId = account?.user?.id;
+        if (userId === undefined || userId === null) return [];
+        useOnlineProviderAccountStore.getState().updateAccount(providerId, {
+            freshness: 'refreshing',
+            error: undefined,
+        });
+
+        try {
+            const playlists: OmniCollection[] = [];
+            const limit = 50;
+            let offset = 0;
+            let hasMore = true;
+            while (hasMore && offset < 1000) {
+                const page = await this.getProviderUserPlaylists(providerId, userId, { limit, offset });
+                playlists.push(...page.items.filter(collection => collection.type === 'playlist'));
+                hasMore = page.hasMore && page.nextOffset > offset;
+                offset = page.nextOffset;
+            }
+
+            const existingCollections = account.collections || [];
+            const collections = [
+                ...existingCollections.filter(collection => collection.type !== 'playlist'),
+                ...playlists,
+            ];
+            const snapshot = await saveProviderAccountSnapshot(providerId, {
+                user: account.user!,
+                collections,
+                likedSongIds: account.likedSongIds || [],
+            });
+            useOnlineProviderAccountStore.getState().updateAccount(providerId, {
+                collections,
+                freshness: 'fresh',
+                lastUpdatedAt: snapshot.savedAt,
+            });
+            return playlists;
+        } catch (error) {
+            useOnlineProviderAccountStore.getState().updateAccount(providerId, {
+                freshness: 'error',
+                error: error instanceof Error ? error.message : 'provider_playlist_refresh_failed',
+            });
+            throw error;
+        }
+    },
+
+    // Returns the cached playlists owned by the provider that owns the current song.
+    getPlaylistsForSong(song: SongResult): OmniCollection[] {
+        const source = getPlaybackSourceRef(song);
+        if (source.kind !== 'online') return [];
+        const provider = getOnlineMusicProvider(source.providerId);
+        if (
+            !providerSupports(provider, 'mutations')
+            || !providerSupports(provider, 'playlistTrackMutations')
+            || !provider?.mutations?.updatePlaylistTracks
+        ) {
+            return [];
+        }
+        const collections = useOnlineProviderAccountStore.getState().accounts[source.providerId]?.collections || [];
+        return collections.filter(collection => (
+            collection.type === 'playlist'
+            && (provider.mutations?.canAddToPlaylist?.(collection) ?? true)
+        ));
+    },
+
+    canAddSongToPlaylist(song: SongResult): boolean {
+        const source = getPlaybackSourceRef(song);
+        if (source.kind !== 'online') return false;
+        const provider = getOnlineMusicProvider(source.providerId);
+        return providerSupports(provider, 'mutations')

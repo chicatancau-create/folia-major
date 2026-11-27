@@ -1,0 +1,99 @@
+    // 读条被取消过没有。取消是单向的：这一章里一旦取消，就不再自己往下走。
+    const [autoAdvanceCancelled, setAutoAdvanceCancelled] = useState(false);
+    useLayoutEffect(() => {
+        setIsFinished(false);
+        setAutoAdvanceCancelled(false);
+    }, [session?.targetId, session?.sceneIndex]);
+    const handleComplete = useCallback(() => setIsFinished(true), []);
+
+    const hasNextScene = Boolean(scenes[(session?.sceneIndex ?? 0) + 1]);
+    const isAutoAdvancing = isFinished && hasNextScene && !isPaused && !autoAdvanceCancelled && !isLeaving;
+
+    /**
+     * 读条走完就进下一章。
+     *
+     * 暂停、把指针移到「下一章」上、或者在读条期间按任意键都会取消它 —— 这三件事
+     * 都说明用户此刻在看这一屏，而不是在等下一章。
+     */
+    useEffect(() => {
+        if (!isAutoAdvancing) {
+            return;
+        }
+        const timer = window.setTimeout(() => stepScene(1, scenes.length), PONDER_AUTO_ADVANCE_MS);
+        return () => window.clearTimeout(timer);
+    }, [isAutoAdvancing, stepScene, scenes.length]);
+
+    // 按键的取消由 usePonderSessionKeys 转发进来：它在 capture 阶段把认不出的键
+    // stopImmediatePropagation 掉，在外面再挂一个 keydown 监听是收不到的。
+    const cancelAutoAdvance = useCallback(() => setAutoAdvanceCancelled(true), []);
+
+    // 「本页可单独思索的组件」那张卡浮在骨架之上，字幕得绕开它。
+    // 高度随列出的组件条数变，所以量一次而不是写死一个框 —— 播放页列四条，比只列一条高出一倍。
+    const [relatedRects, setRelatedRects] = useState<PonderRect[]>([]);
+    useLayoutEffect(() => {
+        const element = document.querySelector('[data-testid="ponder-related-targets"]');
+        const measured = element?.getBoundingClientRect();
+        const next: PonderRect[] = measured
+            ? [{ left: measured.left, top: measured.top, width: measured.width, height: measured.height }]
+            : [];
+        // 量到的值每次都是新对象，不比一下会自己把自己再渲染一遍。
+        setRelatedRects(previous => (
+            previous.length === next.length
+            && previous.every((rect, index) => (
+                rect.left === next[index].left && rect.top === next[index].top
+                && rect.width === next[index].width && rect.height === next[index].height
+            ))
+                ? previous
+                : next
+        ));
+    }, [target, scene, rects]);
+
+    const emptyPlan = useMemo(() => ({ totalMs: 0, entries: [], keyframes: [] }), []);
+    const controlsRef = usePonderTimeline({
+        plan: plan ?? emptyPlan,
+        rects,
+        nodesRef,
+        onComplete: handleComplete,
+    });
+
+    usePonderSessionKeys({
+        // 退场那几帧按 liveSession 判：会话已经关了，键盘就该立刻还给底下的界面。
+        isActive: Boolean(liveSession),
+        sceneCount: scenes.length,
+        controlsRef,
+        onAnyKey: cancelAutoAdvance,
+    });
+
+    /** 屏幕上的关键帧跳转：时间线那头已经停了，这里把播放键的图标同步成暂停态。 */
+    const seekKeyframe = (seek: (controls: PonderTimelineControls) => void) => {
+        const controls = controlsRef.current;
+        if (!controls) return;
+        seek(controls);
+        setPaused(true);
+    };
+
+    if (!session || !target || !scene || !plan) {
+        return null;
+    }
+
+    return (
+        <motion.div
+            {...overlayBackdropMotion}
+            transition={calm ? OVERLAY_CALM_TRANSITION : OVERLAY_TRANSITION}
+            // 接管键盘：底下那些全局热键靠这个属性让路，这也是 G 不会在教程里再次触发的原因。
+            // 退场期间就该摘掉 —— 教程已经关了，底下的热键不必再等这 280ms。
+            data-folia-keyboard-window={isLeaving ? undefined : 'true'}
+            data-testid="ponder-stage"
+            // z-[220]：压过状态 toast（210），教程是全屏接管，不该被任何东西盖住。
+            // backdrop-blur 让底下的真实界面退成一团轮廓而不是仍然可读的文字：
+            // 保留「这是同一个地方」的空间感，又不至于和骨架抢注意力。
+            className={`fixed inset-0 z-[220] overflow-hidden backdrop-blur-md ${isLeaving ? 'pointer-events-none' : ''}`}
+            style={{ backgroundColor: isDaylight ? 'rgba(250, 250, 250, 0.94)' : 'rgba(9, 9, 11, 0.94)' }}
+            role="dialog"
+            aria-modal="true"
+            aria-label={t(target.titleKey)}
+        >
+            {/* 缩放挂在内层：底衬要一直铺满，跟着缩会在四边露出没盖住的真实界面。 */}
+            <motion.div {...overlayPanelMotionFor(calm)} data-ponder-stage-content className="absolute inset-0">
+                <PonderSkeletonLayer
+                    rects={rects}

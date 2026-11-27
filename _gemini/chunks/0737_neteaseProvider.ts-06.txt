@@ -1,0 +1,66 @@
+                ...(failure.transient ? { transient: true } : {}),
+            });
+        },
+        async createQr(key) {
+            const response = await neteaseApi.createQr(key);
+            const image = String(response?.data?.qrimg || '');
+            if (image) return image;
+            throw new OnlineProviderError('invalid-response', `NetEase QR image request failed: ${describeQrResponse(response)}`, 'netease', response);
+        },
+        async checkQr(key) {
+            const response = await neteaseApi.checkQr(key);
+            switch (response?.code) {
+                case 800: return { state: 'expired' };
+                case 801: return { state: 'waiting' };
+                case 802: return { state: 'scanned' };
+                case 803:
+                    if (typeof response?.cookie === 'string' && response.cookie) {
+                        writeProviderSessionValue('netease', 'cookie', response.cookie);
+                    }
+                    return { state: 'confirmed' };
+                // 风控（8821 等）、上游网络错误（502）与别的返回码都带着原始 code 与原文交给会话。
+                default: return qrFailureOf(response);
+            }
+        },
+        async getQrLoginDiagnostics() {
+            return collectLoginBackendDiagnostics('netease', [
+                `session: login cookie=${yesNo(Boolean(readProviderSessionValue('netease', 'cookie', ['netease_cookie'])))}, anonymous cookie=${yesNo(Boolean(readProviderSessionValue('netease', 'anonymous_cookie', ['netease_anonymous_cookie'])))}`,
+                `last account check: ${lastLoginStatusCheck ?? 'none'}`,
+            ], getNeteaseRemoteApiBase());
+        },
+        canRunQrLoginSelfCheck: () => canRunLoginSelfCheck(getNeteaseRemoteApiBase()),
+        runQrLoginSelfCheck: () => runLoginSelfCheck('netease', getNeteaseRemoteApiBase()),
+    },
+    library: {
+        async getUserPlaylists(userId, limit, offset) {
+            const response = await neteaseApi.getUserPlaylists(toNeteaseId(userId), limit, offset);
+            // 只有用户歌单列表知道「这是谁的歌单」，「我喜欢的音乐」在这里标 isLiked；归一化结果带着它进缓存，回灌时照样保留。
+            const items = (response?.playlist || []).map((item: any) => normalizeCollection(
+                isOwnNeteaseLikedPlaylist(item, userId) ? { ...item, isLiked: true } : item,
+            ));
+            return { items, hasMore: items.length === limit, nextOffset: offset + items.length };
+        },
+        async getLikedSongIds(userId) {
+            const response = await neteaseApi.getLikedSongs(toNeteaseId(userId));
+            // The API layer hands error bodies back instead of throwing. Answering one with [] would
+            // tell the caller the account likes nothing: useNeteaseLibrary would clear every heart and
+            // save that empty list into the account snapshot until the next good refresh.
+            const code = Number(response?.code);
+            if ([301, 401, 403].includes(code)) {
+                throw new OnlineProviderError('auth-required', 'NetEase rejected the liked-songs request: not signed in', 'netease');
+            }
+            if (code !== 200 || !Array.isArray(response?.ids)) {
+                throw new OnlineProviderError('unavailable', `NetEase returned no liked-songs list (code ${response?.code})`, 'netease');
+            }
+            return response.ids;
+        },
+        async getUserAlbums(_userId, limit, offset) {
+            const response = await neteaseApi.getFavoriteAlbums(limit, offset);
+            const items = (response?.data || []).map((item: any) => normalizeCollection(item, 'album'));
+            return { items, hasMore: Boolean(response?.hasMore), nextOffset: offset + items.length };
+        },
+        async getCloudCollection(user) {
+            const response = await neteaseApi.getUserCloud(1, 0);
+            const trackCount = Number(response?.count || 0);
+            if (trackCount <= 0) return null;
+            const firstSong = response?.songs?.[0] ? normalizeNeteaseSong(response.songs[0]) : null;

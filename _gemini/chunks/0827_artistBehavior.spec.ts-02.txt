@@ -1,0 +1,65 @@
+const setQuery = (page: Page, query: string) => page.evaluate(value => window.__libraryProbe!.setQuery(value), query);
+const getQuery = (page: Page) => page.evaluate(() => window.__libraryProbe!.getQuery());
+const setSuite = (page: Page, suite: Suite) => page.evaluate(id => window.__libraryProbe!.setSuite(id), suite);
+const clearLog = (page: Page) => page.evaluate(() => window.__libraryProbe!.clearLog());
+const addFault = (page: Page, fault: ProbeFault) => page.evaluate(value => window.__libraryProbe!.addFault(value), fault);
+const clearFaults = (page: Page, target?: string) => page.evaluate(value => window.__libraryProbe!.clearFaults(value), target);
+const calls = (page: Page, kind: ProbeCallKind) => (
+    page.evaluate(callKind => window.__libraryProbe!.calls().filter(call => call.kind === callKind), kind)
+);
+const lastCall = async (page: Page, kind: ProbeCallKind) => (await calls(page, kind)).at(-1);
+const requests = (page: Page, op: string, target?: string) => page.evaluate(([requestOp, requestTarget]) => (
+    window.__libraryProbe!.requests().filter(request => (
+        request.op === requestOp && (requestTarget === undefined || request.target === requestTarget)
+    ))
+), [op, target] as const);
+const allRequests = (page: Page) => page.evaluate(() => window.__libraryProbe!.requests());
+const distinctAlbumOffsets = async (page: Page, target: string) => (
+    [...new Set((await requests(page, 'artistAlbums', target)).map(request => `${request.offset}+${request.limit}`))]
+);
+const scopeCount = async (page: Page) => (await page.evaluate(() => window.__libraryProbe!.surface()))?.filteredTrackCount ?? -1;
+const artistSurface = (page: Page) => page.evaluate(() => window.__libraryProbe!.artistSurface());
+const runArtistSurface = (page: Page, action: Parameters<NonNullable<typeof window.__libraryProbe>['runArtistSurface']>[0]) => (
+    page.evaluate(value => window.__libraryProbe!.runArtistSurface(value), action)
+);
+const artistFocus = (page: Page) => page.evaluate(() => window.__libraryProbe!.artistFocus());
+
+/** 等歌手页落定：状态是 ready、专辑数到达期望值。 */
+const waitForArtist = async (page: Page, albumCount: number, timeout = 15_000) => {
+    await expect.poll(async () => {
+        const view = await artist(page);
+        return view ? `${view.status}:${view.albumIds.length}` : 'none';
+    }, { timeout }).toBe(`ready:${albumCount}`);
+};
+
+/** 键盘事件要落在 body 上：两套歌手页的键盘处理都忽略按钮、输入框里的按键。 */
+const pressOnPage = async (page: Page, key: string) => {
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    await page.keyboard.press(key);
+};
+
+const artistLayer = (page: Page) => page.locator('[data-library-surface="artist"]');
+/** 歌手页的画面：网格与 TUI 在 surface 自己里面，bravais 在 stage 里（surface 只渲染不可见的锚点）。 */
+const artistScreen = (page: Page, suite: Suite) => (
+    suite === 'bravais' ? page.locator('[data-library-stage="bravais"]') : artistLayer(page)
+);
+/** 切换期间旧层仍在退场：先等它卸载，再对唯一的在场层校验 suite。单元素断言遇到双层会立即抛 strict mode。 */
+const waitForSuite = async (page: Page, suite: Suite) => {
+    // lazy 的目标层还没揭示时旧层也只有一个；先等目标出现，避免把旧层误当成已经落定。
+    await expect(page.locator(`[data-library-surface="artist"][data-library-renderer="${suite}"]`)).toHaveCount(1);
+    await expect(artistLayer(page)).toHaveCount(1);
+    await expect(artistLayer(page)).toHaveAttribute('data-library-renderer', suite);
+};
+
+/** 记下歌手页上是否出现过空态文案（「No content」）：MutationObserver 能看到只存在一帧的状态。 */
+const watchEmptyState = (page: Page) => page.evaluate(() => {
+    const flag = window as unknown as { __artistEmptySeen?: boolean };
+    flag.__artistEmptySeen = false;
+    new MutationObserver(() => {
+        const screens = [
+            document.querySelector('[data-library-surface="artist"]'),
+            document.querySelector('[data-library-stage="bravais"]'),
+        ];
+        if (screens.some(screen => screen?.textContent?.includes('No content'))) {
+            flag.__artistEmptySeen = true;
+        }

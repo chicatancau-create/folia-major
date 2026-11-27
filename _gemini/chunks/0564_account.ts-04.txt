@@ -1,0 +1,108 @@
+    getProviderCapabilities(providerId: OnlineProviderId): Pick<ProviderCapabilities, 'auth'>;
+};
+
+/**
+ * 账户读写端口：provider 列表与当前平台。默认装配读 omni.getProviderSummaries 与 useOnlineProviderAccountStore，
+ * subscribe 同时听账户 store 与 omni.subscribeProviders（mod 源增删）。
+ */
+export type LibraryAccountStorePort = {
+    listProviders(): ProviderAccountSummary[];
+    /** 切换确认框里的平台名（omni.getProviderLabel：shortName → displayName → id）。 */
+    getProviderLabel(providerId: OnlineProviderId): string;
+    /** store 里存的当前平台（未经回落）。 */
+    getStoredActiveProviderId(): OnlineProviderId;
+    setActiveProviderId(providerId: OnlineProviderId): void;
+    /** 写新的当前平台之前作废上一个平台的在途请求（omni.invalidateActiveRequests）。 */
+    invalidateActiveRequests(): void;
+    subscribe(listener: () => void): () => void;
+};
+
+/**
+ * 宿主注入的 per-provider 账户刷新与登出（App 的 onlineProviderRefreshers / onlineProviderLogouts）。
+ * 函数形状而不是记录：宿主可以用 ref 指向每次渲染的最新实现，controller 不必重建。
+ */
+export type LibraryProviderAccountPort = {
+    /**
+     * 刷新某个平台的账户；没有刷新器时 resolve undefined。只有 resolve `false` 表示失败
+     * （扫码确认了却没拿到登录态，沿用 completeOnlineProviderLoginTransaction 的判定）。
+     */
+    refresh(providerId: OnlineProviderId): Promise<unknown>;
+    /** 各 provider 自己的登出（酷狗会清掉完整登录态）；没有登出实现时 no-op。 */
+    logout(providerId: OnlineProviderId): Promise<void>;
+};
+
+/**
+ * 切换清理端口：用户确认切换后、写新的当前平台之前调用。宿主在这里清掉播放（automix 尾音、audio、队列、歌词、
+ * prefetch、track profile）、搜索运行态与集合导航（现 App.tsx 的 handleConfirmProviderSwitch）。
+ */
+export type LibraryProviderSwitchCleanupPort = {
+    resetForProviderSwitch(nextProviderId: OnlineProviderId, previousProviderId: OnlineProviderId): void | Promise<void>;
+};
+
+/** 网易本地后端的健康（useNeteaseApiStatusStore 拍平后的值；web 构建 supported=false）。 */
+export type LibraryNeteaseBackendHealth = {
+    /** false：没有 Electron 后端可看、可重启。 */
+    supported: boolean;
+    /** 后端最近一次报的状态；还没报过为 null。 */
+    status: 'starting' | 'running' | 'error' | null;
+    error: string | null;
+    restarting: boolean;
+};
+
+export type LibraryNeteaseBackendPort = {
+    getHealth(): LibraryNeteaseBackendHealth;
+    subscribe(listener: () => void): () => void;
+    /** 重启并等它落定（主进程串行化并发重启；失败不抛，结果看 getHealth）。 */
+    restart(): Promise<void>;
+};
+
+/** 计时器句柄：由时钟端口自己解释（浏览器是数字，测试里可以是任何东西）。 */
+export type LibraryTimerHandle = unknown;
+
+/** 时钟端口：轮询间隔、二维码 TTL 与诊断时间线都经它，测试注入假时钟。 */
+export type LibraryAccountClock = {
+    now(): number;
+    setTimeout(callback: () => void, ms: number): LibraryTimerHandle;
+    clearTimeout(handle: LibraryTimerHandle): void;
+};
+
+/** 诊断报告的环境信息（现 hook 读 __APP_VERSION__ 与 navigator.userAgent）。 */
+export type LibraryLoginDiagnosticsEnvironment = {
+    appVersion: string | null;
+    userAgent: string;
+    /** 报告里的 build 行（官方 / 非官方构建与来源仓库）；不传时报告不带这一行。 */
+    build?: string | null;
+    /** 网页版所在站点的 origin（区分是谁部署的）；桌面版为 null。 */
+    origin?: string | null;
+};
+
+/** 会话事件的日志出口（现 hook 打到 console，前缀 [ProviderQrLogin]，同时进诊断时间线）。 */
+export type LibraryAccountLogger = (
+    level: 'info' | 'warn',
+    event: string,
+    detail: Record<string, unknown>,
+) => void;
+
+/** 账户 controller 的全部依赖。 */
+export type LibraryAccountControllerDeps = {
+    auth: LibraryAccountAuthPort;
+    accounts: LibraryAccountStorePort;
+    providerAccounts: LibraryProviderAccountPort;
+    switchCleanup: LibraryProviderSwitchCleanupPort;
+    neteaseBackend: LibraryNeteaseBackendPort;
+    clock: LibraryAccountClock;
+    diagnostics: LibraryLoginDiagnosticsEnvironment;
+    log?: LibraryAccountLogger;
+};
+
+// ─── account surface ────────────────────────────────────────────────────
+
+/**
+ * account surface 的语义动作（A5 起 suite 在 entry 的 `surfaces.account` 里声明，LibrarySurfaceId 含 'account'）。
+ * 登录与确认会阻塞流程，account surface 整体回退：当前 suite 没有它就用 grid 的；声明了 surface 但没声明的
+ * 可选动作那一项不显示。基础动作缺一个就是清单错误：建 suite 索引时抛错（core/model/librarySuites 的
+ * LIBRARY_ACCOUNT_REQUIRED_ACTION_IDS），不会悄悄回退——半套登录界面会让用户卡在某一步（例如 QQ 选方式）。
+ *
+ * | LibraryAccountActionId | 分级 | 说明 |
+ * | --- | --- | --- |
+ * | account-login | 基础 | 显示二维码与状态、重试、关闭 |

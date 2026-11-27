@@ -1,0 +1,96 @@
+            findEntryIndex: collectionView.findEntryIndex,
+            matchIndexes,
+        });
+        const restoredCoord = baseCoords[restoredIndex];
+        if (!restoredCoord) return;
+
+        const restoredX = -restoredCoord.baseX;
+        const restoredY = -restoredCoord.baseY;
+
+        commitFocusedIndex(restoredIndex);
+        dragX.set(restoredX);
+        dragY.set(restoredY);
+        wheelTargetRef.current = { x: restoredX, y: restoredY };
+        updateRenderedIndexesForViewport(restoredX, restoredY, true);
+
+        hasRestoredNavigationRef.current = true;
+        pendingRestoreStateRef.current = null;
+    }, [baseCoords, collectionView.findEntryIndex, commitFocusedIndex, dragX, dragY, gridItems.length, matchIndexes, updateRenderedIndexesForViewport]);
+
+    const handleViewportWheel = useCallback((event: WheelEvent) => {
+        if (gridItems.length === 0 || event.ctrlKey) return;
+        if (event.target instanceof Element && event.target.closest('[data-wheel-scroll-region]')) return;
+
+        event.preventDefault();
+        const deltaScale = (event.deltaMode === 1
+            ? 32
+            : event.deltaMode === 2
+                ? Math.max(containerSize.height, 1)
+                : 1) * 2.8;
+        const horizontalDelta = event.shiftKey && Math.abs(event.deltaX) < 1
+            ? event.deltaY
+            : event.deltaX;
+        const verticalDelta = event.shiftKey && Math.abs(event.deltaX) < 1
+            ? 0
+            : event.deltaY;
+
+        const targetX = wheelTargetRef.current.x - horizontalDelta * deltaScale;
+        const targetY = wheelTargetRef.current.y - verticalDelta * deltaScale;
+        const clampedX = Math.max(dragBounds.left, Math.min(dragBounds.right, targetX));
+        const clampedY = Math.max(dragBounds.top, Math.min(dragBounds.bottom, targetY));
+        wheelTargetRef.current = { x: clampedX, y: clampedY };
+
+        animate(dragX, clampedX, { type: 'spring', stiffness: 560, damping: 48, mass: 0.65 });
+        animate(dragY, clampedY, { type: 'spring', stiffness: 560, damping: 48, mass: 0.65 });
+        scheduleFocusedIndexCommit(240);
+    }, [
+        containerSize.height,
+        dragX,
+        dragY,
+        gridItems.length,
+        dragBounds,
+        scheduleFocusedIndexCommit,
+    ]);
+
+    useEffect(() => {
+        const element = containerRef.current;
+        if (!element) return;
+
+        element.addEventListener('wheel', handleViewportWheel, { passive: false });
+        return () => element.removeEventListener('wheel', handleViewportWheel);
+    }, [handleViewportWheel]);
+
+    // Center on the first item initially
+    useEffect(() => {
+        if (pendingRestoreStateRef.current && !hasRestoredNavigationRef.current) return;
+        if (hasRestoredNavigationRef.current) return;
+        if (gridItems.length > 0) {
+            centerOnIndex(0, false);
+        }
+    }, [deferredSearchQuery, gridItems.length]);
+
+    useEffect(() => {
+        if (!isActive) return;
+
+        // Typing itself is the palette's now; what stays here is the Escape ladder, which is about
+        // this grid's own panels and has nothing to do with the filter box.
+        const handleEscape = (event: KeyboardEvent) => {
+            const target = event.target;
+            if (
+                target instanceof HTMLInputElement ||
+                target instanceof HTMLTextAreaElement ||
+                (target instanceof HTMLElement && target.isContentEditable)
+            ) {
+                return;
+            }
+
+            // A window above (e.g. the lyrics timeline opened from the bottom bar) owns its own
+            // Escape; auto-repeat would walk the whole ladder and leave the grid.
+            if (event.key !== 'Escape' || event.repeat || hasBlockingWindow()) {
+                return;
+            }
+
+            event.preventDefault();
+            // A filter still applied is the first thing Escape undoes, as it always was.
+            if (searchQuery) {
+                setSearchQuery('');

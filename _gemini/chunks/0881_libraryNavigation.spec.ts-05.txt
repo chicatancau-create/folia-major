@@ -1,0 +1,78 @@
+    await page.getByRole('heading', { name: 'All Songs' }).first().click();
+    await expect(grid(page)).toHaveCount(1);
+    await expect(grid(page).getByText('Midnight Train').first()).toBeVisible();
+    expect(await historyState(page)).toMatchObject({ view: 'home', stack: ['All Songs'], origin: 'home' });
+
+    // 曲目卡片上的专辑名：在集合里嵌套压入这张专辑。
+    await grid(page).getByText('Fixture Album', { exact: true }).first().dispatchEvent('click');
+    await expect.poll(async () => (await historyState(page)).stack).toEqual(['All Songs', 'Fixture Album']);
+    await expect(grid(page)).toHaveCount(1);
+
+    await page.goBack();
+    await expect.poll(async () => (await historyState(page)).stack).toEqual(['All Songs']);
+    await expect(grid(page)).toHaveCount(1);
+    await expect(grid(page).getByText('Midnight Train').first()).toBeVisible();
+
+    await page.goBack();
+    await expect(collectionLayer(page)).toHaveCount(0);
+    expect(await historyState(page)).toMatchObject({ view: 'home', stack: [] });
+    await expect(page.getByText('All Songs').first()).toBeVisible();
+});
+
+// 刷新后不恢复打开的集合：P4 决定维持现状（非目标），这里把它钉住，改变它要有意为之。
+test('reloading with a collection open lands on the home without it', async ({ page }) => {
+    await openLocalHome(page);
+    await page.getByRole('heading', { name: 'All Songs' }).first().click();
+    await expect(grid(page)).toHaveCount(1);
+    expect((await historyState(page)).hash).toMatch(/^#collection\/local\//);
+
+    await page.reload();
+    await waitForAppMounted(page);
+    // installBaseState 的初始化脚本在刷新时会再跑一次（localStorage 回到「歌单」页签），导入的曲库在 IndexedDB 里还在。
+    await expect(page.getByRole('button', { name: 'Folder' }).last()).toBeVisible();
+    await page.waitForTimeout(800);
+    await expect(collectionLayer(page)).toHaveCount(0);
+    expect(await historyState(page)).toMatchObject({ view: 'home', stack: [] });
+    expect((await historyState(page)).hash).not.toMatch(/^#collection/);
+});
+
+// P4.5：「完成」与「离开」由宿主统一，两套 suite 同一个手势同一个含义——显式的返回按钮 = 看完了（清掉这一层的
+// 浏览会话与网格的布局记录），浏览器后退 = 离开但保留（Escape 同样保留，探针里覆盖）。筛选词在浏览会话里，所以用它来看。
+for (const suite of ['grid', 'tui', 'bravais'] as const) {
+    test(`[${suite}] browser back keeps the filter, the Back button forgets it`, async ({ page }) => {
+        await openLocalHome(page);
+        await searchLocal(page, 'Midnight');
+        await selectSuite(page, suite);
+        const layer = suite === 'grid' ? grid(page) : suite === 'tui' ? tui(page) : bravais(page);
+        const openAlbum = async () => {
+            await page.getByRole('button', { name: 'Fixture Album' }).click();
+            await expect(layer).toHaveAttribute('data-library-surface', 'collection');
+            await expect.poll(() => readQuery(page)).not.toBeNull();
+        };
+
+        await openAlbum();
+        await setQuery(page, 'midnight');
+        await expect.poll(() => readQuery(page)).toBe('midnight');
+
+        await page.goBack();
+        await expectSearchResults(page, 'Midnight');
+        await openAlbum();
+        await expect.poll(() => readQuery(page)).toBe('midnight');
+
+        if (suite === 'grid') await gridBack(page).click();
+        else if (suite === 'tui') await tui(page).locator('[data-tui-back]').click();
+        else await bravaisBack(page).click();
+        await expectSearchResults(page, 'Midnight');
+        await openAlbum();
+        await expect.poll(() => readQuery(page)).toBe('');
+    });
+}
+
+// P4.5：浏览器后退（popstate）与应用内返回一样先跑渲染这一层的 suite 的 beforeBack——网格的反向移形换影（嵌套返回时
+// hero 收回、卡片散开）。以前 popstate 绕过宿主，网格直接切走、没有转场。这一条要打开歌单展开转场（基线默认把动效全关了）。
+test('[grid] browser back from a nested album plays the reverse transition', async ({ page }) => {
+    await openLocalHome(page, { collectionMorph: true });
+    await page.getByRole('heading', { name: 'All Songs' }).first().click();
+    await expect(grid(page)).toHaveCount(1);
+    await expect(grid(page).getByText('Midnight Train').first()).toBeVisible();
+    await grid(page).getByText('Fixture Album', { exact: true }).first().dispatchEvent('click');

@@ -1,0 +1,87 @@
+const SINGLE_HAN = /^\p{Script=Han}$/u;
+/** How long the single-character glue below may hold a chunk open (the usual close is 2.2s). */
+const SINGLE_HAN_GLUE_MAX_SECONDS = 3.2;
+
+/** A one-character Chinese word (我, 想, 再), the unit the chunker must not cut between. */
+const isSingleHanWord = (segment: TemperaSegment) => segment.isWordLike && SINGLE_HAN.test(segment.text);
+
+/**
+ * Builds the lyric chunks that become shots. The default closes a chunk once it holds a seeded
+ * 2..4 words or has run for ~2.2s; whole-line mode keeps every renderable segment in one chunk.
+ */
+const buildShotChunks = (
+    lines: TemperaCompiledLine[],
+    seed: string,
+    paragraphIndex: number,
+    wholeLineLyrics: boolean,
+): ShotChunk[] => {
+    const chunks: ShotChunk[] = [];
+    lines.forEach(line => {
+        const usable = line.segments
+            .map((segment, index) => ({ segment, index }))
+            .filter(entry => isRenderableSegment(entry.segment));
+        if (usable.length === 0) return;
+
+        if (wholeLineLyrics) {
+            const first = usable[0];
+            const last = usable.at(-1)!;
+            chunks.push({
+                lineIndex: line.sourceIndex,
+                segmentStart: first.index,
+                segmentEnd: last.index + 1,
+                startTime: first.segment.startTime,
+                endTime: Math.max(last.segment.endTime, first.segment.startTime + 0.2),
+                lyricEndTime: Math.max(last.segment.endTime, first.segment.startTime + 0.2),
+            });
+            return;
+        }
+
+        let segmentStart = usable[0].index;
+        let startTime = usable[0].segment.startTime;
+        let words = 0;
+        usable.forEach((entry, order) => {
+            words += 1;
+            const chunkSeed = hashTemperaSeed(`${seed}:${paragraphIndex}:${line.sourceIndex}:${chunks.length}`);
+            const target = 2 + Math.floor(temperaHash01(chunkSeed, 1, 179) * 3);
+            const spent = entry.segment.endTime - startTime;
+            const isLast = order === usable.length - 1;
+            if (!isLast && words < target && spent < 2.2) return;
+            // Never cut between two single-character Chinese words that touch: 我/想/你 counts as
+            // three words, and the word target alone would split 我想你 across two shots. The glue
+            // may hold a chunk past the usual 2.2s, up to a hard cap, so a long run of single
+            // characters still cannot grow unbounded.
+            const next = usable[order + 1];
+            if (!isLast && spent < SINGLE_HAN_GLUE_MAX_SECONDS && next && isSingleHanWord(entry.segment)
+                && isSingleHanWord(next.segment) && next.segment.startOffset === entry.segment.endOffset) return;
+
+            chunks.push({
+                lineIndex: line.sourceIndex,
+                segmentStart,
+                segmentEnd: entry.index + 1,
+                startTime,
+                endTime: Math.max(entry.segment.endTime, startTime + 0.2),
+                lyricEndTime: Math.max(entry.segment.endTime, startTime + 0.2),
+            });
+            if (next) {
+                segmentStart = next.index;
+                startTime = next.segment.startTime;
+                words = 0;
+            }
+        });
+    });
+    // Tile the timeline: every shot runs until the next one opens, so the runtime's
+    // "last shot whose startTime has passed" lookup never lands in a hole. `lyricEndTime`
+    // deliberately survives untiled - it is when this chunk's last grapheme stops, which is
+    // what the entrance stagger has to be paced against.
+    return chunks.map((chunk, index) => ({
+        ...chunk,
+        endTime: Math.max(chunk.startTime + 0.2, chunks[index + 1]?.startTime ?? chunk.endTime),
+    }));
+};
+
+// The direction always comes from the shot's flow angle; the profile only sets how far the
+// camera travels along it and how the zoom ramps.
+const buildCameraKeys = (
+    kind: TemperaShotKind,
+    seed: number,
+    flowAngle: number,

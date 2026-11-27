@@ -1,0 +1,101 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const cachedAudioMock = vi.hoisted(() => vi.fn());
+const songCacheMock = vi.hoisted(() => vi.fn());
+const sourceMock = vi.hoisted(() => vi.fn());
+const lyricsMock = vi.hoisted(() => vi.fn());
+const autoMatchMock = vi.hoisted(() => vi.fn());
+const loadLyricsStateMock = vi.hoisted(() => vi.fn());
+const saveLyricsStateMock = vi.hoisted(() => vi.fn());
+const isUrlValidMock = vi.hoisted(() => vi.fn(() => true));
+const updatePrefetchedAudioUrlMock = vi.hoisted(() => vi.fn());
+
+vi.mock('@/services/onlineMusic/resourceCache', () => ({
+    getCachedSongAudioBlob: cachedAudioMock,
+    getCachedSongReplayGain: vi.fn(async () => undefined),
+    getSongCacheWithLegacyMigration: songCacheMock,
+}));
+
+vi.mock('@/services/onlineMusic/omni', () => ({
+    omni: {
+        getAudioSource: sourceMock,
+        getLyrics: lyricsMock,
+    },
+}));
+
+vi.mock('@/stores/useLyricSettingsStore', () => ({
+    useLyricSettingsStore: {
+        getState: () => ({ autoUseBestLyric: true, preferredAlternativeLyricSource: 'qq' }),
+    },
+}));
+
+vi.mock('@/utils/lyrics/autoMatchBestLyric', () => ({
+    autoMatchBestLyric: autoMatchMock,
+}));
+
+// Spread the real module so markOnlineLyricsPureMusic stays real - the shape it writes is the
+// thing under test, and a stubbed one would assert nothing.
+vi.mock('@/utils/onlineLyricsState', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('@/utils/onlineLyricsState')>()),
+    loadOnlineLyricsState: loadLyricsStateMock,
+    resolveOnlineLyrics: (_state: unknown, lyrics: unknown) => lyrics,
+    saveOnlineLyricsState: saveLyricsStateMock,
+}));
+
+vi.mock('@/services/prefetchService', () => ({
+    isUrlValid: isUrlValidMock,
+    updatePrefetchedAudioUrl: updatePrefetchedAudioUrlMock,
+}));
+
+vi.mock('@/services/db', () => ({
+    saveToCache: vi.fn(),
+}));
+
+vi.mock('@/utils/blobGuards', () => ({
+    createSafeObjectUrl: vi.fn(() => 'blob:test'),
+}));
+
+import { loadOnlineSongAudioSource, loadOnlineSongLyrics } from '@/services/onlinePlayback';
+import { markOnlineLyricsPureMusic } from '@/utils/onlineLyricsState';
+import type { SongResult } from '@/types';
+import { OnlineProviderError } from '@/types/onlineMusic';
+import { useOnlineProviderAccountStore } from '@/stores/useOnlineProviderAccountStore';
+import { resetProviderPlaybackCooldowns } from '@/services/playbackRecovery/providerPlaybackCooldown';
+import { clearCachedSongAudioDistrust, distrustCachedSongAudio } from '@/services/playbackRecovery/mediaCacheGuard';
+
+// test/unit/onlinePlayback.test.ts
+
+const song: SongResult = {
+    id: 'online-song',
+    name: 'Song',
+    artists: [],
+    album: { id: 'album', name: 'Album' },
+    durationMs: 1000,
+    sourceRef: { kind: 'online', providerId: 'kugou', mediaId: 'online-song' },
+};
+
+describe('online audio ReplayGain plumbing', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        cachedAudioMock.mockResolvedValue(null);
+        isUrlValidMock.mockReturnValue(true);
+        resetProviderPlaybackCooldowns();
+        useOnlineProviderAccountStore.setState({ accounts: {} });
+    });
+
+    it.each([
+        ['preview-only', 'preview-only'],
+        ['region-restricted', 'region-restricted'],
+        // 默认账号快照为空：没有会话可言，只能说“未登录”，不能说“已失效”。
+        ['auth-required', 'not-signed-in'],
+    ] as const)('preserves %s for the queue and does not cache audio', async (code, reason) => {
+        sourceMock.mockRejectedValueOnce(new OnlineProviderError(code, 'Playback unavailable', 'bodian'));
+        await expect(loadOnlineSongAudioSource(song, 'high', null)).resolves.toMatchObject({ kind: 'failed', failure: { reason } });
+        expect(updatePrefetchedAudioUrlMock).not.toHaveBeenCalled();
+    });
+
+    it('returns provider metadata and stores it with the prefetched URL', async () => {
+        sourceMock.mockResolvedValue({
+            url: 'https://audio.test/song.flac',
+            fetchedAt: 1,
+            quality: 'high',

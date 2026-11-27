@@ -1,0 +1,81 @@
+    // Dynamically calculate visible clipping radius centered on (0,0) viewport coordinates
+    const clipRadius = useMemo(() => {
+        const { width, height } = containerSize;
+        const { cardWidth, cardHeight } = layoutConfig;
+        const viewportRadius = Math.sqrt((width / 2) ** 2 + (height / 2) ** 2);
+        const cardRadius = Math.sqrt(cardWidth ** 2 + cardHeight ** 2) / 2;
+        return viewportRadius + cardRadius + 200; // 200px buffer to prevent visual pop-in during fast drags
+    }, [containerSize, layoutConfig]);
+
+    const renderRadius = useMemo(() => (
+        clipRadius + Math.max(layoutConfig.spacingX, layoutConfig.spacingY) * 1.5
+    ), [clipRadius, layoutConfig.spacingX, layoutConfig.spacingY]);
+
+    const renderRing = useMemo(() => (
+        Math.ceil(renderRadius / Math.min(layoutConfig.spacingX, layoutConfig.spacingY)) + 1
+    ), [layoutConfig.spacingX, layoutConfig.spacingY, renderRadius]);
+
+    const [showFullBio, setShowFullBio] = useState(false);
+    const [showSidePanel, setShowSidePanel] = useState(false);
+    const [showCutInPanel, setShowCutInPanel] = useState(false);
+    // 筛选词在浏览会话里（换 suite 不丢）；会话里已有筛选时首次可交互就把筛选框带出来。
+    const searchQuery = artistView.query;
+    const setSearchQuery = artistView.setQuery;
+    // The filter box is the command palette now; this grid only says who owns typing and where the
+    // box belongs. See useGridCommandFilter for why all three grids stopped carrying their own.
+    const rootRef = useRef<HTMLDivElement>(null);
+    const isFiltering = useGridCommandFilter({
+        isInteractive: isActive,
+        port: artistView.queryPort,
+        // The box was positioned against this component's root, not the drag canvas.
+        anchorRef: rootRef,
+        reopenIfFiltered: true,
+    });
+    // 命令面板的歌手页动作（播放 / 入队热门歌曲、重新加载、续专辑、编辑本地歌手）：声明 ∩ core 能力。
+    useLibraryArtistSurfaceRegistration({
+        isInteractive: isActive,
+        getState: artistView.surfaceState,
+        run: artistView.runSurface,
+    });
+
+    const artistInfo = snapshot?.detail ?? null;
+    const topSongs = artistView.topSongs;
+    const status = snapshot?.status ?? 'idle';
+    const loading = status === 'idle' || status === 'loading';
+    const albumSync = snapshot?.albumSync;
+    // 被暂停的分页（资源刚被复用、ensure 马上会续上）按「还在加载」显示。
+    const backgroundLoading = albumSync?.state === 'syncing'
+        || (albumSync?.state === 'interrupted' && albumSync.reason === 'paused');
+    const backgroundLoadFailed = albumSync?.state === 'interrupted' && albumSync.reason === 'failed';
+    const loadError = status === 'error' ? snapshot?.error ?? 'load-failed' : null;
+    const wheelTargetRef = useRef({ x: 0, y: 0 });
+    const focusedIndexRef = useRef(0);
+    const [focusedIndex, setFocusedIndex] = useState(0);
+    const lastUpdateRef = useRef(0);
+    const pendingTimeoutRef = useRef<any>(null);
+
+    useEffect(() => {
+        if (!isInteractive) return;
+
+        // Typing itself is the palette's now; what stays here is the Escape ladder, which is about
+        // this grid's own panels and has nothing to do with the filter box.
+        const handleEscape = (event: KeyboardEvent) => {
+            const target = event.target;
+            if (
+                target instanceof HTMLInputElement ||
+                target instanceof HTMLTextAreaElement ||
+                (target instanceof HTMLElement && target.isContentEditable)
+            ) return;
+
+            // Same as GridView: a window above owns Escape, and auto-repeat must not leave the grid.
+            if (event.key !== 'Escape' || event.repeat || hasBlockingWindow()) return;
+
+            event.preventDefault();
+            // A filter still applied is the first thing Escape undoes, as it always was.
+            if (searchQuery) {
+                setSearchQuery('');
+            } else if (showSidePanel) {
+                setShowSidePanel(false);
+            } else if (showCutInPanel) {
+                setShowCutInPanel(false);
+            } else {

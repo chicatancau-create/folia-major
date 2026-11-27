@@ -1,0 +1,94 @@
+  // (killall Dock included) rather than racing the async chain.
+  function restoreDockSync() {
+    if (platform !== 'darwin' || dockPriorAutohide === null) return;
+    const prior = dockPriorAutohide;
+    const priorDelay = dockPriorAutohideDelay;
+    dockPriorAutohide = null;
+    dockPriorAutohideDelay = null;
+    if (prior === '1') return;
+    const run = (args) => {
+      try {
+        execFileSync('/usr/bin/defaults', args, { timeout: 4000 });
+      } catch (e) {
+        // ignore
+      }
+    };
+    try {
+      if (prior === 'absent') run(['delete', 'com.apple.dock', 'autohide']);
+      else run(['write', 'com.apple.dock', 'autohide', '-bool', 'false']);
+      if (priorDelay === null || priorDelay === 'absent') run(['delete', 'com.apple.dock', 'autohide-delay']);
+      else run(['write', 'com.apple.dock', 'autohide-delay', '-float', priorDelay]);
+      execFileSync('/usr/bin/killall', ['Dock'], { timeout: 4000 });
+      clearDockMarker();
+    } catch (e) {
+      // ignore
+    }
+  }
+
+  // On startup: a surviving marker means a previous session auto-hid the Dock and died before
+  // restoring it. Restore the user's prior autohide AND reveal delay so they never open to a
+  // permanently auto-hidden Dock or a silently deleted autohide-delay preference. Runs on the
+  // Dock op queue BEFORE any later enter's hide, so that hide reads the restored state — never
+  // the still-hidden crash state — as "the user's" preference.
+  function recoverStrandedDock() {
+    return dockEnqueue(async () => {
+      if (platform !== 'darwin' || testMode) return;
+      const p = resolveDockMarkerPath();
+      if (!p) return;
+      try {
+        if (!fsModule.existsSync(p)) return;
+        const marker = parseDockMarker(fsModule.readFileSync(p, 'utf8'));
+        if (!marker) {
+          // Unknown / unreadable marker: nothing trustworthy to restore; drop it so recovery
+          // does not repeat forever (and does not reset unrelated Dock preferences).
+          clearDockMarker();
+          return;
+        }
+        dockPriorAutohide = marker.autohide; // marker never stores '1'
+        dockPriorAutohideDelay = marker.delay;
+        await restoreDockInner();
+      } catch (e) {
+        // ignore
+      }
+    });
+  }
+
+  function configureDockRecovery() {
+    // Resolves (and thereby validates) the marker path now; recovery is a separate call so the
+    // controller can be created before userData is available and configured once it is.
+    return resolveDockMarkerPath();
+  }
+
+  // --- Tap lifecycle ---
+  // forward(evt) receives only desktop-verified events:
+  //   { kind: 'down'|'up'|'drag'|'rdown'|'rup'|'rdrag'|'move'|'scroll', x, y, dx?, dy? }
+  function listenAccessGranted() {
+    const s = initEventTap();
+    if (!s.ok) return false;
+    try {
+      return !!s.fn.CGPreflightListenEventAccess();
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // start(forward, hitTest?): forward receives desktop-verified events. When a hitTest(x, y)
+  // predicate is given (main.cjs passes "is this point inside the wallpaper window"), initial
+  // events (down/rdown/move/scroll) must also pass it, so bare-desktop events on OTHER displays
+  // — where the wallpaper window does not exist — never start a gesture. drag/up follow the
+  // remembered start and are not re-gated, so a drag that leaves the window still ends cleanly.
+  function start(forward, hitTest = null) {
+    const s = initEventTap();
+    if (!s.ok) return false;
+    if (s.tap) return true; // already running
+    if (!listenAccessGranted()) return false;
+    try {
+      s.forward = forward;
+      s.hitTest = hitTest || null;
+      const mask = (1n << BigInt(kCGEventLeftMouseDown))
+        | (1n << BigInt(kCGEventLeftMouseUp))
+        | (1n << BigInt(kCGEventLeftMouseDragged))
+        | (1n << BigInt(kCGEventMouseMoved))
+        | (1n << BigInt(kCGEventRightMouseDown))
+        | (1n << BigInt(kCGEventRightMouseUp))
+        | (1n << BigInt(kCGEventRightMouseDragged))

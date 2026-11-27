@@ -1,0 +1,84 @@
++                        "unimplemented: xdg_wm_base::create_positioner".to_string(),
++                    ));
++                };
++                check_space!(
++                    (length_xdg_wm_base_req_create_positioner(), 0),
++                    (0, 0),
++                    dst,
++                    reverse_dst
++                );
++
++                let new_positioner_id = parse_xdg_wm_base_req_create_positioner(msg)?;
++                let upstream_positioner_id = get_new_upstream_client_id(&mut state.objs)?;
++                insert_object(
++                    &mut state.objs,
++                    Some((upstream_positioner_id, &XDG_POSITIONER, version)),
++                    Some((new_positioner_id, &XDG_POSITIONER, version)),
++                )?;
++                write_xdg_wm_base_req_create_positioner(dst, wm_base_id, upstream_positioner_id);
++                Ok(Done)
++            }
+             XdgWmBaseReqIDs::Pong => Err(WaylandError::Other(
+                 "Did not expect to receive xdg_wm_base::pong; ping was never sent".to_string(),
+             )),
+@@ -891,6 +1115,29 @@ fn process_request_w2l(
+                 Ok(Done)
+             }
+         }
++    } else if intf.uid == XDG_SURFACE.uid && alt_id.is_some() {
++        /* An xdg_surface with an upstream equivalent belongs to a passed-through window:
++         * forward its requests (::ack_configure, ::set_window_geometry, ::get_popup,
++         * ::destroy) unchanged instead of translating them onto a layer surface. */
++        if matches!(
++            parse_xdg_surface_req_ids(opcode).unwrap(),
++            XdgSurfaceReqIDs::Destroy
++        ) {
++            if let Some(wl_surface_id) = state.xdg_to_wl_surface_map.remove(&object_id) {
++                state.wl_to_xdg_surface_map.remove(&wl_surface_id);
++            }
++        }
++        forward_request(
++            state,
++            msg,
++            meth,
++            object_id,
++            alt_id.unwrap(),
++            version,
++            fds,
++            dst,
++            reverse_dst,
++        )
+     } else if intf.uid == XDG_SURFACE.uid {
+         match parse_xdg_surface_req_ids(opcode).unwrap() {
+             XdgSurfaceReqIDs::Destroy => {
+@@ -917,6 +1164,39 @@ fn process_request_w2l(
+                 Ok(Done)
+             }
+             XdgSurfaceReqIDs::GetToplevel => {
++                /* Only one window can be the layer surface. Every later window (a remote
++                 * control, detached devtools, a dialog) is created as an ordinary xdg-shell
++                 * toplevel on the compositor's real xdg_wm_base, so it behaves like a normal
++                 * window instead of covering the layer surface. */
++                if state.layer_toplevel.is_some() {
++                    let Some(wm_base_id) = passthrough_wm_base(state, version) else {
++                        return Err(WaylandError::Other(
++                            "cannot forward a second xdg_toplevel: the compositor has no \
++                            xdg_wm_base of a matching version"
++                                .to_string(),
++                        ));
++                    };
++                    let length = length_xdg_wm_base_req_get_xdg_surface()
++                        + length_xdg_surface_req_get_toplevel();
++                    check_space!((length, 0), (0, 0), dst, reverse_dst);
++
++                    let new_toplevel_id = parse_xdg_surface_req_get_toplevel(msg)?;
++                    let upstream_surface_id =
++                        create_upstream_xdg_surface(state, object_id, wm_base_id, version, dst)?;
++                    let upstream_toplevel_id = get_new_upstream_client_id(&mut state.objs)?;
++                    write_xdg_surface_req_get_toplevel(
++                        dst,
++                        upstream_surface_id,
++                        upstream_toplevel_id,
++                    );
++                    insert_object(
++                        &mut state.objs,

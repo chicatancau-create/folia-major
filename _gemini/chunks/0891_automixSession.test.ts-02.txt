@@ -1,0 +1,90 @@
+            to: BLENDABLE_TO,
+            // Automix, because that is what every expectation in this file was written against.
+            settings: DEFAULT_TRANSITION_SETTINGS,
+            nextKey: 'local:next-song',
+            fromKey: 'local:this-song',
+            ...overrides,
+        })
+    );
+
+    return {
+        session, elements, chains, context, stemAsks,
+        activeDeckChanges, tailSrcChanges, autoplayHolds, advanceTrack, arm,
+    };
+};
+
+describe('automix session', () => {
+    beforeEach(() => {
+        vi.useFakeTimers();
+        vi.spyOn(console, 'log').mockImplementation(() => { });
+    });
+
+    afterEach(() => {
+        vi.useRealTimers();
+        vi.restoreAllMocks();
+    });
+
+    // The blend is due at 95s (a five second overlap on a hundred second track), so the transition
+    // arms a lead ahead of that. Derived rather than written out, because the lead is a tuning
+    // number: hard-coding it here would turn every adjustment into a pile of unrelated test edits.
+    const ARM_AT = 95 - AUTOMIX_ARM_LEAD_SEC;
+    /** How long the incoming deck may spend loading, less the quarter second the release costs. */
+    const HOLD_MS = (AUTOMIX_ARM_LEAD_SEC - 0.25) * 1000;
+
+    it('leaves the track alone until the overlap is within its lead', () => {
+        const harness = createHarness();
+
+        const plan = harness.arm({ time: ARM_AT - 1 });
+
+        expect(plan?.kind).toBe('fade');
+        expect(harness.session.getPhase()).toBe('idle');
+        expect(harness.advanceTrack).not.toHaveBeenCalled();
+    });
+
+    it('requests the next track a lead ahead of the blend, not at the moment it is due', () => {
+        // The lead pays for playSong's own cache reads, the React commit and play(). The audio
+        // itself is loaded well before this, on the idle deck - see resolveDeckSrc.
+        const harness = createHarness();
+
+        harness.arm({ time: ARM_AT });
+
+        expect(harness.session.getPhase()).toBe('armed');
+        expect(harness.advanceTrack).toHaveBeenCalledTimes(1);
+    });
+
+    it('holds the autoplay over the lead and lifts it just before the blend is due', () => {
+        const harness = createHarness();
+
+        harness.arm({ time: ARM_AT });
+        expect(harness.autoplayHolds).toEqual([true]);
+
+        vi.advanceTimersByTime(HOLD_MS - 100);
+        expect(harness.autoplayHolds).toEqual([true]);
+
+        vi.advanceTimersByTime(200);
+        expect(harness.autoplayHolds).toEqual([true, false]);
+    });
+
+    it('gives the blend its full planned length even when the next deck is slow to load', () => {
+        // The regression this whole lead exists for. Armed at outStart, a deck that took a moment
+        // to make a sound left that much less of the outgoing track and that much less blend - the
+        // same subtraction on every song change, which is why a planner that asks for anything
+        // between 1.5 and 8 seconds was only ever heard as about three.
+        const harness = createHarness();
+        harness.arm({ time: ARM_AT });
+
+        vi.advanceTimersByTime(AUTOMIX_ARM_LEAD_SEC * 1000);
+        harness.elements.A.currentTime = 95;
+        harness.session.handleActiveDeckPlaying('local:next-song');
+
+        expect(lastCurve(harness.chains.A.fadeNode)?.duration).toBe(5);
+        expect(lastCurve(harness.chains.B.fadeNode)?.duration).toBe(5);
+    });
+
+    it('measures the lead from where the music stops, not from the end of the file', () => {
+        // The blend is now aimed in front of a padded master's trailing silence, and the release
+        // has to follow it there. Re-deriving the wait from the duration would hold the autoplay
+        // through the whole of that silence and hand the fade what was left - a quarter of a
+        // second, under its own floor - so the blend would not run short, it would be dropped.
+        const padded: TransitionTrack = {
+            ...BLENDABLE_FROM,

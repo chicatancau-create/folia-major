@@ -1,0 +1,91 @@
+            resolve(null);
+        }
+    };
+
+    img.onerror = () => resolve(null);
+    img.src = coverUrl;
+});
+
+// Longest-edge size (px) of the downscaled blur SOURCE used on non-iOS. The world backdrop is a
+// heavy blur(40px) of the cover, and a 40px blur already erases every detail finer than ~40px - so a
+// ~384px source produces a blurred result visually identical to the full-resolution one. What it
+// changes is the GPU cost: a full-res cover (often 1000-3000px) uploads its texture in TILES on first
+// composite, and each tile appears as it lands - THAT is the grid/raster flicker, and it is why big
+// covers flicker while small ones never do. A 384px source uploads in a single tile: no flicker, any
+// cover size. The offscreen decode of the full-res image to build this never touches the screen.
+const COVER_BLUR_SOURCE_MAX = 384;
+const buildDownscaledCover = (coverUrl: string, maxSize: number): Promise<string | null> => new Promise((resolve) => {
+    if (typeof document === 'undefined') {
+        resolve(null);
+        return;
+    }
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.decoding = 'async';
+    img.onload = () => {
+        try {
+            const naturalWidth = img.naturalWidth || img.width;
+            const naturalHeight = img.naturalHeight || img.height;
+            if (!naturalWidth || !naturalHeight) {
+                resolve(null);
+                return;
+            }
+            const scale = Math.min(1, maxSize / Math.max(naturalWidth, naturalHeight));
+            const width = Math.max(1, Math.round(naturalWidth * scale));
+            const height = Math.max(1, Math.round(naturalHeight * scale));
+            const canvas = document.createElement('canvas');
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) {
+                resolve(null);
+                return;
+            }
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = 'high';
+            ctx.drawImage(img, 0, 0, width, height);
+            resolve(canvas.toDataURL('image/jpeg', 0.82));
+        } catch (error) {
+            // Cross-origin cover without CORS headers taints the canvas: fall back to the original URL.
+            console.warn('[FluidBackground] Failed to downscale cover', error);
+            resolve(null);
+        }
+    };
+    img.onerror = () => resolve(null);
+    img.src = coverUrl;
+});
+
+const FluidBackground: React.FC<FluidBackgroundProps> = memo(({ coverUrl, theme }) => {
+    const isIOSSafari = useMemo(detectIOSSafari, []);
+    const [softFocusCoverUrl, setSoftFocusCoverUrl] = useState<string | null>(null);
+
+    useEffect(() => {
+        let cancelled = false;
+
+        if (!isIOSSafari || !coverUrl) {
+            setSoftFocusCoverUrl(null);
+            return () => {
+                cancelled = true;
+            };
+        }
+
+        setSoftFocusCoverUrl(null);
+
+        void buildSoftFocusCover(coverUrl).then((nextUrl) => {
+            if (!cancelled) {
+                setSoftFocusCoverUrl(nextUrl);
+            }
+        });
+
+        return () => {
+            cancelled = true;
+        };
+    }, [coverUrl, isIOSSafari]);
+
+    // Non-iOS cross-fade layers. The blur SOURCE is a downscaled copy of the cover (see
+    // COVER_BLUR_SOURCE_MAX / buildDownscaledCover): building it off-screen first, then stacking the small
+    // result, is what kills the grid/raster flicker at its root - the visible layer only ever uploads a
+    // tiny single-tile texture, never a large tiled one. A new cover is stacked once its small source is
+    // built; the layer still decode-gates before fading in (belt-and-suspenders, instant on a tiny image),
+    // and once the top layer has faded in the ones beneath it are pruned. iOS keeps its own soft-focus path.
+    const coverKeyRef = useRef(0);

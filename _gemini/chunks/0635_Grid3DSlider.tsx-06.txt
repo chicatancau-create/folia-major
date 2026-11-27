@@ -1,0 +1,107 @@
+            coverSize,
+            edgePadding,
+        );
+
+        isProgrammaticScrollRef.current = true;
+        programmaticTargetLeftRef.current = targetScrollLeft;
+        armProgrammaticScrollTimeout(PROGRAMMATIC_SCROLL_TIMEOUT_MS);
+
+        container.scrollTo({
+            left: targetScrollLeft,
+            behavior,
+        });
+    }, [armProgrammaticScrollTimeout, cardPitch, coverSize, edgePadding, items.length]);
+
+    const scrollToIndex = useCallback((index: number) => {
+        if (!isInteractive) return;
+        stopKineticScroll();
+        reportFocusedIndex(index);
+        centerIndex(index, 'smooth');
+    }, [centerIndex, isInteractive, reportFocusedIndex, stopKineticScroll]);
+
+    useEffect(() => {
+        if (isLoading || items.length === 0) return;
+        const nextIndex = clampFocusedIndex(focusedIndex, items.length);
+
+        if (nextIndex !== focusedIndex) {
+            onFocusedIndexChangeRef.current(nextIndex);
+            return;
+        }
+
+        const isListChanged = prevItemsSignatureRef.current !== itemsSignature;
+        const prevIndex = prevFocusedIndexRef.current;
+
+        prevItemsSignatureRef.current = itemsSignature;
+        prevFocusedIndexRef.current = nextIndex;
+
+        if (lastInternalFocusRef.current === nextIndex) {
+            lastInternalFocusRef.current = null;
+            const frameId = requestAnimationFrame(() => updateCardTransforms());
+            return () => cancelAnimationFrame(frameId);
+        }
+
+        const transitionMode = resolveGrid3DTransitionMode({
+            isListChanged,
+            prevIndex,
+            nextIndex,
+            reduceMicroMotion,
+        });
+
+        const frameId = requestAnimationFrame(() => {
+            if (transitionMode === 'leap') {
+                const { stagingIndex } = resolveGrid3DLeapPlan({
+                    prevIndex,
+                    nextIndex,
+                    itemCount: items.length,
+                });
+                centerIndex(stagingIndex, 'auto');
+                updateCardTransforms();
+                centerIndex(nextIndex, 'smooth');
+            } else {
+                centerIndex(nextIndex, transitionMode === 'direct' ? 'smooth' : 'auto');
+                updateCardTransforms();
+            }
+        });
+        return () => cancelAnimationFrame(frameId);
+    }, [centerIndex, focusedIndex, isLoading, items.length, itemsSignature, reduceMicroMotion, updateCardTransforms]);
+
+    const handleScroll = useCallback(() => {
+        if (!isInteractive) {
+            updateCardTransforms();
+            return;
+        }
+
+        const container = scrollContainerRef.current;
+        if (!container) return;
+
+        const closestIndex = updateCardTransforms();
+
+        if (isProgrammaticScrollRef.current) {
+            if (programmaticTargetLeftRef.current !== null) {
+                const diff = Math.abs(container.scrollLeft - programmaticTargetLeftRef.current);
+                if (diff < PROGRAMMATIC_SCROLL_SETTLE_PX) {
+                    clearProgrammaticScrollState();
+                } else {
+                    // 原生平滑滚动仍在活跃推进中：通过空闲看门狗续期抑制窗口，防止远距离平滑滚动超过初始超时而提前上报中间焦点。
+                    // 只要浏览器仍在触发 scroll 事件朝目标推进就持续抑制；若滚动停止或卡死，将在空闲超时后兜底恢复。
+                    armProgrammaticScrollTimeout(PROGRAMMATIC_SCROLL_IDLE_TIMEOUT_MS);
+                }
+            } else {
+                clearProgrammaticScrollState();
+            }
+            return;
+        }
+
+        if (closestIndex !== undefined) {
+            reportFocusedIndex(closestIndex);
+        }
+
+    }, [armProgrammaticScrollTimeout, clearProgrammaticScrollState, isInteractive, reportFocusedIndex, updateCardTransforms]);
+
+    const handleMouseDown = (event: React.MouseEvent) => {
+        if (!isInteractive || !scrollContainerRef.current || event.button !== 0) return;
+
+        // 用户主动拖拽接管滚动，解除程序化滚动的抑制并恢复焦点实时上报，避免拖拽打断期间焦点被卡住。
+        clearProgrammaticScrollState();
+        stopKineticScroll();
+        isDraggingRef.current = true;

@@ -1,0 +1,85 @@
+import type { TFunction } from 'i18next';
+import { LocalLibraryGroup, LocalPlaylist, LocalSong } from '../../../types';
+import { sortLocalAlbumSongs, sortLocalFolderSongs } from '../../../utils/localSongSorting';
+import type { LocalLibraryAssignment, LocalLibraryEntity } from '../../../types/localLibrary';
+import { getActiveEntities } from '../../../utils/localLibraryIndex';
+import type { LibraryDirectorySelectionType } from '../contracts/directory';
+import type { LibraryHomeActionsSnapshot, LibraryHomeCard, LibraryHomeListAction } from '../contracts/homeModel';
+import { isHomeImportBusy } from './homeSources';
+
+// src/library/core/model/localHomeModel.ts
+// Builds local-library overview groups for the desktop Grid3D surface.
+// P3.3 起放在 core（原 suites/grid/home/localGrid3DModel.ts）：本地页签的分组（文件夹含虚拟「全部歌曲」、专辑、
+// 歌手、歌单）、四个 section 的定义、卡片视图模型、批量 section、右上角三个导入动作——任何 suite 的首页共用。
+// 本地封面的 URL 由调用方注入（解析封面资源要看运行环境，属于 service），这里保持纯函数。
+
+/** 本地封面资源 id → URL（services/localCoverAssetUrl 的 getLocalCoverAssetUrl）。 */
+export type LocalCoverAssetUrlResolver = (assetId: string | undefined, size?: number) => string | null;
+
+const getLocalCoverUrl = (songs: LocalSong[], coverAssetUrl: LocalCoverAssetUrlResolver): string | undefined => {
+    const sortedSongs = [...songs].sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
+    const preferredSong = sortedSongs.find(song => {
+        const hasEmbeddedCover = Boolean(coverAssetUrl(song.localCoverAssetId));
+        if (song.useOnlineCover) {
+            return song.onlineMetadata?.coverUrl || hasEmbeddedCover;
+        }
+        return hasEmbeddedCover || song.onlineMetadata?.coverUrl;
+    });
+
+    if (!preferredSong) return undefined;
+
+    const localCoverUrl = coverAssetUrl(preferredSong.localCoverAssetId, 512) || undefined;
+    if (preferredSong.useOnlineCover) {
+        return preferredSong.onlineMetadata?.coverUrl || localCoverUrl;
+    }
+
+    return localCoverUrl || preferredSong.onlineMetadata?.coverUrl;
+};
+
+/** 文件夹页签最前面那张虚拟的「全部歌曲」卡的 id。 */
+export const LOCAL_ALL_SONGS_ID = 'folder-__all-songs__';
+
+const sortByName = <T extends { name: string }>(items: T[]) => (
+    items.sort((a, b) => a.name.localeCompare(b.name))
+);
+
+/** 本地页签的四组条目。catalog（曲库实体）读好之前按歌曲的原始标签分专辑 / 歌手。 */
+export const buildLocalHomeGroups = (
+    localSongs: LocalSong[],
+    localPlaylists: LocalPlaylist[],
+    t: TFunction,
+    catalog: { entities: LocalLibraryEntity[]; assignments: LocalLibraryAssignment[]; } | undefined,
+    coverAssetUrl: LocalCoverAssetUrlResolver,
+) => {
+    const getLocalCoverUrlOf = (songs: LocalSong[]) => getLocalCoverUrl(songs, coverAssetUrl);
+    const folders: Record<string, LocalSong[]> = {};
+    const albums: Record<string, LocalSong[]> = {};
+    const artists: Record<string, LocalSong[]> = {};
+
+    localSongs.forEach(song => {
+        if (song.folderName) {
+            folders[song.folderName] = folders[song.folderName] || [];
+            folders[song.folderName].push(song);
+        }
+
+        if (!catalog) {
+            const albumName = song.onlineMetadata?.album?.name || song.importedMetadata.albumName || t('localMusic.unknownAlbum');
+            const albumKey = song.onlineMetadata?.albumId ? `matched-${song.onlineMetadata.albumId}` : albumName;
+            albums[albumKey] = albums[albumKey] || [];
+            albums[albumKey].push(song);
+
+            const artistName = song.onlineMetadata?.artists.map(artist => artist.name).join(', ')
+                || song.importedMetadata.artistNames.join(', ')
+                || t('localMusic.unknownArtist');
+            artists[artistName] = artists[artistName] || [];
+            artists[artistName].push(song);
+        }
+    });
+
+    const folderList: LocalLibraryGroup[] = sortByName(Object.entries(folders).map(([name, songs]) => ({
+        type: 'folder' as const,
+        name,
+        songs: sortLocalFolderSongs(songs),
+        coverUrl: getLocalCoverUrlOf(songs),
+        id: `folder-${name}`,
+        trackCount: songs.length,

@@ -1,0 +1,117 @@
+const parseVTTEntries = (vttString: string): TimedTextEntry[] => {
+    const normalized = vttString.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').trim();
+    if (!normalized) {
+        return [];
+    }
+
+    const blocks = normalized.split(/\n{2,}/);
+    const entries: TimedTextEntry[] = [];
+    const timingLineRegex = /^((?:\d{2}:)?\d{2}:\d{2}\.\d{3})\s*-->\s*((?:\d{2}:)?\d{2}:\d{2}\.\d{3})(?:\s+.*)?$/;
+
+    for (const block of blocks) {
+        const lines = block
+            .split('\n')
+            .map(line => line.trim())
+            .filter(Boolean);
+
+        if (lines.length === 0 || lines[0] === 'WEBVTT' || lines[0].startsWith('NOTE') || lines[0] === 'STYLE' || lines[0] === 'REGION') {
+            continue;
+        }
+
+        const timingLineIndex = lines.findIndex(line => timingLineRegex.test(line));
+        if (timingLineIndex === -1) {
+            continue;
+        }
+
+        const timingMatch = lines[timingLineIndex].match(timingLineRegex);
+        if (!timingMatch) {
+            continue;
+        }
+
+        const text = stripVttCueText(lines.slice(timingLineIndex + 1).join(' '));
+        if (!text) {
+            continue;
+        }
+
+        entries.push({
+            startTime: parseVttTimestamp(timingMatch[1]),
+            endTime: parseVttTimestamp(timingMatch[2]),
+            text
+        });
+    }
+
+    return entries.sort((left, right) => left.startTime - right.startTime);
+};
+
+export const parseVTT = (
+    vttString: string,
+    translationString: string = '',
+    options: LyricProcessingOptions = {},
+    romanizationString: string = ''
+): LyricData => {
+    const entries = parseVTTEntries(vttString);
+    const translationEntries = parseVTTEntries(translationString);
+    const romanizationEntries = parseVTTEntries(romanizationString);
+    const translations = findTranslationsForSortedStartTimes(
+        entries.map(entry => entry.startTime),
+        translationEntries
+    );
+    const romanizations = findTranslationsForSortedStartTimes(
+        entries.map(entry => entry.startTime),
+        romanizationEntries
+    );
+    const lines: Line[] = [];
+
+    for (let index = 0; index < entries.length; index += 1) {
+        const current = entries[index];
+        const next = entries[index + 1];
+        const fallbackEndTime = next ? next.startTime : current.startTime + 5;
+        const endTime = Math.max(current.endTime || fallbackEndTime, current.startTime + 0.1);
+
+        lines.push({
+            words: buildTimedWords(current.text, current.startTime, endTime),
+            startTime: current.startTime,
+            endTime,
+            fullText: current.text,
+            translation: translations[index],
+            romanization: romanizations[index]
+        });
+    }
+
+    return { lines: finalizeParsedLyricLines(lines, options), isWordByWord: false };
+};
+
+export const parseTTML = (
+    ttmlString: string,
+    _translationString: string = '',
+    options: LyricProcessingOptions = {},
+    _romanizationString: string = ''
+): LyricData => {
+    const ttmlResult = TTMLParser.parse(ttmlString.replace(/^\uFEFF/, ''), {
+        domParser: new DOMParser(),
+    });
+    const parsed = buildLyricDataFromTTMLResult(ttmlResult, buildTimedWords);
+    const adapted = {
+        ...parsed,
+        lines: finalizeParsedLyricLines(parsed.lines, options),
+    };
+
+    console.log('[TTML] Adapted lyric data for visualizers:', adapted);
+
+    return adapted;
+};
+
+export const parseEnhancedLRC = (
+    lrcString: string,
+    translationString: string = '',
+    options: LyricProcessingOptions = {},
+    romanizationString: string = ''
+): LyricData => {
+    const metadata: LrcMetadata = {};
+    const drafts: DraftLine[] = [];
+    const translationEntries = parseTimedTextEntries(translationString).entries;
+    const romanizationEntries = parseTimedTextEntries(romanizationString).entries;
+    const rawLines = lrcString.replace(/^\uFEFF/, '').split(/\r?\n/);
+    let isSorted = true;
+    let lastStartTime = Number.NEGATIVE_INFINITY;
+

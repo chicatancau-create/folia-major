@@ -1,0 +1,99 @@
+import { describe, expect, it } from 'vitest';
+import {
+    buildBandCurves,
+    buildCrossfadeCurves,
+    crossoverFor,
+    dbToGain,
+    estimateDownbeat,
+    estimateTempo,
+    kWeight,
+    planBlendShape,
+    rmsDb,
+    spectralFlux,
+    toneTilt,
+    trimForBalance,
+    BLEND_HEADROOM_DB,
+    CROSSOVER_EARLY,
+    MAX_TILT_DB,
+    CROSSOVER_LATE,
+    MAX_TRIM_DB,
+    MIN_TEMPO_CONFIDENCE,
+    SILENCE_DB,
+} from '@/services/automix/signalAnalysis';
+
+// test/unit/automix/signalAnalysis.test.ts
+// The measurement half of automix. Everything here decides how a blend sounds, and none of it is
+// observable from the outside without ears, so the maths is pinned down against known signals.
+
+const HOP = 0.025;
+
+/** An onset envelope with a hit every `period` hops, the way a metronome would look. */
+const pulsedEnvelope = (count: number, period: number, offset = 0) =>
+    Array.from({ length: count }, (_, index) => ((index - offset) % period === 0 ? 10 : 0));
+
+describe('rmsDb', () => {
+    it('floors digital silence instead of returning minus infinity', () => {
+        expect(rmsDb(new Float32Array(64))).toBe(SILENCE_DB);
+        expect(rmsDb(new Float32Array(0))).toBe(SILENCE_DB);
+    });
+
+    it('reads a full-scale sine at the 3dB below peak it actually sits at', () => {
+        const samples = Float32Array.from({ length: 1024 }, (_, i) => Math.sin(i * 2 * Math.PI / 64));
+        expect(rmsDb(samples)).toBeCloseTo(-3.01, 1);
+    });
+
+    it('halving the amplitude costs six decibels', () => {
+        const loud = new Float32Array(64).fill(0.5);
+        const quiet = new Float32Array(64).fill(0.25);
+        expect(rmsDb(loud) - rmsDb(quiet)).toBeCloseTo(6.02, 1);
+    });
+});
+
+describe('spectralFlux', () => {
+    it('counts energy arriving and ignores energy leaving', () => {
+        const previous = Float32Array.from([-40, -40, -40, -40]);
+        const rising = Float32Array.from([-30, -40, -40, -40]);
+        const falling = Float32Array.from([-50, -40, -40, -40]);
+
+        expect(spectralFlux(rising, previous, 4)).toBeCloseTo(10, 6);
+        // A decaying sustain is not an onset; counting it would smear every hit into the one after.
+        expect(spectralFlux(falling, previous, 4)).toBe(0);
+    });
+
+    it('looks only as far up the spectrum as it was asked to', () => {
+        const previous = Float32Array.from([-40, -40, -40, -40]);
+        const current = Float32Array.from([-40, -40, -10, -10]);
+        expect(spectralFlux(current, previous, 2)).toBe(0);
+    });
+
+    it('treats an empty bin as silence rather than poisoning the sum', () => {
+        const previous = Float32Array.from([-Infinity, -40]);
+        const current = Float32Array.from([-40, -40]);
+        expect(Number.isFinite(spectralFlux(current, previous, 2))).toBe(true);
+    });
+});
+
+describe('estimateTempo', () => {
+    it('recovers the tempo of a steady pulse', () => {
+        // A hit every 20 hops of 25ms is one every half second: 120 BPM.
+        const estimate = estimateTempo(pulsedEnvelope(320, 20), HOP);
+
+        expect(estimate).not.toBeNull();
+        expect(estimate!.bpm).toBeCloseTo(120, 5);
+        expect(estimate!.periodSec).toBeCloseTo(0.5, 5);
+        expect(estimate!.confidence).toBeGreaterThan(MIN_TEMPO_CONFIDENCE);
+    });
+
+    it('says where in the bar the newest sample fell', () => {
+        // Beats on 5, 25, ... so the last one before sample 319 is 305, fourteen hops back.
+        const estimate = estimateTempo(pulsedEnvelope(320, 20, 5), HOP);
+        expect(estimate!.beatOffsetHops).toBe(14);
+    });
+
+    it('does not settle on half the tempo when both are equally periodic', () => {
+        // Every hit at 30 hops also correlates at 60; the raw peak is ambiguous and the prior
+        // is what keeps the answer in the range music is actually written in.
+        const estimate = estimateTempo(pulsedEnvelope(400, 30), HOP);
+        expect(estimate!.bpm).toBeCloseTo(80, 5);
+    });
+

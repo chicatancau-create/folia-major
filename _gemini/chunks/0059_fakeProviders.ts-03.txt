@@ -1,0 +1,96 @@
+        recordProbeRequest({ provider: providerId, op, target, ...details, outcome: 'error' });
+        throw new OnlineProviderError('network', `probe fault: ${op} ${target}`, providerId);
+    }
+
+    const data = collections.get(target);
+    if (data?.error === 'not-public') {
+        recordProbeRequest({ provider: providerId, op, target, ...details, outcome: 'error' });
+        throw new OnlineProviderError('not-public', 'probe: playlist is not public', providerId);
+    }
+
+    recordProbeRequest({ provider: providerId, op, target, ...details, outcome: 'ok' });
+    if (isMutationOp(op)) await mutationGate.wait();
+    const result = produce();
+    const pagingGate = pagingGates.get(target);
+    if (pagingGate && PAGED_OPS.has(op) && (details.offset ?? 0) > 0) await pagingGate.wait();
+    return result;
+};
+
+const pageOf = <T>(all: T[], limit: number, offset: number): ProviderPage<T> => {
+    const items = all.slice(offset, offset + limit);
+    return {
+        items,
+        total: all.length,
+        hasMore: offset + items.length < all.length,
+        nextOffset: offset + items.length,
+    };
+};
+
+const describe = (data: CollectionData | undefined, fallback?: ProviderCollection): ProviderCollection | null => {
+    if (!data) return fallback ?? null;
+    return {
+        ...(fallback ?? {}),
+        providerId: data.providerId,
+        id: data.id,
+        name: data.name,
+        type: data.type,
+        trackCount: data.songs.length,
+        tracksUpdatedAt: PROBE_TRACKS_UPDATED_AT,
+        updatedAt: PROBE_TRACKS_UPDATED_AT,
+        ...(data.isOwned ? { isOwned: true } : {}),
+        ...(data.description ? { description: data.description } : {}),
+    };
+};
+
+/**
+ * 假 provider 的两档：'collection' 是集合详情探针一直用的那一档（没有账户、没有用户曲库）；
+ * 'home' 在它之上补齐首页需要的账户与曲库接口（歌单列表、云盘、收藏专辑、私人 FM、推荐歌单），
+ * 能力里打开 auth / userLibrary / userAlbums，首页因此把它当成「已登录的 provider」。
+ */
+export type FakeProviderProfile = 'collection' | 'home';
+
+const cloudTarget = (providerId: string) => targetKey(providerId, 'cloud', HOME_CLOUD.id);
+
+const homeCloudCollection = (providerId: string): ProviderCollection | null => (
+    providerId === HOME_CLOUD.providerId
+        ? { providerId, id: HOME_CLOUD.id, name: HOME_CLOUD.name, type: 'cloud', trackCount: HOME_CLOUD.count }
+        : null
+);
+
+const homeFavoriteAlbums = (providerId: string): ProviderCollection[] => (
+    range(HOME_FAVORITE_ALBUM_COUNTS[providerId] ?? 0).map(index => ({
+        providerId,
+        id: homeFavoriteAlbumId(providerId, index),
+        name: homeFavoriteAlbumName(providerId, index),
+        type: 'album',
+        trackCount: 10,
+        artists: [{ id: 'ar-1', name: 'Album Artist' }],
+    }))
+);
+
+const homeRecommended = (providerId: string): ProviderCollection[] => (
+    range(HOME_RECOMMENDED_COUNTS[providerId] ?? 0).map(index => ({
+        providerId,
+        id: homeRecommendedId(providerId, index),
+        name: homeRecommendedName(providerId, index),
+        type: 'playlist',
+        trackCount: 20,
+        creator: { id: 'probe-curator', nickname: 'Probe Curator' },
+    }))
+);
+
+// 首页档额外的接口：每次调用照样经 run() 记账、可注入延迟与故障（target 见各接口）。
+const createHomeExtensions = (providerId: string) => ({
+    library: {
+        getUserPlaylists: (_userId: MediaId, limit: number, offset: number) => run(
+            providerId, 'userPlaylists', `${providerId}:userPlaylists`, { offset, limit },
+            () => pageOf((HOME_PLAYLIST_FIXTURES[providerId] ?? []).map(fixtureId => (
+                providerId === HOME_LIKED_PLAYLIST.providerId && fixtureId === HOME_LIKED_PLAYLIST.fixture
+                    ? { ...describeOnlineFixture(fixtureId), isLiked: true }
+                    : describeOnlineFixture(fixtureId)
+            )), limit, offset),
+        ),
+        getUserAlbums: (_userId: MediaId, limit: number, offset: number) => run(
+            providerId, 'userAlbums', `${providerId}:userAlbums`, { offset, limit },
+            () => pageOf(homeFavoriteAlbums(providerId), limit, offset),
+        ),

@@ -1,0 +1,87 @@
+    pendulum: 0.6,
+    orbit: 0.55,
+    spiral: 0.5,
+    flyby: 0.5,
+};
+// readNeed ramp: starts easing in ALIGN_LEAD_IN before the line, reaches full ALIGN_SETTLE after it
+// starts (the settle IS the visible "square up on the lyric" move), and releases over ALIGN_RELEASE
+// after the line finishes.
+const ALIGN_LEAD_IN = 0.6;
+const ALIGN_SETTLE = 0.35;
+const ALIGN_RELEASE = 1.0;
+const ALIGN_RATE = 1.2;
+// How fast the smoothed alignment orientation pans toward a new line's text plane (per-second rate) -
+// low enough that squaring up on a differently-tilted line reads as a deliberate camera move.
+const ALIGN_TURN_RATE = 2.6;
+// Keep-in-frame guarantee: after the orientation blend, the read-head must sit within this fraction
+// of the half-FOV (the tighter of vertical/horizontal). If alignment has rotated it further out (big
+// lateral shot offsets in chaotic mode), the orientation is pulled back just enough - the lyric can
+// never leave the frame, in any intensity mode.
+const FRAME_KEEP_FRACTION = 0.7;
+
+const smoothstep01 = (t: number): number => {
+    const c = clamp01(t);
+    return c * c * (3 - 2 * c);
+};
+
+// Reusable temporaries for the alignment quaternion math (no per-frame alloc). The text basis below
+// mirrors DioramaScene's frameQuaternion: +X -> frame right, +Y -> frame up, +Z -> -forward, then the
+// placement's yaw and roll post-multiplied - so the "aligned" camera orientation IS the text's.
+const _alignRight = new THREE.Vector3();
+const _alignUp = new THREE.Vector3();
+const _alignFwd = new THREE.Vector3();
+const _alignMatrix = new THREE.Matrix4();
+const _alignQuat = new THREE.Quaternion();
+const _tiltQuat = new THREE.Quaternion();
+const _lookQuat = new THREE.Quaternion();
+const _AXIS_Y = new THREE.Vector3(0, 1, 0);
+const _AXIS_Z = new THREE.Vector3(0, 0, 1);
+const _viewDir = new THREE.Vector3();
+const _camForward = new THREE.Vector3();
+const _targetQuat = new THREE.Quaternion();
+// Transition-flight scratch (no per-frame alloc): target pose, aim point, and the pure look-at quat.
+const _flightTo = new THREE.Vector3();
+// Transition flight: the follow's smooth-time starts here (a slow sweep) and eases to the normal value;
+// the bowed arc's mid-flight peak height is this fraction of the flight length.
+const FLIGHT_SMOOTH_TIME = 1.1;
+const FLIGHT_ARC_FRAC = 0.16;
+
+// DECOUPLED orientation pipeline: the aim, the reading-alignment blend and the keep-in-frame clamp
+// only ever compose a TARGET orientation - they are allowed to kink (threshold crossings, weight
+// changes, fast shot sweeps). The camera's real orientation is written in exactly ONE place: a
+// quaternion low-pass follower chasing that target at this rate. Any discontinuity upstream becomes
+// a smooth turn downstream - twitching is structurally impossible, in any intensity mode.
+const ORIENT_FOLLOW_RATE = 4.2;
+
+// Grapheme-reveal fraction (0..1) of a line at `now`, interpolating within the active grapheme so it is
+// continuous. Mirrors the reveal math in DioramaScene so the camera tracks the same read position the
+// on-text highlight shows.
+const resolveWordProgress = (line: Line, timeline: GraphemeTiming[], now: number): number => {
+    if (timeline.length === 0) return 0;
+    const renderEndTime = getLineRenderEndTime(line);
+    if (now >= renderEndTime) return 1;
+    if (now <= line.startTime) return 0;
+    let revealed = 0;
+    for (let i = 0; i < timeline.length; i += 1) {
+        const timing = timeline[i];
+        if (now >= timing.endTime) {
+            revealed = i + 1;
+        } else if (now >= timing.startTime) {
+            const span = Math.max(timing.endTime - timing.startTime, 0.001);
+            revealed = i + clamp01((now - timing.startTime) / span);
+            break;
+        } else {
+            break;
+        }
+    }
+    return revealed / timeline.length;
+};
+
+const CameraRig: React.FC<CameraRigProps> = ({
+    currentTime,
+    sequencer,
+    globalIndex,
+    activeLineWidthRef,
+    motion,
+    transitionEpoch,
+}) => {

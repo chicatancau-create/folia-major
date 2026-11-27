@@ -1,0 +1,91 @@
+  console.log(`[Sync] Updated settings (timestamp: ${body.updatedAt})`);
+  return c.json({ ok: true });
+});
+
+api.post('/themes/get', async (c) => {
+  const body = await c.req.json<{ fingerprints?: unknown[] }>().catch(() => null);
+  const fingerprints = Array.from(new Set((body?.fingerprints ?? []).filter((value): value is string => (
+    typeof value === 'string' && Boolean(value)
+  )))).slice(0, MAX_THEME_BATCH_SIZE);
+  if (fingerprints.length === 0) return c.json({ themes: [] });
+
+  const placeholders = fingerprints.map(() => '?').join(',');
+  const rows = await c.env.FOLIA_SYNC_DB
+    .prepare(`SELECT fingerprint, theme_json, source, updated_at FROM themes WHERE fingerprint IN (${placeholders})`)
+    .bind(...fingerprints)
+    .all<{ fingerprint: string; theme_json: string; source: string; updated_at: string }>();
+  return c.json({ themes: (rows.results ?? []).map(mapThemeRow) });
+});
+
+api.post('/themes/put', async (c) => {
+  const body = await c.req.json<{ themes?: unknown[] }>().catch(() => null);
+  const themes = (body?.themes ?? []).map(parseThemeInput);
+  if (themes.some(theme => !theme) || themes.length > MAX_THEME_BATCH_SIZE) {
+    return c.json({ ok: false, error: 'invalid_themes' }, 400);
+  }
+
+  const validThemes = themes as NonNullable<ReturnType<typeof parseThemeInput>>[];
+  if (validThemes.length === 0) {
+    return c.json({ ok: true, savedCount: 0 });
+  }
+
+  const fingerprints = validThemes.map(t => t.fingerprint);
+  const placeholders = fingerprints.map(() => '?').join(',');
+  
+  const oldRows = await c.env.FOLIA_SYNC_DB
+    .prepare(`SELECT fingerprint, updated_at FROM themes WHERE fingerprint IN (${placeholders})`)
+    .bind(...fingerprints)
+    .all<{ fingerprint: string; updated_at: string }>();
+    
+  const oldThemesMap = new Map(oldRows.results?.map(r => [r.fingerprint, r.updated_at]) ?? []);
+  const bucketDiffs = new Map<number, { countDelta: number; hashDelta: number; maxUpdatedAt: string }>();
+
+  validThemes.forEach(theme => {
+    const bucketId = getThemeBucketId(theme.fingerprint);
+    let bucketDiff = bucketDiffs.get(bucketId);
+    if (!bucketDiff) {
+      bucketDiff = { countDelta: 0, hashDelta: 0, maxUpdatedAt: theme.updatedAt };
+      bucketDiffs.set(bucketId, bucketDiff);
+    }
+    
+    const oldUpdatedAt = oldThemesMap.get(theme.fingerprint);
+    if (!oldUpdatedAt) {
+      bucketDiff.countDelta += 1;
+      bucketDiff.hashDelta ^= hashSyncString(`${theme.fingerprint}\u0000${theme.updatedAt}`);
+    } else if (theme.updatedAt >= oldUpdatedAt) {
+      bucketDiff.hashDelta ^= hashSyncString(`${theme.fingerprint}\u0000${oldUpdatedAt}`);
+      bucketDiff.hashDelta ^= hashSyncString(`${theme.fingerprint}\u0000${theme.updatedAt}`);
+    }
+
+    if (Date.parse(theme.updatedAt) > Date.parse(bucketDiff.maxUpdatedAt)) {
+       bucketDiff.maxUpdatedAt = theme.updatedAt;
+    }
+  });
+
+  const batchStatements: D1PreparedStatement[] = [];
+
+  validThemes.forEach(theme => {
+    batchStatements.push(c.env.FOLIA_SYNC_DB.prepare(`
+      INSERT INTO themes (fingerprint, bucket_id, theme_json, source, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(fingerprint) DO UPDATE SET
+        bucket_id = excluded.bucket_id,
+        theme_json = excluded.theme_json,
+        source = excluded.source,
+        updated_at = excluded.updated_at
+      WHERE excluded.updated_at >= themes.updated_at
+    `).bind(
+      theme.fingerprint,
+      getThemeBucketId(theme.fingerprint),
+      JSON.stringify(theme.theme),
+      theme.source,
+      theme.updatedAt,
+    ));
+  });
+
+  bucketDiffs.forEach((diff, bucketId) => {
+    batchStatements.push(c.env.FOLIA_SYNC_DB.prepare(`
+      INSERT INTO theme_buckets (bucket_id, count, hash, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(bucket_id) DO UPDATE SET
+        count = theme_buckets.count + excluded.count,

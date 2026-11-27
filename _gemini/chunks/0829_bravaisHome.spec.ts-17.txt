@@ -1,0 +1,64 @@
+        await seam(page).locator('[data-bravais-account-toggle="strip"]').click();
+        await expect(accountList(page)).toBeVisible();
+        await expectListAbove(page);
+        expect(await headSnapshot(page)).toEqual(before);
+        // 每一行都还够得着（列表在里面滚）。
+        const rows = accountList(page).locator('[data-bravais-account-provider]');
+        await rows.last().scrollIntoViewIfNeeded();
+        await expect(rows.last()).toBeInViewport();
+    });
+
+    test('with reduced motion the list only fades in', async ({ page }) => {
+        await page.evaluate(async () => {
+            const modulePath = '/src/stores/useMotionSettingsStore.ts';
+            const { useMotionSettingsStore } = await import(/* @vite-ignore */ modulePath);
+            useMotionSettingsStore.getState().handleToggleReducedMotionSurface('uiMicroMotion', true);
+        });
+        await watchListFrames(page);
+        await seam(page).locator('[data-bravais-account-toggle="strip"]').click();
+        await expect(accountList(page)).toBeVisible();
+        await expectListAbove(page);
+        const frames = await listFrames(page);
+        expect(frames.length).toBeGreaterThan(0);
+        expect(frames.every(frame => Math.abs(frame.scale - 1) < 0.001)).toBe(true);
+    });
+
+    test('on the spine the account icon sits above the tools and opens the narrow seam with the list popped out sideways', async ({ page }) => {
+        await resize(page, 900, 820);
+        await expect(seam(page)).toHaveAttribute('data-bravais-seam', 'home-spine');
+        const layout = await expectTidy(page, 64);
+        expect(layout.account).not.toBeNull();
+        await expect(seam(page).locator('[data-bravais-account-slot] [data-bravais-account-toggle="compact"]')).toBeVisible();
+
+        await watchListFrames(page);
+        await seam(page).locator('[data-bravais-account-toggle="compact"]').click();
+        await expect(seam(page)).toHaveAttribute('data-bravais-seam', 'home');
+        await expect.poll(async () => Math.round((await seam(page).boundingBox())?.width ?? 0)).toBe(120);
+        await expect(accountList(page)).toBeVisible();
+        await expectListAbove(page);
+        await page.keyboard.press('Escape');
+        await expect(accountList(page)).toHaveCount(0);
+        await expect(seam(page)).toHaveAttribute('data-bravais-seam', 'home');
+    });
+    // fb8（用户实测）：「⋯」菜单盖住后面的账户入口（不透明底，层级在账户位之上）；菜单与平台列表互斥。
+    test('the more menu is opaque and covers the account entry; it and the account list never stay open together', async ({ page }) => {
+        await expectTidy(page);
+        const toggle = seam(page).locator('[data-bravais-account-toggle="strip"]');
+        const more = seam(page).locator('.bravais-seam-tools [data-bravais-seam-action="more"]');
+        const menu = seam(page).locator('[data-bravais-seam-menu]');
+        await more.click();
+        await expect(menu).toBeVisible();
+        await expect.poll(() => menu.evaluate(node => Number(getComputedStyle(node).opacity))).toBe(1);
+        // 底色不透明（alpha = 1），菜单比工具格两侧各宽一些、仍在缝里。
+        const background = await menu.evaluate(node => getComputedStyle(node).backgroundColor);
+        const alpha = /rgba?\(([^)]+)\)/.exec(background)?.[1].split(/[ ,/]+/).filter(Boolean)[3];
+        expect(alpha === undefined || Number(alpha) === 1).toBe(true);
+        const menuBox = (await menu.boundingBox())!;
+        const dockBox = (await root(page).locator('.bravais-seam-dock').boundingBox())!;
+        const seamBox = (await seam(page).boundingBox())!;
+        expect(menuBox.width).toBeGreaterThan(dockBox.width);
+        expect(menuBox.x).toBeGreaterThanOrEqual(seamBox.x - 0.5);
+        expect(menuBox.x + menuBox.width).toBeLessThanOrEqual(seamBox.x + seamBox.width + 0.5);
+        // 菜单与账户入口重叠的地方，最上面的是菜单（入口不透出来）。
+        const toggleBox = (await toggle.boundingBox())!;
+        const probe = { x: toggleBox.x + toggleBox.width / 2, y: Math.max(toggleBox.y, menuBox.y) + 4 };

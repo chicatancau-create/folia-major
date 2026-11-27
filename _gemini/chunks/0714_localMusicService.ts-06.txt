@@ -1,0 +1,95 @@
+            const signature = buildFileSignature(relativePath, file.size, file.lastModified);
+
+            files.push({
+                name: file.name,
+                relativePath,
+                kind,
+                size: file.size,
+                lastModified: file.lastModified,
+                signature
+            });
+            filesByPath.set(relativePath, { handle: fileHandle, file });
+            relevantFileCount += 1;
+        } catch (error) {
+            console.warn(`[LocalMusic][Import] Skip unreadable file "${currentPath}/${entry.name}":`, error);
+        }
+    }
+
+    const tree: LocalLibrarySnapshotNode = {
+        name: handle.name,
+        relativePath: currentPath,
+        hash: hashSnapshotNode(currentPath, files, children),
+        files,
+        children
+    };
+
+    return { tree, relevantFileCount, filesByPath };
+}
+
+async function loadFoliaIgnoreMatcher(
+    ignoreHandle: FileSystemFileHandle | undefined,
+    baseDirectory: string,
+    directoryName: string,
+): Promise<FoliaIgnoreMatcher> {
+    if (!ignoreHandle) {
+        return createFoliaIgnoreMatcher('', baseDirectory);
+    }
+
+    try {
+        const ignoreFile = await ignoreHandle.getFile();
+        const matcher = createFoliaIgnoreMatcher(await ignoreFile.text(), baseDirectory);
+        console.log(`[LocalMusic][Import] Loaded ${matcher.ruleCount} .foliaignore rules from "${directoryName}".`);
+        return matcher;
+    } catch (error) {
+        console.warn(`[LocalMusic][Import] Failed to read .foliaignore from "${directoryName}":`, error);
+        return createFoliaIgnoreMatcher('', baseDirectory);
+    }
+}
+
+function flattenSnapshotFiles(node: LocalLibrarySnapshotNode, target = new Map<string, LocalLibrarySnapshotFile>()) {
+    node.files.forEach(file => {
+        target.set(file.relativePath, file);
+    });
+    node.children.forEach(child => flattenSnapshotFiles(child, target));
+    return target;
+}
+
+async function collectImportDiffPlan(
+    rootFolderName: string,
+    dirHandle: FileSystemDirectoryHandle,
+    existingSongs: LocalSong[],
+    previousSnapshot: LocalLibrarySnapshot | null,
+    lyricFormatOrder: LocalLyricFileFormat[]
+): Promise<ImportDiffPlan> {
+    const ignoredFolderPaths = previousSnapshot?.ignoredFolderPaths || [];
+    const traversalResult = await buildSnapshotTree(dirHandle, rootFolderName, rootFolderName, [], new Map(), new Set(ignoredFolderPaths));
+    const snapshot: LocalLibrarySnapshot = {
+        rootFolderName,
+        scannedAt: Date.now(),
+        ignoredFolderPaths,
+        lyricFormatOrder,
+        tree: traversalResult.tree
+    };
+
+    const currentFiles = flattenSnapshotFiles(snapshot.tree);
+    const previousFiles = previousSnapshot ? flattenSnapshotFiles(previousSnapshot.tree) : new Map<string, LocalLibrarySnapshotFile>();
+    const existingSongsByPath = new Map(existingSongs.map(song => [song.filePath, song]));
+    const currentAudioPaths = new Set<string>();
+    const changedAudioPaths = new Set<string>();
+    const changedLyricBasePaths = new Set<string>();
+    // Subset of changedLyricBasePaths whose files changed on disk, as opposed to only being
+    // re-ranked by a format order change. Only these may replace lyrics the user uploaded.
+    const lyricFileChangedBasePaths = new Set<string>();
+    const changedCoverFolders = new Set<string>();
+    // Built in the same pass over the current files, so mapping a changed sidecar or folder cover
+    // back to its tracks is a lookup instead of a scan of the whole library per path.
+    const audioPathsByBasePath = new Map<string, string[]>();
+    const audioPathsByFolder = new Map<string, string[]>();
+    const appendToGroup = (groups: Map<string, string[]>, key: string, value: string) => {
+        const group = groups.get(key);
+        if (group) {
+            group.push(value);
+        } else {
+            groups.set(key, [value]);
+        }
+    };

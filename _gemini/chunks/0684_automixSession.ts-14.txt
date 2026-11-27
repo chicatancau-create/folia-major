@@ -1,0 +1,65 @@
+                    : `the outgoing track stops ${(plan.outStart + plan.overlap - tailElement.duration).toFixed(2)}s`
+                    + ' earlier than the plan was built for'),
+            );
+        }
+
+        if (refusal) {
+            // Both keys, always: "the queue moved" is a claim about two strings, and when it is
+            // wrong it is wrong silently - a perfectly good blend becomes a hard cut and the log
+            // reads exactly the same as a real skip.
+            console.log(
+                `[Automix] dropping blend, ${refusal}`
+                + (currentKey === plannedNextKey ? '' : ` (deck has "${currentKey}", planned "${plannedNextKey}")`),
+            );
+            rampGain(context, tailChain.fade, 0, CUT_SECONDS);
+            rampGain(context, activeChain.fade, 1, CUT_SECONDS);
+            cleanupTimer = setTimeout(
+                () => settle({ pauseTail: true }),
+                CUT_SECONDS * 1000 + 70,
+            );
+            return;
+        }
+
+        // Everything measured about the outgoing track, spent here: its level decides how fast the
+        // two swap places, and its beat grid decides where that swap lands.
+        const tempo = tailChain.analyser.tempo();
+        const outgoingDb = tailChain.analyser.loudnessDb();
+        // The tail's own tempo where the track's two readings of it agree - a track that slows into
+        // its last chorus has two tempos, and one whose readings are a third apart has none. Null
+        // falls through to the live tap, which is the only thing that actually heard the tail.
+        const outgoingBpm = settledBpm(plannedFrom?.bpm, plannedFrom?.outroBpm);
+        const periodSec = outgoingBpm ? 60 / outgoingBpm : tempo?.periodSec ?? null;
+
+        // Whether this song change is handed over stem by stem rather than as two masters.
+        //
+        // Both ends have to be separated: the gesture is a conversation between them - A's drums
+        // leave as B's arrive - and half of it is not a quieter version of it, it is a different
+        // and untested thing. `beatCut` is excluded because a cut has no overlap for stems to be
+        // handed over across, and a too-short window is excluded for the same reason.
+        // Named by the keys pinned at arm, not by whatever the app now calls the current song.
+        const fromStems = ports.getStems?.(plannedFromKey, 'tail') ?? null;
+        const toStems = ports.getStems?.(plannedNextKey, 'head') ?? null;
+        const useStems = Boolean(fromStems && toStems)
+            && plan.style !== 'beatCut'
+            && overlap >= AUTOMIX_MIN_OVERLAP_SEC;
+
+        // The rate is set before the wait is measured, because the wait is spent AT that rate.
+        //
+        // Never bent under a stem gesture. The stems are buffers and the element is a stream, and
+        // bending one without the other would slide them apart across the window; bending both
+        // means two clocks that have to stay locked for twenty-five seconds. The listening test
+        // that killed the tempo bend makes that a cost with nothing on the other side of it.
+        const stretch = plan.style === 'beatCut' || overlap < AUTOMIX_MIN_OVERLAP_SEC || useStems
+            ? 1
+            : plan.stretch;
+        const applied = applyTempoBend(tailElement, stretch);
+        const alignHold = Math.max(0, (startMedia - position) / (tailRate * applied));
+
+        // Where the beats are, from the file rather than from the last few seconds of it.
+        //
+        // This used to be a live autocorrelation, because nothing else could answer it: the offline
+        // profile knows where the beats sit in the FILE, and until the deck clock there was no way to say
+        // where the file was on the audio clock. There is now, so the grid is arithmetic rather than an
+        // estimate - measured forward from where the blend will START, not from where the deck happens to
+        // be while this runs.
+        //

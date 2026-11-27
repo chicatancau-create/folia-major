@@ -1,0 +1,53 @@
+import {
+    DIORAMA_SHAPE_DISSOLVE_END,
+    DIORAMA_SHAPE_DISSOLVE_START,
+    DIORAMA_SHAPE_FADE_IN_END,
+    DIORAMA_SHAPE_FADE_IN_START,
+} from './cameraPath';
+import { DIORAMA_RIPPLE_COUNT } from './dioramaParticleModel';
+
+// src/components/visualizer/diorama/dioramaParticleShaders.ts
+// One self-lit soft-point shader shared by both geometry modes and both render layers (opaque contrast
+// points + additive glow halo, via uGlowPass).
+//
+// DISPLACEMENT — EVERY displacement below is a fraction of `aScale.z`, the primitive's OWN radius, so
+// uAmplitude means the same thing on a small cloud, a 3.4x pillar and the radius-7.4 tunnel. A world-
+// constant throw is what erased the shapes: a ~2-unit offset is a wisp on the tunnel and total
+// obliteration for a 0.7-unit cloud.
+//
+// Both modes share ONE shape of displacement - `basePos + normalDir * (swell * localRadius)` - where the
+// swell is a SCALAR field. That shape is what makes sharp-edged geometry safe, on two conditions the
+// lattice guarantees (see dioramaParticleSurfaces.ts): the field is a continuous function of position,
+// and `normalDir` is a continuous function of position too. Two points either side of a cube's edge then
+// read almost the same swell and almost the same direction, and two COINCIDENT points read exactly the
+// same of both - so faces physically cannot separate, whatever the amplitude.
+//
+// BOTH MODES ARE NOW RIPPLE-DRIVEN, off the same sources and the same packet maths. Audio never deforms
+// anything directly; it only spawns sources (see DioramaParticleField). Each live source contributes an
+// expanding, oscillating, decaying packet centred on its origin, so one hit lifts a whole contiguous band
+// of surface into a crest that spreads and settles - not a scatter of individual points sticking out.
+// Because the motion after a spawn is autonomous (driven by uTime, not by this frame's band value), it
+// physically cannot twitch. The packet's sin() inside a Gaussian envelope is the elasticity and inertia:
+// the surface overshoots, rings, and falls back. The two modes differ ONLY in the space the distance to a
+// source is measured in - 3D for a cloud, the tunnel's (along, around) surface for the corridor.
+//
+// THE CORRIDOR SEAM. The tunnel's angular coordinate runs 0..2*PI and then wraps back to 0. Any function
+// that reads that raw angle must close on itself after one full turn, or the wall does not match up where
+// the sampling wraps - which is a seam that exists with the audio muted, and reads exactly as "a plane
+// rolled into a cylinder". The previous field did not: it used sin(w.y * 1.8) and sin(w.y * 2.3), and
+// neither 1.8 nor 2.3 closes after 2*PI, so the wave value stepped by ~0.6 across the seam (about two
+// world units of radial offset at the tunnel's radius). aPhase carried the same bug via `angle * 0.35`.
+// Two rules fix it for good, and everything angular below obeys one of them:
+//   1. Ripples measure the angular offset through corridorSurfaceDelta, which wraps it to [-PI, PI]. That
+//      is exactly periodic, so the seam is not a place - the two sides are simply neighbours, as they
+//      physically are on the wall.
+//   2. The idle breath and the detail field use INTEGER harmonics of the angle only. An integer multiple
+//      of a full turn is a full number of cycles, so the function closes on itself by construction.
+//
+// NYQUIST. uWaveNumberMax is derived from the buffer's ACTUAL lattice spacing (see resolveWaveNumberMax)
+// and clamps every wavenumber here. It is not taste: a wavelength below ~4 lattice steps puts neighbouring
+// points on opposite phases, and the crest stops reading as a surface and becomes the random scatter we
+// are required not to produce. Detail therefore scales with the density slider, honestly, instead of being
+// a constant that only holds at one density.
+//
+// Both modes feed one `d` (0..1 "how hard is the music pushing this point"). It is built from the AUDIO

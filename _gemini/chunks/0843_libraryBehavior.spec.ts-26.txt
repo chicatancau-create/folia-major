@@ -1,0 +1,72 @@
+            const range = document.createRange();
+            range.selectNodeContents(element);
+            const box = range.getBoundingClientRect();
+            return { left: box.left, right: box.right };
+        }));
+        expect(quotes).toHaveLength(2);
+        expect(quotes[0].left).toBeGreaterThan(seam.x + seam.width / 2);
+        expect(quotes[1].right).toBeLessThan(seam.x + seam.width / 2);
+        // 一行字：收起时就是全文，不截断。
+        expect(await description(page).evaluate(element => element.scrollHeight <= element.clientHeight)).toBe(true);
+        await expectSeamButtonsInView(page);
+
+        await page.locator('[data-library-stage="bravais"] .bravais-seam-full .bravais-seam-title-area').click();
+        await expect(page.locator('[data-library-stage="bravais"] .bravais-seam-spine')).toBeVisible();
+        await expect(description(page)).toHaveCount(0);
+    });
+
+    test('the grid shows the same description under its title (unchanged)', async ({ mount, page }) => {
+        await mountProbe(mount, page, 'grid');
+        await open(page, 'online-dupes');
+        await expect(page.locator('h2', { hasText: fixture['online-dupes'].name }).locator('xpath=following-sibling::p'))
+            .toHaveText(PROBE_SHORT_DESCRIPTION);
+    });
+
+    test('a collection without a description leaves no room for it', async ({ mount, page }) => {
+        await openPublic(mount, page);
+        await expect(page.locator('[data-library-stage="bravais"] .bravais-seam-full [data-bravais-seam-title]')).toHaveText(PUBLIC.name);
+        await expect(description(page)).toHaveCount(0);
+        await expect(page.locator('[data-library-stage="bravais"] .bravais-seam-blurb')).toHaveCount(0);
+    });
+
+    test('a long description is clamped, opens in place with its line breaks, scrolls inside, and closes again', async ({ mount, page }) => {
+        // 矮一点的视口：展开的描述与竖排标题一起让位，按钮仍在缝里、在视口里。
+        await page.setViewportSize({ width: 1440, height: 640 });
+        await mountProbe(mount, page, 'bravais');
+        await open(page, 'online-owned-twice');
+        const text = description(page);
+        await expect(text).toHaveAttribute('data-bravais-collection-description', 'collapsed');
+        // 首尾空白去掉，段落之间的换行原样保留（纯文本，pre-wrap）。
+        expect(await text.evaluate(element => element.textContent)).toBe(PROBE_LONG_DESCRIPTION.trim());
+        await expect(text).toHaveCSS('white-space', 'pre-wrap');
+        const collapsed = await text.evaluate(element => ({
+            client: element.clientHeight,
+            scroll: element.scrollHeight,
+            lineHeight: parseFloat(getComputedStyle(element).lineHeight),
+        }));
+        expect(collapsed.scroll).toBeGreaterThan(collapsed.client);
+        // 收起时 6 行（fb10：星标挪进按钮行，让出来的两行给了描述）；矮视口里与竖排标题一起让位，可能更少。
+        expect(collapsed.client).toBeLessThanOrEqual(Math.ceil(collapsed.lineHeight * 6) + 1);
+        await expectSeamButtonsInView(page);
+
+        await text.click();
+        await expect(text).toHaveAttribute('data-bravais-collection-description', 'expanded');
+        await expect(text).toHaveAttribute('aria-expanded', 'true');
+        const expanded = await text.evaluate(element => ({
+            client: element.clientHeight,
+            scroll: element.scrollHeight,
+            overflow: getComputedStyle(element).overflowY,
+        }));
+        expect(expanded.client).toBeGreaterThan(collapsed.client);
+        // 比封顶还长：在这一块里滚动，不把按钮挤出去。
+        expect(expanded.overflow).toBe('auto');
+        expect(expanded.scroll).toBeGreaterThan(expanded.client);
+        await expectSeamButtonsInView(page);
+
+        await text.click();
+        await expect(text).toHaveAttribute('data-bravais-collection-description', 'collapsed');
+        expect(await text.evaluate(element => element.clientHeight)).toBe(collapsed.client);
+    });
+
+    // fb10（用户实测「面包屑被截得很短」）：面包屑行只剩 ‹ 与面包屑，「收起」改成点标题区域、「折叠」挪进「⋯ 更多」。
+    const seamOf = (page: Page) => page.locator('[data-library-stage="bravais"] [data-bravais-seam]');

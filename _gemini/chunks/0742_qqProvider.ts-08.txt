@@ -1,0 +1,90 @@
+    limit: number,
+    offset: number,
+): Promise<ProviderPage<ProviderCollection>> => {
+    // 这条 route 只读会话账号，没有 uid 参数 —— 与 `/user/playlist` 的 uid 兜底不同。
+    // 分页也是后端做的，不像歌单那样一次全取回来再本地切片。
+    const safeOffset = Math.max(0, offset);
+    const safeLimit = Math.min(100, Math.max(1, Math.floor(limit)));
+    const response = await requestQq<any>('user_albums', { offset: safeOffset, limit: safeLimit });
+    const albums = Array.isArray(response?.albums) ? response.albums : [];
+    const items = albums.map((item: unknown) => normalizeQqCollection(item, 'album'));
+    const nextOffset = safeOffset + items.length;
+    const total = Number(response?.total);
+
+    return {
+        items,
+        ...(Number.isFinite(total) && total >= 0 ? { total } : {}),
+        // 空页一律终止翻页：后端说 more 但一条都没给的话，继续翻就是死循环。
+        hasMore: Boolean(response?.more) && items.length > 0,
+        nextOffset,
+    };
+};
+
+// `/getAlbumInfo` 一次返回专辑详情与全部曲目，专辑详情与曲目两个方法共用同一份响应形状。
+const loadRawAlbum = async (id: MediaId): Promise<{ album: any; tracks: unknown[] }> => {
+    const response = await requestQq<any>('album_info', { albummid: String(id ?? '').trim() });
+    const data = response?.response?.data;
+    const album = data && typeof data === 'object' && !Array.isArray(data) ? data : undefined;
+    return { album, tracks: Array.isArray(album?.list) ? album.list : [] };
+};
+
+const getAlbumDetail = async (
+    id: MediaId,
+    existingCollection?: ProviderCollection,
+): Promise<ProviderCollection | null> => {
+    const { album } = await loadRawAlbum(id);
+    if (!album) return existingCollection || null;
+
+    const normalized = normalizeQqCollection({ ...album, albummid: album.mid ?? String(id) }, 'album');
+    return {
+        ...normalized,
+        name: normalized.name || existingCollection?.name || '',
+        coverUrl: normalized.coverUrl || existingCollection?.coverUrl,
+        description: normalized.description || existingCollection?.description,
+        trackCount: normalized.trackCount !== undefined && normalized.trackCount > 0
+            ? normalized.trackCount
+            : existingCollection?.trackCount,
+        artists: normalized.artists?.length ? normalized.artists : existingCollection?.artists,
+        publishedAt: normalized.publishedAt ?? existingCollection?.publishedAt,
+        publisher: normalized.publisher || existingCollection?.publisher,
+    };
+};
+
+const getAlbumTracks = async (
+    id: MediaId,
+    limit = 50,
+    offset = 0,
+    collection?: ProviderCollection,
+): Promise<ProviderPage<ReturnType<typeof normalizeQqSong>>> => {
+    // 上游一次返回整张专辑且不接受分页参数，所以页窗在本地切片，与歌单曲目的处理方式一致。
+    const { album, tracks } = await loadRawAlbum(id);
+    // 专辑曲目条目只带 albumname 顶层字段，正规化后专辑名为空，用专辑本身的名字补齐。
+    const albumName = String(collection?.name || album?.name || '');
+    const items = tracks
+        .slice(offset, offset + Math.max(0, limit))
+        .map(raw => {
+            const song = normalizeQqSong(raw);
+            if (song.album.name || !albumName) return song;
+            return { ...song, album: { ...song.album, name: albumName } };
+        });
+    const total = Number(album?.total_song_num ?? album?.total ?? tracks.length);
+    const nextOffset = offset + items.length;
+    return {
+        items,
+        ...(Number.isFinite(total) && total >= 0 ? { total } : {}),
+        hasMore: nextOffset < tracks.length,
+        nextOffset,
+    };
+};
+
+const getArtistDetail = async (id: MediaId): Promise<ProviderCollection | null> => {
+    const singermid = String(id ?? '').trim();
+    if (!singermid) return null;
+
+    // `get_singer_detail_info` 与歌手曲目共用一条路由，顺带返回 singer_info、singer_brief 与两个总数，
+    // 所以详情不另开端点，只取一首歌把响应压到最小。简介与总数是 singer_info 的兄弟字段，需要摊平后再正规化。
+    const response = await requestQq<any>('artist_songs', { singermid, limit: 1, page: 1 });
+    const data = response?.response?.singer?.data;
+    // 头像上游不给，由 mid 按 photo_new 规则补齐。
+    return normalizeQqCollection({
+        singermid,

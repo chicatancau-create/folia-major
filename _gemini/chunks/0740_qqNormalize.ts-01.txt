@@ -1,0 +1,102 @@
+import type { Artist, UnifiedSong } from '../../types';
+import type {
+    JsonValue,
+    MediaId,
+    ProviderCatalogRef,
+    ProviderCollection,
+    ProviderUser,
+} from '../../types/onlineMusic';
+import { getOriginalCoverUrl } from '../../utils/coverUrl';
+
+// src/services/onlineMusic/qqNormalize.ts
+
+// Album art rule already proven by the existing QQ lyric search in utils/lyrics/providers/qqLyricProvider.ts.
+const ALBUM_COVER_BASE = 'https://y.gtimg.cn/music/photo_new/T002R300x300M000';
+// 歌手头像与专辑封面是同一套 photo_new 规则，只差 T001 / T002 前缀。
+const SINGER_AVATAR_BASE = 'https://y.gtimg.cn/music/photo_new/T001R300x300M000';
+
+const pick = (raw: any, ...keys: string[]): any => {
+    for (const key of keys) {
+        const value = raw?.[key];
+        if (value !== undefined && value !== null && value !== '') return value;
+    }
+    return undefined;
+};
+
+const text = (value: unknown): string => (
+    value === undefined || value === null ? '' : String(value).trim()
+);
+
+const record = (value: unknown): any => (
+    value && typeof value === 'object' && !Array.isArray(value) ? value : {}
+);
+
+const jsonData = (entries: Array<[string, unknown]>): Record<string, JsonValue> => Object.fromEntries(
+    entries.filter((entry): entry is [string, JsonValue] => (
+        entry[1] === null || ['string', 'number', 'boolean'].includes(typeof entry[1])
+    )),
+);
+
+export const getQqAlbumCoverUrl = (albumMid: string): string | undefined => (
+    albumMid
+        ? getOriginalCoverUrl(`${ALBUM_COVER_BASE}${albumMid}.jpg?max_age=2592000`)
+        : undefined
+);
+
+export const getQqSingerAvatarUrl = (singerMid: string): string | undefined => (
+    singerMid
+        ? getOriginalCoverUrl(`${SINGER_AVATAR_BASE}${singerMid}.jpg?max_age=2592000`)
+        : undefined
+);
+
+const normalizeQqCoverUrl = (coverUrl: unknown): string => (
+    getOriginalCoverUrl(text(coverUrl))
+);
+
+// 专辑与歌手的集合身份一律用 mid。上游同时给出数字 `albumid` / `singer.id`，但那两个不是
+// `/getAlbumInfo` 与 `/getSingerHotsong` 认的参数：传数字进去会拿到 HTTP 200 加
+// `code: 1101 para error`（歌手路由则是 `singer.code: 400`），页面只剩空白且难以定位。
+const qqCatalogRef = (
+    kind: ProviderCatalogRef['kind'],
+    mid: string,
+): ProviderCatalogRef | undefined => (
+    mid ? { providerId: 'qq', kind, id: mid } : undefined
+);
+
+// 正规化后的条目把 mid 同时写进 `id` 与 `catalogRef`。缓存水合会把结果再喂回来，
+// 从 `catalogRef` 取回比去猜 `id` 里装的是 mid 还是数字可靠，幂等也不依赖字符串形状。
+const catalogRefMid = (raw: any, kind: ProviderCatalogRef['kind']): string => {
+    const ref = raw?.catalogRef;
+    return ref?.providerId === 'qq' && ref?.kind === kind ? text(ref.id) : '';
+};
+
+const normalizeArtists = (raw: any): Artist[] => {
+    const singers = pick(raw, 'singer', 'singers', 'artists');
+    if (!Array.isArray(singers)) return [];
+    return singers
+        .map((singer: any, index: number) => {
+            // 数字 `singer.id` 不参与身份判定，上游完全不给 mid 时宁可退回下标，
+            // 也不要放一个会被上游拒收的 id 进来假装可以导航。
+            const singerMid = text(pick(singer, 'mid', 'singermid', 'singerMID', 'singerMid'))
+                || catalogRefMid(singer, 'artist');
+            const ref = qqCatalogRef('artist', singerMid);
+            return {
+                id: (singerMid || index) as MediaId,
+                name: text(pick(singer, 'name', 'title', 'singername')),
+                ...(ref ? { catalogRef: ref } : {}),
+            };
+        })
+        .filter(artist => artist.name);
+};
+
+// Accepts the upstream `item_song` payload, the SongResult shape produced by the existing QQ search,
+// and a previously normalized song, so cached songs survive a round trip through this normalizer.
+export const normalizeQqSong = (raw: unknown): UnifiedSong => {
+    const item = record(raw);
+    const sourceRef = item.sourceRef?.kind === 'online' && item.sourceRef.providerId === 'qq'
+        ? item.sourceRef
+        : undefined;
+    const providerData = record(sourceRef?.providerData);
+    const album = record(item.album);
+    const file = record(item.file);
+

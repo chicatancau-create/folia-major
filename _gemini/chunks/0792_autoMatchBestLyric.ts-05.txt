@@ -1,0 +1,80 @@
+            `AMLLDB lyric fetch for ${platform}/${song.id}`,
+            null
+        );
+        if (!hasRenderableLyrics(lyrics)) {
+            console.log(`[autoMatchBestLyric] AMLLDB ${platform}/${song.id} returned no TTML lyrics. Continuing with the next source.`);
+            return null;
+        }
+        const chorusRanges = !hasChorusMarkers(lyrics)
+            ? activeProviderChorusRanges.length > 0
+                ? activeProviderChorusRanges
+                : platform === 'ncm'
+                    ? (discoveredNeteaseChorusRanges.length > 0
+                        ? discoveredNeteaseChorusRanges
+                        : await getProviderChorusRanges('netease', song))
+                    : []
+            : [];
+        const decoratedLyrics = chorusRanges.length > 0
+            ? applyNeteaseChorusByTime(lyrics, chorusRanges)
+            : lyrics;
+
+        console.log(`[autoMatchBestLyric] Found AMLLDB ${lyrics.isWordByWord ? 'word-by-word' : 'line-by-line'} lyric match from ${platform}!`);
+        return {
+            lyrics: decoratedLyrics,
+            source: 'amll',
+            id: song.id,
+            song,
+            matchedLyricsProviderPlatform: platform,
+            ...(platform === 'qq' ? { qqMid: song.qqMid } : {}),
+        };
+    };
+
+    for (const searchSource of searchOrder) {
+        if (searchSource === 'netease') {
+            // 1. NetEase Music
+            try {
+                const candidateSongs = await getNeteaseCandidateSongs();
+
+                for (const song of candidateSongs) {
+                    console.log(`[autoMatchBestLyric] Checking NetEase candidate: "${song.name}" by "${song.artists?.map(artist => artist.name).join(', ')}"`);
+                    const processed = await getNeteaseProcessed(song);
+
+                    if (!processed) {
+                        continue;
+                    }
+
+                    if (processed.isPureMusic) {
+                        console.log(`[autoMatchBestLyric] NetEase candidate "${song.name}" is pure music. Skipping alternative lyric sources.`);
+                        return { isPureMusic: true, source: 'netease', id: song.id };
+                    }
+
+                    if (processed.chorusRanges && processed.chorusRanges.length > 0) {
+                        discoveredNeteaseChorusRanges = processed.chorusRanges;
+                    }
+
+                    const acceptsExactNonWordByWord = options.exactMatchOnly
+                        && isSelectedMetadataCandidate('netease', song, options.metadataCandidate);
+                    if (hasRenderableLyrics(processed.lyrics)) {
+                        const match: AutoMatchBestLyricMatch = {
+                            lyrics: await resolveMatchedLyrics(processed.lyrics, processed, 'netease', song),
+                            source: 'netease',
+                            id: song.id,
+                            song,
+                        };
+                        if (processed.lyrics.isWordByWord || acceptsExactNonWordByWord) {
+                            console.log(`[autoMatchBestLyric] Found accepted NetEase lyric match!`);
+                            return match;
+                        }
+                        lineByLineFallback ??= match;
+                        console.log(`[autoMatchBestLyric] Keeping NetEase line-by-line lyrics as fallback while checking for word-by-word lyrics.`);
+                    }
+                }
+            } catch (error) {
+                console.error(`[autoMatchBestLyric] NetEase search/fetch failed:`, error);
+            }
+        } else if (searchSource === 'amll') {
+            try {
+                if (options.metadataCandidate?.source === 'qq') {
+                    const qqCandidate = await getQqBestCandidate();
+                    if (qqCandidate && isSelectedMetadataCandidate('qq', qqCandidate, options.metadataCandidate)) {
+                        const result = await tryAmllDbCandidate('qq', qqCandidate);

@@ -1,0 +1,93 @@
+            worst = Math.max(worst, Math.abs((xs[i]! - xs[i - 1]!) - (xs[i - 1]! - xs[i - 2]!)));
+        }
+        return worst;
+    };
+
+    it('时间平均后速度变化明显更小，位置只由 t 决定', () => {
+        expect(maxJerk(0.3)).toBeLessThan(maxJerk(0) * 0.35);
+        expect(resolveSpotX(glyphs, 0.7)).toBe(resolveSpotX(glyphs, 0.7));
+    });
+
+    it('唱完后停在最后一个字上', () => {
+        expect(resolveSpotX(glyphs, 5)).toBeCloseTo(7 * 40);
+    });
+});
+
+describe('十字爆闪的引爆计划', () => {
+    const line = (start: number) => ({ glyphs: Array.from({ length: 10 }, (_, i) => ({ glyphIndex: i, start: start + i * 0.2 })) });
+    const lines = [line(0), line(3), line(6), line(9)];
+    const spec = { mode: 'sung' as const, density: 0.4, every: 2, offset: 1, size: 4, tint: [1, 0.6, 0.4] as [number, number, number] };
+
+    it('只在指定的行、挑中的字被唱到时引爆，按种子确定', () => {
+        const plan = planBursts(spec, lines, 'seed');
+        expect(plan).toEqual(planBursts(spec, lines, 'seed'));
+        expect(new Set(plan.map(trigger => trigger.lineIndex))).toEqual(new Set([1, 3]));
+        plan.forEach(trigger => {
+            expect(trigger.time).toBeCloseTo(lines[trigger.lineIndex]!.glyphs[trigger.glyphIndex]!.start);
+        });
+        // 一行 10 个字里挑出一部分（不是一个也不是全部）。
+        const perLine = plan.filter(trigger => trigger.lineIndex === 1).length;
+        expect(perLine).toBeGreaterThan(0);
+        expect(perLine).toBeLessThan(10);
+    });
+
+    it('sweep：行首起每 70ms 一个，连成一串', () => {
+        const plan = planBursts({ ...spec, mode: 'sweep', density: 1 }, lines, 'seed').filter(trigger => trigger.lineIndex === 1);
+        expect(plan).toHaveLength(10);
+        plan.forEach((trigger, order) => expect(trigger.time).toBeCloseTo(3 + order * 0.07));
+    });
+
+    it('密度很低时每行至少一个', () => {
+        const plan = planBursts({ ...spec, density: 0, every: 1, offset: 0 }, lines, 'seed');
+        expect(plan).toHaveLength(4);
+    });
+});
+
+describe('竖排与崩解', () => {
+    it('中日韩字直立，拉丁字母与数字侧转', () => {
+        expect(isUprightGlyph('光')).toBe(true);
+        expect(isUprightGlyph('の')).toBe(true);
+        expect(isUprightGlyph('，')).toBe(true);
+        expect(isUprightGlyph('A')).toBe(false);
+        expect(isUprightGlyph('6')).toBe(false);
+        expect(isUprightGlyph('₂')).toBe(false);
+    });
+
+    it('崩解：延迟之后才开始，随时间加速，强度为 0 时不动', () => {
+        const decay = { strength: 1, delay: 1 };
+        expect(decayAmount(decay, 2, 2.9)).toBe(0);
+        const a = decayAmount(decay, 2, 4);
+        const b = decayAmount(decay, 2, 6);
+        expect(a).toBeGreaterThan(0);
+        expect(b - a).toBeGreaterThan(a);
+        expect(decayAmount({ strength: 0, delay: 1 }, 2, 10)).toBe(0);
+    });
+});
+
+describe('横竖过渡的飞行曲线', () => {
+    const flight = { c1: { x: 80, y: -60 }, c2: { x: -40, y: 90 }, delay: 0.2, duration: 0.5, spin: 1, wobble: 0 };
+    const h = { x: -100, y: 0 };
+    const v = { x: 0, y: 150 };
+
+    it('曲线两端就是横排与竖排位置，中途偏离直线', () => {
+        expect(flightPoint(flight, h, v, 0)).toEqual(h);
+        expect(flightPoint(flight, h, v, 1)).toEqual(v);
+        const middle = flightPoint(flight, h, v, 0.5);
+        const straight = { x: (h.x + v.x) / 2, y: (h.y + v.y) / 2 };
+        expect(Math.hypot(middle.x - straight.x, middle.y - straight.y)).toBeGreaterThan(5);
+    });
+
+    it('起飞前停在起点、到时之后停在终点，中间单调；径迹尾端落后于字', () => {
+        expect(flightProgress(flight, 0.1)).toBe(0);
+        expect(flightProgress(flight, 0.8)).toBe(1);
+        const samples = [0.25, 0.35, 0.45, 0.55, 0.65].map(orient => flightProgress(flight, orient));
+        samples.slice(1).forEach((value, index) => expect(value).toBeGreaterThan(samples[index]!));
+        expect(flightProgress(flight, 0.45, 0.2)).toBeLessThan(flightProgress(flight, 0.45));
+    });
+});
+
+describe('纵横交错的自由落点', () => {
+    const region = { cx: 0.9, cy: 0.5, w: 1.3, h: 0.5 };
+    it('上一行在上半圈、下一行在下半圈，横竖都会出现，更远的位置透明', () => {
+        const orients = new Set<number>();
+        for (let seed = 0; seed < 40; seed += 1) {

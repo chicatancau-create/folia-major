@@ -1,0 +1,68 @@
+import { describe, expect, it } from 'vitest';
+import type { LibraryDirectoryNode } from '@/library/core/contracts/directory';
+import type { LibraryHomeCard } from '@/library/core/contracts/homeModel';
+import { getWallSlot } from '@/components/wall/wallSlots';
+import {
+    createHomeItemCache,
+    cycleHomeTab,
+    projectDirectoryRows,
+    projectHomeShortcuts,
+    projectHomeWallItems,
+    resolveHomeWallMode,
+    resolveSelectAllState,
+    toHomeEntry,
+} from '@/library/suites/bravais/bravaisHomeProjection';
+import { resolveBravaisHomeKey } from '@/library/suites/bravais/bravaisHomeKeys';
+import { resolveSeamTarget } from '@/library/suites/bravais/bravaisSeamTarget';
+import { resolveEscapeStep, type BravaisKeyInput } from '@/library/suites/bravais/bravaisKeyboardModel';
+import {
+    planWallWave,
+    WALL_WAVE_EXIT_TOTAL_MS,
+    WALL_WAVE_IN_MS,
+    WALL_WAVE_MAX_DELAY_MS,
+    WALL_WAVE_OUT_MS,
+} from '@/library/suites/bravais/bravaisWallWave';
+
+// test/unit/library/bravais/bravaisHomeModels.test.ts
+// B9 首页的纯规则：墙的模式与过滤身份（本地四行切换、管理隐藏、批量模式都整面翻；只有批量与「只看隐藏」退化为有限
+// 拼贴）、磁贴的标记（眼睛、已隐藏、选中 / 未选中、FM 直接播放）与投影缓存、目录树的三态与「仅本层」、全选框、
+// F6 切页签、首页的批量按键与 Esc 阶梯的视图一级、换页签的整墙出场 / 入场计划；特殊集合的标记与缝里的直达入口。
+
+const metrics = { cellSize: 128, gap: 8 };
+const labels = { kindLabel: (kind: string) => `[${kind}]`, trackCount: (count: number) => `${count} tracks` };
+const card = (id: string, type?: string, extra: Partial<LibraryHomeCard> = {}): LibraryHomeCard => ({ id, name: `Card ${id}`, type, ...extra });
+
+describe('resolveHomeWallMode', () => {
+    it('keeps browse and manage infinite and falls back to a finite collage for batch and hidden-only', () => {
+        expect(resolveHomeWallMode({ section: 'playlist', visibilityMode: 'browse', batch: false, query: '' }))
+            .toEqual({ mode: 'infinite', filterKey: 'playlist' });
+        expect(resolveHomeWallMode({ section: 'playlist', visibilityMode: 'manage', batch: false, query: '' }))
+            .toEqual({ mode: 'infinite', filterKey: 'playlist|manage' });
+        expect(resolveHomeWallMode({ section: 'playlist', visibilityMode: 'manage-hidden-only', batch: false, query: '' }))
+            .toEqual({ mode: 'finite', filterKey: 'playlist|hidden-only' });
+        expect(resolveHomeWallMode({ section: 'folders', visibilityMode: 'browse', batch: true, query: ' alpha ' }))
+            .toEqual({ mode: 'finite', filterKey: 'folders|batch|alpha' });
+    });
+
+    it('filters any tab into a finite collage keyed by the words, in browse and manage alike', () => {
+        expect(resolveHomeWallMode({ section: 'playlist', visibilityMode: 'browse', batch: false, query: ' jazz ' }))
+            .toEqual({ mode: 'finite', filterKey: 'playlist|browse|filter|jazz' });
+        expect(resolveHomeWallMode({ section: 'playlist', visibilityMode: 'manage', batch: false, query: 'jazz' }))
+            .toEqual({ mode: 'finite', filterKey: 'playlist|manage|filter|jazz' });
+        expect(resolveHomeWallMode({ section: 'playlist', visibilityMode: 'manage-hidden-only', batch: false, query: 'jazz' }))
+            .toEqual({ mode: 'finite', filterKey: 'playlist|hidden-only|jazz' });
+        expect(resolveHomeWallMode({ section: 'playlist', visibilityMode: 'browse', batch: false, query: '   ' }))
+            .toEqual({ mode: 'infinite', filterKey: 'playlist' });
+    });
+
+    it('changes the filter identity when the local row changes, so the whole wall flips', () => {
+        const folders = resolveHomeWallMode({ section: 'folders', visibilityMode: 'browse', batch: false, query: '' });
+        const albums = resolveHomeWallMode({ section: 'albums', visibilityMode: 'browse', batch: false, query: '' });
+        expect(folders.mode).toBe(albums.mode);
+        expect(folders.filterKey).not.toBe(albums.filterKey);
+    });
+});
+
+describe('projectHomeWallItems', () => {
+    const entries = [card('a', 'playlist'), card('b', 'cloud'), card('fm', 'radio'), card('al', 'album')].map(toHomeEntry);
+    const hidden = new Set(['a']);

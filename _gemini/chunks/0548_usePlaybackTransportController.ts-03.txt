@@ -1,0 +1,78 @@
+            if (!isCurrent()) return;
+            const recovered = await recoverOnlinePlaybackSource({
+                failedSrc: audio.currentSrc || audioSrc,
+                resumeAt: audio.currentTime,
+                autoplay: true,
+                shouldAutoplay,
+            });
+
+            if (!isCurrent() || recovered.status === 'recovered') {
+                return;
+            }
+
+            if (!audio.paused && !audio.ended) {
+                setPlayerState(PlayerState.PLAYING);
+                return;
+            }
+
+            if (error instanceof DOMException && error.name === 'NotAllowedError') {
+                setStatusMsg({ type: 'info', text: t('status.clickToPlay') });
+                setPlayerState(PlayerState.PAUSED);
+                return;
+            }
+
+            const failure = recovered.status === 'failed' ? recovered.failure : refreshFailure;
+            const failureMessage = failure ? getPlaybackFailureMessage(failure) : null;
+            const text = failureMessage
+                ? (failureMessage.params ? t(failureMessage.key, failureMessage.params) : t(failureMessage.key))
+                : t('status.playbackError');
+            // 已有带「重试 / 跳过」的常驻失败提示时保留它：它已写明原因，而且没有关闭按钮，「重试」是唯一的强制刷新入口。
+            // 在出错的元素上按播放（play() 以 NotSupportedError 拒绝、刷新被按文件去重）或与 onError 共用同一个恢复任务时，
+            // 这条 3 秒后消失的提示都会把它连同按钮一起盖掉。
+            setStatusMsg(prev => (isPlaybackFailureStatus(prev) ? prev : { type: 'error', text }));
+            setPlayerState(PlayerState.PAUSED);
+            throw error;
+        }
+    }, [activePlaybackContext, audioContextRef, audioRef, audioSrc, currentTime, duration, getSyntheticStageLyricsTime, getTargetPlaybackVolume, isNowPlayingStageActive, isTransitionAudible, recoverOnlinePlaybackSource, setPlayerState, setStatusMsg, setupAudioAnalyzer, shouldRefreshCurrentOnlineAudioSource, stageActiveEntryKind, stageLyricsClockRef, syncOutputGain, syncStageLyricsClock, t]);
+
+    const pausePlayback = useCallback(() => {
+        if (isNowPlayingStageActive) {
+            return;
+        }
+        transportRevision.current++;
+        wantsPlayback.current = false;
+
+        if (activePlaybackContext === 'stage' && stageActiveEntryKind === 'lyrics' && !audioSrc) {
+            const currentSyntheticTime = getSyntheticStageLyricsTime();
+            syncStageLyricsClock(currentSyntheticTime, duration, PlayerState.PAUSED, stageLyricsClockRef.current.startTimeSec);
+            currentTime.set(currentSyntheticTime);
+            setPlayerState(PlayerState.PAUSED);
+            return;
+        }
+
+        const readCurrentSongKey = () => {
+            const song = usePlaybackStore.getState().currentSong;
+            return song ? getPlaybackSongKey(song) : null;
+        };
+        const songKeyAtPress = readCurrentSongKey();
+
+        // Before the element is touched, because mid-blend `audioRef` is the wrong element to touch:
+        // it names the deck the next track is arriving on. The cancel pauses the deck that is
+        // actually sounding, so there is nothing left here but to settle the transport.
+        // Returns whether a pause happened, so the caller knows to settle the transport.
+        const settlePause = (reason: PlaybackFadeSettleReason = 'elapsed'): boolean => {
+            if (pauseDuringTransition?.()) {
+                // The cancel left the audio ref on the deck it just paused, and that deck's pause
+                // event is as much a flush's as the plain path's below.
+                if (reason === 'flushed' && audioRef.current) {
+                    markProgrammaticPause(audioRef.current);
+                }
+                syncOutputGain(getTargetPlaybackVolume(), 0);
+                return true;
+            }
+
+            if (!audioRef.current) {
+                return false;
+            }
+
+            // A flush happens while a track change is in flight: its pause event arrives after the

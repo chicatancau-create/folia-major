@@ -1,0 +1,80 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+    canRunDirectoryBatchAction,
+    compactDirectoryTrees,
+    filterDirectoryTreesByItems,
+    flattenExpandedDirectoryNodes,
+    resolveDirectoryBatchActions,
+    resolveDirectoryBatchCapabilities,
+    resolveDirectoryBatchContext,
+    resolveDirectoryBatchScope,
+    resolveDirectoryNodeSelection,
+    resolveNextDirectoryNodeSelectionTarget,
+    runDirectoryBatchAction,
+} from '@/library/core/model/directoryBatch';
+import type { LibraryDirectoryBatchConfig, LibraryDirectoryBatchController, LibraryDirectoryItem, LibraryDirectoryNode } from '@/library/core/contracts/directory';
+
+// test/unit/library/core/directoryBatch.test.ts
+// 目录批量的纯规则：范围 = 可见（去隐藏）→ 筛选 → 选中（按稳定 id，不是排除集合）；选中的条目按卡片顺序、
+// 歌按条目顺序去重并保留第一次出现的位置；目录树三态选择；section 的批量动作、能力与分派。
+
+describe('directory batch scope', () => {
+    const items: LibraryDirectoryItem[] = [
+        { id: 'a', name: 'Alpha', type: 'folder', trackIds: ['1', '2'] },
+        { id: 'b', name: 'Beta', type: 'folder', trackIds: ['2', '3'] },
+        { id: 'c', name: 'Alpha Live', type: 'folder', trackIds: ['4'] },
+    ];
+
+    it('starts empty: nothing is selected until an id is', () => {
+        expect(resolveDirectoryBatchContext(items, new Set())).toEqual({ items: [], trackIds: [] });
+    });
+
+    it('orders the selected cards by card order, not by the order they were clicked', () => {
+        expect(resolveDirectoryBatchContext(items, new Set(['c', 'a'])).items.map(item => item.id)).toEqual(['a', 'c']);
+    });
+
+    it('de-duplicates tracks and keeps their first occurrence', () => {
+        expect(resolveDirectoryBatchContext(items, new Set(['b', 'a']))).toEqual({
+            items: [items[0], items[1]],
+            trackIds: ['1', '2', '3'],
+        });
+    });
+
+    it('takes only the filtered cards; a selected card filtered out comes back with its selection when the query clears', () => {
+        const selectedIds = new Set(['a', 'b']);
+        const filtered = resolveDirectoryBatchScope({ items, hiddenIds: new Set(), visibilityMode: 'browse', query: 'alpha', selectedIds });
+        expect(filtered.displayItems.map(item => item.id)).toEqual(['a', 'c']);
+        expect(filtered.context).toEqual({ items: [items[0]], trackIds: ['1', '2'] });
+
+        const cleared = resolveDirectoryBatchScope({ items, hiddenIds: new Set(), visibilityMode: 'browse', query: '', selectedIds });
+        expect(cleared.context.items.map(item => item.id)).toEqual(['a', 'b']);
+    });
+
+    it('never puts a hidden item in the scope while browsing, even if its id is selected', () => {
+        const playlists: LibraryDirectoryItem[] = [
+            { id: 'p1', name: 'One', type: 'playlist', trackIds: ['1'] },
+            { id: 'p2', name: 'Two', type: 'playlist', trackIds: ['2'] },
+        ];
+        const scope = resolveDirectoryBatchScope({
+            items: playlists, hiddenIds: new Set(['p1']), visibilityMode: 'browse', query: '', selectedIds: new Set(['p1', 'p2']),
+        });
+        expect(scope.visibleItems.map(item => item.id)).toEqual(['p2']);
+        expect(scope.context.trackIds).toEqual(['2']);
+        const manage = resolveDirectoryBatchScope({
+            items: playlists, hiddenIds: new Set(['p1']), visibilityMode: 'manage-hidden-only', query: '', selectedIds: new Set(),
+        });
+        expect(manage.displayItems.map(item => item.id)).toEqual(['p1']);
+    });
+});
+
+describe('directory tree', () => {
+    const child: LibraryDirectoryNode = {
+        id: 'root:root/child', name: 'child', path: 'root/child', rootPath: 'root', depth: 1,
+        directTrackCount: 1, totalTrackCount: 1, children: [],
+    };
+    const root: LibraryDirectoryNode = {
+        id: 'root:root', name: 'root', path: 'root', rootPath: 'root', depth: 0,
+        directTrackCount: 0, totalTrackCount: 1, children: [child],
+    };
+
+    it('only exposes descendants of expanded nodes', () => {

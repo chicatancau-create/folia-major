@@ -1,0 +1,81 @@
+    glyphAnchor: (lineIndex: number, glyphIndex: number, time: number) => GlyphAnchor;
+    /** 某一行在时刻 time 的中心（逻辑像素）、整行缩放与透明度（调试与连贯性检查用）。 */
+    lineAnchor: (lineIndex: number, time: number) => { x: number; y: number; scale: number; alpha: number };
+    /** 某个字的关键字色（不是关键字为 null），给十字爆闪取色。 */
+    glyphKeyword: (lineIndex: number, glyphIndex: number) => Rgb | null;
+    destroy: () => void;
+}
+
+export const createLyricWindow = (pixi: PixiModule, options: LyricWindowOptions): LyricWindow => {
+    const { height, heroPx, decay } = options;
+    const view = new pixi.Container();
+    const trackLayer = new pixi.Graphics();
+    const halos = new pixi.Container();
+    const glyphLayer = new pixi.Container();
+    const stars = new pixi.Container();
+    const spots = new pixi.Container();
+    view.addChild(spots, trackLayer, halos, glyphLayer, stars);
+    const lineCount = options.lines.length;
+    const nextAlpha = options.neighbors >= 2 ? 0.95 : 0;
+    // 长度上限：横排用画框内的整个宽度（纵横交错留一成给四周的行），竖排用画框内的整个高度（避开底部字幕）。
+    // 文字区只决定中心，不再限制行长。
+    const band = frameBand(options.width, height);
+    const columnCap = (band.bottom - band.top) * height;
+    const maxWidthOf = (kind: WindowTypography) => (band.right - band.left) * height * (kind === 'crossed' ? 0.9 : 1);
+    const measurer = createTextMeasurer(options.font, options.weight, options.letterSpacing ?? 0);
+    const KEYWORDS = options.keywords && options.keywords.length > 0 ? options.keywords : undefined;
+
+    const lines = createWindowLineStore({
+        pixi,
+        options,
+        lineCount,
+        measurer,
+        limits: { horizontal: maxWidthOf('horizontal'), vertical: columnCap },
+        keywords: KEYWORDS,
+        nextAlpha,
+        glyphLayer,
+        halos,
+        stars,
+        spots,
+    });
+    const { metas, lineOf } = lines;
+    const geometry = createWindowGeometry({ options, lineCount, band, columnCap, maxWidthOf, nextAlpha, lineOf });
+    const { lineTransform, glyphLocal, activeRange } = geometry;
+    const protection = createWindowProtection({ lines: options.lines, heroPx, lineOf });
+    const frameTransforms: LineTransform[] = new Array<LineTransform>(lineCount);
+
+    /**
+     * 径迹：字在画面上过去 TRACK_TIME 秒里真正走过的路（叠加了行本身的移动、转动与缩放），加一点
+     * 垂直方向的抖动，像云室里的粒子径迹；字到位后尾端追上来，径迹收拢消失。只画这一次滑动开始之后的部分。
+     */
+    let tracksDrawn = false;
+    const drawTracks = (index: number, view: LineView, time: number, transform: LineTransform, alpha: number, color: number) => {
+        if (alpha <= 0.003 || !Number.isFinite(transform.slideStart)) return;
+        if (time > transform.slideStart + SLIDE + TRACK_TIME) return;
+        const from = Math.max(transform.slideStart, time - TRACK_TIME);
+        if (time - from < 1e-3) return;
+        const samples = Array.from({ length: TRACK_SAMPLES + 1 }, (_, i) => from + ((time - from) * i) / TRACK_SAMPLES);
+        const transforms = samples.map(sample => lineTransform(index, sample));
+        if (!transforms.some(sample => sample.fly)) return;
+        const width = 1.2;
+        tracksDrawn = true;
+        view.glyphs.forEach(glyph => {
+            if (glyph.blank) return;
+            let length = 0;
+            let previous: Point | null = null;
+            let fontPx = heroPx;
+            let flying = 0;
+            samples.forEach((sample, i) => {
+                const local = glyphLocal(view, glyph, sample, transforms[i]!);
+                const world = toWorld(transforms[i]!, local);
+                fontPx = heroPx * transforms[i]!.scale * local.scale;
+                flying = local.flying;
+                const wobble = Math.sin(i * 0.9 + glyph.flight.wobble + sample * 6) * heroPx * 0.02;
+                const x = world.x + wobble;
+                const y = world.y - wobble * 0.6;
+                if (previous) {
+                    length += Math.hypot(x - previous.x, y - previous.y);
+                    trackLayer.lineTo(x, y);
+                } else {
+                    trackLayer.moveTo(x, y);
+                }

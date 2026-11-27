@@ -1,0 +1,79 @@
+        await manual.advance(10 * PROVIDER_LOGIN_POLL_INTERVAL_MS);
+        expect(refresh).not.toHaveBeenCalled();
+
+        quillMethods.resolve(QUILL_METHODS);
+        await expect(next).resolves.toMatchObject({ status: 'started', step: 'choosing-method' });
+    });
+
+    it('closes the login: cancels the session, clears the snapshot and voids a pending method discovery', async () => {
+        const controller = createController();
+        await controller.startLogin('gamma');
+        await manual.flush();
+
+        const closed = controller.closeLogin();
+
+        expect(closed).toEqual({ status: 'closed', sessionId: expect.any(Number) });
+        expect(controller.getSnapshot().login).toBeNull();
+        expect(auth.cancelQrLogin).toHaveBeenCalledExactlyOnceWith('gamma', 'key-1');
+        expect(manual.pendingTimers()).toBe(0);
+        expect(controller.closeLogin()).toEqual({ status: 'no-session' });
+
+        const discovery = deferred<QrLoginMethod[]>();
+        auth.resolveQrLoginMethods.mockImplementationOnce(() => discovery.promise);
+        const resolving = controller.startLogin('quill');
+        controller.closeLogin();
+        discovery.resolve(QUILL_METHODS);
+        await expect(resolving).resolves.toEqual({ status: 'superseded', providerId: 'quill' });
+        expect(controller.getSnapshot().login).toBeNull();
+    });
+
+    it('falls back to a single-step login when method discovery throws', async () => {
+        auth.resolveQrLoginMethods.mockRejectedValueOnce(new Error('discovery down'));
+        const controller = createController();
+
+        await expect(controller.startLogin('quill')).resolves.toMatchObject({ status: 'started', step: 'qr' });
+
+        expect(opsOf('create')).toEqual([['create', 'quill', null, 'key-1']]);
+        expect(log).toHaveBeenCalledWith('warn', 'login:methods-error', expect.objectContaining({ message: 'discovery down' }));
+    });
+
+    it('builds the diagnostic report only once a QR was requested', async () => {
+        const controller = createController();
+        await expect(controller.buildLoginDiagnosticReport()).resolves.toEqual({ status: 'no-session' });
+
+        await controller.startLogin('gamma');
+        auth.checkQrLogin.mockResolvedValueOnce({ state: 'error', message: 'backend says no' } satisfies QrLoginState);
+        await manual.advance(PROVIDER_LOGIN_POLL_INTERVAL_MS);
+
+        expect(controller.getSnapshot().login).toMatchObject({ phase: 'error', failure: 'check-error' });
+        const report = await controller.buildLoginDiagnosticReport();
+        expect(report.status).toBe('ok');
+        expect(report.status === 'ok' && report.report).toContain('gamma');
+        expect(auth.getQrLoginDiagnostics).toHaveBeenCalledWith('gamma');
+    });
+
+    it('swallows an unexpected rejection of the session start', async () => {
+        auth.getProviderCapabilities.mockImplementationOnce(() => { throw new Error('capabilities broke'); });
+        const controller = createController();
+
+        await expect(controller.startLogin('gamma')).resolves.toMatchObject({ status: 'started' });
+        await manual.flush();
+
+        expect(log).toHaveBeenCalledWith('warn', 'login:start-rejected', expect.objectContaining({ message: 'capabilities broke' }));
+    });
+});
+
+// ─── 网易后端 ───────────────────────────────────────────────────────────
+
+describe('providerAccountController · NetEase backend', () => {
+    it('shows the backend failure, refuses retry and resumes the QR after a successful restart', async () => {
+        backend = createBackend({ supported: true, status: 'error', error: 'xeapi key missing' });
+        backend.restart.mockImplementation(async () => {
+            ops.push(['backend-restart']);
+            backend.set({ status: 'running', error: null });
+        });
+        accounts = createAccounts('netease');
+        const controller = createController();
+        await controller.startLogin('netease');
+        await manual.flush();
+

@@ -1,0 +1,99 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createProviderAccountController } from '@/library/core/services/providerAccountController';
+import { PROVIDER_LOGIN_POLL_INTERVAL_MS } from '@/library/core/services/providerLoginSession';
+import { canShowLoginDiagnostics, isLoginDialogVisible } from '@/library/core/model/accountRules';
+import type {
+    LibraryAccountAuthPort,
+    LibraryAccountClock,
+    LibraryAccountController,
+    LibraryAccountLogger,
+    LibraryAccountStorePort,
+    LibraryNeteaseBackendHealth,
+    LibraryNeteaseBackendPort,
+    LibraryProviderAccountPort,
+    LibraryProviderSwitchCleanupPort,
+} from '@/library/core/contracts/account';
+import { OnlineProviderError, type OnlineProviderId, type ProviderAccountSummary, type QrLoginMethod, type QrLoginState } from '@/types/onlineMusic';
+
+// test/unit/library/core/providerAccountController.test.ts
+// 在线账户 controller（A3）：test/unit/onlineMusic/providerSwitchTransaction.test.ts 的切换 / 登录事务逐条迁移（标注 [txn]），
+// 外加 controller 独有的语义：待确认请求的 id 与取代、方法解析竞态、单一在途登录、登录中 dispose、确认后的刷新失败与抛错、
+// 激活被拒、登出、当前平台回落写回、快照身份稳定。端口全是假的；时钟是手动推进的假时钟（与 A2 的会话测试同一套）。
+
+/** 手动时钟：advance 按到期顺序逐个触发计时器，每次触发前后把微任务排空（让 await 链走完）。 */
+const createManualClock = (start = 1_700_000_000_000) => {
+    let now = start;
+    let seq = 0;
+    const timers = new Map<number, { at: number; seq: number; callback: () => void }>();
+    const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+    const clock: LibraryAccountClock = {
+        now: () => now,
+        setTimeout: (callback, ms) => {
+            const id = ++seq;
+            timers.set(id, { at: now + ms, seq: id, callback });
+            return id;
+        },
+        clearTimeout: handle => { timers.delete(handle as number); },
+    };
+    const advance = async (ms: number) => {
+        const target = now + ms;
+        for (; ;) {
+            await flush();
+            const due = [...timers.entries()]
+                .filter(([, timer]) => timer.at <= target)
+                .sort(([, a], [, b]) => a.at - b.at || a.seq - b.seq)[0];
+            if (!due) break;
+            timers.delete(due[0]);
+            now = due[1].at;
+            due[1].callback();
+        }
+        now = target;
+        await flush();
+    };
+    return { clock, advance, flush, pendingTimers: () => timers.size };
+};
+
+const deferred = <T,>() => {
+    let resolve: (value: T) => void = () => { };
+    let reject: (error: unknown) => void = () => { };
+    const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+};
+
+const summary = (providerId: OnlineProviderId, patch: Partial<ProviderAccountSummary> = {}): ProviderAccountSummary => ({
+    providerId,
+    displayName: `${providerId} display`,
+    shortName: providerId,
+    availability: { configured: true },
+    status: 'anonymous',
+    user: null,
+    collections: [],
+    ...patch,
+});
+
+const QUILL_METHODS: QrLoginMethod[] = [
+    { id: 'qq', labelKey: 'home.qqLoginMethodQq', iconKey: 'qq' },
+    { id: 'wechat', labelKey: 'home.qqLoginMethodWechat', iconKey: 'wechat' },
+];
+
+/**
+ * 假 provider：netease（未登录）、alpha（已登录、初始当前）、beta（已登录）、gamma（未登录单方式）、
+ * quill（未登录 qq / wechat 两方式）、modo（mod 源，无账户）、off（未配置）。与 A0 探针的假 provider 同构。
+ */
+const initialProviders = (): ProviderAccountSummary[] => [
+    summary('netease'),
+    summary('alpha', { status: 'authenticated' }),
+    summary('beta', { status: 'authenticated' }),
+    summary('gamma'),
+    summary('quill'),
+    summary('modo', { requiresAccount: false, status: 'unknown' }),
+    summary('off', { availability: { configured: false, reason: 'not-configured' } }),
+];
+
+type Op = [string, ...unknown[]];
+
+let ops: Op[];
+let manual: ReturnType<typeof createManualClock>;
+let log: ReturnType<typeof vi.fn<LibraryAccountLogger>>;
+
+/** 账户端口：每次 listProviders 都新建摘要对象（omni.getProviderSummaries 就是这样），用来验证快照身份的对齐。 */

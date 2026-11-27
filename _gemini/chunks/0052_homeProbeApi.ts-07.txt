@@ -1,0 +1,79 @@
+                selected ? scope.displayItems.map(item => asId(item.id)) : [],
+            );
+            return true;
+        },
+        runBatch: async (action, arg) => {
+            const directory = currentDirectory();
+            const scope = currentBatchScope();
+            if (!directory?.batchOpen || !directory.batchConfig || !scope) return false;
+            const result = await runDirectoryBatchAction(
+                directory.batchConfig,
+                action,
+                scope.context,
+                action === 'create-playlist' ? (arg ?? 'Probe Playlist') : arg,
+            );
+            return result.ok;
+        },
+        directorySurface: () => useLibraryDirectorySurfaceStore.getState().directorySurface?.getState() ?? null,
+        directoryCommands: () => {
+            const context = directoryCommandContext();
+            return DIRECTORY_COMMANDS.filter(command => isCommandPaletteCommandEnabled(command, context)).map(command => command.id);
+        },
+        runDirectoryCommand: async (id, input = '') => {
+            const context = directoryCommandContext();
+            const command = DIRECTORY_COMMANDS.find(candidate => candidate.id === id);
+            if (!command || !isCommandPaletteCommandEnabled(command, context)) return false;
+            return Boolean(await command.execute(input, context));
+        },
+        directoryNodes: () => flattenDirectory(listState()?.directoryTrees).map(node => ({
+            path: node.path,
+            rootPath: node.rootPath,
+            depth: node.depth,
+            ignored: Boolean(node.ignored),
+            directTrackCount: node.directTrackCount,
+            totalTrackCount: node.totalTrackCount,
+        })),
+
+        toggleHidden: id => {
+            const tui = tuiDirectoryProps() ?? bravaisProps();
+            if (tui) {
+                const card = tui.items.find(candidate => asId(candidate.id) === id);
+                if (!card || !isHideableDirectoryItem(card)) return false;
+                useHiddenCollectionsStore.getState().toggleHidden(tui.hiddenScope, asId(card.id));
+                return true;
+            }
+            const props = gridMapProps();
+            const item = props?.items.find(candidate => asId(candidate.id) === id);
+            if (!props?.onTogglePlaylistHidden || !item || !isHideableDirectoryItem(item)) return false;
+            props.onTogglePlaylistHidden(item);
+            return true;
+        },
+        hiddenView: readHiddenView,
+        setHiddenView: async view => {
+            const tui = tuiDirectoryProps() ?? bravaisProps();
+            if (tui) {
+                if (tui.batchConfig) return false;
+                useLibraryDirectorySessionStore.getState().setVisibilityMode(tui.directoryKey, view);
+                await wait(0);
+                return readHiddenView() === view;
+            }
+            if (!gridMapFiber() || batchPanelProps()) return false;
+            if (!isPanelOpen()) {
+                titleButton()?.click();
+                if (!await waitFor(isPanelOpen)) return false;
+            }
+            const wantsManage = view !== 'browse';
+            if ((readHiddenView() !== 'browse') !== wantsManage) {
+                (panelButton('home.hidePlaylists') ?? panelButton('home.finishHidingPlaylists'))?.click();
+                if (!await waitFor(() => (readHiddenView() !== 'browse') === wantsManage)) return false;
+            }
+            if (wantsManage && (readHiddenView() === 'manage-hidden-only') !== (view === 'manage-hidden-only')) {
+                (panelButton('home.showHiddenPlaylistsOnly') ?? panelButton('home.showAllPlaylists'))?.click();
+                if (!await waitFor(() => readHiddenView() === view)) return false;
+            }
+            return readHiddenView() === view;
+        },
+        storedHidden: () => {
+            try {
+                return JSON.parse(localStorage.getItem(HIDDEN_STORAGE_KEY) ?? '{}') as Record<string, string[]>;
+            } catch {

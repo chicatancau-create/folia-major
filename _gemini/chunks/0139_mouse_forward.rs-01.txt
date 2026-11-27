@@ -1,0 +1,62 @@
+// packaging/windows/wallpaper-helper/src/mouse_forward.rs
+// Raw Input → JSONL mouse events so the wallpaper window (which sits *below* the icon layer and
+// never receives real mouse input) still gets desktop mouse interaction. The helper only
+// *reports* input: the Electron main process injects it via `webContents.sendInputEvent`.
+// Posting WM_MOUSEMOVE/WM_LBUTTONDOWN directly to the Chromium window does not work — Chromium
+// arms TrackMouseEvent on the first processed WM_MOUSEMOVE, but the real cursor physically sits
+// on the icon layer above us, so the system instantly answers WM_MOUSELEAVE and hover is torn
+// down between every pair of moves (measured: 300–500 enter/leave pairs per second).
+//
+// Behaviour baseline is Lively Wallpaper (GPL-3.0) RawInputMsgWindow.xaml.cs +
+// WinDesktopCore.cs ForwardMouseToWallpapers / IsDesktop():
+//   Copyright (c) rocksdanister.
+// The Rust mechanical skeleton (message window, raw-input registration and readout) is adapted
+// from electron-as-wallpaper (MIT) src/input.rs. Forwarding covers mouse *move*, the *primary
+// button* (with IsMouseButtonsSwapped handling) and the *scroll wheels* (vertical + horizontal);
+// keyboard / right / middle / side buttons are not forwarded. No upstream wallpaper project
+// ships working wheel forwarding (Lively's raw-input wheel path is commented out,
+// electron-as-wallpaper swallows RI_MOUSE_HWHEEL) — the wheel reporting here is Folia's own.
+// This file is distributed with Folia under AGPL-3.0.
+
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
+
+use windows::core::s;
+use windows::Win32::Devices::HumanInterfaceDevice::{
+    HID_USAGE_GENERIC_MOUSE, HID_USAGE_PAGE_GENERIC,
+};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT};
+use windows::Win32::UI::Input::{
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
+    RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEMOUSE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowExA, GetCursorPos, GetForegroundWindow, GetSystemMetrics, RI_MOUSE_BUTTON_1_DOWN,
+    RI_MOUSE_BUTTON_1_UP, RI_MOUSE_BUTTON_2_DOWN, RI_MOUSE_BUTTON_2_UP, RI_MOUSE_HWHEEL,
+    RI_MOUSE_WHEEL, SM_SWAPBUTTON,
+};
+
+use crate::events::Event;
+
+// Coalescing cadence for move reports: one position per frame is enough for hover/drag
+// feedback, and it keeps the JSONL/IPC volume bounded even with 1000 Hz gaming mice.
+const MOUSE_MOVE_TIMER_MS: u32 = 16;
+// Sentinel meaning "nothing emitted yet" for the last-reported position.
+const POSITION_UNKNOWN: i32 = i32::MIN;
+
+// Foreground-window filter (Lively IsDesktop): report input only while the user is actually on
+// the desktop — otherwise input typed/clicked inside normal applications would leak into the
+// wallpaper page. The WorkerW handle is refreshed on every (re-)attach because explorer rebuilds
+// it. On the classic (Win10) desktop the icon layer (SHELLDLL_DefView) lives in its own WorkerW
+// and covers the whole screen, so a desktop click makes THAT WorkerW the foreground window — the
+// wallpaper WorkerW below it can never be clicked directly (Lively compares against the icon
+// WorkerW too, see DesktopUtil.GetDesktopWorkerW). On the raised (Win11 24H2) desktop the icons
+// stay under Progman, so Progman is the accepted foreground there.
+static WORKERW_HWND: AtomicIsize = AtomicIsize::new(0);
+static ICON_WORKERW_HWND: AtomicIsize = AtomicIsize::new(0);
+// Latest raw cursor position and whether it changed since the last timer tick.
+static LATEST_X: AtomicI32 = AtomicI32::new(POSITION_UNKNOWN);
+static LATEST_Y: AtomicI32 = AtomicI32::new(POSITION_UNKNOWN);
+static POSITION_DIRTY: AtomicBool = AtomicBool::new(false);
+// Last position actually reported to the main process (dedupes identical reports).
+static LAST_SENT_X: AtomicI32 = AtomicI32::new(POSITION_UNKNOWN);
+static LAST_SENT_Y: AtomicI32 = AtomicI32::new(POSITION_UNKNOWN);

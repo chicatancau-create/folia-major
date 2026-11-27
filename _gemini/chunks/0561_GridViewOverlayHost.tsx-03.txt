@@ -1,0 +1,60 @@
+    const collectionSnapshot = useCollectionNavigationStore(state => state.snapshot);
+    const isDaylight = useThemeSettingsStore(state => state.isDaylight);
+    const localLibraryCatalog = surfaceProps.localLibraryCatalog;
+    const selectedCollection = getActiveGridViewCollection(collectionSnapshot);
+    const suiteId = useLibrarySuiteStore(state => state.suite);
+    // 集合层与歌手页都由选中的 suite 渲染（它没实现那个 surface 时回退网格；P4.3 起 TUI 也实现了歌手页）。
+    const collectionSurface = resolveLibrarySurface('collection', suiteId);
+    const artistSurface = resolveLibrarySurface('artist', suiteId);
+    // 转场属于渲染集合层的那套 suite：已经打开的看它所在的 surface；还在首页时看「将要打开的集合」由谁渲染
+    // （选中 TUI 时，首页卡片点开的集合是 TUI，不该起飞移形换影）。
+    const transitionSurface: LibrarySurfaceId = selectedCollection?.type === 'artist' ? 'artist' : 'collection';
+    const transitionOwner = transitionSurface === 'artist' ? artistSurface : collectionSurface;
+    // 背景板和转场启用状态由实际渲染这一层的 suite 解析；未声明背景板时使用中性淡入淡出。
+    const backdrop = useLibraryBackdrop(transitionOwner.transitions?.backdrop);
+    const activeTransitions = backdrop.enabled ? transitionOwner.transitions : undefined;
+    // 生效 suite 的 stage（B1；grid / TUI 没有，未知 id 回退 grid 也没有）。当前层由带 stage 的 suite 渲染时，
+    // 画面归 stage：不垫背景板、不藏首页。当前层回退到 grid 时与没有 stage 一样。
+    const stage = resolveLibraryStage(suiteId);
+    const layerPresentation = resolveLibraryLayerPresentation({
+        hasOpenLayer: Boolean(selectedCollection),
+        stageSuiteId: stage?.suiteId ?? null,
+        layerSuiteId: transitionOwner.suiteId,
+    });
+    const stageNavigation = useMemo(() => toNavigationContext(collectionSnapshot), [collectionSnapshot]);
+    const [resolvedLocalCollectionCoverUrl, setResolvedLocalCollectionCoverUrl] = useState<string | undefined>(undefined);
+    const [navidromePlaylistItems, setNavidromePlaylistItems] = useState<Array<{ id: string | number; name: string; description?: string; }>>([]);
+    const [editingEntityId, setEditingEntityId] = useState<string | null>(null);
+    const [organizingFolder, setOrganizingFolder] = useState<LocalGridViewCollectionDescriptor | null>(null);
+    const [matchingSongId, setMatchingSongId] = useState<string | null>(null);
+    const selectedCollectionKey = collectionKey(selectedCollection);
+    const refreshedSelectedCollection = useMemo(() => {
+        if (!selectedCollection || !isLocalGridViewCollection(selectedCollection)) {
+            if (selectedCollection?.source !== 'online') return selectedCollection;
+
+            const refreshed = surfaceProps.playlists.find(collection => (
+                collection.providerId === selectedCollection.providerId
+                && String(collection.id) === String(selectedCollection.id)
+            ));
+            return refreshed
+                ? { ...selectedCollection, ...refreshed, source: 'online' as const, providerId: selectedCollection.providerId }
+                : selectedCollection;
+        }
+
+        return resolveLiveLocalCollection(selectedCollection, surfaceProps, localLibraryCatalog);
+    }, [surfaceProps.localPlaylists, surfaceProps.localSongs, surfaceProps.playlists, localLibraryCatalog, selectedCollection]);
+    // Navidrome 歌单的名字以刷新过的歌单列表为准：改名之后 refreshNavidromePlaylists 带回新名字，
+    // 不必就地改写导航栈里的描述（嵌套返回再进来也还是新名字）。单独一层 memo：别的来源不随歌单列表换新对象
+    // （本地集合的 effect 会清空这个列表，放进同一个 memo 会互相触发）。
+    const liveSelectedCollection = useMemo(() => {
+        const collection = refreshedSelectedCollection;
+        if (collection?.source !== 'navidrome' || collection.type !== 'playlist') return collection;
+        const listed = navidromePlaylistItems.find(item => String(item.id) === String(collection.id));
+        return listed && listed.name !== collection.name ? { ...collection, name: listed.name } : collection;
+    }, [navidromePlaylistItems, refreshedSelectedCollection]);
+    const displaySelectedCollection = useMemo(() => {
+        if (!liveSelectedCollection) {
+            return null;
+        }
+
+        if (!isLocalGridViewCollection(liveSelectedCollection)) {

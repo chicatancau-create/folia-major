@@ -1,0 +1,84 @@
+import { useCallback, useMemo, useRef, type MutableRefObject, type RefObject } from 'react';
+import { getViewWorldBounds, type WallViewCenter } from '../../../components/wall/wallView';
+import type { WallDirection } from '../../../components/wall/wallNavigation';
+import { overlaps } from '../../../components/wall/layout';
+import { getWallSlot, parseWallSlotKey, type WallSlot } from '../../../components/wall/wallSlots';
+import { BRAVAIS_METRICS } from './bravaisConstants';
+import { findNearestSlot, resolveSlotFace, resolveSlotItem, type BravaisDisplay } from './bravaisDisplay';
+import { findDisplayItemSlot } from './bravaisItemSlots';
+import type { BravaisHomeShortcut } from './bravaisHomeModels';
+import { resolveEscapeStep, type BravaisKeyAction } from './bravaisKeyboardModel';
+import type { BravaisHomeKeyAction } from './bravaisHomeKeys';
+import { findAdjacentSlot } from './bravaisNavigation';
+import { setBravaisPendingOrigin } from './bravaisStageStore';
+import { armBravaisPlayingCard } from './bravaisPlayingCard';
+import { closeBravaisPanel } from './bravaisPanelHistory';
+import { setBravaisWallHoverKey, useBravaisUiStore } from './bravaisUiStore';
+import { setBravaisSearchOpen } from './bravaisHomeUiStore';
+import { useBravaisSeamStore } from './bravaisSeamLevel';
+import { canTakeSeamFocus, resolveSeamEntry, resolveSeamStep } from './bravaisSeamFocus';
+import { BRAVAIS_SEAM_FLIP_ATTRIBUTE } from './bravaisSeamMotion';
+import type { BravaisTileHandlers } from './BravaisTile';
+import type { BravaisFrameState } from './useBravaisFrame';
+import type { useBravaisFocus } from './useBravaisFocus';
+
+// src/library/suites/bravais/useBravaisInteractions.ts
+// 点击与按键 → 动作：点歌曲磁贴就地展开聚焦卡（不播放），点歌单 / 专辑卡 push 下一层（先把被点的 slot 记成新层的
+// 起点）；聚焦卡上的「立即播放」「加入队列」、歌手 / 专辑链接；方向键空间导航、Enter / Shift+Enter / Alt+Enter、
+// Esc 阶梯、Home、PgUp / PgDn、Tab 在墙与缝之间。动作一律经层描述的回调交给 surface，stage 不碰数据。
+// B9 首页：批量模式（目录树面板开着）里点卡片 / Enter 只切换选中、绝不进入文件夹（拖动后的残余点击在磁贴里已吞掉）；
+// 私人 FM 卡直接播放、不记起点；歌单类卡片的眼睛按钮；F6 切页签与批量按键（bravaisHomeKeys）；Esc 阶梯的「视图」一级
+// 退出管理隐藏。
+// Tab（用户实测：原先进缝后按 DOM 顺序一格格走、缝折叠时把焦点交给浏览器，焦点框跳到墙上的按钮或页面别处）：Tab / Shift+Tab
+// 只在墙与缝两站之间切换——墙上（含墙上的按钮、左上角返回）或没有焦点时进缝（bravaisSeamFocus 的落点），缝里（含过滤位等
+// 输入框、缝的边缘标签）时回墙（上次的焦点磁贴，没有就是有限拼贴的 rank 0 / 无限墙上离缝最近的一张）；缝里的控件之间用方向键走。
+// 键盘在边缘标签上按 Enter 恢复缝后，等缝张开再把焦点交进缝里（focusSeamWhenOpen，落点同 Tab 进缝），不落空到 body。
+// fb3：聚焦卡的「立即播放」（点按钮或展开后再按 Enter）在正在播放的那首上是暂停 / 继续（宿主的播放开关）；其余的照旧
+// 交给 surface 播放，并记下「回来时展开这一项」（bravaisPlayingCard）。「进入」按钮按设置进入播放视图。
+// fb2：点窗（结构窗、透明档有限墙的空 slot）什么都不做：不收起聚焦卡、不动键盘焦点、不翻牌、不动相机。只有实色空画框
+// （实色档或无限墙的空画框）与磁贴之间的墙面算「空白墙面」，点它收起聚焦卡。
+
+type BravaisFocus = ReturnType<typeof useBravaisFocus>;
+
+/** fb3：宿主经 stage 契约交来的播放开关与「进入播放视图」（最新值放 ref 里，磁贴的 handlers 才能保持同一个对象）。 */
+export type BravaisStagePlayback = {
+    toggle?: () => void;
+    enter?: () => void;
+};
+
+/** 墙上的按键动作：通用的（bravaisKeyboardModel）与首页的（bravaisHomeKeys）。 */
+export type BravaisWallKeyAction = BravaisKeyAction | BravaisHomeKeyAction;
+
+export const bravaisSlotFromKey = (key: string | null): WallSlot | null => {
+    const address = key ? parseWallSlotKey(key) : null;
+    return address ? getWallSlot(address.column, address.row, address.slotIndex, BRAVAIS_METRICS) : null;
+};
+
+const NO_MENU: readonly never[] = [];
+
+const isControlTarget = (target: EventTarget | null) => (
+    target instanceof Element && Boolean(target.closest('button, a[href], input, select, textarea'))
+);
+
+export const useBravaisInteractions = ({
+    displayRef,
+    focus,
+    slotsRef,
+    frameRef,
+    tweenTo,
+    rootRef,
+    fieldRef,
+    seamRef,
+    seamTabRef,
+    playbackRef,
+    togglesCurrent,
+    hasEnter,
+}: {
+    displayRef: MutableRefObject<BravaisDisplay | null>;
+    focus: BravaisFocus;
+    slotsRef: MutableRefObject<readonly WallSlot[]>;
+    frameRef: MutableRefObject<BravaisFrameState>;
+    tweenTo: (center: WallViewCenter) => void;
+    rootRef: RefObject<HTMLElement | null>;
+    fieldRef: RefObject<HTMLDivElement | null>;
+    seamRef: RefObject<HTMLDivElement | null>;

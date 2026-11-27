@@ -1,0 +1,82 @@
+const runZip = (files: AsyncZippable): Promise<Uint8Array<ArrayBuffer>> => new Promise((resolve, reject) => {
+    zip(files, { level: 6 }, (error, data) => (error ? reject(error) : resolve(data)));
+});
+
+const runUnzip = (bytes: Uint8Array): Promise<Unzipped> => new Promise((resolve, reject) => {
+    unzip(bytes, (error, files) => (error ? reject(error) : resolve(files)));
+});
+
+/**
+ * Reads the whole pool - placements and files - into a zip. Entries whose file has gone
+ * missing are dropped from the manifest instead of producing a zip with holes in it: importing
+ * that back would restore placements that can never resolve to a picture. The two counts are
+ * returned because a backup that silently holds fewer pictures than the pool shows is worse than
+ * one that says so at the moment it is taken.
+ */
+export const createTemperaImageArchive = async (
+    snapshot: TemperaImagePoolSnapshot,
+): Promise<TemperaImageArchiveExportResult> => {
+    const files: Record<string, Uint8Array> = {};
+    const keptIds = new Set<string>();
+
+    await Promise.all(snapshot.layerImages.map(async image => {
+        const stored = await getTemperaLayerImage(image.id).catch(() => null);
+        if (!stored?.blob) return;
+        files[buildTemperaArchiveEntryPath(image, stored.mimeType || stored.blob.type)] = new Uint8Array(await stored.blob.arrayBuffer());
+        keptIds.add(image.id);
+    }));
+
+    // Order matters: the pool is rendered in array order, so the zip has to replay the same
+    // pool rather than a shuffled one.
+    const ordered = snapshot.layerImages.filter(image => keptIds.has(image.id));
+    files['pool.json'] = encodeJson({ layerImages: ordered });
+    files['meta.json'] = encodeJson({
+        kind: ARCHIVE_KIND,
+        schemaVersion: SCHEMA_VERSION,
+        imageCount: ordered.length,
+    });
+
+    return {
+        blob: new Blob([await runZip(files)], { type: 'application/zip' }),
+        exported: ordered.length,
+        skipped: snapshot.layerImages.length - ordered.length,
+    };
+};
+
+/**
+ * Restores a pool from a zip. Rebuilds those bytes through `prepareTemperaLayerImage`
+ * instead of storing them as-is, so an import arrives in exactly the state a fresh drag-and-drop
+ * would leave it in - thumbnails and all - and so the shape is validated on the way in.
+ */
+export const readTemperaImageArchiveFile = async (
+    file: File,
+    options: { existing: TemperaLayerImage[]; maxImages?: number; signal?: AbortSignal },
+): Promise<TemperaImageArchiveImportResult> => {
+    const maxImages = options.maxImages ?? TEMPERA_MAX_LAYER_IMAGES;
+    const bytes = new Uint8Array(await file.arrayBuffer());
+
+    // 解压前先判断总体积：中央目录里声明的解压后大小之和超过阈值就直接拒绝，
+    // 这样永远不会把整个 zip inflate 进内存。
+    if (probeUncompressedSize(bytes) > TEMPERA_ARCHIVE_MAX_UNCOMPRESSED_BYTES) {
+        throw new TemperaArchiveTooLargeError();
+    }
+
+    const files = await runUnzip(bytes);
+    const meta = readJsonEntry(files, 'meta.json') as { kind?: unknown; schemaVersion?: unknown };
+    if (meta.kind !== ARCHIVE_KIND || meta.schemaVersion !== SCHEMA_VERSION) {
+        throw new Error('Not a Folia canvas-image backup');
+    }
+
+    // Older backups also wrote `layerImageDepth` / `layerImageFrequency` here. Ignored rather than
+    // rejected: the pool is still restorable, and those settings belong to the importer, not the zip.
+    const pool = readJsonEntry(files, 'pool.json') as { layerImages?: unknown };
+    const manifest = Array.isArray(pool.layerImages) ? pool.layerImages : [];
+    const entries = collectTemperaArchiveEntries(files, manifest);
+    const existingIds = new Set(options.existing.map(image => image.id));
+    // Files named by the manifest but absent from the archive: a backup edited by hand, or one
+    // that lost entries to a partial write. Counted rather than thrown so the rest still imports.
+    const skipped = manifest.length - entries.length;
+    let truncated = 0;
+
+    const layerImages: TemperaLayerImage[] = [];
+    const savedIds: string[] = [];

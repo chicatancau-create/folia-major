@@ -1,0 +1,95 @@
+    if (phase === 'error' || (phase === 'expired' && failure)) return 'error';
+    return 'normal';
+};
+
+/** 已翻译的自检 → 缝里的自检摘要（没有自检时为 null）。 */
+export const projectBravaisSelfCheck = (selfCheck: LibraryLoginSelfCheckView | null): BravaisLoginSelfCheck | null => {
+    if (!selfCheck) return null;
+    if (selfCheck.running) {
+        return { state: 'running', title: selfCheck.title, summary: selfCheck.runningText, proxyNote: null, items: [] };
+    }
+    if (selfCheck.error) {
+        return { state: 'failed', title: selfCheck.title, summary: selfCheck.error, proxyNote: null, items: [] };
+    }
+    return {
+        state: 'done',
+        title: selfCheck.title,
+        summary: selfCheck.verdict ?? '',
+        proxyNote: selfCheck.proxyNote,
+        items: selfCheck.items.map(item => {
+            const full = item.detail ? `${item.label}: ${item.detail}` : item.label;
+            return { id: item.id, state: item.state, text: item.state === 'ok' ? item.label : full, title: full };
+        }),
+    };
+};
+
+/** 失败帮助：suite 声明了诊断、且视图此刻给了简单办法与诊断提示时才有。 */
+export const projectBravaisFailureHelp = (view: LibraryLoginView, features: BravaisLoginFeatures): BravaisLoginFailureHelp | null => {
+    const { failureTips, diagnosticsPrompt } = view;
+    if (!features.diagnostics || !failureTips || !diagnosticsPrompt) return null;
+    return {
+        tips: { title: failureTips.title, items: failureTips.items },
+        selfCheck: projectBravaisSelfCheck(view.selfCheck),
+        escalation: { label: failureTips.escalation, prompt: diagnosticsPrompt, elsewhere: view.reportElsewhereNote },
+    };
+};
+
+/** 一份已翻译的登录视图 → 缝里的登录态（与 grid 登录弹窗同一套显示条件）。 */
+export const projectBravaisLoginForm = (view: LibraryLoginView, features: BravaisLoginFeatures): BravaisLoginForm => {
+    const { session, methodStep, backendFailure } = view;
+    const awaitingMethod = isAwaitingLoginMethod(session);
+    const qr: BravaisLoginQr = backendFailure
+        ? { kind: 'backend-failure', title: backendFailure.title, detail: session.backend.detail }
+        : awaitingMethod && methodStep
+            ? { kind: 'choose-method', text: methodStep.pending }
+            : session.qrImageUrl
+                ? { kind: 'image', url: session.qrImageUrl }
+                : { kind: 'loading' };
+    const canOfferRetry = (session.phase === 'expired' || session.phase === 'error') && !awaitingMethod && !backendFailure;
+    return {
+        kind: 'login',
+        providerId: session.providerId,
+        sessionId: session.id,
+        phase: session.phase,
+        title: view.title,
+        note: view.note,
+        status: view.status,
+        tone: resolveLoginTone(view),
+        qr,
+        methods: methodStep
+            ? {
+                title: methodStep.title,
+                hint: methodStep.hint,
+                current: awaitingMethod ? null : methodStep.current,
+                options: methodStep.options.map(option => ({
+                    id: option.id,
+                    label: option.label,
+                    iconKey: option.iconKey,
+                    selected: option.id === session.selectedMethodId,
+                })),
+            }
+            : null,
+        retry: canOfferRetry
+            ? {
+                label: view.retryLabel,
+                disabled: session.retryCooldownSeconds !== null,
+                cooldownSeconds: session.retryCooldownSeconds,
+            }
+            : null,
+        restart: features.backendRestart && backendFailure
+            ? {
+                label: session.backend.restarting ? backendFailure.restartingLabel : backendFailure.restartLabel,
+                restarting: session.backend.restarting,
+            }
+            : null,
+        failureHelp: projectBravaisFailureHelp(view, features),
+        closeLabel: view.closeLabel,
+    };
+};
+
+// ─── 表单态：确认 ──────────────────────────────────────────────────────
+
+export type BravaisConfirmForm = {
+    kind: 'confirm';
+    /** 确认 / 取消按它结算（过期的返回 stale）。 */
+    requestId: number;

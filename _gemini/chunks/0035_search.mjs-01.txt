@@ -1,0 +1,104 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { listFiles } from '../files.mjs';
+import { location, rankSymbols, refineKind, withTruncation } from '../format.mjs';
+// dev/mcp/ts-code-map/tools/search.mjs
+
+const SYMBOL_LIMIT = 15;
+const FILE_LIMIT = 15;
+const TEXT_LIMIT = 20;
+const TEXT_SCAN_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|json|md|css|html)$/;
+
+/** 把自然语言查询切成词。驼峰也拆开，这样 "font size" 能对上 fontScale。 */
+export function tokenize(query) {
+    return [...new Set(
+        query
+            .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+            .split(/[^\p{L}\p{N}]+/u)
+            .map(t => t.toLowerCase())
+            .filter(t => t.length >= 2),
+    )];
+}
+
+const tryRun = (cmd, args, cwd) => {
+    try {
+        return { ok: true, out: execFileSync(cmd, args, { cwd, encoding: 'utf8', timeout: 20_000, maxBuffer: 16 << 20 }) };
+    } catch (error) {
+        // rg 没命中时退出码是 1，stdout 仍然有效；真正的失败（ENOENT/EPERM）没有 stdout。
+        if (typeof error.stdout === 'string') return { ok: true, out: error.stdout };
+        return { ok: false, out: '' };
+    }
+};
+
+/** rg 不可用时的纯 JS 兜底，慢但不会整个失效。 */
+function scanFiles(root, tokens, cap) {
+    const hits = [];
+    for (const rel of listFiles(root)) {
+        if (!TEXT_SCAN_EXT.test(rel)) continue;
+        let lines;
+        try {
+            lines = fs.readFileSync(path.join(root, rel), 'utf8').split('\n');
+        } catch { continue; }
+        for (let i = 0; i < lines.length; i++) {
+            const lowered = lines[i].toLowerCase();
+            if (!tokens.every(t => lowered.includes(t))) continue;
+            hits.push(`${rel}:${i + 1}:${lines[i].trim().slice(0, 160)}`);
+            if (hits.length >= cap) return hits;
+        }
+    }
+    return hits;
+}
+
+export default {
+    name: 'search',
+    description:
+        '不确定要找什么时的默认入口：先按符号找，没有再按文件名，最后退回全文搜索。'
+        + '支持自然语言多词查询（如 "lyric font size settings"），会按命中词数排序。'
+        + '已经知道确切符号名就直接用 find_symbol。',
+    inputSchema: {
+        type: 'object',
+        properties: {
+            query: { type: 'string', description: '符号名、文件名片段，或几个描述性关键词' },
+        },
+        required: ['query'],
+    },
+    async run({ client, root }, { query }) {
+        await client.start();
+
+        // 不含字母的查询（`0.85`、`1.4`、`min/max`）是字面量，不是符号名。
+        // 分词会把 `0.85` 切成 `85`，然后去匹配 `three@^0.185.1` 这种完全无关的东西。
+        if (!/\p{L}/u.test(query)) {
+            const literal = tryRun('rg', [
+                '-n', '--no-heading', '-F', '--max-columns', '160',
+                '--glob', '!node_modules', '--glob', '!dist', '--glob', '!package-lock.json',
+                '-e', query, '.',
+            ], root);
+            const raw = literal.ok
+                ? literal.out.split('\n').filter(Boolean).map(l => l.replace(/^\.\//, ''))
+                : scanFiles(root, [query.toLowerCase()], TEXT_LIMIT * 5);
+            if (raw.length === 0) return `字面量 "${query}" 没有出现在源码里。`;
+            return `字面量精确匹配 (${raw.length} 处，未分词):\n`
+                + withTruncation(raw.slice(0, TEXT_LIMIT).map(l => l.slice(0, 180)), raw.length, TEXT_LIMIT);
+        }
+
+        const tokens = tokenize(query);
+
+        // --- 第一层：符号。先整串精确找，找不到再按分词的命中覆盖度排。 ---
+        const relOf = s => client.relFor(s.location.uri);
+        const lineCache = new Map();
+        const declLine = (rel, n) => {
+            if (!lineCache.has(rel)) {
+                try { lineCache.set(rel, fs.readFileSync(path.resolve(root, rel), 'utf8').split('\n')); }
+                catch { lineCache.set(rel, []); }
+            }
+            return lineCache.get(rel)[n];
+        };
+        const renderSymbol = symbol => {
+            const rel = relOf(symbol);
+            const lspLine = symbol.location.range.start.line;
+            return `${location(rel, lspLine)}  ${refineKind(symbol.kind, declLine(rel, lspLine), symbol.name)}  ${symbol.name}`;
+        };
+
+        const direct = (await client.request('workspace/symbol', { query })) ?? [];
+        if (direct.length > 0) {

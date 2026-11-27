@@ -1,0 +1,72 @@
+    }, [currentSong, endHeldTransition, getDisplaySong, isFmMode, isNowPlayingStageActive, loopMode, playQueue, playSong, shouldNavigateToPlayerOnTrackChange]);
+
+    // 失败消息可能挂很久才被点：按钮经这里调用最新一次渲染的 handleNextTrack / playSong，按点击时的队列走，期间的编辑不被旧快照覆盖。
+    // 点歌失败（playSong 里的 presentOnlineFailure）的重试 / 跳过也用它；那些闭包只在点击时读 .current，晚于这里的声明。
+    const latestQueueActionsRef = useRef({ handleNextTrack, playSong });
+    latestQueueActionsRef.current = { handleNextTrack, playSong };
+
+    // 不带 failure：本地、Navidrome、转码的旧路径，倒计时跳歌，行为不变。
+    // 带 failure：在线源播放中失败，按策略表展示（PAUSED），失败歌曲已不是当前歌曲时什么都不做。
+    const skipAfterPlaybackFailure = useCallback((failure?: PlaybackFailure, options: PlaybackFailureSkipOptions = {}) => {
+        const { failedSongKey, failedGeneration } = options;
+        // 失败所属的那次播放是否仍在：歌曲没换，而且没有重新点播同一首（代次没变）。
+        const isFailedPlaybackCurrent = () => (!failedSongKey || currentSongRef.current === failedSongKey)
+            && (failedGeneration === undefined || playbackGenerationRef.current === failedGeneration);
+        if (failure && !isFailedPlaybackCurrent()) return;
+        clearPendingUnavailableSkip();
+        const skipCount = playbackAutoSkipCountRef.current;
+        const currentSongKey = currentSong ? getPlaybackSongKey(currentSong) : null;
+        const currentIndex = currentSongKey
+            ? playQueue.findIndex(song => getPlaybackSongKey(song) === currentSongKey)
+            : -1;
+        const hasNextTrack = currentIndex >= 0 && (
+            currentIndex < playQueue.length - 1 ||
+            (loopMode === 'all' && playQueue.length > 1)
+        );
+
+        if (failure) {
+            presentPlaybackFailure({
+                failure, context: 'mid-playback', skipCount,
+                isCurrent: isFailedPlaybackCurrent,
+                retry: options.retry ?? (currentSong ? () => {
+                    const live = usePlaybackStore.getState();
+                    void latestQueueActionsRef.current.playSong(currentSong, live.playQueue, live.isFmMode, { shouldNavigateToPlayer: false });
+                } : undefined),
+                skip: hasNextTrack ? () => void latestQueueActionsRef.current.handleNextTrack({
+                    allowStopOnMissing: true,
+                    shouldNavigateToPlayer: false,
+                    unavailableSkipCount: failure.reason === 'taken-down' ? skipCount + 1 : 0,
+                    fromSong: currentSong ?? undefined,
+                }) : undefined,
+            }, presenterDeps);
+            return;
+        }
+
+        if (!hasNextTrack || skipCount >= MAX_UNAVAILABLE_AUTO_SKIP_COUNT) {
+            setPlayerState(PlayerState.IDLE);
+            return;
+        }
+
+        const nextSkipCount = skipCount + 1;
+        showTimedSkipPrompt('status.playbackErrorPrompt', () => {
+            playbackAutoSkipCountRef.current = nextSkipCount;
+            void handleNextTrack({
+                allowStopOnMissing: true,
+                shouldNavigateToPlayer: false,
+                unavailableSkipCount: nextSkipCount,
+                // The track that failed is the one on the active deck, which mid-blend is NOT the
+                // one on screen. Skipping from the displayed track would step onto the broken one.
+                fromSong: currentSong ?? undefined,
+            });
+        });
+    }, [clearPendingUnavailableSkip, currentSong, currentSongRef, handleNextTrack, loopMode, playQueue, playbackAutoSkipCountRef, playbackGenerationRef, presenterDeps, setPlayerState, showTimedSkipPrompt]);
+
+    const buildStageQueueOperationSnapshot = useCallback((
+        nextCurrentSong: SongResult | null,
+        nextQueue: SongResult[],
+    ): StagePlayerSnapshot => {
+        const nextCurrentSongKey = nextCurrentSong ? getPlaybackSongKey(nextCurrentSong) : null;
+        const queueCurrentIndex = nextCurrentSongKey
+            ? nextQueue.findIndex(song => getPlaybackSongKey(song) === nextCurrentSongKey)
+            : -1;
+        const hasQueueNeighbors = nextQueue.length > 1;

@@ -1,0 +1,84 @@
+        words: chars.map((text, index) => ({ text, startTime: startTime + index * 0.25, endTime: startTime + (index + 1) * 0.25 })),
+    };
+};
+
+const LINES = [
+    line('光落在晨雾里', 2),
+    line('我们慢慢走回去，星河与风一起落在很远很远的地方', 6),
+    line('light falls through the haze again', 14),
+    line('回去', 20),
+    line('我把名字写进晨雾里', 24),
+];
+
+const buildWindow = (profileIndex: number, typography: WindowTypography, lines: Line[] = LINES, decay = 1, drift = 1) => {
+    const profile = LUMIERE_PROFILES[profileIndex]!;
+    const region = { cx: profile.region.cx * aspect, cy: profile.region.cy, w: profile.region.w * aspect, h: profile.region.h };
+    const heroPx = profile.heroSize * HEIGHT;
+    const window = createLyricWindow(pixi, {
+        width: WIDTH,
+        height: HEIGHT,
+        lines,
+        font: 'sans-serif',
+        weight: 500,
+        resolution: 1,
+        region,
+        heroPx,
+        neighbors: 2,
+        typography,
+        decay: { strength: decay, delay: 1 },
+        drift,
+        seed: `window:${profile.kind}`,
+        sprites,
+        letterSpacing: 0.04,
+    });
+    return { window, region, heroPx };
+};
+
+/** 某行所有可见字的包围盒（像素，字心 ± 半个字号）。 */
+const lineBox = (window: ReturnType<typeof buildWindow>['window'], lineIndex: number, time: number) => {
+    const glyphs = window.glyphTimes(lineIndex).map(({ glyphIndex }) => window.glyphAnchor(lineIndex, glyphIndex, time));
+    return {
+        left: Math.min(...glyphs.map(g => g.x - g.fontPx / 2)),
+        right: Math.max(...glyphs.map(g => g.x + g.fontPx / 2)),
+        top: Math.min(...glyphs.map(g => g.y - g.fontPx / 2)),
+        bottom: Math.max(...glyphs.map(g => g.y + g.fontPx / 2)),
+    };
+};
+
+const overlaps = (a: number[], b: number[]) => a[0]! < b[1]! && b[0]! < a[1]!;
+
+describe('歌词窗口的排版', () => {
+    // 每族挑第一个光位（文字区各不相同）。
+    const profiles = LUMIERE_PROFILES.map((profile, index) => [profile.kind, index] as const).filter((_, index) => index % 10 === 0);
+    const band = frameBand(WIDTH, HEIGHT);
+    // 标准光位：字号 0.085 个画面高的第一个。
+    const standard = LUMIERE_PROFILES.findIndex(profile => profile.heroSize === 0.085);
+
+    it.each(profiles)('%s：当前行（含长句）落在画框里（文字区只定中心，不限行长）', (_kind, profileIndex) => {
+        for (const typography of ['horizontal', 'vertical', 'crossed'] as const) {
+            const { window, heroPx } = buildWindow(profileIndex, typography);
+            LINES.forEach((item, lineIndex) => {
+                // 换行滑动结束之后、字开始崩解之前。
+                const time = item.startTime + 0.7;
+                const box = lineBox(window, lineIndex, time);
+                // 漂移、绕行、呼吸与转动留一点余量。
+                const margin = 0.06 * HEIGHT + heroPx * 0.35;
+                expect(box.left, `${typography} ${lineIndex}`).toBeGreaterThanOrEqual(band.left * HEIGHT - margin);
+                expect(box.right, `${typography} ${lineIndex}`).toBeLessThanOrEqual(band.right * HEIGHT + margin);
+                expect(box.top, `${typography} ${lineIndex}`).toBeGreaterThanOrEqual(band.top * HEIGHT - margin);
+                expect(box.bottom, `${typography} ${lineIndex}`).toBeLessThanOrEqual(band.bottom * HEIGHT + margin);
+            });
+            window.destroy();
+        }
+    });
+
+    it('12 个字的竖排当前行折成两列、保持接近原大小（不再缩成一半）；横排时保持单行', () => {
+        const lines = [line('光落在晨雾里', 2), line('迷失在无边际这幽深的森林', 6), line('风吹过', 11)];
+        const vertical = buildWindow(standard, 'vertical', lines).window;
+        expect(vertical.lineAnchor(1, 6.7).scale).toBeGreaterThanOrEqual(0.9);
+        const columns = new Set(vertical.glyphTimes(1).map(({ glyphIndex }) => Math.round(vertical.glyphAnchor(1, glyphIndex, 6.7).x / 40)));
+        expect(columns.size).toBeGreaterThan(1);
+        // 邻行也不再是一小团：槽位缩放 0.58 左右，不再额外缩。
+        expect(vertical.lineAnchor(0, 6.7).scale).toBeGreaterThan(0.5);
+        const horizontal = buildWindow(standard, 'horizontal', lines).window;
+        expect(horizontal.lineAnchor(1, 6.7).scale).toBeGreaterThanOrEqual(0.95);

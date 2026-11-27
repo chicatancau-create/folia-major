@@ -1,0 +1,97 @@
+            setContainerSize((prev) => (
+                prev.width === nextWidth && prev.height === nextHeight
+                    ? prev
+                    : { width: nextWidth, height: nextHeight }
+            ));
+        };
+
+        updateContainerSize();
+
+        if (typeof ResizeObserver === 'undefined') {
+            window.addEventListener('resize', updateContainerSize);
+            return () => window.removeEventListener('resize', updateContainerSize);
+        }
+
+        const observer = new ResizeObserver(() => {
+            updateContainerSize();
+        });
+        observer.observe(element);
+
+        return () => observer.disconnect();
+    }, []);
+
+    // Layout values for different container size breakpoints
+    const layoutConfig = useMemo(() => {
+        const width = containerSize.width;
+        const box = resolveGridViewCardBox(width);
+        return squareCards ? squareGridCardBox(box) : box;
+    }, [containerSize.width, squareCards]);
+
+    // Dynamically calculate visible clipping radius centered on (0,0) viewport coordinates
+    const clipRadius = useMemo(() => {
+        const { width, height } = containerSize;
+        const { cardWidth, cardHeight } = layoutConfig;
+        const viewportRadius = Math.sqrt((width / 2) ** 2 + (height / 2) ** 2);
+        const cardRadius = Math.sqrt(cardWidth ** 2 + cardHeight ** 2) / 2;
+        return viewportRadius + cardRadius + 200; // 200px buffer to prevent visual pop-in during fast drags
+    }, [containerSize, layoutConfig]);
+
+    const renderRadius = useMemo(() => (
+        clipRadius + Math.max(layoutConfig.spacingX, layoutConfig.spacingY) * GRID_VIEW_RENDER_BUFFER_FACTOR
+    ), [clipRadius, layoutConfig.spacingX, layoutConfig.spacingY]);
+
+    const renderRing = useMemo(() => (
+        Math.ceil(renderRadius / Math.min(layoutConfig.spacingX, layoutConfig.spacingY)) + 1
+    ), [layoutConfig.spacingX, layoutConfig.spacingY, renderRadius]);
+
+    const cardFrameOptions = useMemo(() => ({
+        clipRadius,
+        maxDistance: layoutConfig.maxDistance,
+        lodStart: layoutConfig.lodStart,
+        lodEnd: layoutConfig.lodEnd,
+        viewportWidth: containerSize.width,
+        viewportHeight: containerSize.height,
+        cardWidth: layoutConfig.cardWidth,
+        cardHeight: layoutConfig.cardHeight,
+        visibilityBuffer: GRID_VIEW_CARD_VISIBILITY_BUFFER,
+        minScale: minCardScale,
+        minOpacity: minCardOpacity,
+    }), [
+        clipRadius,
+        containerSize.height,
+        containerSize.width,
+        layoutConfig.cardHeight,
+        layoutConfig.cardWidth,
+        layoutConfig.lodEnd,
+        layoutConfig.lodStart,
+        layoutConfig.maxDistance,
+        minCardOpacity,
+        minCardScale,
+    ]);
+
+    // 恢复记录按集合身份分开存：只用 id 时，不同来源、不同 provider 下同 id 的集合会互相恢复对方的焦点和筛选。
+    const collectionIdentity = collection?.source ? collectionKey(collection) : '';
+    const navigationStorageKey = useMemo(() => {
+        if (mode !== 'tracks' || !collection) return null;
+        return gridViewStateStorageKey(collectionIdentity || collection.name || title);
+    }, [collection, collectionIdentity, mode, title]);
+    // 浏览会话（筛选词、看到哪首）的键：与列表等别的 renderer 共用，换 renderer 时会话还在。
+    const sessionKey = collectionIdentity || `${mode}:${title}`;
+    // 恢复目标在挂载时定下（网格按集合 key 挂载）：恢复 effect 和移形换影的 hero 用同一份。
+    const [initialRestoreTarget] = useState<GridRestoreTarget | null>(() => (
+        navigationStorageKey
+            ? resolveGridRestoreTarget(readStoredGridViewState(navigationStorageKey), getLibraryBrowseSession(sessionKey))
+            : null
+    ));
+
+    // 曲目来自集合资源：加载、缓存、后台补页、错误都在资源里。拖拽中到达的分页先暂存，松手再提交——
+    // 整表更新会重算网格项并重渲染整个渲染环，不能和拖拽抢主线程。
+    // 删卡的退出动画也靠这道门：动画期间按住展示（holdPresentation），资源与变更控制器照常立即提交。
+    const {
+        snapshot: resourceSnapshot,
+        flushHeld: flushHeldResourceSnapshot,
+        holdPresentation,
+        releasePresentation,
+    } = useCollectionResourceState(resource, {
+        holdBackground: () => isDraggingRef.current,
+    });

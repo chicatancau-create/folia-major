@@ -1,0 +1,87 @@
+    useEffect(() => {
+        if (!isRunningAi) {
+            return;
+        }
+        const timer = window.setInterval(() => setElapsedSec(seconds => seconds + 1), 1000);
+        return () => window.clearInterval(timer);
+    }, [isRunningAi]);
+
+    const segmentableLines = useMemo(() => (lyrics ? readSegmentableLines(lyrics) : []), [lyrics]);
+    const appliedCount = countAppliedSegmentationLines(lyrics, record);
+
+    const copy = async (text: string, successKey: string, fallback: string) => {
+        try {
+            await navigator.clipboard.writeText(text);
+            setStatusMsg({ type: 'success', text: t(successKey, fallback) });
+        } catch {
+            setError(t('lyricSegmentation.copyFailed', 'Could not write to the clipboard'));
+        }
+    };
+
+    const runAi = async () => {
+        if (!lyrics || segmentableLines.length === 0) return;
+        const controller = new AbortController();
+        abortRef.current = controller;
+        setError(null);
+        setProgress({ done: 0, total: segmentableLines.length });
+        setElapsedSec(0);
+        setIsRunningAi(true);
+        try {
+            const texts = segmentableLines.map(line => line.fullText);
+            const { boundaries, failures } = await segmentLyricsWithAi(texts, {
+                signal: controller.signal,
+                onProgress: next => { if (isMountedRef.current) setProgress(next); },
+            });
+            // The batch in flight when Cancel was pressed still resolves — an ipcRenderer.invoke
+            // cannot be called off — so its result is dropped here rather than saved.
+            if (!isMountedRef.current || controller.signal.aborted) return;
+
+            const lines: Record<string, string[]> = {};
+            segmentableLines.forEach((line, index) => {
+                const row = boundaries[index];
+                // A null row is a batch that failed; that line stays on the default split rather
+                // than being written with a guess.
+                if (row) {
+                    lines[getLyricLineSegmentationKey(line)] = row;
+                }
+            });
+            await onSave(lines, 'ai');
+            if (!isMountedRef.current) return;
+
+            // Two different partial outcomes, both non-fatal: a whole batch that errored, and
+            // individual lines the model mangled. Either way those lines keep the default split,
+            // so say how many rather than presenting it as a success or a failure.
+            const skipped = segmentableLines.length - Object.keys(lines).length;
+            if (failures.length > 0) {
+                setError(t('lyricSegmentation.partialFailure', '{{count}} batches failed')
+                    .replace('{{count}}', String(failures.length)) + ` — ${failures[0]}`);
+            } else if (skipped > 0) {
+                setError(t('lyricSegmentation.skippedLines', '{{count}} lines kept the default split')
+                    .replace('{{count}}', String(skipped)));
+            }
+        } catch (aiError) {
+            if (!isMountedRef.current || (aiError instanceof DOMException && aiError.name === 'AbortError')) return;
+            setError(aiError instanceof Error ? aiError.message : String(aiError));
+        } finally {
+            if (isMountedRef.current) {
+                setIsRunningAi(false);
+                setProgress(null);
+            }
+            abortRef.current = null;
+        }
+    };
+
+    const cancelAi = () => {
+        abortRef.current?.abort();
+        setIsRunningAi(false);
+        setProgress(null);
+    };
+
+    // Elapsed seconds always; the line counter only once there is more than one batch to count.
+    const aiRunningLabel = (() => {
+        const elapsed = `${elapsedSec}s`;
+        return progress && progress.total > SEGMENTATION_BATCH_SIZE
+            ? `${t('lyricSegmentation.cancel', 'Cancel')} · ${progress.done}/${progress.total} · ${elapsed}`
+            : `${t('lyricSegmentation.cancel', 'Cancel')} · ${elapsed}`;
+    })();
+

@@ -1,0 +1,59 @@
+const formatQqFailure = (failure: ElectronQqLoginDiagnostics['failures'][number]): string[] => {
+    const { stack, ...error } = failure.error as Record<string, unknown> & { stack?: unknown };
+    const head = [
+        `  ${formatDiagnosticClock(failure.at)} ${failure.kind}`,
+        failure.stage ? `stage=${failure.stage}` : '',
+        failure.channel ? `channel=${failure.channel}` : '',
+        failure.sessionState ? `state=${failure.sessionState}` : '',
+        formatFields(error),
+    ].filter(Boolean).join(' ');
+    return [head, ...(Array.isArray(stack) ? stack.map(line => `      ${String(line)}`) : [])];
+};
+
+const formatQqSnapshot = (snapshot: ElectronQqLoginDiagnostics): string[] => [
+    `qq-music-api: ${snapshot.version ?? 'unknown'}, hooks: ${snapshot.hooks.installed.join(', ') || 'none'}${snapshot.hooks.error ? ` (error ${JSON.stringify(snapshot.hooks.error)})` : ''}`,
+    `backend login failures (${snapshot.failures.length}, oldest first, UTC):`,
+    ...(snapshot.failures.length > 0 ? snapshot.failures.flatMap(formatQqFailure) : ['  (none)']),
+    `auth events (${snapshot.authEvents.length}, oldest first, UTC):`,
+    ...(snapshot.authEvents.length > 0
+        ? snapshot.authEvents.map(event => `  ${formatDiagnosticClock(event.at)} ${event.level} ${event.event} ${event.details && typeof event.details === 'object' ? formatFields(event.details as Record<string, unknown>) : formatValue(event.details ?? '')}`.trimEnd())
+        : ['  (none)']),
+    ...formatRecentConnections('upstream connections', snapshot.connections),
+];
+
+// ─── 汇总 ──────────────────────────────────────────────────────────────
+
+/**
+ * 把一份内嵌后端快照排成报告行；sessionLines 是渲染进程这一侧的状态（cookie 有没有、最近一次账户检查等）。
+ * snapshot 为 null 表示没有主进程可问（网页版）：remote 是配置的远端 API 地址。
+ */
+export const formatLoginBackendDiagnostics = (
+    snapshot: ElectronLoginDiagnostics | null,
+    sessionLines: string[],
+    remote: string | null = null,
+): string[] => {
+    if (!snapshot) return [`runtime: web (remote API ${remote ?? 'not configured'})`, ...sessionLines];
+    return [
+        'runtime: electron (embedded API)',
+        ...formatApp(snapshot.app),
+        formatBackendStatus(snapshot.backend),
+        ...formatStartup(snapshot.startup),
+        ...sessionLines,
+        ...(snapshot.providerId === 'netease' ? formatNeteaseSnapshot(snapshot) : formatQqSnapshot(snapshot)),
+    ];
+};
+
+/** 去主进程取快照并排成行；取快照失败时把错误写进报告（诊断自己不能再失败）。 */
+export const collectLoginBackendDiagnostics = async (
+    providerId: OnlineProviderId,
+    sessionLines: string[],
+    remote: string | null = null,
+): Promise<string[]> => {
+    const getSnapshot = typeof window === 'undefined' ? undefined : window.electron?.getLoginDiagnostics;
+    if (!getSnapshot) return formatLoginBackendDiagnostics(null, sessionLines, remote);
+    try {
+        return formatLoginBackendDiagnostics(await getSnapshot(providerId), sessionLines, remote);
+    } catch (error) {
+        return [`backend diagnostics unavailable: ${error instanceof Error ? error.message : String(error)}`, ...sessionLines];
+    }
+};

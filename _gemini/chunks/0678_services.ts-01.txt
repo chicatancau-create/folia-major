@@ -1,0 +1,97 @@
+import type { ModRuntimeInfo } from '../types';
+import { invokeModNetFetch, invokeModPickFile, invokeModReleaseFile, invokeModRestoreFile } from '../ipc';
+import type {
+    FoliumContextKind,
+    FoliumDisposer,
+    FoliumFetchInit,
+    FoliumFetchResponse,
+    FoliumFileHandle,
+    FoliumIconOptions,
+    FoliumNetService,
+    FoliumPlaybackService,
+    FoliumSong,
+    FoliumUiService,
+} from './contract';
+
+// src/mods/folium/services.ts
+// `folium.playback`, `folium.ui` and `folium.net`. This module deliberately
+// imports no app stores: the export window loads it too. The main window's App
+// registers the real actions (registerFoliumHostActions, see hostActions.ts);
+// until it has — and always in the export window — calls fail with a clear
+// "unavailable" error instead of touching state that does not exist there.
+
+export interface FoliumHostActions {
+    getPlaybackState: () => ReturnType<FoliumPlaybackService['getState']>;
+    play: () => void;
+    pause: () => void;
+    toggle: () => void;
+    seek: (seconds: number) => void;
+    /** The builtin lyric-line seek: lyric time in, converted to playback time by the host. */
+    seekToLyricTime: (lyricSeconds: number) => void;
+    next: () => void;
+    previous: () => void;
+    /** Resolves a song ref and plays it; false when the ref is unknown. */
+    playSongRef: (ref: string) => Promise<boolean>;
+    enqueueSongRef: (ref: string) => boolean;
+    /** False when the queue cannot be shuffled right now. */
+    shuffleQueue: () => boolean;
+    /** False when the displayed song cannot be liked right now. */
+    toggleLike: () => boolean;
+    toast: (message: string, type: 'info' | 'success' | 'error', durationMs?: number) => void;
+    openPlayerPanel: (tab: string | null) => void;
+    navigate: (view: 'home' | 'player') => void;
+    openVolume: () => void;
+}
+
+let hostActions: FoliumHostActions | null = null;
+
+export const registerFoliumHostActions = (actions: FoliumHostActions | null) => {
+    hostActions = actions;
+};
+
+const PLAYBACK_CONTROL = 'playback.control';
+const NET_EMBED = 'net.embed';
+
+const requireActions = (what: string, context: FoliumContextKind): FoliumHostActions => {
+    if (context !== 'main' || !hostActions) {
+        throw new Error(`${what}-unavailable-in-${context}-context`);
+    }
+    return hostActions;
+};
+
+const requirePermission = (mod: ModRuntimeInfo, permission: string) => {
+    if (!mod.permissions.includes(permission)) {
+        throw new Error(`permission-denied:${permission}`);
+    }
+};
+
+const requireRef = (song: FoliumSong): string => {
+    if (!song || typeof song.ref !== 'string') {
+        throw new Error('song-ref-required: pass a song DTO that came from the host');
+    }
+    return song.ref;
+};
+
+export const createFoliumPlaybackService = (mod: ModRuntimeInfo, context: FoliumContextKind): FoliumPlaybackService => {
+    const control = () => {
+        requirePermission(mod, PLAYBACK_CONTROL);
+        return requireActions('playback', context);
+    };
+    return Object.freeze({
+        getState: () => requireActions('playback', context).getPlaybackState(),
+        play: () => control().play(),
+        pause: () => control().pause(),
+        toggle: () => control().toggle(),
+        seek: (seconds: number) => {
+            if (!Number.isFinite(seconds)) throw new Error('playback.seek requires a finite number of seconds');
+            control().seek(Math.max(0, seconds));
+        },
+        seekToLyricTime: (lyricSeconds: number) => {
+            if (!Number.isFinite(lyricSeconds)) throw new Error('playback.seekToLyricTime requires a finite number of seconds');
+            control().seekToLyricTime(lyricSeconds);
+        },
+        next: () => control().next(),
+        previous: () => control().previous(),
+        playSong: async (song: FoliumSong) => control().playSongRef(requireRef(song)),
+        enqueue: (song: FoliumSong) => control().enqueueSongRef(requireRef(song)),
+        shuffleQueue: () => control().shuffleQueue(),

@@ -1,0 +1,102 @@
+  // recreates the window to match, and the playback handoff carries the session across the
+  // renderer reload.
+  if (process.platform === 'win32') {
+    const handoff = await requestWindowPlaybackHandoff();
+    if (expectedGeneration !== null && expectedGeneration !== wallpaperModeRelaunchGeneration) {
+      return;
+    }
+    if (!nextEnabled) {
+      // Release the helper before its hwnd is destroyed (the recreate path would only kill it).
+      await new Promise((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        };
+        const safety = setTimeout(done, 500);
+        if (typeof safety?.unref === 'function') {
+          safety.unref();
+        }
+        const hadHelper = windowsWallpaper.detach({
+          onDetached: () => {
+            clearTimeout(safety);
+            done();
+          },
+        });
+        if (!hadHelper) {
+          clearTimeout(safety);
+          done();
+        }
+      });
+    }
+    if (!nextEnabled) {
+      // The session is over: the next entry re-derives its monitor from wherever the app window
+      // then is, rather than from where this wallpaper session ran.
+      windowsWallpaperTarget.clear();
+    }
+    recreateMainWindowWithTransparencyMode(isTransparentPlayerBackgroundEnabled(), handoff);
+    return;
+  }
+  if (nextEnabled) {
+    if (isWallpaperWrapped()) {
+      return; // already a wallpaper session, nothing to do
+    }
+    if (Boolean(process.env.WAYLAND_DISPLAY)) {
+      void launchWrappedSelf({
+        onError: () => {
+          setMainWindowClickThroughEnabled(false);
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('wallpaper-mode-changed', getPublicSettings());
+          }
+        },
+      });
+    } else {
+      wallpaperWatchdog.relaunchSelfNormal(); // X11: plain relaunch; the fresh window picks up type:'desktop'
+    }
+  } else {
+    wallpaperWatchdog.relaunchSelfNormal();
+  }
+}
+
+// Rebuilds the main window before a mac wallpaper entry (or after a session exits) so the
+// wallpaper always runs on a window that has never had its level touched through Electron's
+// setAlwaysOnTop — such a window cannot present simple full screen correctly anymore
+// (measured: content presented 33pt below the window top). The playback handoff carries
+// audio/visualizer state across the renderer reload; if wallpaper mode was turned back on
+// before the new window is ready, the recreate path re-sinks it.
+async function rebuildMainWindowForMacWallpaper() {
+  try {
+    const handoff = await requestWindowPlaybackHandoff();
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      return;
+    }
+    recreateMainWindowWithTransparencyMode(isTransparentPlayerBackgroundEnabled(), handoff);
+  } catch (error) {
+    console.warn('[WallpaperMac] window rebuild for wallpaper failed:', error && error.message);
+  }
+}
+
+// Coalesce rapid UI toggles into one relaunch. The generation check also prevents a stale
+// handoff request from launching an older mode after the user changes the switch again.
+function scheduleWallpaperModeRelaunch(nextEnabled) {
+  wallpaperModeRelaunchGeneration += 1;
+  const generation = wallpaperModeRelaunchGeneration;
+  if (wallpaperModeRelaunchTimer) {
+    clearTimeout(wallpaperModeRelaunchTimer);
+  }
+
+  wallpaperModeRelaunchTimer = setTimeout(async () => {
+    wallpaperModeRelaunchTimer = null;
+    // Windows detaches/recreates the window in place (no process relaunch); the playback
+    // handoff inside keeps the session alive across the renderer reload.
+    if (process.platform === 'win32') {
+      if (generation !== wallpaperModeRelaunchGeneration) {
+        return;
+      }
+      await relaunchForWallpaperModeChange(nextEnabled, generation);
+      return;
+    }
+    if (process.platform === 'darwin') {
+      // macOS switches in place — no handoff, no relaunch; the window is never destroyed.

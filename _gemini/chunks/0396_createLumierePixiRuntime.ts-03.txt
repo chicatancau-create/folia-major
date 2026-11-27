@@ -1,0 +1,95 @@
+        this.refreshQuality();
+        this.drawOverlay();
+        if (immediate) this.rebuildDue = true;
+        else this.scheduleRebuild();
+        return true;
+    }
+
+    /** 画质档 + 视口 → 图形组分辨率与 bloom 减级，写到所有现存场景与片尾卡上。 */
+    private refreshQuality() {
+        const graphicsResolution = resolveLumiereGraphicsResolution(
+            this.width, this.height, this.renderResolution, this.options.tuning.renderQuality,
+        );
+        this.quality.bloom = this.sceneTuning.bloom;
+        this.quality.textBloom = this.sceneTuning.textBloom;
+        this.quality.graphicsResolution = graphicsResolution < this.renderResolution ? graphicsResolution : null;
+        this.quality.bloomLevelDrop = resolveLumiereBloomLevelDrop(this.renderResolution, graphicsResolution);
+        this.sceneCache.forEach(entry => applyLumiereSceneQuality(entry.unit.scene, this.quality));
+        if (this.songSwap.staged) applyLumiereSceneQuality(this.songSwap.staged.unit.scene, this.quality);
+        this.credits.applyQuality(this.quality);
+    }
+
+    private scheduleRebuild() {
+        if (this.rebuildTimer !== null) clearTimeout(this.rebuildTimer);
+        this.rebuildTimer = setTimeout(() => {
+            this.rebuildTimer = null;
+            if (this.destroyed) return;
+            this.rebuildDue = true;
+            if (this.options.paused) this.renderOnce();
+        }, REBUILD_DEBOUNCE_MS);
+    }
+
+    private drawOverlay() {
+        // 画框是自建 context 的 Graphics，带 context: true 才会连 GPU 批数据一起放掉（见 lineArt 的 destroy）。
+        this.overlayLayer.removeChildren().forEach(child => child.destroy({ children: true, context: true }));
+        // 仅显示歌词文字时画框也是装饰，不画。
+        if (!this.options.tuning.overlayFrame || this.options.tuning.textOnly || this.width === 0) return;
+        this.overlayLayer.addChild(buildLumiereOverlay(this.pixi, {
+            width: this.width,
+            height: this.height,
+            theme: this.options.song.theme,
+            themeColorMix: this.options.tuning.themeColorMix,
+        }));
+    }
+
+    private buildEntry(song: LumiereSongContext, index: number) {
+        return buildLumiereSceneEntry(this.pixi, {
+            width: this.width,
+            height: this.height,
+            resolution: this.renderResolution,
+            program: song.program,
+            theme: song.theme,
+            tuning: this.sceneTuning,
+            sprites: this.sprites,
+            audioAt: this.audioAt,
+            showText: this.options.showText,
+            quality: this.quality,
+        }, index);
+    }
+
+    private destroyEntry(entry: LumiereSceneEntry) {
+        destroyLumiereSceneEntry(entry, this.passthrough);
+    }
+
+    private clearScenes() {
+        this.sceneCache.clear();
+        this.activeIndex = -1;
+    }
+
+    private renderFrame = () => {
+        if (this.destroyed) return;
+        const time = this.options.currentTime.get();
+        this.audio.sample(performance.now(), this.options.paused);
+        this.songSwap.advance();
+        if (this.rebuildDue) {
+            this.rebuildDue = false;
+            this.songSwap.dropStaged();
+            this.clearScenes();
+            this.credits.invalidate();
+        }
+        const { program, theme } = this.options.song;
+        // 暗场强度每帧从共享 tuning 现读：拖滑块不重建场景；场景还没建好的第一帧也已经铺上。
+        this.darkField.update(theme, this.sceneTuning.darkField, this.width, this.height);
+        const frames = resolveLumiereSceneFrames(program, time, !this.options.staticMode);
+        let builtThisFrame = false;
+        if (frames.activeIndex !== this.activeIndex) {
+            this.activeIndex = frames.activeIndex;
+            this.sceneCache.prune(frames.activeIndex, new Set(frames.layers.map(layer => layer.index)));
+        }
+        frames.layers.forEach(layer => {
+            if (!this.sceneCache.has(layer.index)) {
+                this.sceneCache.ensure(layer.index);
+                builtThisFrame = true;
+            }
+        });
+

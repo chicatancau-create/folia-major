@@ -1,0 +1,105 @@
+                type: 'info',
+                text: t('home.noMoreDailyRecommendations'),
+                nonce: Date.now(),
+            });
+        } else if (result.reason === 'failed' && isDailyRecommendationsCollection) {
+            onStatusMessage?.({
+                type: 'error',
+                text: t('home.dislikeRecommendationFailed'),
+                nonce: Date.now(),
+            });
+        }
+    }, [
+        holdPresentation,
+        isDailyRecommendationsCollection,
+        mutations,
+        onStatusMessage,
+        playTrackRemovalAnimation,
+        releasePresentation,
+        t,
+    ]);
+
+    // 网格项**惰性**塑形（见 lazyGridItems.ts）：length 立刻可用，真对象只在被读到下标时才塑形。
+    // 原来整表 map 一遍，5000 首实测 120ms，而分页每来一页都要重算 —— 大歌单打开时卡在这里。
+    // 重复序号由集合视图维护（分页追加时复用前缀），与条目键是同一份。
+    const allGridItems = useMemo((): GridItem[] => {
+        if (mode === 'collection') {
+            return items || [];
+        }
+        return createLazyGridItems(displayTracks, trackOccurrences);
+    }, [mode, items, displayTracks, trackOccurrences]);
+
+    // 曲目模式按曲目本身做匹配，只取命中的网格项：不必为了筛选把整张歌单的卡片都塑形一遍。
+    const gridItems = useMemo(() => {
+        if (mode === 'tracks') {
+            return matchIndexes ? matchIndexes.map(index => allGridItems[index]) : allGridItems;
+        }
+        // 集合模式（目前没有调用方）沿用对网格项的匹配。
+        const query = deferredSearchQuery.trim().toLowerCase();
+        if (!query) return allGridItems;
+
+        return allGridItems.filter((item) => {
+            const track = item.rawTrack;
+            const searchableText = [
+                item.searchText,
+                typeof item.name === 'string' ? item.name : undefined,
+                item.description,
+                track?.album?.name,
+                track?.artists?.map((artist) => artist.name).join(' '),
+            ]
+                .filter((value) => value !== undefined && value !== null)
+                .join(' ')
+                .toLowerCase();
+
+            return searchableText.includes(query);
+        });
+    }, [allGridItems, deferredSearchQuery, matchIndexes, mode]);
+    const hasSearchQuery = deferredSearchQuery.trim().length > 0;
+    const shouldAnimateItemEntrance = useProgressiveItemEntrance(
+        `${mode}:${collectionIdentity || title}`
+    );
+
+    // Coordinate motion values mapping grid drags
+    const dragX = useMotionValue(0);
+    const dragY = useMotionValue(0);
+
+    // 「看到哪首」以条目键写进浏览会话（别的 renderer 也认），网格自己的布局另存一份。
+    const persistNavigationState = useCallback((index: number) => {
+        if (!navigationStorageKey) return;
+
+        const safeIndex = Math.max(0, Math.min(index, Math.max(gridItems.length - 1, 0)));
+        const focusedEntryKey = gridItems[safeIndex] ? String(gridItems[safeIndex].id) : undefined;
+        const state: StoredGridViewNavigationState = {
+            focusedEntryKey,
+            focusedIndex: safeIndex,
+            dragX: dragX.get(),
+            dragY: dragY.get(),
+        };
+
+        sessionStorage.setItem(navigationStorageKey, JSON.stringify(state));
+        useLibraryBrowseSessionStore.getState().setFocusedEntry(sessionKey, focusedEntryKey ?? null);
+    }, [dragX, dragY, gridItems, navigationStorageKey, sessionKey]);
+
+    // 切换 renderer 之前，切换器会让当前网格把焦点写回会话。写的是已提交的焦点（Enter 播放的那张），
+    // 不是拖拽帧循环里的 focusedIndexRef：筛选刚变化时那个值可能还来自旧的渲染环。
+    const committedFocusIndexRef = useRef(focusedIndex);
+    committedFocusIndexRef.current = focusedIndex;
+    useEffect(() => registerLibrarySessionFlush(sessionKey, () => persistNavigationState(committedFocusIndexRef.current)), [
+        persistNavigationState,
+        sessionKey,
+    ]);
+
+    useEffect(() => {
+        const syncWheelTarget = () => {
+            wheelTargetRef.current = { x: dragX.get(), y: dragY.get() };
+        };
+        const unsubX = dragX.on('change', syncWheelTarget);
+        const unsubY = dragY.on('change', syncWheelTarget);
+        return () => {
+            unsubX();
+            unsubY();
+        };
+    }, [dragX, dragY]);
+
+    const {
+        coords: baseCoords,

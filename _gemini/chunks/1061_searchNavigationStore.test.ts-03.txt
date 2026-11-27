@@ -1,0 +1,112 @@
+        }));
+    });
+
+    it('attaches stable local artist and album entity ids to local results', async () => {
+        const entities: LocalLibraryEntity[] = [
+            {
+                id: 'artist-1',
+                kind: 'artist',
+                displayName: 'Singer',
+                aliases: ['Singer'],
+                normalizedAliases: ['singer'],
+                createdAt: 1,
+                updatedAt: 1,
+            },
+            {
+                id: 'album-1',
+                kind: 'album',
+                displayName: 'Album',
+                aliases: ['Album'],
+                normalizedAliases: ['album'],
+                createdAt: 1,
+                updatedAt: 1,
+            },
+        ];
+        const assignments: LocalLibraryAssignment[] = [{
+            songId: 'local-1',
+            artistEntityIds: ['artist-1'],
+            albumEntityId: 'album-1',
+            artistOrigin: 'import',
+            albumOrigin: 'import',
+            updatedAt: 1,
+        }];
+
+        await useSearchNavigationStore.getState().submitSearch({
+            query: 'local',
+            sourceTab: 'local',
+            deps: {
+                ...deps,
+                localSongs: [{
+                    id: 'local-1',
+                    fileName: 'local.mp3',
+                    filePath: '/local.mp3',
+                    duration: 1000,
+                    fileSize: 1,
+                    mimeType: 'audio/mpeg',
+                    addedAt: 1,
+                    title: 'Local',
+                    titleOrigin: 'import',
+                    importedMetadata: { title: 'Local', titleSource: 'filename', artistNames: ['Singer'], albumName: 'Album' },
+                }],
+                localLibraryCatalog: { entities, assignments },
+            },
+        });
+
+        const [result] = useSearchNavigationStore.getState().searchResults || [];
+        expect(result.artists[0]).toEqual(expect.objectContaining({ entityId: 'artist-1' }));
+        expect(result.album).toEqual(expect.objectContaining({ entityId: 'album-1' }));
+    });
+
+    it('keeps the newest result when an older request resolves later', async () => {
+        let resolveFirst: ((value: any) => void) | undefined;
+        cloudSearchMock
+            .mockImplementationOnce(() => new Promise(resolve => {
+                resolveFirst = resolve;
+            }))
+            .mockResolvedValueOnce({
+                result: {
+                    songs: [{ id: 2, name: 'Newest', artists: [], album: { id: 2, name: 'Album' }, durationMs: 1000 }],
+                    songCount: 1,
+                },
+            } as any);
+
+        const firstRequest = useSearchNavigationStore.getState().submitSearch({
+            query: 'old',
+            sourceTab: 'netease',
+            deps,
+        });
+        await useSearchNavigationStore.getState().submitSearch({
+            query: 'new',
+            sourceTab: 'netease',
+            deps,
+        });
+        resolveFirst?.({
+            result: {
+                songs: [{ id: 1, name: 'Old', artists: [], album: { id: 1, name: 'Album' }, durationMs: 1000 }],
+                songCount: 1,
+            },
+        });
+        await firstRequest;
+
+        expect(useSearchNavigationStore.getState().searchQuery).toBe('new');
+        expect(useSearchNavigationStore.getState().searchResults?.[0]?.name).toBe('Newest');
+    });
+
+    it('exposes a recoverable error state after a failed search', async () => {
+        cloudSearchMock.mockRejectedValueOnce(new Error('network'));
+
+        await useSearchNavigationStore.getState().submitSearch({
+            query: 'failure',
+            sourceTab: 'netease',
+            deps,
+        });
+
+        expect(useSearchNavigationStore.getState()).toMatchObject({
+            isSearching: false,
+            searchResults: [],
+            searchError: 'network',
+        });
+    });
+
+    it('retains paged results and can retry after a load-more error', async () => {
+        cloudSearchMock

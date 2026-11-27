@@ -1,0 +1,70 @@
+    // hook's return value happens to be in scope. The write below is still synchronous, which is
+    // the whole point of it — see the comment at the call site.
+    const transitionDisplay = usePlaybackStore(state => state.transitionDisplay);
+    const setTransitionDisplay = usePlaybackStore(state => state.setTransitionDisplay);
+    /**
+     * The next track's source, handed to the idle deck so it can buffer before it is needed.
+     *
+     * This is the half of a transition that takes real time, and separating it from the advance is
+     * what lets the advance happen late. While this is set the app has not moved on in any other
+     * sense: the queue, the now-playing song and the progress bar all still belong to the track
+     * that is playing.
+     */
+    const [warmSrc, setWarmSrc] = useState<string | null>(null);
+    // State rather than a ref on purpose: lifting the hold has to re-run the audio bridge's
+    // autoplay effect, and only a render does that.
+    const [autoplayHeld, setAutoplayHeld] = useState(false);
+
+    const elementsRef = useRef<Record<AutomixDeckId, HTMLAudioElement | null>>({ A: null, B: null });
+    const chainsRef = useRef<Partial<Record<AutomixDeckId, AutomixDeckChain>>>({});
+    /**
+     * Which song each deck is holding, so a deck that has finished can say what it just played.
+     *
+     * `currentSong` alone cannot answer that: by the time the outgoing deck ends, the app has been
+     * on the next track for the length of the blend. Written per deck as each becomes active, which
+     * leaves the outgoing deck still naming the track it is finishing.
+     */
+    const deckSongRef = useRef<Record<AutomixDeckId, SongResult | null>>({ A: null, B: null });
+    useEffect(() => {
+        deckSongRef.current[activeDeck] = currentSong;
+    }, [activeDeck, currentSong]);
+
+    /**
+     * Asks the main process once, at startup, which weights are on disk.
+     *
+     * Without this nobody ever asks. `modelsPresent()` starts at all-false by design - it is shown to the
+     * listener, and a page promising stem separation over an empty directory is the worse wrong answer -
+     * and the only refresh in the app was the settings model section mounting. So a launch that never
+     * opened that page ran the whole session believing it had no weights: no beat grid, no stems, the
+     * badge saying compatible mode, on a machine where both files were sitting right there. Asked from
+     * here because this hook is mounted for the life of the app and is the thing whose behaviour the
+     * answer changes.
+     */
+    useEffect(() => {
+        void refreshModelAvailability().then((present) => {
+            console.log(
+                `[Automix] models on disk at startup: beat_this ${present.beat_this ? 'yes' : 'no'},`
+                + ` htdemucs ${present.htdemucs ? 'yes' : 'no'}`,
+            );
+        });
+    }, []);
+
+    /**
+     * Files away what a deck just heard, if what it heard was a whole track.
+     *
+     * Called from both ends a deck's track can reach, and the two are not interchangeable: `ended`
+     * only fires where the media really ran out, which for a blended track it never does - the
+     * fade finishes a fraction early and the deck is stopped there. So the settle path below is
+     * the one that carries almost every track, and `ended` covers the song changes that were never
+     * blended at all.
+     */
+    const harvestDeck = useCallback((deck: AutomixDeckId) => {
+        const element = elementsRef.current[deck];
+        const song = deckSongRef.current[deck];
+        const history = chainsRef.current[deck]?.analyser.levelHistory();
+        if (!element || !song || !history) return;
+        recordPlayedTail(song, history.db, history.hopSec, element.duration);
+    }, []);
+    // The session's ports are built once, before this exists, and must not close over a stale copy.
+    const harvestRef = useRef(harvestDeck);
+    harvestRef.current = harvestDeck;

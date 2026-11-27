@@ -1,0 +1,81 @@
+"""htdemucs separation, in a Python process because of one flag.
+
+worker.cjs runs every other model itself over onnxruntime-node. htdemucs is here,
+and only htdemucs, for a single reason measured in Phase 0: onnxruntime's
+`enable_mem_reuse` takes this graph's peak RSS from ~2.5GB to ~0.8GB with the
+output bit-identical - and that flag is settable ONLY from ORT's Python binding.
+onnxruntime-node has no field for it, its `extra` options are WASM-only, and it is
+an internal C++ struct bool the C API never exposes. So the memory win needs a
+Python interpreter, which the app downloads as an optional runtime and points at.
+
+This file ships WITH the app (it is our code and versioned with worker.cjs); the
+interpreter and numpy/onnxruntime are the heavy download beside it. It owns the
+whole separation - segmenting, the overlap-add window, the stem order - so the JS
+side does no DSP and cannot disagree with it about any of the three. Contract:
+
+  argv:  in_path out_path total [model_path]
+  in:    one flat float32 file, [ left(total), right(total) ]
+  out:   one flat float32 file, [ drums.L, drums.R, bass.L, bass.R, vocals.L, vocals.R ]
+
+The segment length, stem order and window are read off the reference
+implementation (demucs_onnx 0.3.4, `_chunked_separate_single`), the same three
+constants worker.cjs used before this moved out.
+"""
+import sys
+import os
+import numpy as np
+import onnxruntime as ort
+
+SOURCES = ["drums", "bass", "other", "vocals"]   # the model's own row order
+RETURNED = ["drums", "bass", "vocals"]           # what we hand back ('other' dropped)
+
+
+def segment_of(sess):
+    """Samples per inference, asked of the model rather than repeated here.
+
+    The length is welded into the exported graph - the shapes, the position tables and the
+    overlap-add normaliser are each cut for one particular window - so the model is the only
+    thing that can say what it is. A constant beside it would just be a second answer, and the
+    two disagreeing is a silent wrong-audio bug rather than a crash.
+    """
+    return sess.get_inputs()[0].shape[2]
+
+
+def build_window(segment):
+    """The reference's triangular overlap-add window: chunks step by 3/4 of a
+    segment, each faded across the quarter it shares with its neighbour, and the
+    sum divided by total weight. A chunk boundary without it is an audible seam."""
+    overlap = segment // 4
+    win = np.ones(segment, dtype=np.float32)
+    ramp = np.arange(overlap, dtype=np.float32) / (overlap - 1)
+    win[:overlap] = ramp
+    win[segment - overlap:] = ramp[::-1]
+    return win
+
+
+def make_session(model_path):
+    """One CPU session, and nothing clever around it.
+
+    There used to be a graph cache here - optimize once into a `.opt` beside the weights, load
+    THAT afterwards - plus a `--warmup` entry point and a whole IPC path for building it when a
+    download landed. All of it existed for one number: ORT's graph optimizer took 4594MB and
+    3.9s on the old 24917-node export, against 909MB and 0.35s for the run itself.
+
+    This export has 1556 nodes and no such peak. Optimizing it costs 353MB and 0.65s, and the
+    cache bought 783MB against 792MB without - inside the noise. So the cache is gone, and the
+    machinery that built it went with it.
+    """
+    so = ort.SessionOptions()
+    so.enable_cpu_mem_arena = False      # matches worker.cjs; the arena alone is ~5GB peak
+    so.enable_mem_reuse = False          # the flag this whole Python process exists for, see the top
+    so.intra_op_num_threads = 4          # a quarter of a typical machine, like worker.cjs THREADS
+    return ort.InferenceSession(model_path, sess_options=so, providers=["CPUExecutionProvider"])
+
+
+def separate(sess, left, right):
+    """left/right: 1-D float32, equal length. Returns {stem: (L, R)} for RETURNED."""
+    total = left.shape[0]
+    segment = segment_of(sess)
+    win = build_window(segment)
+    overlap = segment // 4
+    stride = segment - overlap

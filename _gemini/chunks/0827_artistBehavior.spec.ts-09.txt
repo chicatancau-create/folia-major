@@ -1,0 +1,61 @@
+            const focusedSong = (await lastCall(page, 'playSong'))!.ids[0];
+            expect(await artistFocus(page)).toBe(`song:${focusedSong}`);
+
+            // bravais 的 Esc 是逐级的阶梯（聚焦卡 → 键盘焦点 → 列表面板 → 返回），每按一次只处理一级。
+            for (let press = 0; press < (suite === 'bravais' ? 6 : 1) && (await stack(page)).length > 0; press += 1) {
+                await pressOnPage(page, 'Escape');
+                if (suite === 'bravais') await page.waitForTimeout(150);
+            }
+            await expect.poll(() => stack(page)).toEqual([]);
+            await expect(artistLayer(page)).toHaveCount(0);
+            expect((await page.evaluate(key => window.__libraryProbe!.browseSession(key), mainSessionKey))?.focusedEntryKey)
+                .toBe(`song:${focusedSong}`);
+            await openArtist(page, 'artist-main');
+            await waitForArtist(page, main.albumCount);
+            expect(await artistFocus(page)).toBe(`song:${focusedSong}`);
+        });
+
+        test('the command surface publishes the top-song actions; queueing reports the accepted count', async ({ mount, page }) => {
+            await mountProbe(mount, page, suite);
+            await openArtist(page, 'artist-main');
+            await waitForArtist(page, main.albumCount);
+            const playable = topKeys(main, true);
+            await expect.poll(async () => (await artistSurface(page))?.availableActions).toEqual(['play-top-songs', 'enqueue-top-songs', 'reload']);
+            expect(await artistSurface(page)).toMatchObject({ playableTopSongCount: playable.length, albumCount: main.albumCount, isFilterActive: false });
+
+            await clearLog(page);
+            expect(await runArtistSurface(page, 'play-top-songs')).toBe(true);
+            await expect.poll(() => calls(page, 'playAll')).toHaveLength(1);
+            expect((await lastCall(page, 'playAll'))?.ids).toEqual(playable);
+
+            await page.evaluate(keys => window.__libraryProbe!.seedQueue(keys), playable.slice(0, 3));
+            await clearLog(page);
+            expect(await runArtistSurface(page, 'enqueue-top-songs')).toBe(true);
+            await expect.poll(() => calls(page, 'addAllToQueue')).toHaveLength(1);
+            expect(await lastCall(page, 'addAllToQueue')).toMatchObject({ ids: playable, suppressToast: true, accepted: playable.length - 3 });
+            await expectTopSongsReport(page, suite, `Added ${playable.length - 3} top songs to the play queue`);
+            // 不在 availableActions 里的动作被拒绝（在线歌手没有实体可编辑）。
+            expect(await runArtistSurface(page, 'edit-entity')).toBe(false);
+
+            await back(page);
+            await expect.poll(() => artistSurface(page)).toBeNull();
+        });
+
+        test('a local artist publishes entity editing (not reload), and running it opens the host dialog', async ({ mount, page }) => {
+            await mountProbe(mount, page, suite);
+            await openArtist(page, 'local-artist');
+            await waitForArtist(page, LOCAL_ALBUM_NAMES.length);
+            await expect.poll(async () => (await artistSurface(page))?.availableActions).toEqual(['play-top-songs', 'enqueue-top-songs', 'edit-entity']);
+            expect(await runArtistSurface(page, 'edit-entity')).toBe(true);
+            await expect(page.getByRole('dialog')).toBeVisible();
+        });
+
+        test('a failed album page publishes the album retry, and running it resumes from the failed offset', async ({ mount, page }) => {
+            await mountProbe(mount, page, suite);
+            await addFault(page, { op: 'artistAlbums', target: mainTarget, offset: ARTIST_ALBUM_PAGE_SIZE, remaining: 99 });
+            await openArtist(page, 'artist-main');
+            await expect.poll(async () => (await artistSurface(page))?.availableActions ?? []).toContain('retry-albums');
+            await clearFaults(page, mainTarget);
+            await clearLog(page);
+            expect(await runArtistSurface(page, 'retry-albums')).toBe(true);
+            await waitForArtist(page, main.albumCount);

@@ -1,0 +1,91 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence } from 'framer-motion';
+import { Map as MapIcon } from 'lucide-react';
+import GridMap, { type GridMapBatchConfig } from '../directory/GridMap';
+import { Theme } from '../../../../types';
+import { Grid3DSlider, Grid3DSliderItem } from './Grid3DSlider';
+import { GridViewTabs, gridChromeClassesFor } from './GridViewTabs';
+import { filterDirectoryByVisibility, resolveSourceDirectoryIndex, resolveVisibleDirectoryIndex } from '../../../core/model/directoryVisibility';
+import type { LibraryHiddenScope } from '../../../core/contracts/directory';
+import type { LibraryDeclaredActions } from '../../../core/contracts/suite';
+import { useHiddenCollections } from '../../../core/bindings/useHiddenCollections';
+import { DEFAULT_DIRECTORY_SESSION_ID, hasDirectorySessionState } from '../../../core/model/directorySession';
+import { homeCardToDirectoryItem } from '../../../core/model/directoryItems';
+import { getLibraryDirectorySession, useLibraryDirectorySessionStore } from '../../../core/state/useLibraryDirectorySessionStore';
+import { useHomeCardPosition } from '../../../../hooks/useHomeCardPosition';
+
+// src/library/suites/grid/home/DesktopGrid3DSurface.tsx
+// Shared desktop home surface that keeps Grid3D slider and GridMap controls visually consistent.
+
+export interface DesktopGrid3DAction {
+    id: string;
+    label: React.ReactNode;
+    icon?: React.ReactNode;
+    onClick: () => void;
+    active?: boolean;
+    disabled?: boolean;
+    title?: string;
+}
+
+interface DesktopGrid3DSurfaceProps {
+    focusMemoryScope?: string;
+    title: string;
+    mapButtonLabel: string;
+    items: Grid3DSliderItem[];
+    focusedIndex: number;
+    onFocusedIndexChange: (index: number) => void;
+    onSelect: (item: Grid3DSliderItem, index: number) => void;
+    tabs?: DesktopGrid3DAction[];
+    actions?: DesktopGrid3DAction[];
+    isInteractive?: boolean;
+    isLoading?: boolean;
+    emptyMessage?: string;
+    theme: Theme;
+    isDaylight: boolean;
+    hasFloatingPlayer?: boolean;
+    /** 隐藏项的作用域（隐藏表与规则在 core：useHiddenCollectionsStore / directoryVisibility）。 */
+    playlistVisibilityScope?: LibraryHiddenScope;
+    /** 这个列表的目录会话 key（core/model/directorySession 的 directoryKey）：GridMap 的筛选与批选存在这里。 */
+    directoryKey?: string;
+    /** 网格 suite 声明的首页动作（交给 GridMap 的目录 surface 取交集）。 */
+    declaredHomeActions?: LibraryDeclaredActions;
+    batchConfig?: GridMapBatchConfig;
+    ponderControls?: 'local-grid-controls';
+    gridMapPonderScope?: 'local-grid-map-page';
+}
+
+export const DesktopGrid3DSurface: React.FC<DesktopGrid3DSurfaceProps> = ({
+    focusMemoryScope,
+    title,
+    mapButtonLabel,
+    items,
+    focusedIndex: legacyFocusedIndex,
+    onFocusedIndexChange: onLegacyFocusedIndexChange,
+    onSelect,
+    tabs = [],
+    actions = [],
+    isInteractive = true,
+    isLoading = false,
+    emptyMessage,
+    theme,
+    isDaylight,
+    hasFloatingPlayer = false,
+    playlistVisibilityScope = 'default',
+    directoryKey = DEFAULT_DIRECTORY_SESSION_ID,
+    declaredHomeActions,
+    batchConfig,
+    ponderControls,
+    gridMapPonderScope,
+}) => {
+    // GridMap 就是网格里「打开着的目录」（core 的目录会话 store 记着打开的是哪个，见 useLibraryDirectorySessionStore）：
+    // 打开地图 = openDirectory，关掉地图 = closeDirectory（退场动画结束之后：地图还在淡出，筛选结果不能先跳回全部；
+    // 关掉时的 key 记下来，退场期间换了 section 也关对的那个）。挂载不算打开、卸载不算关闭——换 suite 卸载网格时
+    // 会话留给下一套 suite。挂载时这个目录若已经打开着、会话里有筛选 / 选择 / 管理隐藏视图（例如刚从 TUI 切过来），
+    // 地图直接开着把它们显示出来；打开着却是空会话就当它关了（网格里地图关着）。
+    const [showGridMap, setShowGridMap] = useState(() => {
+        const { openDirectoryKey } = useLibraryDirectorySessionStore.getState();
+        return openDirectoryKey === directoryKey && hasDirectorySessionState(getLibraryDirectorySession(directoryKey));
+    });
+    const closingDirectoryKeyRef = useRef<string | null>(null);
+    useEffect(() => {
+        const { openDirectoryKey, closeDirectory } = useLibraryDirectorySessionStore.getState();

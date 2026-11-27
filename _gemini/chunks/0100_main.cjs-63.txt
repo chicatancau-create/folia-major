@@ -1,0 +1,83 @@
+      dualTheme = sanitizeGeneratedDualTheme(JSON.parse(jsonStr));
+
+      dualTheme.light.provider = 'OpenAI Compatible (Local)';
+      dualTheme.dark.provider = 'OpenAI Compatible (Local)';
+
+    } else {
+      const apiKey = aiCredentials.get('GEMINI_API_KEY');
+      if (!apiKey) {
+        throw new Error("GEMINI_API_KEY is not configured in settings");
+      }
+      const systemPrompt = buildThemeSystemPrompt(true);
+      const sourcePrompt = buildThemeSourcePrompt(snippet, isPureMusic, songTitle);
+      dualTheme = sanitizeGeneratedDualTheme(await generateGeminiTheme({
+        apiKey,
+        systemPrompt,
+        sourcePrompt,
+        customFetch
+      }));
+
+      dualTheme.light.provider = 'Google Gemini (Local)';
+      dualTheme.dark.provider = 'Google Gemini (Local)';
+    }
+
+    dualTheme.light.fontStyle = 'sans';
+    dualTheme.light.animationIntensity = 'normal';
+    dualTheme.dark.fontStyle = 'sans';
+    dualTheme.dark.animationIntensity = 'normal';
+    return dualTheme;
+  } catch (e) {
+    console.error(e);
+    throw new Error(e instanceof Error ? e.message : String(e));
+  }
+});
+
+// "Test connection" button in AI settings: sends "hello" using the values currently in the form
+// (not the saved ones, nothing is persisted) over the same fetch/proxy path as real AI requests.
+// Never throws: a failed connection is returned as a displayable result, and the key is not echoed.
+ipcMain.handle('ai-test-connection', async (event, payload) => {
+  if (!isTrustedMainWindowContents(event.sender)) {
+    return { ok: false, durationMs: 0, errorKind: 'invalid', error: 'Untrusted caller.' };
+  }
+  try {
+    const useSystemProxy = payload && typeof payload === 'object' && typeof payload.useSystemProxy === 'boolean'
+      ? payload.useSystemProxy
+      : (store.get('USE_SYSTEM_PROXY_FOR_AI') || false);
+    const customFetch = (url, options) => fetchWithOptionalSystemProxy(url, options, useSystemProxy);
+    // An empty key field means "use the saved key": the renderer never receives it to send back.
+    let testPayload = payload;
+    if (payload && typeof payload === 'object'
+      && (payload.apiKey === undefined || payload.apiKey === null || typeof payload.apiKey === 'string')) {
+      const resolved = aiCredentials.resolveTestApiKey(payload.provider, payload.apiKey, payload.apiUrl);
+      if (resolved.error) {
+        return { ok: false, durationMs: 0, errorKind: 'config', error: resolved.error };
+      }
+      testPayload = { ...payload, apiKey: resolved.apiKey };
+    }
+    return await runAiConnectionTest(testPayload, { customFetch });
+  } catch (e) {
+    console.error('[ai-test] failed:', e instanceof Error ? e.message : String(e));
+    return { ok: false, durationMs: 0, errorKind: 'network', error: 'Connection test failed unexpectedly.' };
+  }
+});
+
+// Word-segments the current song's lyric lines with whichever model the user configured. Shares
+// its prompt with the web handlers and with the client's copy-to-a-model-site path through
+// shared/lyricSegmentationPrompt.cjs, so all four routes ask for exactly the same thing.
+ipcMain.handle('segment-lyrics', async (event, lines) => {
+  // Held outside the try so the failure path can print what the model actually said. Without it a
+  // rejected response gives the user a stack trace and nothing to act on.
+  let rawResponse = null;
+  try {
+    const sourceLines = Array.isArray(lines) ? lines.map((line) => String(line == null ? '' : line)) : [];
+    if (sourceLines.length === 0) {
+      throw new Error('No lyric lines to segment');
+    }
+
+    const useSystemProxy = store.get('USE_SYSTEM_PROXY_FOR_AI') || false;
+    const customFetch = (url, options) => fetchWithOptionalSystemProxy(url, options, useSystemProxy);
+    console.log(`[segment-lyrics] segmenting ${sourceLines.length} lines`
+      + ` via ${store.get('AI_PROVIDER') || 'gemini'}${useSystemProxy ? ' (system proxy)' : ''}`);
+
+    rawResponse = await runAiJsonCompletion({
+      store: aiCredentials.settingsView,

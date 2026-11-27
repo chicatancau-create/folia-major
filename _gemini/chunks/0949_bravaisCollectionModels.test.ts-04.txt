@@ -1,0 +1,56 @@
+        state = reduceBravaisForm(state, { type: 'cancel' });
+        expect(state).toMatchObject({ kind: 'pick-playlist', creating: false });
+        expect(reduceBravaisForm(state, { type: 'cancel' })).toBeNull();
+        expect(reduceBravaisForm(reduceBravaisForm(null, { type: 'open-delete' }), { type: 'cancel' })).toBeNull();
+        expect(reduceBravaisForm(null, { type: 'start-create' })).toBeNull();
+    });
+});
+
+describe('status projection', () => {
+    const labels = {
+        loading: 'loading',
+        notPublic: 'not public',
+        loadFailed: (message: string) => `failed: ${message}`,
+        empty: 'empty',
+        noMatch: 'no match',
+        retry: 'retry',
+        clearFilter: 'clear',
+        syncProgress: (counts: { loaded: string; total: string } | null) => (counts ? `${counts.loaded}/${counts.total}` : 'loading'),
+        syncInterrupted: (counts: { loaded: string; total: string } | null) => (counts ? `stopped ${counts.loaded}/${counts.total}` : 'stopped'),
+        syncFailedHint: (message: string) => `hint: ${message}`,
+    };
+    const handlers = { reload: () => {}, clearFilter: () => {}, resumeSync: () => {} };
+    const base: CollectionStatusInput = {
+        status: 'ready', error: null, sync: { status: 'none' }, loadedCount: 0, totalCount: undefined,
+        itemCount: 0, matchCount: 0, isFilterActive: false,
+    };
+    const project = (input: Partial<CollectionStatusInput>) => projectCollectionStatus({ ...base, ...input }, labels, handlers, null);
+
+    it('never mixes an error with an empty collection', () => {
+        expect(project({ status: 'error', error: { kind: 'generic', message: 'x' } }).status).toMatchObject({ tone: 'error', text: 'failed: x', action: { id: 'retry' } });
+        expect(project({ status: 'error', error: { kind: 'not-public' } }).status).toMatchObject({ tone: 'error', text: 'not public' });
+        expect(project({}).status).toEqual({ tone: 'empty', text: 'empty' });
+        expect(project({ status: 'error', error: { kind: 'not-public' } }).loading).toBe(false);
+    });
+
+    it('breathes while the first page loads, says no match when the filter empties the wall', () => {
+        expect(project({ status: 'loading' })).toMatchObject({ loading: true, status: { tone: 'loading' } });
+        expect(project({ status: null })).toMatchObject({ loading: true });
+        expect(project({ itemCount: 5, isFilterActive: true }).status).toMatchObject({ tone: 'no-match', action: { id: 'clear-filter' } });
+        expect(project({ itemCount: 5, matchCount: 2, isFilterActive: true }).status).toBeUndefined();
+    });
+
+    it('shows background progress, and an interrupted sync as a resume action', () => {
+        expect(project({ itemCount: 150, sync: { status: 'syncing' } }).sync).toEqual({ state: 'syncing', label: 'loading' });
+        const counts = { loaded: '150', total: '400' };
+        const interrupted = projectCollectionStatus({ ...base, itemCount: 150, sync: { status: 'interrupted', message: 'boom', offset: 150 } }, labels, handlers, counts);
+        expect(interrupted.sync).toMatchObject({ state: 'interrupted', label: 'stopped 150/400', title: 'hint: boom' });
+        expect(interrupted.sync?.onResume).toBe(handlers.resumeSync);
+    });
+
+    it('turns action results into notices, silent on ok and busy', () => {
+        const notice = { limitReached: 'limit', dislikeFailed: 'dislike failed', failed: 'failed', stale: 'stale', unsupported: 'no' };
+        expect(describeMutationResult({ ok: true }, notice)).toBeNull();
+        expect(describeMutationResult({ ok: false, reason: 'busy' }, notice)).toBeNull();
+        expect(describeMutationResult({ ok: false, reason: 'limit-reached' }, notice)).toEqual({ text: 'limit', tone: 'info' });
+        expect(describeMutationResult({ ok: false, reason: 'failed' }, notice, { isDailyRemoval: true })).toEqual({ text: 'dislike failed', tone: 'error' });

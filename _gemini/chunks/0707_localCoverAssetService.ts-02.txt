@@ -1,0 +1,98 @@
+const persistAssetsWithConcurrency = async (
+  assetIds: string[],
+  records: Array<LocalCoverAsset | undefined>,
+  available: Set<string>,
+): Promise<void> => {
+  let nextIndex = 0;
+  const worker = async () => {
+    while (true) {
+      const index = nextIndex++;
+      if (index >= assetIds.length) return;
+      const assetId = assetIds[index];
+      try {
+        if (await persistOneAsset(assetId, records[index])) available.add(assetId);
+      } catch (error) {
+        console.warn(`[LocalCoverAsset] Failed to persist ${assetId}`, error);
+      }
+    }
+  };
+  const workerCount = Math.min(ASSET_WRITE_CONCURRENCY, assetIds.length);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+};
+
+// Persists staged payloads before the song transaction and returns records without binary fields.
+export const prepareLocalSongsCoverAssets = async (songs: LocalSong[]): Promise<LocalSong[]> => {
+  const assetIds = Array.from(new Set(songs.flatMap(song => (
+    isValidLocalCoverAssetId(song.localCoverAssetId) ? [song.localCoverAssetId] : []
+  ))));
+  const records = await appDatabase.local_cover_assets.bulkGet(assetIds);
+  const available = new Set<string>();
+
+  await persistAssetsWithConcurrency(assetIds, records, available);
+
+  return songs.map(song => {
+    if (!song.localCoverAssetId) return song;
+    if (!isValidLocalCoverAssetId(song.localCoverAssetId)) {
+      const { localCoverAssetId: _assetId, localCoverSource: _source, ...rest } = song;
+      return { ...rest, localCoverNeedsAssetMigration: true };
+    }
+    return available.has(song.localCoverAssetId)
+      ? { ...song, localCoverNeedsAssetMigration: undefined }
+      : { ...song, localCoverNeedsAssetMigration: true };
+  });
+};
+
+export const deleteUnreferencedLocalCoverAssets = async (assetIds: Iterable<string>): Promise<void> => {
+  const uniqueIds = Array.from(new Set(Array.from(assetIds).filter(isValidLocalCoverAssetId)));
+  for (const assetId of uniqueIds) {
+    const remaining = await appDatabase.local_music.where('localCoverAssetId').equals(assetId).count();
+    if (remaining > 0) continue;
+    await removeLocalCoverBinary(assetId).catch(error => {
+      console.warn(`[LocalCoverAsset] Failed to remove ${assetId} from binary storage`, error);
+    });
+    await appDatabase.local_cover_assets.delete(assetId);
+    pendingPayloads.delete(assetId);
+  }
+};
+
+const yieldToBrowser = () => new Promise<void>(resolve => window.setTimeout(resolve, 0));
+
+interface LegacyMigrationBatchResult {
+  attempted: number;
+  migrated: number;
+}
+
+const throwIfMigrationAborted = (signal: AbortSignal): void => {
+  if (!signal.aborted) return;
+  const error = new Error('Local cover migration was cancelled');
+  error.name = 'AbortError';
+  throw error;
+};
+
+// Removes a just-written orphan if cancellation happens while the external write is in flight.
+const writeLegacyBinary = async (assetId: string, blob: Blob, signal: AbortSignal) => {
+  throwIfMigrationAborted(signal);
+  const result = await writeLocalCoverBinary(assetId, blob);
+  if (signal.aborted) {
+    await removeLocalCoverBinary(assetId).catch(() => undefined);
+    throwIfMigrationAborted(signal);
+  }
+  return result;
+};
+
+const migrateLegacyAssetRecords = async (
+  failedIds: Set<string>,
+  signal: AbortSignal,
+): Promise<LegacyMigrationBatchResult> => {
+  const legacyAssets = await appDatabase.local_cover_assets
+    .filter(record => isBlob(record.blob) && !failedIds.has(record.id))
+    .limit(MIGRATION_BATCH_SIZE)
+    .toArray();
+  let migrated = 0;
+  for (const record of legacyAssets) {
+    try {
+      throwIfMigrationAborted(signal);
+      if (!isValidLocalCoverAssetId(record.id) || !isBlob(record.blob)) throw new Error('Invalid legacy asset');
+      const result = await writeLegacyBinary(record.id, record.blob, signal);
+      const descriptor = toDescriptor(record.id, result, record);
+      if (!descriptor) throw new Error('Local cover binary storage is unavailable');

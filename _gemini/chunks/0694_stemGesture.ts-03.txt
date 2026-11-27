@@ -1,0 +1,89 @@
+    const cell = Math.max(1, Math.round(cellSec * sampleRate));
+    const length = channels[0]?.length ?? 0;
+    const cells = Math.floor(length / cell);
+    const out = new Float32Array(cells);
+    for (let c = 0; c < cells; c += 1) {
+        let sum = 0;
+        for (let i = c * cell; i < (c + 1) * cell; i += 1) {
+            let frame = 0;
+            for (const channel of channels) frame += channel[i];
+            sum += (frame / channels.length) ** 2;
+        }
+        out[c] = Math.sqrt(sum / cell);
+    }
+    return out;
+};
+
+const median = (values: Float32Array | readonly number[]): number => {
+    const sorted = [...values].sort((a, b) => a - b);
+    if (!sorted.length) return 0;
+    const middle = sorted.length >> 1;
+    return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+};
+
+const db = (ratio: number) => 20 * Math.log10(Math.max(ratio, 1e-12));
+
+/**
+ * The last note the outgoing voice HOLDS inside the window, or null if it never holds one.
+ *
+ * Walked forward and kept rather than returned early, because the last one is the one an exit has to
+ * deal with. A run opens when the voice comes above the singing floor, tracks its own peak, and closes
+ * the moment the level falls more than SUSTAIN_FLAT_DB under that peak - which for a held note is the
+ * singer letting go, and for a sung phrase is the gap after a syllable. Only runs that lasted
+ * SUSTAIN_MIN_SEC survive, so the second case falls out on its own.
+ *
+ * The peak is tracked rather than fixed at the run's first cell so a note that swells stays one note. It
+ * only ever rises, which makes the band asymmetric on purpose: a note may grow without limit and is
+ * finished the moment it decays past the band. That IS the release.
+ */
+export const findSustain = (
+    /** The outgoing vocal stem's envelope over the window. */
+    vocals: Float32Array,
+    /** The outgoing mix's envelope over the same window. */
+    mix: Float32Array,
+    cellSec = CELL_SEC,
+): VocalSustain | null => {
+    const reference = Math.max(median(mix), 1e-12);
+    const floor = reference * 10 ** (REST_DB / 20);
+    const band = 10 ** (-SUSTAIN_FLAT_DB / 20);
+    const need = Math.max(1, Math.round(SUSTAIN_MIN_SEC / cellSec));
+
+    let held: VocalSustain | null = null;
+    let start = -1;
+    let peak = 0;
+    // One past the end, so a note still ringing as the window closes is closed by the loop rather
+    // than dropped - that case is the whole point and it is the one an early exit would lose.
+    for (let cell = 0; cell <= vocals.length; cell += 1) {
+        const level = cell < vocals.length ? vocals[cell] : 0;
+        if (start >= 0 && level > floor && level >= peak * band) {
+            if (level > peak) peak = level;
+            continue;
+        }
+        if (start >= 0 && cell - start >= need) {
+            held = {
+                from: start * cellSec,
+                to: cell * cellSec,
+                holdDb: db(peak / reference),
+            };
+        }
+        start = level > floor ? cell : -1;
+        peak = level;
+    }
+    return held;
+};
+
+/**
+ * How the outgoing voice leaves: cut it in a rest, otherwise let it recede.
+ *
+ * Round eleven's winner, and the ONE arm across eight pairs that the listener never once flagged as
+ * swallowing a vocal. It tied on score with "always cut at the quietest half-second" (7.53 each) and
+ * won on the annotations, the right tiebreak when the gap is under the scoring noise.
+ *
+ * The search is FREE, not snapped to the beat grid. Snapping was tried because both of round ten's
+ * confirmed wins happened to land on a beat; rendered side by side, snapping found a -12 dB moment
+ * where the free search found -28 dB on a track whose rest is barely half a second long. Two post-hoc
+ * coincidences against one measured 16 dB loss.
+ */
+export const planVocalExit = (
+    /** The outgoing vocal stem's envelope over the window. */
+    vocals: Float32Array,

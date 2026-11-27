@@ -1,0 +1,84 @@
+ * window at each end so frame `i` is centred on sample `i * HOP` rather than starting there. Load-
+ * bearing, not cosmetic - without it every beat returns half a window (23ms) late, which is most of
+ * the tolerance the whole grid is judged on.
+ *
+ * Async for the same reason `analyseTrack` is, and not optional: in the renderer this is 682ms in ONE
+ * block on a four-minute track, 1017ms on a six-minute one - not a slow function but a frozen window
+ * (lyrics stop, visualiser stops) once per analysed track. `analyseTrack` had been through this and
+ * carries the fix; this arrived later without it, which is how a closed stutter came back.
+ */
+export const melSpectrogram = async (mono: Float32Array): Promise<MelSpectrogram> => {
+    if (!filterbank) filterbank = buildFilterbank();
+    if (!hann) {
+        hann = new Float64Array(N_FFT);
+        for (let index = 0; index < N_FFT; index += 1) {
+            hann[index] = 0.5 * (1 - Math.cos((2 * Math.PI * index) / N_FFT));
+        }
+    }
+
+    const pad = N_FFT / 2;
+    const padded = new Float64Array(mono.length + 2 * pad);
+    for (let index = 0; index < pad; index += 1) {
+        // Reflect without repeating the edge sample, which is numpy's 'reflect' and torch's default.
+        padded[index] = mono[Math.min(pad - index, mono.length - 1)];
+        padded[padded.length - 1 - index] = mono[Math.max(0, mono.length - 1 - (pad - index))];
+    }
+    padded.set(mono, pad);
+
+    const frames = Math.floor((padded.length - N_FFT) / HOP) + 1;
+    if (frames <= 0) return { data: new Float32Array(0), frames: 0 };
+
+    const data = new Float32Array(frames * N_MELS);
+    const real = new Float64Array(N_FFT);
+    const imag = new Float64Array(N_FFT);
+    const magnitude = new Float64Array(N_FFT / 2 + 1);
+    // torchaudio normalises the transform by the square root of the window length.
+    const scale = 1 / Math.sqrt(N_FFT);
+
+    let yieldBy = performance.now() + YIELD_BUDGET_MS;
+    for (let frame = 0; frame < frames; frame += 1) {
+        // Checked per frame rather than per N frames: one frame is a 1024-point transform plus 128
+        // band sums, which is a fixed and small amount of work, so a time budget spends exactly as
+        // long as it says on any machine. A frame COUNT is the thing that turned out not to be an
+        // amount of work the last time this bug was fixed - see YIELD_BUDGET_MS in uiYield.
+        if (performance.now() >= yieldBy) {
+            await yieldToUi();
+            yieldBy = performance.now() + YIELD_BUDGET_MS;
+        }
+        const start = frame * HOP;
+        for (let index = 0; index < N_FFT; index += 1) {
+            real[index] = padded[start + index] * hann[index];
+            imag[index] = 0;
+        }
+        fft(real, imag);
+        for (let bin = 0; bin < magnitude.length; bin += 1) {
+            magnitude[bin] = Math.sqrt(real[bin] * real[bin] + imag[bin] * imag[bin]) * scale;
+        }
+        for (let band = 0; band < N_MELS; band += 1) {
+            const row = filterbank[band];
+            let energy = 0;
+            for (let bin = 0; bin < magnitude.length; bin += 1) energy += magnitude[bin] * row[bin];
+            data[frame * N_MELS + band] = Math.log1p(LOG_MULTIPLIER * Math.max(energy, AMIN));
+        }
+    }
+    return { data, frames };
+};
+
+export interface BeatGrid {
+    /** Every beat, in seconds. */
+    beats: number[];
+    /** The subset of those beats that start a bar. Always a subset - see `snapped` below. */
+    downbeats: number[];
+}
+
+/**
+ * Merges peaks that landed within `width` frames of each other, keeping their running mean.
+ *
+ * The model can fire on two adjacent frames for one beat; taking both would put a phantom beat 20ms
+ * from a real one, and taking the first would bias every such beat early.
+ */
+const deduplicate = (peaks: number[], width: number): number[] => {
+    if (!peaks.length) return [];
+    const merged: number[] = [];
+    let mean = peaks[0];
+    let count = 1;

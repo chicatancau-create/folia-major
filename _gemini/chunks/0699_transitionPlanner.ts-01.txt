@@ -1,0 +1,86 @@
+import type { Line } from '../../types';
+import { isInterludeLine } from '../../utils/lyrics/parserCore';
+import {
+    alignEntry,
+    barGrid,
+    quantiseToMusic,
+    snapToGrid,
+    BEATS_PER_PHRASE,
+    type Grid,
+    type TempoRelation,
+} from './musicalTime';
+import {
+    chooseTransitionStyle,
+    CUT_LEAD_SEC,
+    HEAD_BUDGET_SEC,
+    type KeyRelation,
+    type TransitionStyle,
+} from './transitionChooser';
+import type { TrackProfile } from './trackProfile';
+
+// src/services/automix/transitionPlanner.ts
+// Decides WHICH transition two songs get and HOW MUCH of the outgoing track it occupies. Pure -
+// no audio, no DOM, no clock.
+// The switch means "blend my song changes", so every song change gets one. The lyric timeline and the
+// offline profiles only choose the kind and the length: where a vocal-free window can be proven, the
+// handover lands in it; where it cannot, it still happens at the default length. The only 'hardCut'
+// left is for a track whose end is genuinely unknowable, a missing fact and not a judgement.
+
+export interface TransitionTrack {
+    /** Seconds. Non-finite (live/unknown streams) leaves nothing to schedule against. */
+    duration: number;
+    /** Timed lyric lines when available; null for instrumentals or missing lyric files. */
+    lines: Line[] | null;
+    /** Offline measurement of the file, when it has been analysed. */
+    profile?: TrackProfile | null;
+    /**
+     * Media time of the last moment this track is still singing, measured off its separated vocal.
+     *
+     * Outgoing side only, and null whenever it could not be measured: no separation in this build,
+     * the window not ready yet, or a tail with no singing in it. `lastSungMoment` is the fallback
+     * and the two are not equivalent - see there.
+     */
+    vocalEnd?: number | null;
+    /**
+     * The separated window the stem gesture holds for this end, in media time. Null if it has none.
+     *
+     * Two things at once, and deliberately the same field for both, because they are the same fact:
+     * a window that exists is a voice the gesture can hold, and its extent is how long a blend it
+     * can hold one across. Kept as an extent rather than as a boolean plus a length because the
+     * planner has to answer both questions and a pair of fields would let them disagree.
+     */
+    separated?: { from: number; to: number } | null;
+}
+
+export type TransitionKind = 'hardCut' | 'fade';
+
+export interface TransitionPlan {
+    kind: TransitionKind;
+    /** Which of the four joins this is. Decided here, realised by shapeBlend. */
+    style: TransitionStyle;
+    /** How the two keys sit together. Reported so a length can be argued with. */
+    relation: KeyRelation;
+    /** How the two tempos sit together. */
+    tempo: TempoRelation;
+    /**
+     * Rate the OUTGOING deck runs at across the transition, to meet the incoming one's tempo.
+     *
+     * One, unless the two tempos are far enough apart to hear and close enough to reconcile. This
+     * is the lever nothing else in the plan can stand in for: two tracks a tenth apart drift a beat
+     * over six seconds of overlap, and no gain curve, band split or key rule touches that.
+     */
+    stretch: number;
+    /** Mid and top correction for the incoming deck, so it arrives in the outgoing track's tone. */
+    tiltDb: [number, number];
+    /** The outgoing track is thrown into a delay as it leaves rather than simply stopping. */
+    echoThrow: boolean;
+    /** Seconds into the outgoing track where the incoming one starts and the fade begins. */
+    outStart: number;
+    /** Seconds into the incoming track to start playback from. */
+    inStart: number;
+    /**
+     * How much of the outgoing track's tail this transition occupies, in seconds.
+     *
+     * For the three overlapping styles this is the crossfade itself. For a cut it is the room the
+     * transition is given to place itself in - most of which is spent waiting, and whatever is not
+     * waited out is cut off.

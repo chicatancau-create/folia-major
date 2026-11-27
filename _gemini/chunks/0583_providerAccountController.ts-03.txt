@@ -1,0 +1,106 @@
+        return previous && sameLoginSnapshot(previous, next) ? previous : next;
+    };
+
+    const buildSnapshot = (previous: LibraryAccountSnapshot | null): LibraryAccountSnapshot => {
+        const next: LibraryAccountSnapshot = {
+            providers,
+            activeProviderId: activeProviderId(),
+            login: deriveLogin(previous?.login ?? null),
+            pendingSwitch: pending?.request ?? null,
+            logout,
+            lastLoginCompletion,
+        };
+        if (
+            previous
+            && previous.providers === next.providers
+            && previous.activeProviderId === next.activeProviderId
+            && previous.login === next.login
+            && previous.pendingSwitch === next.pendingSwitch
+            && previous.logout === next.logout
+            && previous.lastLoginCompletion === next.lastLoginCompletion
+        ) {
+            return previous;
+        }
+        return next;
+    };
+
+    snapshot = buildSnapshot(null);
+
+    const commit = (): void => {
+        if (batchDepth > 0) return;
+        const next = buildSnapshot(snapshot);
+        if (next === snapshot) return;
+        snapshot = next;
+        if (disposed) return;
+        for (const listener of [...listeners]) listener();
+    };
+
+    const batch = <T>(run: () => T): T => {
+        batchDepth += 1;
+        try {
+            return run();
+        } finally {
+            batchDepth -= 1;
+            commit();
+        }
+    };
+
+    // 存的当前平台不可用（例如 mod 源被关掉）时写回网易：不经确认、不清理、不动那个平台的账户缓存
+    // （与原 useOnlineProviderPlatform 的回落一致）。写回会再触发一次账户通知，那时已一致，不会循环。
+    const reconcileStoredProvider = (): void => {
+        if (disposed) return;
+        const stored = accounts.getStoredActiveProviderId();
+        const resolved = resolveActiveProviderId(providers, stored);
+        if (stored !== resolved) accounts.setActiveProviderId(resolved);
+    };
+
+    const handleAccountsChanged = (): void => {
+        if (disposed) return;
+        providers = reconcileProviders(providers, accounts.listProviders());
+        commit();
+        reconcileStoredProvider();
+    };
+
+    const unsubscribes = [
+        accounts.subscribe(handleAccountsChanged),
+        neteaseBackend.subscribe(commit),
+        session.subscribe(commit),
+    ];
+    // 首次回落写回推迟到微任务：宿主可能在渲染期间创建 controller，渲染中写 store 会牵动别的组件。
+    void Promise.resolve().then(reconcileStoredProvider);
+
+    // ─── 切换 ───────────────────────────────────────────────────────────
+
+    const settlePending = (result: LibrarySwitchResult): void => {
+        const current = pending;
+        if (!current) return;
+        pending = null;
+        current.resolve(result);
+    };
+
+    const openSwitchRequest = (
+        to: OnlineProviderId,
+        reason: LibraryProviderSwitchReason,
+    ): Promise<LibrarySwitchResult> => {
+        if (disposed) return Promise.resolve({ status: 'declined', providerId: to, reason: 'disposed' });
+        const from = activeProviderId();
+        if (to === from) return Promise.resolve({ status: 'switched', providerId: to, changed: false });
+        const selection = resolveProviderSelection(findProvider(to));
+        if (selection.kind === 'unavailable') {
+            return Promise.resolve({ status: 'unavailable', providerId: to, reason: selection.reason });
+        }
+        return new Promise<LibrarySwitchResult>(resolve => {
+            batch(() => {
+                // 同一时间最多一个待确认请求：旧的按 superseded 拒绝（沿用 App 的 prev?.resolve(false)）。
+                if (pending) settlePending({ status: 'declined', providerId: pending.request.to, reason: 'superseded' });
+                pending = {
+                    request: { id: ++switchSeq, from, to, reason },
+                    refreshAfterCommit: reason === 'switch',
+                    resolve,
+                };
+            });
+        });
+    };
+
+    const confirmSwitch = async (requestId: number): Promise<LibrarySwitchConfirmResult> => {
+        const current = pending;

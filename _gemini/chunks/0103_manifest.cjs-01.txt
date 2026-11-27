@@ -1,0 +1,113 @@
+// electron/modSystem/manifest.cjs
+// Pure helpers for validating Folium manifests and resolving the mod dependency graph.
+// No side effects on import so the logic stays unit-testable from test/unit/mod-system/.
+
+'use strict';
+
+/*
+ * Folium platform version. `major` is what a manifest declares (`"folium": 1`);
+ * `minor` grows with every additive change inside 1.x and is exposed to mods at
+ * runtime (`api.host.folium`, `folium.host.folium`) for feature detection.
+ */
+const FOLIUM_VERSION = Object.freeze({ major: 1, minor: 4 });
+
+// Folium 1 permission set. Anything else is rejected at validation time so a
+// mod can never claim a capability the loader does not implement (fail closed).
+// Permissions are a declaration shown in the trust dialog, not a sandbox.
+const KNOWN_PERMISSIONS = new Set([
+    'filesystem.data',
+    'render.export',
+    'runtime.playback',
+    'playback.control',
+    'net.fetch',
+    'net.embed',
+    'ui.stage',
+]);
+
+// Unfrozen surfaces a mod must opt into explicitly; they may change in any minor.
+const KNOWN_EXPERIMENTAL = new Set([
+    'omni.providers',
+    'omni.hooks',
+    'ponder.targets',
+]);
+
+/*
+ * Manifest fields that belonged to the pre-Folium draft. They are rejected with
+ * a pointed message instead of being ignored, so an old mod fails loudly rather
+ * than loading half-configured.
+ */
+const REMOVED_FIELDS = {
+    apiVersion: 'apiVersion-replaced-by-folium: declare "folium": 1 instead of "apiVersion"',
+    entry: 'entry-replaced-by-main: the Node entry is now "main" (and the renderer entry "client")',
+    visualizers: 'visualizers-moved-to-client: register visualizers from the client entry (folium.registries.visualizers)',
+};
+
+const MOD_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
+
+// Deterministic result envelope shared by all validators.
+const ok = (value) => ({ ok: true, value });
+const fail = (errors) => ({ ok: false, errors });
+
+const isNonEmptyString = (value) => typeof value === 'string' && value.trim().length > 0;
+
+/*
+ * Dependency strings in `depends` are either a bare mod id ("base-mod") or
+ * "id@^1.2.3". Only the caret range and the wildcard are supported in apiVersion 1;
+ * unsupported operators are reported as validation errors instead of being guessed.
+ */
+const parseDependency = (raw) => {
+    if (typeof raw !== 'string' || raw.trim().length === 0) {
+        return { ok: false, error: `invalid dependency entry ${JSON.stringify(raw)}` };
+    }
+    const at = raw.lastIndexOf('@');
+    if (at <= 0) {
+        return { ok: true, id: raw.trim(), range: null };
+    }
+    const id = raw.slice(0, at).trim();
+    const range = raw.slice(at + 1).trim();
+    if (!MOD_ID_PATTERN.test(id)) {
+        return { ok: false, error: `invalid dependency id in "${raw}"` };
+    }
+    if (range !== '*' && !/^\^[0-9]+\.[0-9]+\.[0-9]+$/.test(range)) {
+        return { ok: false, error: `unsupported version range "${range}" in "${raw}"` };
+    }
+    return { ok: true, id, range };
+};
+
+const parseVersion = (version) => {
+    const match = /^([0-9]+)\.([0-9]+)\.([0-9]+)$/.exec(String(version ?? '').trim());
+    if (!match) {
+        return null;
+    }
+    return { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]) };
+};
+
+const compareVersions = (left, right) => {
+    if (left.major !== right.major) return left.major - right.major;
+    if (left.minor !== right.minor) return left.minor - right.minor;
+    return left.patch - right.patch;
+};
+
+const satisfiesRange = (version, range) => {
+    if (!range || range === '*') {
+        return true;
+    }
+    const parsed = parseVersion(version);
+    if (!parsed) {
+        return false;
+    }
+    if (range.startsWith('^')) {
+        const min = parseVersion(range.slice(1));
+        if (!min) {
+            return false;
+        }
+        if (compareVersions(parsed, min) < 0) {
+            return false;
+        }
+        // Caret range: same major version.
+        return parsed.major === min.major;
+    }
+    return false;
+};
+
+/*

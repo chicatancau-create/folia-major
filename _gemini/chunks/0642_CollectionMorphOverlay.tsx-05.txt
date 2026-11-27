@@ -1,0 +1,85 @@
+        // card. Instead, the nested push's own source card is remembered for
+        // the nested back: the hero then flies back onto THE CARD THAT WAS
+        // CLICKED (e.g. the song card that opened the artist page).
+        const stackDepth = useCollectionNavigationStore.getState().snapshot?.stack.length ?? 0;
+        if (stackDepth <= 1) {
+            setLastHome(payload);
+        } else if (payload.sourceKey) {
+            setLastSource(payload, stackDepth);
+        }
+        // The composite covers this grid's hero: hide it and reveal it as the
+        // composite fades. Contrast with 'cascade', which has nothing covering
+        // the hero and must therefore leave it visible.
+        commitPlan({ kind: 'morph' });
+        setStage('flying');
+        startPolling();
+    }, [clearFastForwardTimer, clearSettleTimer, commitPlan, setLastHome, setLastSource, startPolling]);
+
+    // Did the CURRENT navigation state move in the opening direction relative
+    // to when the captured click's gesture began? A click that opens a
+    // collection (home open or nested push) always deepens the nav state after
+    // the click; a click that merely plays/centers a card leaves it identical.
+    // Comparing snapshots needs no subscription ordering — the launch effects
+    // re-run on every pending/nav change and simply do nothing until they
+    // diverge in the opening direction.
+    const navOpenedByGesture = useCallback((payload: CollectionMorphPending): boolean => {
+        const currentWasOpen = Boolean(navSnapshot);
+        const currentDepth = navSnapshot?.stack.length ?? 0;
+        const { wasOpen, depth } = payload.navAtGestureStart;
+        return (!wasOpen && currentWasOpen) || currentDepth > depth;
+    }, [navSnapshot]);
+
+    // A brand-new home-origin open starts the flight from its captured rects.
+    // Stray card clicks (play/center) never change the nav signature, so the
+    // observation window discards them instead of a phantom flight launching.
+    useEffect(() => {
+        if (
+            !enabled
+            || navigationOrigin !== 'home'
+            || !pending
+            || stage !== 'idle'
+            || !navOpenedByGesture(pending)
+        ) {
+            return;
+        }
+        launchFlight(pending);
+        ackPending();
+    }, [ackPending, enabled, launchFlight, navOpenedByGesture, navigationOrigin, pending, stage]);
+
+    // A second capture while settling/fading restarts from the new pending
+    // (e.g. quick back-out + reopen, or a nested push mid-settle) — but only
+    // when that capture's gesture actually deepened the navigation.
+    useEffect(() => {
+        if (!enabled || !pending || !flown || pending === flown || !navOpenedByGesture(pending)) {
+            return;
+        }
+        launchFlight(pending);
+        ackPending();
+    }, [ackPending, enabled, flown, launchFlight, navOpenedByGesture, pending]);
+
+    // Reverse flight: armed by the host right before backing out. It displaces
+    // any forward-flight remnant and flies the hero elements back home.
+    useEffect(() => {
+        if (!exit) {
+            return;
+        }
+        setFlown(null);
+        setTargets(null);
+        setExitPayload(exit);
+        setNestedLanding(null);
+        setNestedGaveUp(false);
+        stopNestedPoll();
+        clearSettleTimer();
+        clearFastForwardTimer();
+        acceleratedRef.current = false;
+        setFastForwarding(false);
+        setFfStart(null);
+        setStage('exiting');
+    }, [exit, clearFastForwardTimer, clearSettleTimer, stopNestedPoll]);
+
+    // Nested-back destination poll. The previous grid remounts underneath only
+    // after back is pressed, so the card this level was pushed from
+    // (exit.sourceKey) cannot be measured at arm time. Two phases, because the
+    // hero must not sit frozen while that card's own fly-in settles:
+    //
+    // 1. the card's WRAPPER is already at its final slot the moment the grid

@@ -1,0 +1,107 @@
+import { createRequire } from 'module';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+
+// test/unit/electron/macWallpaperController.test.ts
+// Locks down the macOS wallpaper controller's pure logic: CGEventType classification, the
+// desktop-level arithmetic, the test-mode switch, and the Dock auto-hide state machine with
+// injected `defaults` / `killall` executors. FFI paths (window level, event tap, CGWindowList
+// probe) need a real macOS host and are left to manual verification.
+
+const require = createRequire(import.meta.url);
+const {
+  classifyMacTapEventType,
+  computeDesktopLevel,
+  isTransparentDesktopSurface,
+  isFullDisplaySurface,
+  parseDockMarker,
+  createMacWallpaperController,
+  isMacWallpaperTestMode,
+  FINDER_DESKTOP_LAYER,
+} = require('../../../electron/macWallpaperController.cjs') as {
+  classifyMacTapEventType: (type: number) => string | null;
+  computeDesktopLevel: (iconLevel: number) => number;
+  isTransparentDesktopSurface: (layer: number, alpha: number) => boolean;
+  isFullDisplaySurface: (bounds: Rect | null, displayFrame: Rect | null) => boolean;
+  parseDockMarker: (content: string) => { autohide: '0' | 'absent'; delay: string } | null;
+  createMacWallpaperController: (options?: Record<string, unknown>) => Controller;
+  isMacWallpaperTestMode: (env: Record<string, string>, testMode?: boolean) => boolean;
+  FINDER_DESKTOP_LAYER: number;
+};
+
+interface Rect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+interface ExecCall {
+  cmd: string;
+  args: string[];
+}
+
+interface Controller {
+  isAvailable: () => boolean;
+  desktopLevel: () => number;
+  setLevel: () => boolean;
+  setCollectionBehavior: () => boolean;
+  hasPermission: () => boolean;
+  requestPermission: () => boolean;
+  isDesktopPoint: (x: number, y: number) => boolean;
+  isDockAtBottom: () => boolean;
+  start: (forward?: (evt: unknown) => void) => boolean;
+  stop: () => void;
+  isRunning: () => boolean;
+  setDockAutohide: (on: boolean) => Promise<void>;
+  restoreDock: () => Promise<void>;
+  restoreDockSync: () => void;
+  recoverStrandedDock: () => Promise<void>;
+  configureDockRecovery: () => string | null;
+  hasDockPriorState: () => boolean;
+  MOVE_THROTTLE_MS: number;
+  FINDER_DESKTOP_LAYER: number;
+}
+
+interface DockHarness {
+  controller: Controller;
+  execCalls: ExecCall[];
+  execSyncCalls: ExecCall[];
+  markerFile: string;
+  tempDir: string;
+}
+
+// defaults read autohide returns; 'autohide-delay' returns. A throw simulates a missing key.
+function createDockHarness(overrides: {
+  platform?: string;
+  autohide?: string;
+  autohideDelay?: string | null;
+  storeInitial?: Record<string, unknown>;
+} = {}): DockHarness {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'folia-macwallpaper-'));
+  const markerFile = path.join(tempDir, '.wallpaper-dock-autohidden');
+  const execCalls: ExecCall[] = [];
+  const execSyncCalls: ExecCall[] = [];
+  const store: Record<string, unknown> = { wallpaper_mode: false, ...(overrides.storeInitial ?? {}) };
+
+  const execFile = (cmd: string, args: string[], cb: (err: Error | null) => void) => {
+    execCalls.push({ cmd, args });
+    cb(null);
+  };
+  const execFileSync = (cmd: string, args: string[]) => {
+    execSyncCalls.push({ cmd, args });
+    if (args[0] === 'read' && args[2] === 'autohide') {
+      if (overrides.autohide === undefined) throw new Error('key not present');
+      return Buffer.from(`${overrides.autohide}\n`);
+    }
+    if (args[0] === 'read' && args[2] === 'autohide-delay') {
+      if (overrides.autohideDelay === undefined || overrides.autohideDelay === null) throw new Error('key not present');
+      return Buffer.from(`${overrides.autohideDelay}\n`);
+    }
+    return Buffer.from('');
+  };
+
+  const controller = createMacWallpaperController({
+    store: { get: (k: string) => store[k], set: (k: string, v: unknown) => { store[k] = v; } },

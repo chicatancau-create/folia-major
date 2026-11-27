@@ -1,0 +1,86 @@
+    (Object.keys(left) as (keyof FoliumDisplay)[]).every((key) => left[key] === right[key])
+);
+
+/** Caches a theme projection per (theme, daylight) identity so per-frame reads allocate nothing. */
+const createThemeReader = () => {
+    const cache = { source: null as Theme | null, daylight: false, value: Object.freeze(toFoliumTheme(null, false)) as FoliumTheme };
+    return (theme: Theme, isDaylight: boolean): FoliumTheme => {
+        if (cache.source !== theme || cache.daylight !== isDaylight) {
+            cache.source = theme;
+            cache.daylight = isDaylight;
+            cache.value = Object.freeze(toFoliumTheme(theme, isDaylight));
+        }
+        return cache.value;
+    };
+};
+
+export const useFoliumStageContext = (inputs: FoliumStageInputs): FoliumStageContext => {
+    const inputsRef = useRef(inputs);
+    inputsRef.current = inputs;
+    const listenersRef = useRef(new Set<() => void>());
+
+    const notify = () => {
+        listenersRef.current.forEach((listener) => {
+            try {
+                listener();
+            } catch (error) {
+                console.warn('[Folium] stage subscriber failed', error);
+            }
+        });
+    };
+
+    const { lines, songTitle, songArtist, songAlbum, staticMode, currentLineIndex, settings, currentTime, isPreview } = inputs;
+    const staticLineIndex = staticMode ? currentLineIndex : null;
+    const seed = inputs.seed === null || inputs.seed === undefined ? null : String(inputs.seed);
+
+    // One stable object until a value changes, so `getDisplay()` can be compared by identity.
+    const nextDisplay = resolveFoliumDisplay(inputs.display);
+    const displayRef = useRef<FoliumDisplay>(Object.freeze(nextDisplay));
+    if (!sameDisplay(displayRef.current, nextDisplay)) {
+        displayRef.current = Object.freeze(nextDisplay);
+    }
+    const display = displayRef.current;
+
+    const ctx = useMemo<FoliumStageContext>(() => {
+        const readTheme = createThemeReader();
+        const readSubtitleTheme = createThemeReader();
+        return Object.freeze({
+            lines: toFoliumLines(lines),
+            song: toFoliumSongFromMeta(songTitle, songArtist, songAlbum),
+            staticMode,
+            staticLineIndex,
+            seed,
+            isPreview,
+            currentTime: Object.freeze({
+                get: () => inputsRef.current.currentTime.get(),
+                on: (_event: 'change', listener: (seconds: number) => void) => currentTime.on('change', listener),
+            }),
+            getLineIndex: () => inputsRef.current.currentLineIndex,
+            isPaused: () => inputsRef.current.paused,
+            getTheme: () => readTheme(inputsRef.current.theme, inputsRef.current.isDaylight),
+            getSubtitleTheme: () => {
+                const { theme, subtitleTheme, isDaylight } = inputsRef.current;
+                return subtitleTheme ? readSubtitleTheme(subtitleTheme, isDaylight) : readTheme(theme, isDaylight);
+            },
+            getCoverUrl: () => inputsRef.current.coverUrl,
+            getDisplay: () => displayRef.current,
+            getSettings: () => inputsRef.current.settings?.get() ?? EMPTY_SETTINGS,
+            getSurface: () => inputsRef.current.surface,
+            subscribe: (listener: () => void) => {
+                listenersRef.current.add(listener);
+                return () => listenersRef.current.delete(listener);
+            },
+            audio: createFoliumAudio(() => inputsRef.current.audio ?? NO_AUDIO),
+        });
+    }, [lines, songTitle, songArtist, songAlbum, staticMode, staticLineIndex, seed, isPreview, currentTime]);
+
+    const { paused, theme, isDaylight, subtitleTheme, coverUrl } = inputs;
+    const { transparent, hostBackground } = inputs.surface;
+    // Skip the first run: a fresh mount already reads current values.
+    const primedRef = useRef(false);
+    useEffect(() => {
+        if (!primedRef.current) {
+            primedRef.current = true;
+            return;
+        }
+        notify();

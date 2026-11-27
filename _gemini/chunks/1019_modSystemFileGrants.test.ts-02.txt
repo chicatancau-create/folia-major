@@ -1,0 +1,46 @@
+    it('returns no grant id for a plain pick', async () => {
+        launch();
+        const picked = await invoke(IPC.pickFile, 'mod-a', 'video', false);
+        expect(picked.ok).toBe(true);
+        expect(picked.result.grantId).toBeUndefined();
+        expect(await fetchModUrl(picked.result.url)).toEqual({ status: 200, body: 'video-bytes' });
+    });
+
+    it('restores a persisted pick after a restart, for its own mod only', async () => {
+        launch();
+        const picked = await invoke(IPC.pickFile, 'mod-a', 'video', true);
+        const { grantId } = picked.result;
+        expect(grantId).toMatch(/^[0-9a-f]{32}$/);
+
+        launch();
+        // The previous session's URL died with it.
+        expect((await fetchModUrl(picked.result.url)).status).toBe(404);
+        const restored = await invoke(IPC.restoreFile, 'mod-a', grantId);
+        expect(restored.result).toMatchObject({ name: 'loop.mp4', size: 11, grantId });
+        expect(await fetchModUrl(restored.result.url)).toEqual({ status: 200, body: 'video-bytes' });
+        // Same URL when restored twice in one session.
+        expect((await invoke(IPC.restoreFile, 'mod-a', grantId)).result.url).toBe(restored.result.url);
+
+        expect((await invoke(IPC.restoreFile, 'mod-b', grantId)).result).toBeNull();
+    });
+
+    it('returns null once the grant is released or the file is gone', async () => {
+        launch();
+        const first = (await invoke(IPC.pickFile, 'mod-a', 'video', true)).result;
+        const second = (await invoke(IPC.pickFile, 'mod-a', 'video', true)).result;
+        expect((await invoke(IPC.releaseFile, 'mod-a', first.grantId)).result).toBe(true);
+        expect((await invoke(IPC.restoreFile, 'mod-a', first.grantId)).result).toBeNull();
+        // Already handed out: stays valid for this session.
+        expect((await fetchModUrl(first.url)).status).toBe(200);
+
+        fs.rmSync(pickedPath!);
+        launch();
+        expect((await invoke(IPC.restoreFile, 'mod-a', second.grantId)).result).toBeNull();
+    });
+
+    it('refuses a mod that is not loaded', async () => {
+        launch();
+        const response = await invoke(IPC.restoreFile, 'missing-mod', '0'.repeat(32));
+        expect(response.ok).toBe(false);
+    });
+});

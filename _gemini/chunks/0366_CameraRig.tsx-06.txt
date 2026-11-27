@@ -1,0 +1,62 @@
+        // Reading-alignment (回正): ease the camera's orientation toward the TEXT PLANE's orientation,
+        // weighted by readNeed x the shot's alignment ceiling (see ALIGN_SHOT_CEILING). Matching the
+        // text's basis means the view axis squares toward the lyric AND the camera's up follows the
+        // line's roll - a staged tilted line reads near-level on screen. Position keeps its shot
+        // offsets, so the framing keeps its spatial feel.
+        //
+        // The TARGET pose jumps at every line change (new basis, new roll/yaw), so the camera chases a
+        // SMOOTHED copy of it (alignQuatRef, always tracking - even at weight 0 - so it is never stale
+        // when a line starts): re-aligning to the next line's tilt is thereby itself a smooth pan/roll
+        // camera move, never a cut. A position snap (seek) hard-resets it alongside.
+        _alignRight.set(R.x, R.y, R.z);
+        _alignUp.set(U.x, U.y, U.z);
+        _alignFwd.set(-F.x, -F.y, -F.z);
+        _alignMatrix.makeBasis(_alignRight, _alignUp, _alignFwd);
+        _alignQuat.setFromRotationMatrix(_alignMatrix);
+        if (placement.yaw !== 0) _alignQuat.multiply(_tiltQuat.setFromAxisAngle(_AXIS_Y, placement.yaw));
+        if (placement.roll !== 0) _alignQuat.multiply(_tiltQuat.setFromAxisAngle(_AXIS_Z, placement.roll));
+        if (snapped || !alignQuatInitRef.current) {
+            alignQuatRef.current.copy(_alignQuat);
+            alignQuatInitRef.current = true;
+        } else {
+            alignQuatRef.current.slerp(_alignQuat, 1 - Math.exp(-ALIGN_TURN_RATE * delta));
+        }
+
+        // Continuous reading-need: smooth ramps around the sung window (never a binary state), scaled
+        // by the current shot's own alignment ceiling so expressive moves keep their character. Gaps
+        // ramp to zero - the spatial moves between lines stay completely free.
+        let readTarget = 0;
+        if (line) {
+            const renderEnd = getLineRenderEndTime(line);
+            const rampIn = smoothstep01((now - (line.startTime - ALIGN_LEAD_IN)) / (ALIGN_LEAD_IN + ALIGN_SETTLE));
+            const rampOut = 1 - smoothstep01((now - renderEnd) / ALIGN_RELEASE);
+            readTarget = Math.min(rampIn, rampOut) * (ALIGN_SHOT_CEILING[shotKind] ?? 0.7);
+        }
+        alignRef.current += (readTarget - alignRef.current) * (1 - Math.exp(-ALIGN_RATE * delta));
+
+        // ---- Orientation TARGET composition (allowed to kink) ----
+        // camera.lookAt above produced the pure aim orientation; everything from here composes a
+        // target only - nothing below this block writes the camera directly.
+        _lookQuat.copy(camera.quaternion);
+        _targetQuat.copy(_lookQuat).slerp(alignQuatRef.current, alignRef.current);
+
+        // Keep-in-frame on the TARGET: if the alignment blend would carry the read-head out of the
+        // safe cone (large lateral shot offsets, chaotic mode), pull the target back toward the pure
+        // aim just enough. Any threshold kink this creates is absorbed by the follower below.
+        _viewDir.subVectors(lookRef.current, camera.position).normalize();
+        _camForward.set(0, 0, -1).applyQuaternion(_targetQuat);
+        const offAxisAngle = _camForward.angleTo(_viewDir);
+        const halfV = THREE.MathUtils.degToRad(fov) / 2;
+        const halfH = Math.atan(Math.tan(halfV) * aspect);
+        const maxOffAxis = Math.min(halfV, halfH) * FRAME_KEEP_FRACTION;
+        if (offAxisAngle > maxOffAxis) {
+            _targetQuat.slerp(_lookQuat, 1 - maxOffAxis / offAxisAngle);
+        }
+
+        // ---- Orientation FOLLOWER (the only writer of camera.quaternion) ----
+        // A quaternion low-pass chasing the composed target: upstream kinks become smooth turns.
+        // Seeks (position snaps) hard-reset it so a jump-cut stays a clean cut.
+        if (snapped || !orientInitRef.current) {
+            orientRef.current.copy(_targetQuat);
+            orientInitRef.current = true;
+        } else {

@@ -1,0 +1,136 @@
+    if (getFailureCount() !== 0) {
+      store.set(WALLPAPER_WINDOWS_FAILURE_COUNT_KEY, 0);
+    }
+  }
+
+  function stopHeartbeatMonitor() {
+    if (heartbeatTimer) {
+      clearIntervalFn(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+  }
+
+  function startHeartbeatMonitor() {
+    stopHeartbeatMonitor();
+    heartbeatTimer = setIntervalFn(() => {
+      if (!helperProcess) {
+        return;
+      }
+      // Covers both a resident helper that stopped talking and one that never managed to emit
+      // its first `attached` event (hung startup) — the watchdog must not be gated on attached.
+      if (Date.now() - lastEventAt > heartbeatTimeoutMs) {
+        logWarn('[WallpaperWin] helper heartbeat timeout, killing and re-attaching');
+        killHelper();
+        // A hung session never proved itself healthy either; count it toward the crash-loop
+        // breaker or a repeatedly-hanging helper would respawn forever without degrading.
+        // killHelper drops the reference first, so the late exit event cannot double-count.
+        if (!noteFailure()) {
+          scheduleReattach();
+        }
+      }
+    }, heartbeatIntervalMs);
+    if (typeof heartbeatTimer?.unref === 'function') {
+      heartbeatTimer.unref();
+    }
+  }
+
+  function killHelper() {
+    if (!helperProcess) {
+      return;
+    }
+    const child = helperProcess;
+    helperProcess = null;
+    attached = false;
+    attaching = false;
+    stopHeartbeatMonitor();
+    stopHealthyReset();
+    try {
+      child.kill();
+    } catch {
+      // already dead
+    }
+  }
+
+  function handleFatal(message) {
+    if (degraded) {
+      return;
+    }
+    killHelper();
+    if (noteFailure()) {
+      return;
+    }
+    logWarn(`[WallpaperWin] fatal helper problem (${message}), will re-attach`);
+    scheduleReattach();
+  }
+
+  // Records one failed helper session and trips the degrade latch at the threshold (clears
+  // wallpaper_mode and hands recovery to onDegrade). Returns true when wallpaper mode was
+  // given up, so the caller stops scheduling its own recovery.
+  function noteFailure() {
+    if (recordFailure() >= crashLoopThreshold) {
+      degraded = true;
+      logError('[WallpaperWin] repeated helper failures, disabling wallpaper mode');
+      store.set(WALLPAPER_MODE_SETTING_KEY, false);
+      resetFailureCount();
+      onDegrade?.();
+      return true;
+    }
+    return false;
+  }
+
+  function stopHealthyReset() {
+    if (healthyTimer) {
+      clearTimeoutFn(healthyTimer);
+      healthyTimer = null;
+    }
+  }
+
+  function scheduleHealthyReset() {
+    stopHealthyReset();
+    healthyTimer = setTimeoutFn(() => {
+      healthyTimer = null;
+      if (helperProcess && attached && Date.now() - attachedAt >= crashLoopHealthyUptimeMs) {
+        resetFailureCount();
+      }
+    }, crashLoopHealthyUptimeMs);
+    if (typeof healthyTimer?.unref === 'function') {
+      healthyTimer.unref();
+    }
+  }
+
+  function scheduleReattach() {
+    if (degraded || reattachTimer) {
+      return;
+    }
+    reattachTimer = setTimeoutFn(() => {
+      reattachTimer = null;
+      attach();
+    }, attachRetryDelayMs);
+    if (typeof reattachTimer?.unref === 'function') {
+      reattachTimer.unref();
+    }
+  }
+
+  function handleHelperEvent(event) {
+    lastEventAt = Date.now();
+    switch (event.event) {
+      case 'attached':
+        attached = true;
+        attaching = false;
+        attachedAt = Date.now();
+        scheduleHealthyReset();
+        startHeartbeatMonitor();
+        if (typeof event.mode === 'string') {
+          onAttachMode?.(event.mode);
+        }
+        break;
+      case 'heartbeat':
+        break;
+      // Mouse reports are high frequency but never fatal; they double as liveness evidence
+      // because handleHelperEvent refreshes lastEventAt before this switch.
+      case 'mousemove':
+      case 'mousedown':
+      case 'mouseup':
+      case 'mousewheel':
+        onMouseInput?.(event);
+        break;

@@ -1,0 +1,120 @@
+    const fastForwardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    // When the current flight launched — gates the warmup of the first hero probe.
+    const flightStartedAtRef = useRef(0);
+    // Last polled hero candidate: the stability gate compares against it so a
+    // measurement taken while the incoming grid is still panning cannot become
+    // the flight target.
+    const heroCandidateRef = useRef<CollectionMorphHeroMeasured | null>(null);
+
+    // 这两个派生值要在回调里用到（handleFadeComplete 判断能不能收尾），所以放在回调之前。
+    const fading = stage === 'fading';
+    // 封面层是否要压在 hero 上多留一会儿：hero 的封面还没解码完（否则会露出灰底转圈），
+    // 而且兜底时间还没到、它也没有自己到达。只有这一层等封面，外框/标题/封锁层都不等。
+    const coverHolding = Boolean(
+        fading
+        && !heroCoverArrived
+        && !coverHoldExpired
+        && targets
+        && !targets.coverReady,
+    );
+
+    const stopPolling = useCallback(() => {
+        if (pollTimerRef.current !== null) {
+            clearInterval(pollTimerRef.current);
+            pollTimerRef.current = null;
+        }
+    }, []);
+
+    const stopNestedPoll = useCallback(() => {
+        if (nestedPollRef.current !== null) {
+            clearInterval(nestedPollRef.current);
+            nestedPollRef.current = null;
+        }
+    }, []);
+
+    const clearSettleTimer = useCallback(() => {
+        if (settleTimerRef.current !== null) {
+            clearTimeout(settleTimerRef.current);
+            settleTimerRef.current = null;
+        }
+    }, []);
+
+    const clearWatchdog = useCallback(() => {
+        if (watchdogTimerRef.current !== null) {
+            clearTimeout(watchdogTimerRef.current);
+            watchdogTimerRef.current = null;
+        }
+    }, []);
+
+    const clearFastForwardTimer = useCallback(() => {
+        if (fastForwardTimerRef.current !== null) {
+            clearTimeout(fastForwardTimerRef.current);
+            fastForwardTimerRef.current = null;
+        }
+    }, []);
+
+    const finishLifecycle = useCallback(() => {
+        stopPolling();
+        stopNestedPoll();
+        clearSettleTimer();
+        clearWatchdog();
+        clearFastForwardTimer();
+        consume();
+        setFlown(null);
+        setTargets(null);
+        setExitPayload(null);
+        setFastForwarding(false);
+        setFfStart(null);
+        setNestedLanding(null);
+        setNestedGaveUp(false);
+        setBlockerReleased(false);
+        setCoverHoldExpired(false);
+        setHeroCoverArrived(false);
+        acceleratedRef.current = false;
+        setStage('idle');
+    }, [clearFastForwardTimer, clearSettleTimer, clearWatchdog, consume, stopNestedPoll, stopPolling]);
+
+    // Settle → crossfade text/cover → fade, only after targets are known (or
+    // the poll gave up and the estimate stands in).
+    const armSettle = useCallback(() => {
+        clearSettleTimer();
+        settleTimerRef.current = setTimeout(() => {
+            settleTimerRef.current = null;
+            setStage('settling');
+        }, SETTLE_AFTER_TARGET_MS);
+    }, [clearSettleTimer]);
+
+    // 飞行停下来（framer 报这一层动画完成）就解除封锁：此刻合成层已经停在落点上，
+    // 它自己不挡点击，用户等的是「能操作」，不是「封面解码完」。
+    const handleFlightSettled = useCallback(() => {
+        setBlockerReleased(true);
+    }, []);
+
+    // 封锁层只为转场的开场一拍存在。两条触发：framer 报外框动画完成（精确）、
+    // 或者已经进入 settling/fading（结算计时器先到，比弹簧的尾巴早一点）。
+    useEffect(() => {
+        if (stage === 'settling' || stage === 'fading') {
+            setBlockerReleased(true);
+        }
+    }, [stage]);
+
+    useEffect(() => {
+        if (!targets || stage !== 'flying') {
+            return;
+        }
+        armSettle();
+    }, [targets, stage, armSettle]);
+
+    useEffect(() => {
+        if (stage !== 'settling') {
+            return;
+        }
+        clearSettleTimer();
+        settleTimerRef.current = setTimeout(() => {
+            settleTimerRef.current = null;
+            setStage('fading');
+        }, CROSSFADE_HOLD_MS);
+    }, [stage, clearSettleTimer]);
+
+    // fading 开始时 hero 的封面可能还在路上：封面层单独留一会儿（形状与标题照常按时淡出），
+    // 但不会无限期等 —— COVER_HOLD_MAX_MS 之后照淡，宁可闪一下占位。

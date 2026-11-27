@@ -1,0 +1,73 @@
+            // branch name nor the quietest-half-second answers. `receding 0.83-8.03s` reads the
+            // same whether it faded across a phrase that was ending anyway or across a note the
+            // singer was still holding, and those are opposite events - the first is invisible and
+            // the second is the one that gets reported as leaving too fast. `let go at` is the
+            // moment a fade would have cost nothing; `still holding` means there was no such
+            // moment inside the window and the fade had to cross a note that never released.
+            + (handover.exit.held === null
+                ? ', not on a held note'
+                : `, holding a ${(handover.exit.held.to - handover.exit.held.from).toFixed(2)}s note`
+                    + ` at ${handover.exit.held.holdDb.toFixed(0)}dB`
+                    + (handover.exit.held.to >= wall - 0.05
+                        ? ', still holding when the window ends'
+                        : `, let go at ${handover.exit.held.to.toFixed(2)}s`))
+            + (late > 0.01 ? `, wired ${late.toFixed(2)}s late and lined up on that` : ''),
+        );
+        return true;
+    };
+
+    /**
+     * Returns both decks to a defined idle state. The one path every ending shares.
+     *
+     * Deliberately never hands the deck role back, however the transition ended. The role decides which
+     * element React renders `audioSrc` onto, and by the time anything can go wrong the advance is already
+     * in flight: moving the role would drop the next track's source onto a different element than the one
+     * the audio bridge already called play() on, and the bridge only reacts to the *source* changing -
+     * which it did not. Nothing would ever press play again, and the listener hears the song end and then
+     * silence.
+     */
+    const settle = (options: { pauseTail: boolean; harvest?: boolean }) => {
+        diagMark(`settle (pauseTail=${options.pauseTail})`);
+        clearTimers();
+        // Before the gains are put back, because the changeover node is one of them: a stem chain
+        // left connected would keep its window playing under the next track.
+        expansionStop?.();
+        expansionStop = null;
+        stemChains.forEach(chain => chain.stop());
+        stemChains = [];
+        stemBus?.stop();
+        stemBus = null;
+        // Before anything else: a transition that ends while still holding the autoplay would
+        // leave the app with a loaded deck nothing is ever going to press play on.
+        setAutoplayHold(false);
+        const tailDeck = otherDeck(activeDeck);
+
+        if (appliedTrimDb > 0) {
+            console.log(`[Automix] held the outgoing track ${appliedTrimDb.toFixed(1)}dB down to keep it off the next one`);
+            appliedTrimDb = 0;
+        }
+
+        if (options.pauseTail) {
+            ports.getElement(tailDeck)?.pause();
+        }
+
+        // Unity on both decks, always. A deck left at zero gain is silent playback: the one
+        // failure here a listener cannot work around by pressing anything. The trim, the three
+        // tone bands, the throw and the tempo go with it, or a deck that was faded out would come
+        // back attenuated, thin, and running at the wrong speed the next time it is used.
+        const context = ports.getContext();
+        if (context) {
+            (['A', 'B'] as const).forEach(deck => {
+                const chain = ports.getChain(deck);
+                if (!chain) return;
+                rampGain(context, chain.fade, 1, 0.03);
+                rampGain(context, chain.trim, 1, 0.03);
+                resetTone(context, chain.tone);
+                resetThrow(context, chain.throw);
+                resetTempoBend(ports.getElement(deck));
+            });
+        }
+        // The tail deck is about to be paused or handed a different track; either way the line
+        // fitted to its position describes a track nobody is listening to any more.
+        clocks[tailDeck].reset();
+

@@ -1,0 +1,122 @@
+import type { Theme } from '../../../types';
+import type {
+    LoginSelfCheckResult,
+    OnlineProviderId,
+    ProviderAccountSummary,
+    ProviderCapabilities,
+    QrLoginFailureKind,
+    QrLoginMethod,
+    QrLoginState,
+} from '../../../types/onlineMusic';
+import type { LibraryHomeMessage } from './homeModel';
+
+// src/library/core/contracts/account.ts
+// 在线账户的契约（Library v2 · A1）：扫码登录会话、账户选择、切换确认与登出由 core 的账户 controller 持有，
+// 任何一套 suite 只画自己的登录界面、账户列表与确认界面，经同一个 controller 驱动流程。这里只有类型：
+// 快照、请求、各动作的判别式结果、controller 接口、controller 依赖的端口，以及 account surface 的 props 与动作 id。
+// 账户真源仍是 useOnlineProviderAccountStore，controller 只经端口读写它，不建第二份账户状态。
+// 纯规则在 core/model/accountRules（选平台、登录文案、可登出 / 可重试等派生）。
+
+// ─── 快照 ───────────────────────────────────────────────────────────────
+
+/**
+ * 登录会话的阶段（扫码状态机与原 useOnlineProviderQrLogin 的 QrUiState 一一对应，外加登录方式的两步）：
+ * - resolving-methods：正在等 provider 的登录方式发现（`resolveQrLoginMethods`），界面还不显示（与现状一致）；
+ * - choosing-method：provider 声明了多种方式、还没选，不向后端要码（QQ 两步式的第一步）；
+ * - loading：正在要二维码；waiting / scanned / confirmed / expired / error：后端报的状态（`QrLoginState`）。
+ */
+export type LibraryLoginPhase =
+    | 'resolving-methods'
+    | 'choosing-method'
+    | 'loading'
+    | QrLoginState['state'];
+
+/**
+ * 登录后端的健康（目前只有网易的本地后端会报，见 core/model/accountRules 的 resolveLoginBackendState）。
+ * failed 时二维码必然拿不到：界面以故障原因与重启入口替换二维码，重试与诊断都不显示。
+ */
+export type LibraryLoginBackendState = {
+    failed: boolean;
+    /** 后端报的错误详情（可能为空）。 */
+    detail: string | null;
+    restarting: boolean;
+    /** 故障且没有在重启中。 */
+    canRestart: boolean;
+};
+
+/** 登录界面的文案（i18n key，UI 自己翻译）。status 为 null 表示此刻不显示状态行。 */
+export type LibraryLoginCopy = {
+    title: LibraryHomeMessage;
+    note: LibraryHomeMessage;
+    status: LibraryHomeMessage | null;
+};
+
+// ─── 登录失败后的自检（规则在 core/model/loginSelfCheckRules） ─────────
+
+export type LoginSelfCheckVerdictKind =
+    /** 桌面版：内嵌后端没在运行或没有回应。 */
+    | 'backend-down'
+    /** 网页版：配置的远端 API 连不上。 */
+    | 'remote-unreachable'
+    /** QQ：系统钥匙串不可用，登录态无法加密保存，扫码确认后必然失败。 */
+    | 'credential-store'
+    | 'dns-failed'
+    /** TLS 握手阶段被重置：常见于代理、加速器、防火墙或运营商的干扰。 */
+    | 'tls-reset'
+    /** 某个域名所有地址都连不上（超时、拒绝、路由不可达等）。 */
+    | 'upstream-unreachable'
+    /** IPv4 能连上，IPv6 不行：系统可能优先走了坏掉的 IPv6（含 Teredo）。 */
+    | 'ipv6-failed'
+    /** 连接能建立，但 HTTPS 请求本身失败。 */
+    | 'https-failed'
+    | 'clock-skew'
+    | 'network-ok';
+
+export type LoginSelfCheckProxyKind = 'fake-ip' | 'system' | 'env';
+
+export type LoginSelfCheckVerdict = {
+    kind: LoginSelfCheckVerdictKind;
+    /** 补充说明：出问题的域名与错误码、后端的错误原文、时钟偏差分钟数等；没有时为 null。 */
+    detail: string | null;
+    /** 有代理参与时附加提示；没有为 null。 */
+    proxy: LoginSelfCheckProxyKind | null;
+};
+
+export type LoginSelfCheckItemId = 'backend' | 'credential-store' | 'dns' | 'ipv4' | 'ipv6' | 'https' | 'proxy' | 'clock';
+
+export type LoginSelfCheckItem = {
+    id: LoginSelfCheckItemId;
+    state: 'ok' | 'fail' | 'warn' | 'skip';
+    /** 失败或提示时的简短说明（错误码、域名）；正常时为 null。 */
+    detail: string | null;
+};
+
+/**
+ * 登录失败后的主动自检（不在手机上取消、provider 有自检能力时由会话自动跑一次）：
+ * running 时界面显示「正在检查」；done 带结构化结果与结论；failed 是自检本身出错（原文进报告）。
+ */
+export type LibraryLoginSelfCheck =
+    | { status: 'running' }
+    | { status: 'done'; result: LoginSelfCheckResult; verdict: LoginSelfCheckVerdict }
+    | { status: 'failed'; message: string };
+
+/** 同一时间最多一个登录会话；换 suite 不中断（宿主持有 controller）。 */
+export type LibraryLoginSessionSnapshot = {
+    /** 会话代次：每次要码（含重试、换登录方式）都会换新，晚到的结果按它作废。 */
+    id: number;
+    providerId: OnlineProviderId;
+    phase: LibraryLoginPhase;
+    /** provider 声明的扫码登录方式；空数组 = 单步流程。 */
+    methods: readonly QrLoginMethod[];
+    /** 多方式时已选的那个；重试保留它（否则用户会被踢回第一步）。 */
+    selectedMethodId: string | null;
+    /** 二维码图片地址；还没拿到时为空串。 */
+    qrImageUrl: string;
+    /** 失败形态（决定要不要给诊断入口）；没扫就过期不算失败，为 null。 */
+    failure: QrLoginFailureKind | null;
+    /**
+     * 后端要求的冷却（秒，向上取整，按失败那一刻算）：冷却结束前重新要码只会被拒（429），重试暂不可用。
+     * 冷却结束时自动回到 null。
+     */
+    retryCooldownSeconds: number | null;
+    /** 失败后的自检；没有失败、在手机上取消或 provider 没有自检能力时为 null。 */

@@ -1,0 +1,100 @@
+                    const prob = Math.log(freq) - logTotal + best[end + 1];
+                    // Ends are visited in ascending order, so >= keeps the longer word on a tie,
+                    // as jieba's max over (prob, end) does.
+                    if (prob >= bestProb) {
+                        bestProb = prob;
+                        bestEnd = end;
+                    }
+                }
+                end += 1;
+            }
+            if (!found) {
+                // Not even a one-character word here: the character stands alone, weighted as freq 1.
+                bestProb = Math.log(1) - logTotal + best[index + 1];
+                bestEnd = index;
+            }
+            best[index] = bestProb;
+            nextIndex[index] = bestEnd + 1;
+        }
+        return nextIndex;
+    };
+
+    /** jieba's __cut_DAG (with HMM) / __cut_DAG_NO_HMM over one Han block. */
+    const cutBlock = (text: string, hmm: boolean, out: string[]) => {
+        const bounds = new Int32Array(Array.from(text).length + 1);
+        for (let index = 0, offset = 0; offset < text.length; index += 1) {
+            offset += text.codePointAt(offset)! > 0xffff ? 2 : 1;
+            bounds[index + 1] = offset;
+        }
+        const n = bounds.length - 1;
+        const nextIndex = route(text, bounds);
+        let buffer: string[] = [];
+        const flush = () => {
+            if (buffer.length === 1) {
+                out.push(buffer[0]);
+            } else if (buffer.length > 1) {
+                const run = buffer.join('');
+                if (!freqOf(run)) cutHmm(run, out);
+                else out.push(...buffer);
+            }
+            buffer = [];
+        };
+        let latin = '';
+        for (let index = 0; index < n;) {
+            const end = nextIndex[index];
+            const word = text.slice(bounds[index], bounds[end]);
+            if (!hmm) {
+                // __cut_DAG_NO_HMM: single ASCII letters and digits run together into one word.
+                if (end - index === 1 && LATIN_CHAR.test(word)) {
+                    latin += word;
+                } else {
+                    if (latin) out.push(latin);
+                    latin = '';
+                    out.push(word);
+                }
+            } else if (end - index === 1) {
+                buffer.push(word);
+            } else {
+                flush();
+                out.push(word);
+            }
+            index = end;
+        }
+        if (hmm) flush();
+        else if (latin) out.push(latin);
+    };
+
+    const cut = (text: string, hmm = true): string[] => {
+        const out: string[] = [];
+        for (const block of splitKeep(text, RE_HAN_DEFAULT)) {
+            if (block.matched) {
+                cutBlock(block.text, hmm, out);
+                continue;
+            }
+            for (const piece of splitKeep(block.text, RE_SKIP_DEFAULT)) {
+                if (piece.matched) out.push(piece.text);
+                else out.push(...Array.from(piece.text));
+            }
+        }
+        return out;
+    };
+
+    /** jieba-rs's suggest_freq: just high enough that the word survives as one piece. */
+    const suggestFreq = (word: string) => {
+        const logFreq = cut(word, false).reduce((sum, piece) => sum + Math.log(freqOf(piece) || 1) - logTotal, 0);
+        return Math.max(Math.floor(Math.exp(logFreq + logTotal)) + 1, freqOf(word) || 1);
+    };
+
+    const addWord = (word: string, freq?: number) => {
+        const weight = freq ?? suggestFreq(word);
+        total += weight - freqOf(word);
+        logTotal = Math.log(total);
+        added.set(word, weight);
+        addedFirstCodes.add(word.charCodeAt(0));
+        const chars = Array.from(word);
+        for (let length = 1; length <= chars.length; length += 1) addedPrefixes.add(chars.slice(0, length).join(''));
+        return weight;
+    };
+
+    return { cut, addWord };
+};

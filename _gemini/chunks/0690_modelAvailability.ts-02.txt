@@ -1,0 +1,45 @@
+ * answer in place rather than downgrading a working build on one bad round trip.
+ */
+export const refreshModelAvailability = async (): Promise<AutomixModelsPresent> => {
+    const ask = typeof window !== 'undefined' ? window.electron?.getAutomixModelsPresent : undefined;
+    if (typeof ask !== 'function') return present;
+
+    let answer: { beat_this: boolean; htdemucs: boolean } | null = null;
+    try {
+        answer = await ask();
+    } catch (error) {
+        console.warn('[Automix] could not check which models are installed', error);
+        return present;
+    }
+    if (!answer) return present;
+
+    const next: AutomixModelsPresent = {
+        beat_this: answer.beat_this === true,
+        htdemucs: answer.htdemucs === true,
+    };
+    if (next.beat_this === present.beat_this && next.htdemucs === present.htdemucs) return present;
+
+    present = Object.freeze(next);
+    for (const listener of listeners) listener();
+    return present;
+};
+
+/**
+ * Re-checks disk after a run came back with nothing, so the rest of the app stops believing in an
+ * engine whose weights just vanished. The engine badge and the 表现模式 switch are drawn from this.
+ *
+ * It does NOT disable the model for the session - see `modelCanRun` for why that latch was removed.
+ * An empty answer is not evidence the runtime is broken: the worker returns the same nothing when
+ * the weights are missing and when an in-flight request was cut off by the worker restarting under
+ * it, and both of those heal on their own. So the only thing to do here is make the on-disk answer
+ * current again, and say so on the one branch that is actionable - the weights are gone.
+ */
+export const noteModelFailed = async (name: AutomixModelName): Promise<void> => {
+    const stillThere = (await refreshModelAvailability())[name];
+    if (!stillThere) console.warn(`[Automix] ${name} produced nothing and its weights are gone;`
+        + ' will use it again if they come back');
+};
+
+// Asked once as the module loads, so the answer is usually in hand before anything renders. It is
+// two `existsSync` calls behind one IPC hop; there is nothing to defer.
+void refreshModelAvailability();

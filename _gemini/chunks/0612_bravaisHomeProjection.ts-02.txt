@@ -1,0 +1,112 @@
+    if (special) item.special = special;
+    return item;
+};
+
+/**
+ * 墙上显示的条目（调用方已按隐藏视图与批量的过滤词选好了 entries）：
+ * - 可隐藏的（歌单类）带眼睛按钮；管理隐藏视图里已隐藏的灰度 + 半透明；
+ * - 批量模式（selectedIds 不为 null）里没选中的灰度 + 半透明，选中的带勾；
+ * - 私人 FM 点了直接播放（direct）。
+ */
+export const projectHomeWallItems = (
+    entries: readonly BravaisHomeEntry[],
+    {
+        hiddenIds,
+        visibilityMode,
+        selectedIds,
+        isDirect,
+        source,
+    }: {
+        hiddenIds: ReadonlySet<string>;
+        visibilityMode: LibraryDirectoryVisibilityMode;
+        /** 批量模式的选择；不在批量模式时为 null。 */
+        selectedIds: ReadonlySet<string> | null;
+        isDirect: (card: LibraryHomeCard) => boolean;
+        /** 卡片来源（特殊集合的判定按来源解释身份字段）。 */
+        source: LibraryHomeCardSource;
+    },
+    labels: HomeCardLabels,
+    cache?: BravaisHomeItemCache,
+): BravaisItem[] => entries.map(entry => {
+    const id = String(entry.id);
+    const hideable = isHideableDirectoryItem(entry);
+    const hidden = hideable && hiddenIds.has(id);
+    const selected = selectedIds ? selectedIds.has(id) : false;
+    const flags: HomeItemFlags = {
+        hideable,
+        hidden: hidden && visibilityMode !== 'browse',
+        selected,
+        dimmed: selectedIds ? !selected : visibilityMode !== 'browse' && hidden,
+        direct: isDirect(entry.card),
+    };
+    const key = flagsKey(flags);
+    const cached = cache?.get(entry.itemKey);
+    if (cached && cached.card === entry.card && cached.flags === key && cached.labels === labels) return cached.item;
+    const item = projectHomeItem(entry.card, entry.itemKey, labels, flags, resolveLibraryHomeSpecial(entry.card, source));
+    cache?.set(entry.itemKey, { card: entry.card, flags: key, labels, item });
+    return item;
+});
+
+/** 缝里一个直达入口要的东西（还没接上「打开」：surface 拿 card 去开，stage 拿 itemKey 去墙上找起点）。 */
+export type BravaisHomeShortcutSpec = {
+    special: LibraryHomeSpecialKind;
+    /** 全名（卡片名，已翻译）：入口只显示图标，它进 aria-label / title。 */
+    label: string;
+    card: LibraryHomeCard;
+    /** 这张卡在墙上的条目 key（此刻不一定在墙上：本地别的 section、被过滤掉）。 */
+    itemKey: string;
+    /** 点了直接播放、不进新层（私人 FM）。 */
+    direct: boolean;
+};
+
+/**
+ * 直达入口：这个来源里（不限当前 section）此刻真有的特殊集合，每种一个，按固定先后。被隐藏的不列（隐藏的条目不出现在
+ * 浏览里，入口同理）；过滤词不影响（入口不是墙的内容）。
+ */
+export const projectHomeShortcuts = (
+    cards: readonly LibraryHomeCard[],
+    {
+        source,
+        hiddenIds,
+        isDirect,
+    }: {
+        source: LibraryHomeCardSource;
+        hiddenIds: ReadonlySet<string>;
+        isDirect: (card: LibraryHomeCard) => boolean;
+    },
+): BravaisHomeShortcutSpec[] => {
+    const found = new Map<LibraryHomeSpecialKind, BravaisHomeShortcutSpec>();
+    for (const card of cards) {
+        const special = resolveLibraryHomeSpecial(card, source);
+        if (!special || found.has(special)) continue;
+        if (isDirectoryItemHidden(homeCardToDirectoryItem(card), hiddenIds)) continue;
+        found.set(special, { special, label: card.name, card, itemKey: homeCardItemKey(card), direct: isDirect(card) });
+    }
+    return LIBRARY_HOME_SPECIAL_ORDER.flatMap(special => {
+        const spec = found.get(special);
+        return spec ? [spec] : [];
+    });
+};
+
+export type BravaisDirectoryRowLabels = {
+    ignored: string;
+    /** 「仅本层 N 首」。 */
+    direct: (count: number) => string;
+    /** 「已选 N / M」。 */
+    selection: (selected: number, total: number) => string;
+    /** 「N 首」。 */
+    tracks: (count: number) => string;
+};
+
+/** 点一行之后要怎么改选择（三态 + 仅本层，与 GridMap 的目录树一致）。 */
+export type BravaisDirectoryRowTarget = { ids: string[]; selected: boolean };
+
+const rowSelectionTarget = (selection: LibraryDirectoryNodeSelection): BravaisDirectoryRowTarget => {
+    const next = resolveNextDirectoryNodeSelectionTarget(selection);
+    if (next === 'none') return { ids: selection.itemIds, selected: false };
+    if (next === 'direct') return { ids: selection.directItemIds, selected: true };
+    return { ids: selection.itemIds, selected: true };
+};
+
+/**
+ * 目录树面板的行与每一行被点时的选择变化。displayItems 是已按过滤词筛过的条目（与批量范围同一份）；trees 给了

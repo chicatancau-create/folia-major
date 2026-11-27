@@ -1,0 +1,77 @@
+        await expect(qqProvider.auth!.checkQr!('qr-key')).resolves.toEqual({
+            state: 'error',
+            message: 'code 800: QR login failed (stage some-future-stage, reason some-future-reason)',
+            retryAfterMs: 30000,
+            detail: {
+                code: 800,
+                message: 'QR login failed',
+                failureStage: 'some-future-stage',
+                failureReason: 'some-future-reason',
+                upstreamHttpStatus: 503,
+                upstreamGlobalCode: -1,
+                retryAfterMs: 30000,
+                lastFailure: { failureStage: 'device-bootstrap', failureReason: 'upstream-rejected', upstreamCode: -30002 },
+            },
+        });
+    });
+
+    it('reports a failed session without a cooldown, and an unexpected code, as errors rather than expiry', async () => {
+        requestMock
+            .mockResolvedValueOnce({ code: 800, message: 'QR login failed', failureStage: 'credential-exchange' })
+            .mockResolvedValueOnce({ code: 500, message: 'Internal Server Error' });
+
+        await expect(qqProvider.auth!.checkQr!('qr-key')).resolves.toMatchObject({
+            state: 'error',
+            message: 'code 800: QR login failed (stage credential-exchange, reason unknown)',
+        });
+        await expect(qqProvider.auth!.checkQr!('qr-key')).resolves.toEqual({
+            state: 'error',
+            message: 'code 500: Internal Server Error',
+            detail: { code: 500, message: 'Internal Server Error' },
+        });
+    });
+
+    it('asks for the QR with the chosen channel and fails instead of handing out an empty key or image', async () => {
+        requestMock.mockResolvedValueOnce({ code: 200, data: { unikey: 'qr-key' } });
+        await expect(qqProvider.auth!.getQrKey!('wechat')).resolves.toBe('qr-key');
+        expect(requestMock).toHaveBeenLastCalledWith('login_qr_key', { channel: 'wechat' });
+
+        requestMock.mockResolvedValueOnce({ code: 200, data: {} });
+        await expect(qqProvider.auth!.getQrKey!('qq')).rejects.toMatchObject({
+            code: 'invalid-response',
+            message: 'QQMusicApi login_qr_key returned no key',
+            cause: { code: 200, data: {} },
+        });
+
+        requestMock.mockResolvedValueOnce({ code: 200, data: {} });
+        await expect(qqProvider.auth!.createQr!('qr-key')).rejects.toMatchObject({
+            code: 'invalid-response',
+            message: 'QQMusicApi login_qr_create returned no image',
+        });
+    });
+
+    it('hands a transport failure of the QR requests on unchanged, with its HTTP status, body and cooldown', async () => {
+        const body = { code: 429, message: 'QR login is temporarily backed off', failureStage: 'qr-key', failureReason: 'local-backoff', retryAfterMs: 30000 };
+        const error = new OnlineProviderError('network', 'QQMusicApi login_qr_key failed: HTTP 429 (QR login is temporarily backed off)', 'qq', body, 429, 30000);
+        requestMock.mockRejectedValueOnce(error);
+
+        await expect(qqProvider.auth!.getQrKey!('qq')).rejects.toBe(error);
+    });
+
+    it('describes its side of the session and the last account check for the report', async () => {
+        const lines = await qqProvider.auth!.getQrLoginDiagnostics!();
+        expect(lines).toEqual([
+            'runtime: web (remote API https://qq.example.test)',
+            'session: backend session stored=yes',
+            'login channels: not declared by the backend',
+            'last account check: none',
+        ]);
+
+        transportState.hasSession = false;
+        await expect(qqProvider.auth!.getLoginStatus()).resolves.toBeNull();
+        expect((await qqProvider.auth!.getQrLoginDiagnostics!())[3]).toMatch(/^last account check: \d\d:\d\d:\d\d\.\d{3} no backend session stored$/);
+    });
+
+    it.each([
+        ['anonymous', 'login_status: the backend does not recognize the stored session'],
+        ['auth-required', 'login_status failed: QQMusicApi login required'],

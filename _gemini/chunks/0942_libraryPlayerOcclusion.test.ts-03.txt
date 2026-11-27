@@ -1,0 +1,79 @@
+        await renderSlot('nope');
+        expect(occludes()).toBe(false);
+        expect(useLibraryPlayerOcclusionStore.getState().mountedOwner).toBeNull();
+    });
+});
+
+describe('library player occlusion store', () => {
+    const owner = (suiteId: string): LibraryPlayerOcclusionOwner => ({ suiteId });
+
+    it('needs both a registration and a report from that same owner', () => {
+        const a = owner('wall');
+        const { mount, report, release } = useLibraryPlayerOcclusionStore.getState();
+        report(a, true);
+        expect(occludes()).toBe(false);
+        mount(a);
+        expect(occludes()).toBe(true);
+        release(a);
+        expect(occludes()).toBe(false);
+    });
+
+    it('does not let a stale owner release the current one', () => {
+        const a = owner('wall');
+        const b = owner('wall');
+        const { mount, report, release } = useLibraryPlayerOcclusionStore.getState();
+        mount(a);
+        mount(b);
+        report(b, true);
+        release(a);
+        expect(occludes()).toBe(true);
+    });
+
+    it('does not write the store when a report repeats the current value', () => {
+        const a = owner('wall');
+        const { mount, report } = useLibraryPlayerOcclusionStore.getState();
+        mount(a);
+        report(a, true);
+        let writes = 0;
+        const unsubscribe = useLibraryPlayerOcclusionStore.subscribe(() => { writes += 1; });
+        report(a, true);
+        report(a, true);
+        unsubscribe();
+        expect(writes).toBe(0);
+    });
+});
+
+// 2026-10-09：同一个持有者还报告透出的画面（歌词 / 模糊）。生效规则与遮挡相同：只认当前挂着的 stage，卸载、换 suite 复位。
+describe('library player backdrop channel', () => {
+    const backdrop = () => selectLibraryPlayerBackdrop(useLibraryPlayerOcclusionStore.getState());
+
+    it('follows what the mounted stage reports and resets when the slot unmounts or the suite changes', async () => {
+        await renderSlot('wall');
+        expect(backdrop()).toBe(NO_LIBRARY_PLAYER_BACKDROP);
+
+        await act(async () => backdropReporters.wall({ lyrics: true, blur: false }));
+        expect(backdrop()).toEqual({ lyrics: true, blur: false });
+        const reported = backdrop();
+        await act(async () => backdropReporters.wall({ lyrics: true, blur: false }));
+        expect(backdrop()).toBe(reported);
+
+        // 换成另一套带 stage 的 suite：旧报告不再生效，旧 stage 晚到的报告也不算。
+        const stale = backdropReporters.wall;
+        await renderSlot('other');
+        expect(backdrop()).toBe(NO_LIBRARY_PLAYER_BACKDROP);
+        await act(async () => stale({ lyrics: true, blur: true }));
+        expect(backdrop()).toBe(NO_LIBRARY_PLAYER_BACKDROP);
+        await act(async () => backdropReporters.other({ lyrics: false, blur: true }));
+        expect(backdrop()).toEqual({ lyrics: false, blur: true });
+
+        // 挂载位卸载（Home 返回 null）：复位。
+        await act(async () => root.unmount());
+        root = createRoot(container);
+        expect(backdrop()).toBe(NO_LIBRARY_PLAYER_BACKDROP);
+    });
+
+    it('is always plain for a suite without a stage', async () => {
+        await renderSlot('grid');
+        expect(backdrop()).toBe(NO_LIBRARY_PLAYER_BACKDROP);
+    });
+});

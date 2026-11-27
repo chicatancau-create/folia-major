@@ -1,0 +1,64 @@
+            expect(reopened.topSongIds).toEqual(topKeys(main));
+            expect(reopened.albumIds).toEqual(artistAlbumIds(main));
+            expect(await requests(page, 'artistDetail', mainTarget)).not.toEqual([]);
+            expect(await distinctAlbumOffsets(page, mainTarget)).toEqual(
+                range(Math.ceil(main.albumCount / ARTIST_ALBUM_PAGE_SIZE)).map(index => `${index * ARTIST_ALBUM_PAGE_SIZE}+${ARTIST_ALBUM_PAGE_SIZE}`),
+            );
+        });
+
+        test('album pages of an artist left for a nested one never land in it', async ({ mount, page }) => {
+            await mountProbe(mount, page, suite);
+            await page.evaluate(target => window.__libraryProbe!.holdPagesOf(target), mainTarget);
+            await openArtist(page, 'artist-main');
+            await expect.poll(async () => {
+                const view = await artist(page);
+                return view ? `${view.status}:${view.albumIds.length}` : 'none';
+            }).toBe(`syncing:${ARTIST_ALBUM_PAGE_SIZE}`);
+
+            // 热门歌曲 21 带着客座歌手：点它上面的歌手名压入它的歌手页。
+            await (await revealSongLink(page, suite, onlineSongId(main.topSongPrefix, 21), guest.name)).dispatchEvent('click');
+            await expect.poll(() => stack(page)).toEqual([main.name, guest.name]);
+            expect(await topDescriptor(page)).toEqual({ source: 'online', providerId: PROBE_PROVIDER_A, type: 'artist', id: guest.artistId, name: guest.name });
+            await waitForArtist(page, guest.albumCount);
+
+            await page.evaluate(target => window.__libraryProbe!.releasePagesOf(target), mainTarget);
+            await page.waitForTimeout(800);
+            const view = (await artist(page))!;
+            expect(view.detail?.name).toBe(guest.name);
+            expect(view.albumIds).toEqual(artistAlbumIds(guest));
+
+            // 返回落回 A：宿主复用 A 的资源（详情已到），不重新请求详情与热门歌曲；离开时被暂停的专辑分页
+            // 从停下的那一页（第二页）续上，放行之后晚到的那一页没有被记进去（不重复、不缺）。
+            await clearLog(page);
+            await back(page);
+            await expect.poll(() => stack(page)).toEqual([main.name]);
+            await waitForArtist(page, main.albumCount);
+            const resumed = (await artist(page))!;
+            expect(resumed.detail?.name).toBe(main.name);
+            expect(resumed.topSongIds).toEqual(topKeys(main));
+            expect(resumed.albumIds).toEqual(artistAlbumIds(main));
+            expect(await requests(page, 'artistDetail', mainTarget)).toEqual([]);
+            expect(await requests(page, 'artistSongs', mainTarget)).toEqual([]);
+            expect(await distinctAlbumOffsets(page, mainTarget)).toEqual(
+                range(Math.ceil(main.albumCount / ARTIST_ALBUM_PAGE_SIZE)).slice(1).map(index => `${index * ARTIST_ALBUM_PAGE_SIZE}+${ARTIST_ALBUM_PAGE_SIZE}`),
+            );
+        });
+    });
+
+    test.describe(`[${suite}] Navidrome and local artists`, () => {
+        test('a Navidrome artist loads its albums and the first albums\' songs as top songs', async ({ mount, page }) => {
+            await mountProbe(mount, page, suite);
+            await openArtist(page, 'navi-artist');
+            await waitForArtist(page, NAVIDROME_ARTIST_ALBUMS['navi-ar-1'].length);
+            const first = (await artist(page))!;
+            expect(first.detail).toMatchObject({ name: NAVIDROME_HOME_ARTISTS[0].name });
+            expect(first.albumIds).toEqual(NAVIDROME_ARTIST_ALBUMS['navi-ar-1']);
+            expect(first.topSongIds).toEqual(naviTopKeys('navi-ar-1'));
+            expect(first.albums.every(album => album.link.source === 'navidrome' && album.link.type === 'album')).toBe(true);
+
+            await back(page);
+            await expect(artistLayer(page)).toHaveCount(0);
+            await openArtist(page, 'navi-artist-2');
+            await waitForArtist(page, NAVIDROME_ARTIST_ALBUMS['navi-ar-2'].length);
+            const second = (await artist(page))!;
+            expect(second.detail).toMatchObject({ name: NAVIDROME_HOME_ARTISTS[1].name });

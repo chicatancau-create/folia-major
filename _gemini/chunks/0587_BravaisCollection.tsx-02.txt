@@ -1,0 +1,79 @@
+        supportsLocalTrackSorting ? { songsById: localSongsById, field: sortField, direction: sortDirection } : null
+    ), [localSongsById, sortDirection, sortField, supportsLocalTrackSorting]);
+    const view = useCollectionView({ tracks, committedQuery: filter.committedQuery, localSort });
+    const actions = useCollectionActions({ resource, snapshot, view, port: playback, collectionType: collection.type });
+    const mutationSnapshot = useCollectionMutationSnapshot(mutations);
+
+    // 命令面板：与网格、TUI 同一个构建函数，按 entry 的声明过滤；bravais 没有网格的三个局部动作（见 entry）。
+    const surfaceParams = buildCoreSurfaceParams({
+        declaredActions,
+        supportsLocalTrackSorting,
+        canReloadOnlineCollection: actions.capabilities.reload.enabled,
+        filteredTrackCount: view.contextTracks.length,
+        isFilterActive: view.isFilterActive,
+        sortField,
+        sortDirection,
+        playFiltered: actions.playScope,
+        enqueueFiltered: actions.enqueueScope,
+        setSortField,
+        setSortDirection,
+        reloadOnlineCollection: actions.reload,
+        mutationSnapshot,
+        mutations,
+    });
+    useGridSurfaceRegistration({
+        isInteractive: isActive,
+        getState: () => buildGridSurfaceState(surfaceParams),
+        run: action => runGridSurfaceAction(action, surfaceParams),
+    });
+
+    // 入口：suite 声明了、控制器也说这个集合支持（声明 ∩ 能力）。
+    const offered = useMemo(
+        () => new Set<LibraryActionId>(mutations ? resolveDeclaredMutationActions(declaredActions, mutationSnapshot.capabilities) : []),
+        [declaredActions, mutationSnapshot.capabilities, mutations],
+    );
+    const offers = useCallback((action: LibraryActionId) => offered.has(action), [offered]);
+    const declares = useCallback((action: LibraryActionId) => declaredActions.actions.includes(action), [declaredActions]);
+
+    const focus = useBravaisSessionFocus(sessionKey);
+    const { playbackKey, queuedPlaybackKeys } = useBravaisPlaybackMarks();
+    const unknownArtist = t('player.unknownArtist');
+    const allItems = useMemo(
+        () => projectCollectionTracks(view.displayTracks, view.entryKeyAt, describeBravaisTrack, unknownArtist),
+        [unknownArtist, view.displayTracks, view.entryKeyAt],
+    );
+    // 过滤时只放匹配项（序号徽标保留它在整张列表里的位置）。
+    const items = useMemo<readonly BravaisItem[]>(() => {
+        if (!view.matchIndexes) return allItems;
+        const byKey = new Map(allItems.map(item => [item.key, item]));
+        return view.matchIndexes
+            .map(index => byKey.get(view.entryKeyAt(index) ?? ''))
+            .filter((item): item is BravaisItem => Boolean(item));
+    }, [allItems, view]);
+    const trackByKey = useMemo(() => {
+        const map = new Map<string, SongResult>();
+        view.displayTracks.forEach((track, index) => {
+            const key = view.entryKeyAt(index);
+            if (key) map.set(key, track);
+        });
+        return map;
+    }, [view]);
+    const nowPlayingKey = useMemo(() => findNowPlayingKey(items, playbackKey), [items, playbackKey]);
+    const queuedKeys = useMemo(
+        () => (queuedPlaybackKeys.size ? collectQueuedKeys(items, queuedPlaybackKeys) : NO_KEYS),
+        [items, queuedPlaybackKeys],
+    );
+
+    // 表单态与结果提示。
+    const displayTitle = mutationSnapshot.renamedTo ?? collection.name;
+    const notice = useBravaisMutationNotice();
+    const latest = useRef({ trackByKey, actions, view, onOpenAlbum, onOpenArtist, onBack, onDone, declaredActions, focus });
+    latest.current = { trackByKey, actions, view, onOpenAlbum, onOpenArtist, onBack, onDone, declaredActions, focus };
+    const tracksFor = useCallback((scope: BravaisPlaylistScope): SongResult[] => {
+        if (scope.kind === 'collection') return latest.current.view.playableTracks;
+        const track = latest.current.trackByKey.get(scope.entryKey);
+        return track ? [track] : [];
+    }, []);
+    const onBackStable = useCallback(() => latest.current.onBack(), []);
+    const forms = useBravaisCollectionForms({
+        mutations,

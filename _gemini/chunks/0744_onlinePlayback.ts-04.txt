@@ -1,0 +1,69 @@
+            const bestMatch = await autoMatchBestLyric(song.name, artistName, metadata.durationMs, {
+                album: metadata.album?.name,
+                preferredSource: settingsLyricSettings.preferredAlternativeLyricSource,
+                providerCandidate: song.sourceRef?.kind === 'online'
+                    && (song.sourceRef.providerId === 'netease' || song.sourceRef.providerId === 'kugou' || song.sourceRef.providerId === 'qq')
+                    ? {
+                        providerId: song.sourceRef.providerId as 'netease' | 'kugou' | 'qq',
+                        song,
+                        lyricsResult: {
+                            lyrics: parsedLyrics,
+                            mainText: processed.mainLrc,
+                            wordByWordText: processed.yrcLrc,
+                            translationText: processed.transLrc,
+                            isPureMusic: processed.isPureMusic,
+                            chorusRanges: processed.chorusRanges,
+                        },
+                    }
+                    : undefined
+            });
+            const ownProviderId = song.sourceRef?.kind === 'online' ? song.sourceRef.providerId : null;
+            if (bestMatch && 'lyrics' in bestMatch && bestMatch.source !== ownProviderId) {
+                const overrideState: OnlineLyricsState = {
+                    lyricsSource: 'online',
+                    matchedSongId: bestMatch.id,
+                    hasOnlineOverride: true,
+                    onlineOverrideLyrics: bestMatch.lyrics,
+                    matchedLyricsSource: bestMatch.source,
+                    matchedLyricsProviderPlatform: bestMatch.matchedLyricsProviderPlatform,
+                };
+                await saveOnlineLyricsState(song, overrideState);
+                resolvedLyrics = bestMatch.lyrics;
+                finalState = overrideState;
+                onStateChange?.(overrideState);
+            } else if (bestMatch?.isPureMusic) {
+                // Checked against `true`, not with `in`: a MATCH object also carries
+                // `isPureMusic: false`, so `'isPureMusic' in bestMatch` was true for it too - and
+                // a best match from the track's own provider (which fails the branch above) then
+                // landed here and had its perfectly good lyrics thrown away as instrumental.
+                const pureMusic = markOnlineLyricsPureMusic(onlineLyricsState);
+                await saveOnlineLyricsState(song, pureMusic);
+                resolvedLyrics = null;
+                finalState = pureMusic;
+                onStateChange?.(pureMusic);
+            }
+        } catch (error) {
+            console.warn('[OnlinePlayback] Failed to auto-match best lyric:', error);
+        }
+    }
+
+    if (!isCurrent()) return;
+
+    const resolvedText = resolvedLyrics?.lines.map(line => line.fullText).join('\n') ?? '';
+    onPureMusicChange?.(
+        finalState?.lyricsSource === 'online' && typeof finalState.matchedIsPureMusic === 'boolean'
+            ? finalState.matchedIsPureMusic
+            : (resolvedLyrics ? isPureMusicLyricText(resolvedText) : processed.isPureMusic)
+    );
+
+    if (!resolvedLyrics) {
+        onLyrics(null);
+        onDone();
+        return;
+    }
+
+    onLyrics(resolvedLyrics);
+    saveToCache(lyricCacheKey, resolvedLyrics);
+    saveLyricCacheSongMetadata(song);
+    onDone();
+}

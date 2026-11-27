@@ -1,0 +1,67 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { LocalSong, SongResult } from '@/types';
+import type { ProviderCollection, ProviderPage } from '@/types/onlineMusic';
+import type { SubsonicAlbum, SubsonicSong } from '@/types/navidrome';
+import type { LibraryCollectionDescriptor } from '@/library/core/contracts/collection';
+import type { LibraryArtistLocalLibrary } from '@/library/core/contracts/artist';
+import { createArtistResource, type ArtistResourceDeps, type NavidromeArtistSource } from '@/library/core/services/artistResource';
+import { createArtistResourceRegistry } from '@/library/core/services/artistResourceRegistry';
+
+// test/unit/library/core/artistResource.test.ts
+// 歌手资源（原 ArtistGridView 的加载）：generation 丢弃被取代的应答、专辑分页与失败续页、暂停与复用、
+// 加载失败的错误态、本地 catalog 未就绪时保持 loading、dispose 之后不再写快照。
+
+type Deferred<T> = { promise: Promise<T>; resolve: (value: T) => void; reject: (error: unknown) => void };
+const deferred = <T,>(): Deferred<T> => {
+    let resolve!: (value: T) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+};
+const flush = async () => { for (let i = 0; i < 10; i += 1) await Promise.resolve(); };
+
+const online = { source: 'online', providerId: 'p', id: 'ar', name: 'Main', type: 'artist' } as LibraryCollectionDescriptor;
+const navi = { source: 'navidrome', id: 'navi-ar', name: 'Navi', type: 'artist' } as LibraryCollectionDescriptor;
+const localArtist = { source: 'local', id: 'group', entityId: 'ar1', name: 'Local', type: 'artist', songIds: [] } as unknown as LibraryCollectionDescriptor;
+
+const detail = (name = 'Main'): ProviderCollection => ({ providerId: 'p', id: 'ar', name, type: 'artist', description: 'bio' });
+const song = (id: string) => ({ id, name: id, artists: [], album: { id: 0, name: '' } } as unknown as SongResult);
+const albumPage = (offset: number, count: number, hasMore: boolean): ProviderPage<ProviderCollection> => ({
+    items: Array.from({ length: count }, (_, index) => ({ providerId: 'p', id: `al${offset + index}`, name: `Album ${offset + index}`, type: 'album' })),
+    hasMore,
+    nextOffset: offset + count,
+});
+
+/** 在线 deps：每个请求都是一个可以手动完成的 deferred，按顺序记下。 */
+const onlineDeps = () => {
+    const detailCalls: Deferred<ProviderCollection | null>[] = [];
+    const songCalls: Deferred<ProviderPage<SongResult>>[] = [];
+    const albumCalls: { offset: number; reply: Deferred<ProviderPage<ProviderCollection>> }[] = [];
+    const deps: ArtistResourceDeps = {
+        getArtistDetail: () => { const d = deferred<ProviderCollection | null>(); detailCalls.push(d); return d.promise; },
+        getArtistSongs: () => { const d = deferred<ProviderPage<SongResult>>(); songCalls.push(d); return d.promise; },
+        getArtistAlbums: (_descriptor, page) => {
+            const reply = deferred<ProviderPage<ProviderCollection>>();
+            albumCalls.push({ offset: page.offset, reply });
+            return reply.promise;
+        },
+        connectNavidrome: () => null,
+        local: { resolveCoverUrl: () => undefined, toTracks: songs => songs.map(item => song(item.id)), applyCover: track => track },
+        t: key => key,
+        wait: async () => {},
+        reportError: () => {},
+    };
+    return { deps, detailCalls, songCalls, albumCalls };
+};
+
+const answerFirstScreen = async (calls: ReturnType<typeof onlineDeps>, index = 0, name = 'Main') => {
+    calls.detailCalls[index].resolve(detail(name));
+    calls.songCalls[index].resolve({ items: [song('s1'), song('s2')], hasMore: false, nextOffset: 2 });
+    await flush();
+};
+
+describe('online artist resource', () => {
+    it('loads the detail and top songs, then pages the albums 50 at a time until hasMore is false', async () => {
+        const calls = onlineDeps();
+        const resource = createArtistResource('k', online, calls.deps);
+        expect(resource.getSnapshot().status).toBe('idle');

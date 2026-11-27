@@ -1,0 +1,77 @@
+        expect(await controller.toggleSubscribe()).toEqual({ ok: true });
+        expect(port.notifyFavoriteAlbumsChanged).toHaveBeenCalledTimes(1);
+    });
+
+    it('ignores a status that arrives after the user already toggled', async () => {
+        const { resource } = await onlineResource(publicPlaylist, [onlineSong('s0')]);
+        const status = deferred<boolean>();
+        const omni = fakeOmni({ getSubscriptionStatus: vi.fn(() => status.promise) });
+        const { controller } = setup({ descriptor: publicPlaylist, resource, omni });
+
+        controller.subscribe(() => {});
+        expect(await controller.toggleSubscribe()).toEqual({ ok: true });
+        status.resolve(false);
+        await settle();
+        expect(controller.getSnapshot().subscribed).toBe(true);
+    });
+
+    it('is not offered on a playlist the user owns', async () => {
+        const { resource } = await onlineResource(ownedPlaylist(), [onlineSong('s0')]);
+        const { controller, omni } = setup({ descriptor: ownedPlaylist(), resource });
+
+        controller.subscribe(() => {});
+        await settle();
+        expect(controller.getSnapshot().capabilities.subscribe.supported).toBe(false);
+        expect(omni.getSubscriptionStatus).not.toHaveBeenCalled();
+        expect(await controller.toggleSubscribe()).toEqual({ ok: false, reason: 'unsupported' });
+        expect(omni.subscribe).not.toHaveBeenCalled();
+    });
+});
+
+describe('source actions', () => {
+    it('renames with the trimmed name, skips no-op names and shares one pending flag', async () => {
+        const resource = createStaticCollectionResource('k', [localSong('a')]);
+        const upstream = deferred<void>();
+        const port = fakePort();
+        port.local.renamePlaylist = vi.fn(() => upstream.promise);
+        const { controller } = setup({ descriptor: localPlaylist, resource, port });
+
+        const rename = controller.rename('  New name  ');
+        expect(controller.getSnapshot()).toMatchObject({
+            sourceActionPending: true,
+            capabilities: { rename: { enabled: false, pending: true, reason: 'pending' }, exportPlaylist: { enabled: false } },
+        });
+        expect(await controller.exportPlaylist()).toEqual({ ok: false, reason: 'busy' });
+        // 只打开对话框的动作不占这个标记。
+        expect(await controller.matchSong(localSong('a'))).toEqual({ ok: true });
+        upstream.resolve();
+        expect(await rename).toEqual({ ok: true });
+        expect(port.local.renamePlaylist).toHaveBeenCalledWith('pl-1', 'New name');
+        expect(port.local.exportPlaylist).not.toHaveBeenCalled();
+        expect(port.local.matchSong).toHaveBeenCalledWith('a');
+        expect(controller.getSnapshot().sourceActionPending).toBe(false);
+
+        // 空名字、与当前显示的名字相同（刚改成的那个）都是空操作。
+        expect(await controller.rename('New name ')).toEqual({ ok: true });
+        expect(await controller.rename('   ')).toEqual({ ok: true });
+        expect(port.local.renamePlaylist).toHaveBeenCalledTimes(1);
+    });
+
+    it('shows the new name until the host catches up, without touching the descriptor', async () => {
+        const resource = await navidromeResource([naviSong('a')]);
+        const descriptor = { ...naviPlaylist };
+        const { controller, port } = setup({ descriptor, resource });
+        expect(controller.getSnapshot().renamedTo).toBeNull();
+
+        expect(await controller.rename('Renamed')).toEqual({ ok: true });
+        expect(controller.getSnapshot().renamedTo).toBe('Renamed');
+        expect(descriptor.name).toBe('Navi');
+
+        // 改回原名不是空操作：上游现在叫 Renamed。
+        expect(await controller.rename('Navi')).toEqual({ ok: true });
+        expect(port.navidrome.renamePlaylist).toHaveBeenLastCalledWith('np', 'Navi');
+        expect(controller.getSnapshot().renamedTo).toBeNull();
+
+        expect(await controller.rename('Third')).toEqual({ ok: true });
+        expect(controller.getSnapshot().renamedTo).toBe('Third');
+        // 宿主带回了新名字（或者别处改了名）：以宿主为准。

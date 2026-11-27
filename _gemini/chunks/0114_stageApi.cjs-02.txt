@@ -1,0 +1,130 @@
+  return `[${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}.${centiseconds
+    .toString()
+    .padStart(2, '0')}]`;
+};
+
+const syncTextToLrc = (syncText, timeStampFormat) => {
+  if (!Array.isArray(syncText) || syncText.length === 0) {
+    return undefined;
+  }
+
+  if (timeStampFormat && timeStampFormat !== 2) {
+    return undefined;
+  }
+
+  const lines = syncText
+    .filter((line) => typeof line?.timestamp === 'number' && typeof line?.text === 'string' && line.text.trim())
+    .map((line) => `${formatLrcTimestamp(line.timestamp)}${line.text.trim()}`);
+
+  return lines.length > 0 ? `${lines.join('\n')}\n` : undefined;
+};
+
+const normalizeLyricCandidateText = (text) =>
+  text
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .trim();
+
+const chooseBestLyricCandidate = (candidates) => {
+  if (candidates.length === 0) {
+    return undefined;
+  }
+
+  return candidates.find((candidate) => hasEnhancedWordTimeline(candidate.text)) || candidates[0];
+};
+
+const isTranslationLyricTag = (tag) => {
+  const language = typeof tag.language === 'string' ? tag.language.toLowerCase() : '';
+  const descriptor = typeof tag.descriptor === 'string' ? tag.descriptor.toLowerCase() : '';
+  const id = typeof tag.id === 'string' ? tag.id.toLowerCase() : '';
+
+  return (
+    language === 'chi' ||
+    language === 'zho' ||
+    descriptor.includes('translation') ||
+    descriptor.includes('trans') ||
+    descriptor.includes('译') ||
+    id.includes('translation') ||
+    id.includes('trans')
+  );
+};
+
+const extractLyricText = (tag) => {
+  const directSyncText = syncTextToLrc(tag.syncText, tag.timeStampFormat);
+  if (directSyncText) {
+    return { text: directSyncText, hasTimeline: true };
+  }
+
+  const value = tag.value;
+  if (typeof value === 'string' && value.trim()) {
+    return { text: value, hasTimeline: hasLrcTimeline(value) };
+  }
+
+  if (value && typeof value === 'object') {
+    const nestedSyncText = syncTextToLrc(value.syncText, value.timeStampFormat);
+    if (nestedSyncText) {
+      return { text: nestedSyncText, hasTimeline: true };
+    }
+
+    if (typeof value.text === 'string' && value.text.trim()) {
+      return { text: value.text, hasTimeline: hasLrcTimeline(value.text) };
+    }
+  }
+
+  if (typeof tag.text === 'string' && tag.text.trim()) {
+    return { text: tag.text, hasTimeline: hasLrcTimeline(tag.text) };
+  }
+
+  return { text: undefined, hasTimeline: false };
+};
+
+function createStageApi({
+  app,
+  store,
+  getMainWindow,
+  stageModeEnabledSettingKey,
+  stageModeSourceSettingKey,
+  stageApiTokenSettingKey,
+  stageApiPortSettingKey,
+  defaultStageApiPort,
+  getNeteasePort,
+  searchStageSongs,
+}) {
+  let stageServer = null;
+  let stageLyricsSession = null;
+  let stageMediaSession = null;
+  let stageActiveEntryKind = null;
+  let stageActiveSessionId = null;
+  let stageActiveSessionFiles = {
+    audioPath: null,
+    coverPath: null,
+  };
+  const stageSessionAssetIndex = new Map();
+  const pendingExternalPlayRequests = new Map();
+  const pendingStagePlayerControlRequests = new Map();
+  const pendingStagePlayerQueueRequests = new Map();
+  const stagePlayerWebSockets = new Set();
+  let stagePlayerWebSocketServer = null;
+  let stagePlayerSnapshot = null;
+  let stagePlayerTrackKey = null;
+  let stagePlayerQueueKey = null;
+  let stagePlayerPlaybackKey = null;
+  let musicMetadataModulePromise = null;
+
+  const logStage = (level, message, details) => {
+    const method = typeof console[level] === 'function' ? console[level] : console.log;
+    if (details === undefined) {
+      method(`[Stage] ${message}`);
+      return;
+    }
+    method(`[Stage] ${message}`, details);
+  };
+
+  const getConfiguredStagePort = () => {
+    const storedPort = Number(store.get(stageApiPortSettingKey));
+    return Number.isInteger(storedPort) && storedPort > 0 ? storedPort : defaultStageApiPort;
+  };
+
+  const isStageModeEnabled = () => Boolean(store.get(stageModeEnabledSettingKey));
+
+  const getStageModeSource = () => {

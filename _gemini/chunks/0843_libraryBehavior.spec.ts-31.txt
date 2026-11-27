@@ -1,0 +1,70 @@
+        const record = { flips: 0, layers: [] as string[] };
+        (window as unknown as { __bravaisStageWatch?: typeof record }).__bravaisStageWatch = record;
+        let settling = root.hasAttribute('data-bravais-settling');
+        let layer = root.getAttribute('data-bravais-layer');
+        new MutationObserver(() => {
+            const nextSettling = root.hasAttribute('data-bravais-settling');
+            if (nextSettling && !settling) record.flips += 1;
+            settling = nextSettling;
+            const nextLayer = root.getAttribute('data-bravais-layer');
+            if (nextLayer !== layer && nextLayer) record.layers.push(nextLayer);
+            layer = nextLayer;
+        }).observe(root, { attributes: true, attributeFilter: ['data-bravais-settling', 'data-bravais-layer'] });
+    });
+    const stageWatch = (page: Page) => page.evaluate(() => (
+        (window as unknown as { __bravaisStageWatch?: { flips: number; layers: string[] } }).__bravaisStageWatch!
+    ));
+    const pendingOrigin = (page: Page) => page.evaluate(async () => {
+        const modulePath = '/src/library/suites/bravais/bravaisStageStore.ts';
+        const { useBravaisStageStore } = await import(/* @vite-ignore */ modulePath);
+        return useBravaisStageStore.getState().pendingOrigin as unknown;
+    });
+    const push = (page: Page, id: ProbeFixtureId) => page.evaluate(fixtureId => window.__libraryProbe!.push(fixtureId), id);
+
+    test('entering the collection right below folds into one back: one reverse flip, no push, no origin left over', async ({ mount, page }) => {
+        await mountProbe(mount, page, 'bravais');
+        await open(page, 'online-public');
+        await waitForScope(page, expectedPlayableIndexes(fixture['online-public'].rawIndexes).length);
+        await waitForBravaisWall(page);
+        const playlist = (await layerKey(page))!;
+
+        expect(await push(page, 'online-owned')).toBe(true);
+        await expect.poll(() => stack(page)).toEqual(['Public Playlist', fixture['online-owned'].name]);
+        await waitForScope(page, expectedPlayableIndexes(fixture['online-owned'].rawIndexes).length);
+        await expect.poll(() => layerKey(page)).not.toBe(playlist);
+        await waitForBravaisWall(page);
+        const owned = (await layerKey(page))!;
+        // push 离开歌单时记下了它的布局；歌单之上的这一层还没离开过。
+        expect(await layoutMemory(page, playlist)).not.toBeNull();
+        expect(await layoutMemory(page, owned)).toBeNull();
+        // 在这一层上「打开」时 stage 会先记起点（这里模拟那一步）：折叠成返回时它要被取走丢掉。
+        await page.evaluate(async key => {
+            const modulePath = '/src/library/suites/bravais/bravaisStageStore.ts';
+            const { setBravaisPendingOrigin } = await import(/* @vite-ignore */ modulePath);
+            setBravaisPendingOrigin({ fromLayerKey: key, slotKey: '0,0,0' });
+        }, owned);
+
+        await watchStage(page);
+        expect(await push(page, 'online-public')).toBe(true);
+        await expect.poll(() => stack(page)).toEqual(['Public Playlist']);
+        await expect.poll(() => layerKey(page)).toBe(playlist);
+        await waitForBravaisWall(page);
+        await page.waitForTimeout(400);
+
+        const watch = await stageWatch(page);
+        expect(watch.layers).toEqual([playlist]);
+        expect(watch.flips).toBe(1);
+        // 返回不给离开的那一层写布局记忆（push 才写）。
+        expect(await layoutMemory(page, owned)).toBeNull();
+        expect(await pendingOrigin(page)).toBeNull();
+
+        // 之后照常压栈：再进去是一次 push（这次离开歌单又写一遍记忆），翻一次。
+        await watchStage(page);
+        expect(await push(page, 'online-owned')).toBe(true);
+        await expect.poll(() => stack(page)).toEqual(['Public Playlist', fixture['online-owned'].name]);
+        await expect.poll(() => layerKey(page)).toBe(owned);
+        await waitForBravaisWall(page);
+        await page.waitForTimeout(400);
+        expect((await stageWatch(page)).flips).toBe(1);
+    });
+

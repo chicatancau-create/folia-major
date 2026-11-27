@@ -1,0 +1,86 @@
+                        strength: 0.72,
+                    },
+                });
+                context.restore();
+            }
+
+            context.save();
+            context.translate(viewportCenterX, viewportCenterY);
+            context.scale(screenScale, screenScale);
+            context.translate(-camera.x, -camera.y);
+
+            const { activeGlowBoost, passedGlowBase } = resolveFumeGlowBases(theme.animationIntensity, glowIntensity);
+            const liveParams: FumeLiveBlockParams = { time, theme, glowIntensity, activeGlowBoost, passedGlowBase, showPrintStamp };
+            const staticLayerInput: FumeStaticLayerInput = {
+                time,
+                theme,
+                passedGlowBase,
+                passedFadeDuration,
+                overviewTextRestoreProgress,
+                snapshotScale: clamp(window.devicePixelRatio || 1, 1, 2),
+            };
+
+            const rasterLive = isGlowBlurQuantized();
+            // A little margin so glyphs entering the screen are already drawn.
+            const margin = 32 / screenScale;
+            const liveFrame = {
+                deviceScale: screenScale * (window.devicePixelRatio || 1),
+                visible: {
+                    left: camera.x - viewportCenterX / screenScale - margin,
+                    top: camera.y - viewportCenterY / screenScale - margin,
+                    right: camera.x + viewportCenterX / screenScale + margin,
+                    bottom: camera.y + viewportCenterY / screenScale + margin,
+                },
+            };
+
+            if (showText) {
+                for (const block of article.blocks) {
+                    if (!isFumeBlockOnScreen(block, camera, viewport)) {
+                        continue;
+                    }
+
+                    const timing = resolveFumeBlockTiming(
+                        block,
+                        time,
+                        lines[block.sourceLineIndex + 1]?.startTime ?? null,
+                        textHoldRatio,
+                    );
+                    const layers = resolveFumeStaticLayers(block, timing, staticLayerInput, (spec) => {
+                        let entry = staticBlockSnapshotCacheRef.current.get(spec.key);
+                        if (!entry) {
+                            const snapshot = createStaticBlockSnapshot(block, theme, spec.fill, spec.shadowBlur, spec.shadowColor);
+                            if (!snapshot) return undefined;
+                            entry = { snapshot, lastUsed: now };
+                            staticBlockSnapshotCacheRef.current.set(spec.key, entry);
+                        }
+                        entry.lastUsed = now;
+                        return entry.snapshot;
+                    });
+
+                    if (layers) {
+                        for (const { snapshot, alpha } of layers) {
+                            context.globalAlpha = alpha;
+                            context.drawImage(
+                                snapshot.canvas,
+                                block.x - snapshot.padding,
+                                block.y - snapshot.padding,
+                                block.width + snapshot.padding * 2,
+                                block.height + snapshot.padding * 2,
+                            );
+                        }
+                        context.globalAlpha = 1;
+                        continue;
+                    }
+
+                    if (!rasterLive) {
+                        drawFumeLiveBlock(context, block, timing, liveParams);
+                        continue;
+                    }
+                    const image = liveRaster.draw(block, timing, liveParams, liveFrame, now);
+                    if (image) {
+                        context.drawImage(image.canvas, 0, 0, image.width, image.height, image.x, image.y, image.worldWidth, image.worldHeight);
+                    }
+                }
+            }
+            context.restore();
+            liveRaster.sweep(now);

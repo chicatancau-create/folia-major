@@ -1,0 +1,97 @@
+    if (song.localCoverAssetId && await hasLocalCoverBinary(song.localCoverAssetId)) return song;
+    if (song.localCoverSource === 'folder') return song;
+
+    if (!localCoverAssetRequestMap.has(song.id)) {
+        localCoverAssetRequestMap.set(song.id, (async () => {
+            const fileHandle = await getAccessibleFileHandle(song);
+            if (!fileHandle) {
+                return song;
+            }
+
+            try {
+                return await extractAndPersistSongCover(song, fileHandle);
+            } catch (error) {
+                console.warn(`[LocalMusic] Failed to ensure embedded cover for ${song.fileName}:`, error);
+                fileHandleMap.delete(song.id);
+
+                try {
+                    const recoveredHandle = await recoverFileHandleFromPersistedDirectory(song);
+                    if (!recoveredHandle) {
+                        return song;
+                    }
+
+                    return await extractAndPersistSongCover(song, recoveredHandle);
+                } catch (recoveryError) {
+                    console.warn(`[LocalMusic] Failed to recover embedded cover for ${song.fileName}:`, recoveryError);
+                    return song;
+                }
+            } finally {
+                localCoverAssetRequestMap.delete(song.id);
+            }
+        })());
+    }
+
+    return await localCoverAssetRequestMap.get(song.id)!;
+}
+
+// Get audio blob from File object (for file input imports)
+export async function getAudioFromFile(file: File): Promise<string> {
+    const url = createSafeObjectUrl(await repairFlacMetadata(file, true));
+    if (!url) throw new TypeError('Local audio source must be a File or Blob');
+    return url;
+}
+
+// Delete songs by their specific IDs
+export async function deleteSongsByIds(songIds: string[]): Promise<void> {
+    const uniqueSongIds = Array.from(new Set(songIds));
+    if (uniqueSongIds.length === 0) return;
+    const allSongs = await getLocalSongs();
+    const deletedIdSet = new Set(uniqueSongIds);
+    const affectedRoots = new Set(
+        allSongs
+            .filter(song => deletedIdSet.has(song.id))
+            .map(getRootFolderName)
+            .filter((root): root is string => Boolean(root)),
+    );
+    uniqueSongIds.forEach(id => {
+        fileHandleMap.delete(id);
+        localCoverAssetRequestMap.delete(id);
+        songsWithoutEmbeddedCover.delete(id);
+    });
+    await Promise.all([
+        dbDeleteLocalSongs(uniqueSongIds),
+        ...uniqueSongIds.map(id => removeCachedCover(`cover_local_${id}`)),
+    ]);
+    await removeDeletedSongIdsFromPlaylists(uniqueSongIds);
+    await Promise.all(Array.from(affectedRoots).map(cleanupDirHandleIfUnused));
+    notifyLocalMusicUpdated();
+    console.log(`[LocalMusic] Deleted ${uniqueSongIds.length} songs by ID`);
+}
+
+// Removes an imported root from the app, including empty roots, without deleting disk files.
+export function removeImportedRoot(rootFolderName: string): Promise<void> {
+    return runLocalFolderMutation(() => removeImportedRootContents(rootFolderName));
+}
+
+async function removeImportedRootContents(rootFolderName: string): Promise<void> {
+    const normalizedRoot = normalizeLocalFolderPath(rootFolderName).split('/')[0];
+    if (!normalizedRoot) return;
+    removedRootGenerations.set(normalizedRoot, (removedRootGenerations.get(normalizedRoot) || 0) + 1);
+
+    const allSongs = await getLocalSongs();
+    const songIds = allSongs
+        .filter(song => getRootFolderName(song) === normalizedRoot)
+        .map(song => song.id);
+
+    if (songIds.length > 0) {
+        await deleteSongsByIds(songIds);
+    }
+    await Promise.all([
+        deleteDirHandle(normalizedRoot),
+        deleteLocalLibrarySnapshot(normalizedRoot),
+    ]);
+    notifyLocalMusicUpdated();
+}
+
+// Resync folder: refresh an imported folder in place using the persisted root handle
+export async function resyncFolder(folderName: string): Promise<LocalSong[] | null> {

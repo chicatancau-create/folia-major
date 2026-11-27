@@ -1,0 +1,75 @@
+        expect(isSamePlateBlock(whole, buildPlateBlock(2, 1, more, null, NO_REFLOW, null))).toBe(false);
+    });
+});
+
+describe('collectMountedBlocks', () => {
+    it('lists each block once, in mount order', () => {
+        const slots = [...blocks([1], [0]).slice(0, 2), ...blocks([0], [0]).slice(5, 7), ...blocks([1], [0]).slice(4, 5)];
+        expect([...collectMountedBlocks(slots).keys()]).toEqual(['1,0', '0,0']);
+    });
+});
+
+describe('plate frame', () => {
+    it('bleeds 2px to the left and top only, into the previous block’s trailing gap', () => {
+        expect(getPlateFrame(0, 0, null)).toEqual({
+            x: block.x - PLATE_BLEED,
+            y: block.y - PLATE_BLEED,
+            width: block.width + PLATE_BLEED,
+            height: block.height + PLATE_BLEED,
+        });
+        // 2px 落在前一块的尾部缝隙（GAP = 8）里，不碰前一块的磁贴；右 / 下止于本块尾部缝隙末尾，不碰下一块的磁贴。
+        const previous = getBlockSlots(-1, 0, metrics);
+        expect(Math.max(...previous.map(slot => slot.x + slot.width))).toBeLessThanOrEqual(block.x - PLATE_BLEED);
+        const next = getBlockSlots(1, 0, metrics);
+        const frame = getPlateFrame(0, 0, null);
+        expect(Math.min(...next.map(slot => slot.x))).toBeGreaterThanOrEqual(frame.x + frame.width);
+    });
+
+    it('bleeds a whole gap on the first column right of the seam', () => {
+        const anchorX = getSeamBoundaryX(1, metrics);
+        expect(isLeftOfAnchor(0, anchorX)).toBe(true);
+        expect(isLeftOfAnchor(1, anchorX)).toBe(false);
+        expect(getPlateFrame(1, 0, anchorX).x).toBe(getBlockRect(1, 0).x - metrics.gap);
+        expect(getPlateFrame(2, 0, anchorX).x).toBe(getBlockRect(2, 0).x - PLATE_BLEED);
+        expect(getPlateFrame(0, 0, anchorX).x).toBe(getBlockRect(0, 0).x - PLATE_BLEED);
+    });
+
+    it('leaves the open seam clear and closes up to both of its edges', () => {
+        const anchorX = getSeamBoundaryX(1, metrics);
+        const view = { width: 1600, height: 900, scale: 0.76 };
+        for (const openWidth of [300, 74, 16]) {
+            const frame = computeBravaisFrame({ center: { x: anchorX, y: 0 }, view, anchorX, openWidth, contentWidth: openWidth, hidden: false });
+            const seamLeft = frame.seam.x - frame.seam.width / 2;
+            const seamRight = frame.seam.x + frame.seam.width / 2;
+            const left = getPlateFrame(0, 0, anchorX);
+            const right = getPlateFrame(1, 0, anchorX);
+            const leftEdge = frame.left.x + (left.x + left.width) * frame.scale;
+            const rightEdge = frame.right.x + right.x * frame.scale;
+            expect(leftEdge).toBeCloseTo(seamLeft, 6);
+            expect(rightEdge).toBeCloseTo(seamRight, 6);
+        }
+    });
+});
+
+describe('buildPlatePath', () => {
+    it('draws the frame and each hole relative to the frame origin', () => {
+        const frame = { x: 100, y: 50, width: 200, height: 100 };
+        expect(buildPlatePath(frame, [{ x: 110, y: 60, width: 20, height: 10 }]))
+            .toBe('M0 0h200v100h-200ZM10 10h20v10h-20Z');
+    });
+
+    it('clips holes to the frame (an overshooting reflow must not fill outside the block)', () => {
+        const frame = { x: 0, y: 0, width: 100, height: 100 };
+        expect(buildPlatePath(frame, [{ x: 90, y: -5, width: 20, height: 20 }, { x: 200, y: 0, width: 10, height: 10 }]))
+            .toBe('M0 0h100v100h-100ZM90 0h10v15h-10Z');
+    });
+
+    it('splits overlapping holes into disjoint rects (two windows crossing mid-reflow; evenodd would fill the overlap back in)', () => {
+        const frame = { x: 0, y: 0, width: 100, height: 100 };
+        expect(buildPlatePath(frame, [{ x: 10, y: 10, width: 40, height: 20 }, { x: 30, y: 10, width: 40, height: 20 }]))
+            .toBe('M0 0h100v100h-100ZM10 10h60v20h-60Z');
+    });
+
+    it('builds the block plate from its windows', () => {
+        const plate = buildPlateBlock(0, 0, partial, null, NO_REFLOW, null);
+        expect(plate).toMatchObject({ key: '0,0', column: 0, row: 0, ...getPlateFrame(0, 0, null) });

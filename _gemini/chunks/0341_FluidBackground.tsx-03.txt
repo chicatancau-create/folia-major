@@ -1,0 +1,79 @@
+    const [coverLayers, setCoverLayers] = useState<Array<{ url: string; sourceCover: string; key: number }>>([]);
+    const [readyCoverKeys, setReadyCoverKeys] = useState<Set<number>>(() => new Set());
+    useEffect(() => {
+        if (isIOSSafari) return undefined;
+        if (!coverUrl) { setCoverLayers([]); return undefined; }
+        let cancelled = false;
+        void buildDownscaledCover(coverUrl, COVER_BLUR_SOURCE_MAX).then((smallUrl) => {
+            if (cancelled) return;
+            const src = smallUrl ?? coverUrl;
+            setCoverLayers((prev) => {
+                const top = prev[prev.length - 1];
+                if (top && top.sourceCover === coverUrl) return prev;
+                coverKeyRef.current += 1;
+                // Keep only the current top (to fade out beneath the newcomer) plus the newcomer.
+                return [...(top ? [top] : []), { url: src, sourceCover: coverUrl, key: coverKeyRef.current }];
+            });
+        });
+        return () => { cancelled = true; };
+    }, [coverUrl, isIOSSafari]);
+    const markCoverReady = useCallback((key: number) => {
+        setReadyCoverKeys((prev) => (prev.has(key) ? prev : new Set(prev).add(key)));
+    }, []);
+
+    const iosDisplayCoverUrl = isIOSSafari ? (softFocusCoverUrl ?? coverUrl ?? null) : null;
+    const isSoftFocusReady = isIOSSafari && Boolean(softFocusCoverUrl);
+    const coverLayerStyle = useMemo<React.CSSProperties>(() => {
+        if (isIOSSafari) {
+            return {
+                transform: `scale(${isSoftFocusReady ? 1.28 : 1.2}) translateZ(0)`,
+                opacity: isSoftFocusReady ? 0.94 : 0.3,
+                willChange: 'transform, opacity',
+                backfaceVisibility: 'hidden',
+                WebkitBackfaceVisibility: 'hidden',
+            };
+        }
+
+        return {
+            filter: 'blur(40px)',
+            transform: 'scale(1.5) translateZ(0)',
+            opacity: 1,
+            willChange: 'transform, opacity, filter',
+            backfaceVisibility: 'hidden',
+            WebkitBackfaceVisibility: 'hidden',
+        };
+    }, [isIOSSafari, isSoftFocusReady]);
+
+    return (
+        <div
+            className="absolute inset-0 w-full h-full overflow-hidden pointer-events-none z-0"
+            style={{
+                isolation: 'isolate',
+                contain: 'paint',
+                transform: 'translateZ(0)',
+            }}
+        >
+            {/* Background Image / Fallback */}
+            {coverUrl ? (
+                <>
+                    {isIOSSafari ? (
+                        <img
+                            src={iosDisplayCoverUrl ?? coverUrl}
+                            alt=""
+                            aria-hidden="true"
+                            draggable={false}
+                            decoding="async"
+                            className="absolute inset-0 w-full h-full object-cover transition-opacity duration-700 ease-out"
+                            style={coverLayerStyle}
+                        />
+                    ) : (
+                        // Cross-fade the cover on song change instead of hard-swapping the <img src>: the
+                        // outgoing cover fades out while the incoming one fades in (both mounted during the
+                        // change), so the world's backdrop glides between songs like the camera does.
+                        // The opacity is animated on a WRAPPER div, not on the blurred <img>: animating
+                        // opacity directly on a blur(40px) layer makes the browser re-rasterise the blur
+                        // every frame and tile-flicker it, so the blur stays baked (rasterised once) on the
+                        // static img while only the cheap composited wrapper fades.
+                        coverLayers.map((layer, index) => {
+                            const isTop = index === coverLayers.length - 1;
+                            const ready = readyCoverKeys.has(layer.key);

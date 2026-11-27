@@ -1,0 +1,70 @@
+            for (let k = first; ; k += 1) {
+                const at = barLines.offset + k * barLines.period - startMedia;
+                if (at > wall) break;
+                if (at >= 0) bars.push(at);
+            }
+        }
+        const barSec = args.outgoingBarSec;
+
+        /**
+         * Whether the incoming track sings anywhere inside this window - and it takes TWO
+         * measurements agreeing, because neither one is trustworthy alone.
+         *
+         * `singsInWindow` is over-eager: it reads separation bleed as singing on most heads, so a positive
+         * from it means nothing. Its NEGATIVE is the useful half - nothing anywhere in the window cleared a
+         * floor that bleed usually clears. The structural boundary is the opposite shape: `sectionStart` is
+         * measured over the whole track and is believable about WHERE the intro ends, but it answers "where
+         * does the arrangement change", not always "where does the singing start".
+         *
+         * So they are ANDed, and only in the direction where both are strong: the voice is called absent
+         * when the stem found none AND the first boundary is beyond the window's far end. On one real
+         * session this fired on exactly one transition out of twenty-seven - a 6.57s blend under an 8.19s
+         * intro - the one the listener reported as 压音. The other stem negative in that session was
+         * overruled by a boundary at 6.5s of a 16.6s window, the case this conjunction exists to catch.
+         */
+        const introAt = args.incomingSectionStart === null
+            ? null
+            : args.incomingSectionStart - args.inAt;
+        const incomingSings = !(!stemFindsVoice && introAt !== null && introAt > wall);
+
+        const handover = planStemHandover(
+            wall, barSec, args.incomingBarSec, bars, vocals, mix,
+            { keysClash: args.keysClash, sings: incomingSings },
+        );
+
+        const outCurves = outgoingCurves(wall, handover);
+        const inCurves = incomingCurves(wall, handover);
+
+        /**
+         * The build, laid out against the swap the handover just chose.
+         *
+         * Planned here rather than in `planForMode` because this is the first moment the drop
+         * exists: the swap is decided from the outgoing track's own downbeats and its vocal, and
+         * a build that ends anywhere else is a build that ends nowhere.
+         */
+        const expansion: ExpansionPlan | null = args.expansion === null
+            ? null
+            : planExpansion(
+                args.expansion, handover.swap, barSec, wall, args.outgoingBeatsPerBar ?? 4,
+            );
+        if (args.expansion !== null) {
+            expansionNote = expansion
+                ? expansion.reason
+                // Named, not swallowed. A 25% build needs 0.35s in front of the swap and almost
+                // every window has it, so this line means the handover landed unusually early -
+                // which is a fact about the transition, not about this feature.
+                : `no room for a build before the swap at ${handover.swap.toFixed(2)}s`;
+        }
+        if (expansion) {
+            // Multiplied into the shipped curves, exactly where ReplayGain is, so `stemGesture`
+            // stays a function of the handover alone. Only the stems the build took over: without
+            // it the listener hears the stutter AND the drums it was rendered from.
+            const mask = expansionMask(wall, expansion);
+            for (const name of expansion.stems) {
+                for (let i = 0; i < outCurves[name].length; i += 1) outCurves[name][i] *= mask[i];
+            }
+        }
+
+        // Each deck's loudness compensation sits UPSTREAM of the point these buffers are wired
+        // into, so without this the stem gesture is the one part of playback ReplayGain never
+        // reaches: with it switched on, every transition would step to the raw level and back.

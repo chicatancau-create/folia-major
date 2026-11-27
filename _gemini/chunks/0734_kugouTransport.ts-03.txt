@@ -1,0 +1,90 @@
+    return new OnlineProviderError(
+        timedOut ? 'timeout' : 'network',
+        `${timedOut ? 'KuGou request timed out' : 'KuGou request failed'} (${summary})${suffix}`,
+        'kugou',
+        error,
+    );
+};
+
+// Reads a Web 429 Retry-After (delta seconds or HTTP date); anything unreadable is left out.
+const readRetryAfterMs = (response: Response): number | undefined => {
+    const raw = response.headers?.get?.('Retry-After')?.trim();
+    if (!raw) return undefined;
+    if (/^\d+$/.test(raw)) {
+        const ms = Number(raw) * 1000;
+        return Number.isSafeInteger(ms) ? ms : undefined;
+    }
+    const date = Date.parse(raw);
+    return Number.isFinite(date) ? Math.max(0, date - Date.now()) : undefined;
+};
+
+/**
+ * Turns a non-2xx Web answer into an OnlineProviderError. 401/403 still mean the login was rejected; anything else
+ * stays `network`, with the upstream error_code read best-effort from the body. KuGouMusicApi reports every upstream
+ * failure (plain network errors included) as 502, so that status is too ambiguous to pass on as httpStatus.
+ * A 152 in the body is deliberately not promoted to auth-required, keeping the current Web logout behavior.
+ */
+const toKugouWebHttpError = async (response: Response): Promise<OnlineProviderError> => {
+    const message = `KuGouMusicApi request failed: ${response.status}`;
+    if (KUGOU_AUTH_FAILURE_STATUSES.has(response.status)) {
+        return new OnlineProviderError('auth-required', message, 'kugou');
+    }
+    let responseBody: any;
+    try {
+        responseBody = await response.json();
+    } catch {
+        responseBody = undefined;
+    }
+    const body = responseBody?.body ?? responseBody;
+    const upstreamCode = toFiniteNumber(body?.error_code ?? body?.errcode);
+    const httpStatus = response.status === 502 ? undefined : response.status;
+    return new OnlineProviderError(
+        'network',
+        upstreamCode === undefined ? message : `${message} (error_code=${upstreamCode})`,
+        'kugou',
+        undefined,
+        httpStatus,
+        response.status === 429 ? readRetryAfterMs(response) : undefined,
+        upstreamCode === undefined ? undefined : { stage: 'upstream', upstreamCode },
+    );
+};
+
+const getWebSessionCookie = (): string => {
+    const values = new Map<string, string>();
+    const storedCookie = readProviderSessionValue('kugou', 'cookie');
+    storedCookie?.split(';').forEach(entry => {
+        const separator = entry.indexOf('=');
+        if (separator <= 0) return;
+        values.set(entry.slice(0, separator).trim(), entry.slice(separator + 1).trim());
+    });
+
+    const token = readProviderSessionValue('kugou', 'token');
+    const userId = readProviderSessionValue('kugou', 'userid');
+    const dfid = readProviderSessionValue('kugou', 'dfid');
+    if (dfid) values.set('dfid', dfid);
+    if (token) values.set('token', token);
+    if (userId) values.set('userid', userId);
+    return Array.from(values, ([key, value]) => `${key}=${value}`).join(';');
+};
+
+export const hasKugouAuthenticatedSearchSession = (): boolean => {
+    // Electron keeps the reusable token/dfid in the encrypted main-process bridge. The account id
+    // is only a non-secret hint that lets this synchronous selector choose authenticated search.
+    if (typeof window !== 'undefined' && window.electron?.kugouRequest) {
+        return Boolean(readProviderSessionValue('kugou', 'userid'));
+    }
+    const cookie = getWebSessionCookie();
+    return ['token', 'userid', 'dfid'].every(key => (
+        new RegExp(`(?:^|;)\\s*${key}=[^;]+`, 'i').test(cookie)
+    ));
+};
+
+// Reproduces KuGou's anonymous Android search signature used before account-backed provider search.
+export const requestKugouAnonymousSearch = async (
+    keyword: string,
+    page: number,
+    pagesize: number,
+): Promise<any> => {
+    const clientTimeMs = Date.now();
+    const clientTimeSec = Math.floor(clientTimeMs / 1000);
+    const mid = md5(String(clientTimeMs));

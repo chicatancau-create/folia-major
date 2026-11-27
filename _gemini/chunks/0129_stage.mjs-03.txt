@@ -1,0 +1,104 @@
+        const used = slot.source !== null && slot.end >= slot.start;
+        range[0] = used ? slot.start : UNUSED_WINDOW[0];
+        range[1] = used ? slot.end : UNUSED_WINDOW[1];
+      });
+    };
+
+    const showLineText = (lineIndex, time) => {
+      const layout = layoutFor(lineIndex);
+      if (layout) text.show(ctx.lines[lineIndex], lineIndex, layout, ctx.getTheme(), app.renderer.resolution, time);
+    };
+
+    // Starts emitting rings from `source` (or stops, for null) at song time `time`.
+    const switchSource = (source, time) => {
+      shownKey = source?.key ?? null;
+      if (openSlot >= 0) {
+        slots[openSlot].end = time;
+        openSlot = -1;
+      }
+      text.hide(time);
+      if (!source) return;
+
+      // Reuse a free slot, else the one that stopped emitting longest ago.
+      let target = slots.findIndex((slot) => slot.source === null);
+      if (target < 0) {
+        target = slots.reduce((oldest, slot, index) => (slot.end < slots[oldest].end ? index : oldest), 0);
+      }
+      slots[target].source = source;
+      // A static preview has no playback: its one source has always been emitting.
+      slots[target].start = ctx.staticMode ? -1e9 : time;
+      slots[target].end = OPEN_WINDOW_END;
+      openSlot = target;
+      fillSlotField(target);
+      if (source.kind === 'line') showLineText(source.lineIndex, time);
+    };
+
+    // After a seek the old record no longer describes the past: start over at `time`, keeping
+    // only the source on screen (re-emitting from now) and fading its text in again.
+    const resetRecord = (time) => {
+      historyData.fill(0);
+      historySource.update();
+      beatData.fill(FAR_FROM_BEAT);
+      beatSource.update();
+      historyStart = time;
+      lastSampleIndex = Math.floor(time * HISTORY_RATE);
+      follower.reset();
+      beats.reset();
+      lastBeatTime = -Infinity;
+      slots.forEach((slot, index) => {
+        if (index === openSlot) {
+          slot.start = time;
+        } else {
+          slot.source = null;
+          slot.start = UNUSED_WINDOW[0];
+          slot.end = UNUSED_WINDOW[1];
+        }
+      });
+      text.restart(time);
+      applyWindows();
+      dirty = true;
+    };
+
+    // A static preview has no playback to record; give it a plausible past.
+    const seedStaticRecord = () => {
+      for (let i = 0; i < HISTORY_SIZE; i += 1) {
+        historyData[i] = 0.2 + 0.45 * (0.5 + 0.5 * Math.sin(i * 0.13)) * (0.5 + 0.5 * Math.sin(i * 0.031));
+        const beatPhase = i / HISTORY_RATE / STATIC_BEAT_SEC;
+        beatData[i] = Math.abs(beatPhase - Math.round(beatPhase)) * STATIC_BEAT_SEC;
+      }
+      historySource.update();
+      beatSource.update();
+      historyStart = -1e9;
+    };
+
+    const rebuildGeometry = () => {
+      width = Math.max(1, host.clientWidth);
+      height = Math.max(1, host.clientHeight);
+      app.renderer.resize(width, height);
+      cell = Math.max(2, Math.max(width, height) / TARGET_GRID);
+      gridWidth = Math.ceil(width / cell);
+      gridHeight = Math.ceil(height / cell);
+
+      const previousFilter = ring?.filter;
+      fieldSources.forEach((source) => source.destroy());
+      fieldSources = Array.from({ length: SLOT_COUNT }, () => createFieldSource(PIXI, gridWidth, gridHeight));
+      ring = createRippleFilter(PIXI, { fieldSources, historySource, beatSource });
+      ringSprite.filters = [ring.filter];
+      previousFilter?.destroy();
+      ringSprite.width = width;
+      ringSprite.height = height;
+      ring.uniforms.uScreen[0] = width;
+      ring.uniforms.uScreen[1] = height;
+      ring.uniforms.uCell = cell;
+
+      slots.forEach((_, index) => fillSlotField(index));
+      applyWindows();
+
+      const lineIndex = text.lineIndex;
+      const layout = lineIndex >= 0 ? layoutFor(lineIndex) : null;
+      if (layout) text.rebuild(ctx.lines[lineIndex], layout, ctx.getTheme(), app.renderer.resolution);
+      dirty = true;
+    };
+
+    const applyLook = () => {
+      const theme = ctx.getTheme();

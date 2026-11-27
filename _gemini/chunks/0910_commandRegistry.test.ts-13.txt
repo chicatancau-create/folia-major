@@ -1,0 +1,72 @@
+        expect(availableIds(true)).toContain('transition-performance-toggle');
+    });
+
+    it('is withdrawn while no stem model is installed', () => {
+        expect(availableIds(false)).not.toContain('transition-performance-toggle');
+    });
+
+    it('stays out of the matches for a direct search', () => {
+        const context = createContext({ settings: { canUseTransitionPerformance: () => false } });
+        const ids = getCommandPaletteMatches('performance mode', context).map(match => match.command.id);
+        expect(ids).not.toContain('transition-performance-toggle');
+    });
+});
+
+// Both commands read one state and act on it, so what matters here is that each acts only on the
+// state that calls for it. Which state they are handed is App's side of the contract: a blend must
+// pass the DISPLAY transport, since the raw one goes IDLE for the length of an arm while the
+// outgoing deck is still sounding - given the raw state, Play called toggle (which during a blend
+// pauses) and Pause found no PLAYING to toggle, so both named the opposite of what they did.
+describe('play and pause commands', () => {
+    const execute = (id: string, playerState: PlayerState) => {
+        const context = createContext({ shared: { playerState } });
+        COMMAND_PALETTE_COMMANDS.find(entry => entry.id === id)!.execute('', context);
+        return context.playback.togglePlay;
+    };
+
+    it('pauses audible playback and leaves Play alone', () => {
+        expect(execute('playback-pause', PlayerState.PLAYING)).toHaveBeenCalled();
+        expect(execute('playback-play', PlayerState.PLAYING)).not.toHaveBeenCalled();
+    });
+
+    it('starts paused playback and leaves Pause alone', () => {
+        expect(execute('playback-play', PlayerState.PAUSED)).toHaveBeenCalled();
+        expect(execute('playback-pause', PlayerState.PAUSED)).not.toHaveBeenCalled();
+    });
+});
+
+
+describe('lattice focus command', () => {
+    it.each(['home', 'player', 'lattice'] as const)('gates focus to lattice from %s', view => {
+        const context = createContext({ scope: { view, filter: null } });
+        const ids = getAvailableCommandPaletteCommands(context).map(command => command.id);
+        expect(ids.includes('lattice-focus-current')).toBe(view === 'lattice');
+    });
+    it('uses c in execute mode only on lattice', () => {
+        const resolveInView = (view: 'player' | 'lattice') => resolveExecuteShortcut(
+            buildExecuteShortcutIndex(getAvailableCommandPaletteCommands(createContext({ scope: { view, filter: null } }))),
+            'c',
+        );
+        const playerResolution = resolveInView('player');
+        const latticeResolution = resolveInView('lattice');
+
+        expect(playerResolution.status === 'exact' && playerResolution.command.id).toBe('panel-cover');
+        expect(latticeResolution.status === 'exact' && latticeResolution.command.id).toBe('lattice-focus-current');
+    });
+    it('uses the registered wall action and is unavailable without a current queue song', async () => {
+        const focusLatticeCurrentSong = vi.fn(() => true);
+        const context = createContext({ scope: { view: 'lattice', filter: null }, navigation: { focusLatticeCurrentSong } });
+        const command = getAvailableCommandPaletteCommands(context).find(command => command.id === 'lattice-focus-current')!;
+        expect(await command.execute('', context)).toBe(true);
+        expect(focusLatticeCurrentSong).toHaveBeenCalledOnce();
+        expect(getAvailableCommandPaletteCommands(createContext({
+            scope: { view: 'lattice', filter: null }, navigation: { canFocusLatticeCurrentSong: false },
+        })).some(command => command.id === 'lattice-focus-current')).toBe(false);
+    });
+});
+
+describe('lattice poster tint command', () => {
+    it('opens the dedicated control surface and is searchable in Chinese', () => {
+        const [match] = getCommandPaletteMatches('海报叠色', createContext());
+
+        expect(match.command.id).toBe('lattice-poster-tint');

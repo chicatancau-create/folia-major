@@ -1,0 +1,79 @@
+            const travelY = shot.cameraEnd.y - shot.camera.y;
+            if (Math.hypot(travelX, travelY) < 1e-6) return;
+            const alignment = Math.cos(shot.flowAngle) * travelX + Math.sin(shot.flowAngle) * travelY;
+            expect(alignment).toBeGreaterThan(0);
+        });
+    });
+
+    it('gives boundaries a transition long enough for the graphics to carry the cut', () => {
+        const program = compileTemperaProgram([
+            line('alpha', 0, 2),
+            line('beta', 8, 10),
+            line('gamma', 20, 22),
+        ], 'duration');
+        const transitions = program.paragraphs.map(paragraph => paragraph.transitionOut).filter(Boolean);
+        expect(transitions.length).toBeGreaterThan(0);
+        transitions.forEach(transition => {
+            const duration = transition!.endTime - transition!.startTime;
+            expect(duration).toBeGreaterThanOrEqual(0.35);
+            expect(duration).toBeLessThanOrEqual(1.0001);
+        });
+    });
+
+    it('draws the decorative watermark from words the shot is not setting', () => {
+        const lines = [
+            line('第一句歌词很长可以撑满一个镜头', 0, 3),
+            line('第二句歌词继续往下走', 3.2, 6),
+            line('第三句换一个分镜收尾', 10, 13),
+        ];
+        const program = compileTemperaProgram(lines, 'watermark');
+        expect(program).toEqual(compileTemperaProgram(lines, 'watermark'));
+
+        const shots = program.paragraphs.flatMap(paragraph => paragraph.shots);
+        const watermarked = shots.filter(shot => shot.decor.watermark);
+        // Not every shot gets one - it is an accent, not a fixture.
+        expect(watermarked.length).toBeGreaterThan(0);
+        expect(watermarked.length).toBeLessThan(shots.length);
+
+        watermarked.forEach(shot => {
+            const watermark = shot.decor.watermark!;
+            const slice = shot.slices[0];
+            const own = program.paragraphs
+                .flatMap(paragraph => paragraph.lines)
+                .find(item => item.sourceIndex === slice.lineIndex)!
+                .segments.slice(slice.segmentStart, slice.segmentEnd)
+                .map(segment => segment.text)
+                .join('');
+            expect(watermark.text.trim()).toBe(watermark.text);
+            expect(own).not.toContain(watermark.text);
+            expect(watermark.scale).toBeGreaterThan(2);
+            expect(watermark.x).toBeGreaterThan(0);
+            expect(watermark.x).toBeLessThan(1);
+            expect(watermark.y).toBeGreaterThan(0);
+            expect(watermark.y).toBeLessThan(1);
+            // A loud composition already carries a dominant shape; a watermark would fight it.
+            expect(TEMPERA_SHOT_PROFILES[shot.kind].mood).not.toBe('loud');
+        });
+    });
+
+    it('starts a paragraph\'s opening composition inside the previous transition', () => {
+        // Boundaries often sit in a lyric gap. If the incoming scene only began at its own
+        // paragraph start, a translating transition would slide away into nothing.
+        const program = compileTemperaProgram([
+            line('第一段第一句要够长撑满镜头', 0, 3),
+            line('第一段第二句继续往下走', 3.2, 6),
+            line('第二段开场句在间隙之后', 12, 15),
+            line('第二段收尾句', 15.2, 18),
+        ], 'preroll');
+        expect(program.paragraphs.length).toBeGreaterThan(1);
+
+        program.paragraphs.forEach((paragraph, index) => {
+            const transition = program.paragraphs[index - 1]?.transitionOut;
+            const opening = paragraph.shots[0];
+            if (!transition || transition.kind === 'block-wipe') {
+                expect(opening.startTime).toBeGreaterThanOrEqual(program.paragraphs[index - 1]?.endTime ?? 0);
+                return;
+            }
+            // The composition is already building while the previous paragraph exits...
+            expect(opening.startTime).toBeLessThanOrEqual(transition.endTime);
+            expect(opening.startTime).toBeGreaterThanOrEqual(transition.startTime - 1e-6);

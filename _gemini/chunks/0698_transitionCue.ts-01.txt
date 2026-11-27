@@ -1,0 +1,71 @@
+// src/services/automix/transitionCue.ts
+// Announces to the screen that a transition is happening, and its shape.
+//
+// A channel rather than a port on `createAutomixSession`: the audience is a decorative overlay far
+// from the decks, and threading a port through would re-render App on every song change just to feed
+// a component that draws a circle.
+//
+// Announced, and the one in flight is also recorded. Which of the two is the source of truth is the
+// one thing to get right here: **the announcement is a nudge, `active` is the fact**. A renderer
+// answers "what should I be drawing" by asking `getActiveTransitionCue`, and subscribes only to know
+// when to ask again.
+//
+// That split is what makes the timing questions go away, and there are several. There are two
+// renderers for one blend (the full-screen ring and the now playing card's border), each with its
+// own switch. The card comes and goes mid-blend - it lives on the lyrics page and optionally the
+// home page, so walking between pages mounts and unmounts it while the transition runs. The ring is
+// mounted by its own switch, and the settings page flips that switch and announces a preview from
+// two consecutive lines of one click handler, which React does not commit between - so the ring is
+// provably not subscribed yet when its own preview goes out. A renderer that treats the
+// announcement as the fact draws nothing in every one of those cases; one that asks `active` draws
+// correctly in all of them without knowing which case it is in.
+
+export interface TransitionCue {
+    /** Wall-clock seconds from the announcement until the blend is over. */
+    seconds: number;
+    /** Where in those seconds the two tracks change places, 0..1. */
+    crossover: number;
+    /** Wall-clock seconds per beat of the outgoing track, or null when nothing measured a tempo. */
+    periodSec: number | null;
+    /**
+     * This handover is a plain fade rather than a mix.
+     *
+     * Marked rather than withheld, because the two audiences want opposite things from it. The
+     * animations draw automix at work and must not claim it over a crossfade; the remote window
+     * aligns its cover and title to the audio and wants every handover there is, plain ones
+     * included. One channel with the fact on it answers both - a channel that stayed silent for
+     * plain fades left the remote nothing to align to.
+     */
+    plain?: true;
+    /**
+     * Settings-only demonstration, and which of the two drawings asked for it. Never publish this
+     * as a real track handoff.
+     *
+     * Addressed, not merely flagged, because `announceTransition` reaches every renderer at once
+     * and a demonstration is owed to exactly one of them - the switch that was just flipped. With
+     * only a flag, the other drawing replayed itself every time its neighbour's switch was touched,
+     * whenever it happened to be switched on already. That is the two switches behaving as one.
+     */
+    preview?: TransitionRenderer;
+}
+
+/** A blend already under way, as a renderer mounting mid-transition needs to see it. */
+export interface ActiveTransitionCue {
+    cue: TransitionCue;
+    /** Milliseconds since it was announced. Where to start drawing from. */
+    elapsedMs: number;
+}
+
+/** The two drawings of one blend. Each has its own switch, and so its own preview. */
+export type TransitionRenderer = 'ring' | 'card';
+
+type TransitionCueListener = (cue: TransitionCue | null) => void;
+
+const listeners = new Set<TransitionCueListener>();
+
+/** The blend in flight and when it was announced, or null between transitions. */
+let active: { cue: TransitionCue; startedAt: number } | null = null;
+
+/** A blend is starting, or - with null - has finished, however it finished. */
+export const announceTransition = (cue: TransitionCue | null): void => {
+    // A demonstration never speaks over the real thing. `active` is the one answer given to anyone

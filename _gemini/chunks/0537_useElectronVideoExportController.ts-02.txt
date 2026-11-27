@@ -1,0 +1,93 @@
+        let removeCursorGuard: (() => void) | null = null;
+        let canvasCropCleanup: (() => void) | null = null;
+        const wasPaused = audioElement.paused;
+        const previousLoop = audioElement.loop;
+        const previousTime = audioElement.currentTime;
+
+        try {
+            const exportFormat = getSupportedVideoExportFormat();
+            if (!exportFormat) {
+                throw new Error(t('export.noExportCodec'));
+            }
+
+            const saveResult = await electron.chooseVideoExportPath(
+                buildDefaultVideoExportFileName(currentSong, preset, exportFormat.extension),
+                exportFormat.extension,
+                exportFormat.displayName,
+            );
+            if (saveResult.canceled || !saveResult.filePath) {
+                setExportState(idleVideoExportState());
+                return;
+            }
+
+            const exportStartTime = startMode === 'from-start' ? 0 : Math.max(0, audioElement.currentTime);
+            const safeDuration = Number.isFinite(duration) && duration > 0
+                ? duration
+                : audioElement.duration;
+            const exportDuration = Number.isFinite(safeDuration) && safeDuration > exportStartTime
+                ? safeDuration - exportStartTime
+                : 0;
+
+            setExportState({
+                status: 'preparing',
+                presetId: preset.id,
+                progress: 0,
+                elapsed: 0,
+                duration: exportDuration,
+                countdown: null,
+                filePath: saveResult.filePath,
+                error: null,
+            });
+
+            navigateToPlayer();
+            setIsPanelOpen(false);
+            setIsPlayerChromeHidden(true);
+            removeCursorGuard = installVideoExportCursorGuard();
+            pausePlayback();
+            audioElement.pause();
+            audioElement.loop = false;
+
+            if (startMode === 'from-start') {
+                audioElement.currentTime = 0;
+                currentTime.set(0);
+            }
+
+            const prepared = await electron.prepareVideoExportWindow({ width: preset.width, height: preset.height });
+            if (prepared === false || !prepared.success) {
+                throw new Error(t('export.windowResizeFailed'));
+            }
+            await wait(300);
+            videoStream = await getMainWindowVideoCaptureStream(preset);
+
+            // Canvas post-processing: pure integer crop to exact preset resolution.
+            // The snap strategy in main.cjs ensures contentPhys >= preset + margin,
+            // so the captured frame is naturally larger than the target — we simply
+            // extract a preset-sized region with symmetric pixel-perfect cropping.
+            const cropped = createCroppedVideoStream(videoStream, preset);
+            videoStream = cropped.stream;
+            canvasCropCleanup = cropped.cleanup;
+
+            audioStream = getAudioElementCaptureStream(audioElement);
+            combinedStream = new MediaStream([
+                ...videoStream.getVideoTracks(),
+                ...audioStream.getAudioTracks(),
+            ]);
+
+            for (let remaining = COUNTDOWN_SECONDS; remaining > 0; remaining -= 1) {
+                setExportState(prev => ({
+                    ...prev,
+                    status: 'countdown',
+                    countdown: remaining,
+                }));
+                await wait(1000);
+                if (cancelRequestedRef.current) {
+                    throw new Error(t('export.recordingCancelled'));
+                }
+            }
+
+            const chunks: Blob[] = [];
+            const recorder = new MediaRecorder(combinedStream, getVideoExportRecorderOptions(preset, exportFormat));
+            recorderRef.current = recorder;
+            const stopped = new Promise<void>((resolve, reject) => {
+                recorder.ondataavailable = event => {
+                    if (event.data.size > 0) {

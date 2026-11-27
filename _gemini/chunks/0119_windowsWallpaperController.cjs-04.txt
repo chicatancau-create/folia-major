@@ -1,0 +1,102 @@
+        return;
+      }
+      const wasAttached = attached;
+      helperProcess = null;
+      attached = false;
+      attaching = false;
+      stopHeartbeatMonitor();
+      stopHealthyReset();
+      if (degraded) {
+        return; // degrade path owns recovery now
+      }
+      logWarn(`[WallpaperWin] helper exited (code ${code}, attached ${wasAttached})`);
+      // Crash-loop accounting: any session that did not stay attached past the healthy-uptime
+      // window counts as a failure — including helpers that die before the first `attached`
+      // event (e.g. a corrupted binary exiting instantly), which would otherwise respawn
+      // forever without ever reaching the degrade latch.
+      const sessionHealthy = wasAttached && Date.now() - attachedAt >= crashLoopHealthyUptimeMs;
+      if (!sessionHealthy && noteFailure()) {
+        return;
+      }
+      scheduleReattach();
+    });
+    return 'spawned';
+  }
+
+  // Attach (or re-attach) the current main window. Idempotent: a running attach is a no-op.
+  function attach() {
+    // Defense in depth for scheduled re-attaches: if the user turned wallpaper mode off while
+    // a retry was pending, the mode must stay off (the exit handler already skips intentional
+    // detaches; this also covers a heartbeat-kill racing the disable toggle).
+    if (store.get(WALLPAPER_MODE_SETTING_KEY) !== true) {
+      return 'disabled';
+    }
+    // The degrade latch only exists to stop automatic retries while the mode is off. The
+    // Windows path never relaunches the process, so a user re-enable after a degrade (the
+    // store is back to true) must start a fresh crash-loop watch instead of being blocked
+    // until the next app restart.
+    if (degraded) {
+      degraded = false;
+    }
+    if (attaching || helperProcess) {
+      return 'already';
+    }
+    const hwnd = getHwnd();
+    if (hwnd === null || hwnd === undefined) {
+      return 'no-window';
+    }
+    const helperPath = options.helperPath?.();
+    if (!helperPath) {
+      logWarn('[WallpaperWin] helper binary missing, cannot enable wallpaper mode');
+      return 'missing';
+    }
+    // Defaults match the renderer settings: both toggles default to on.
+    const forwardMouse = store.get('wallpaper_forward_mouse') !== false;
+    const zguard = store.get('wallpaper_zguard') !== false;
+    const result = spawnHelper(helperPath, { forwardMouse, zguard });
+    if (result === 'spawned') {
+      // Recovery from repeated failures starts optimistic; the failure counter only grows when
+      // a session dies young, so also schedule the healthy reset from here.
+      scheduleHealthyReset();
+    }
+    return result;
+  }
+
+  // Detach: ask the helper to restore the window, then kill it after a grace period.
+  function detach({ onDetached } = {}) {
+    if (degraded) {
+      return false;
+    }
+    stopHeartbeatMonitor();
+    stopHealthyReset();
+    if (reattachTimer) {
+      clearTimeoutFn(reattachTimer);
+      reattachTimer = null;
+    }
+    const child = helperProcess;
+    // Dropping the reference makes the child's late exit event a no-op (the exit handler
+    // compares against helperProcess), so no re-attach can be scheduled for an intentional
+    // detach — the just-restored window must stay a normal top-level window. The attach latch
+    // must be reset here too: a detach racing a still-unconfirmed spawn (no `attached` yet)
+    // would otherwise leave `attaching` stuck true and every future attach() a silent 'already'.
+    helperProcess = null;
+    attached = false;
+    attaching = false;
+    if (!child) {
+      return false;
+    }
+    try {
+      child.stdin?.write('detach\n');
+    } catch {
+      // helper already gone
+    }
+    if (typeof onDetached === 'function') {
+      let notified = false;
+      const notify = () => {
+        if (!notified) {
+          notified = true;
+          onDetached();
+        }
+      };
+      child.stdout?.on('data', (chunk) => {
+        if (String(chunk).includes('"event":"detached"')) {

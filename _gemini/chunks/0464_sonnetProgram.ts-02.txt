@@ -1,0 +1,81 @@
+const classifyParagraph = (lines: SonnetCompiledLine[], index: number, total: number): SonnetParagraphKind => {
+    if (lines.some(item => item.line.isChorus || /chorus|副歌/i.test(item.line.songPart ?? ''))) return 'chorus';
+    if (lines.some(item => /bridge|break|間奏|ブリッジ/i.test(item.line.songPart ?? ''))) return 'break';
+    if (index === total - 1) return 'outro';
+    const duration = lines.at(-1)!.renderEndTime - lines[0].line.startTime;
+    const segmentCount = lines.reduce((sum, line) => sum + line.segments.filter(segment => segment.isWordLike).length, 0);
+    const punctuationCount = lines.reduce((sum, line) => sum + (line.line.fullText.match(/[!?！？…]/g)?.length ?? 0), 0);
+    if (duration <= 3.5 || segmentCount <= 3) return 'breath';
+    if (punctuationCount >= 2 || segmentCount / Math.max(duration, 1) > 2.5) return 'lift';
+    return 'verse';
+};
+
+const chooseWithoutRepeat = <T extends string>(choices: readonly T[], seed: string, previous: T | null): T => {
+    const start = hashSonnetSeed(seed) % choices.length;
+    for (let offset = 0; offset < choices.length; offset += 1) {
+        const candidate = choices[(start + offset) % choices.length];
+        if (candidate !== previous) return candidate;
+    }
+    return choices[start];
+};
+
+const buildCues = (lines: SonnetCompiledLine[]): SonnetAnimationCue[] => {
+    const segments = lines.flatMap(line => line.segments).filter(segment => segment.text.length > 0);
+    return segments.map((segment, index) => ({
+        at: segment.startTime,
+        duration: Math.max(0.08, segment.endTime - segment.startTime),
+        kind: index === segments.length - 1 ? 'accent' : 'enter',
+        segmentStart: index,
+        segmentEnd: index + 1,
+    }));
+};
+
+const groupShotLines = (lines: SonnetCompiledLine[]) => {
+    const groups: SonnetCompiledLine[][] = [];
+    let currentGroup: SonnetCompiledLine[] = [];
+    let groupStartTime = 0;
+
+    for (let index = 0; index < lines.length; index += 1) {
+        const line = lines[index];
+        if (currentGroup.length === 0) {
+            currentGroup.push(line);
+            groupStartTime = line.line.startTime;
+        } else {
+            const durationSoFar = line.renderEndTime - groupStartTime;
+            // Group up to 4 lines, max 6 seconds total, to reuse background MG
+            if (currentGroup.length < 4 && durationSoFar <= 6.0) {
+                currentGroup.push(line);
+            } else {
+                groups.push(currentGroup);
+                currentGroup = [line];
+                groupStartTime = line.line.startTime;
+            }
+        }
+    }
+    if (currentGroup.length > 0) groups.push(currentGroup);
+    return groups;
+};
+
+const buildShots = (
+    lines: SonnetCompiledLine[],
+    kind: SonnetParagraphKind,
+    paragraphIndex: number,
+    seed: string,
+    previousKind: SonnetShotKind | null,
+): SonnetShot[] => {
+    let lastKind = previousKind;
+    return groupShotLines(lines).map((group, shotIndex) => {
+        const signature = group.map(item => item.line.fullText).join('|');
+        const debugShotKind = resolveSonnetDebugShotKind();
+        let shotKind: SonnetShotKind = debugShotKind
+            ?? chooseWithoutRepeat(SONNET_SHOT_KINDS, `${seed}:${paragraphIndex}:${shotIndex}:${signature}`, lastKind);
+        const wordCount = group.reduce((sum, item) => sum + item.segments.filter(s => s.isWordLike).length, 0);
+        if (debugShotKind === null) {
+            if (kind === 'breath' && shotIndex === 0 && wordCount <= 2) shotKind = 'quiet-tableau';
+            if (kind === 'chorus' && shotKind === 'quiet-tableau') shotKind = 'type-impact';
+        }
+        lastKind = shotKind;
+        const random = hashSonnetSeed(`${seed}:${paragraphIndex}:${shotIndex}:camera`);
+        const zoomRandom = ((random >>> 16) & 255) / 255;
+        // Medium close-up bias: framing should feel intimate with the current word;
+        // only composition-first layouts (poster zones, calm tableau) stay wider.

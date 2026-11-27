@@ -1,0 +1,69 @@
+            await artistScreen(page, suite).getByRole('button', { name: 'Retry' }).click();
+            await waitForArtist(page, main.albumCount);
+            expect((await artist(page))!.detail?.name).toBe(main.name);
+        });
+    });
+
+    // 守住探针本身：artist() 读到的是在场的那一层（退场中的歌手页不算）。
+    test(`[${suite}] the artist view follows the top of the stack`, async ({ mount, page }) => {
+        await mountProbe(mount, page, suite);
+        expect(await artist(page)).toBeNull();
+        await openArtist(page, 'artist-guest');
+        await waitForArtist(page, guest.albumCount);
+        expect((await artist(page))!.name).toBe(guest.name);
+        await back(page);
+        await expect.poll(() => artist(page)).toBeNull();
+        expect(await requests(page, 'artistDetail', guestTarget)).not.toEqual([]);
+    });
+}
+
+// B8：bravais 歌手页自己的墙（设计稿 §10.4）。都经语义标记驱动：磁贴的 data-bravais-slot / data-library-entry（热门歌曲）
+// / data-library-card（专辑）、列表面板的 data-bravais-list-row、缝的 data-bravais-seam-action，stage 的 data-bravais-layer
+// 与翻牌期间的 data-bravais-settling。
+test.describe('[bravais-only] artist page wall', () => {
+    const stageRoot = (page: Page) => page.locator('[data-library-stage="bravais"]');
+    const layerKey = (page: Page) => stageRoot(page).getAttribute('data-bravais-layer');
+    const artistAnchor = (page: Page) => page.locator('[data-library-surface="artist"][data-library-renderer="bravais"]');
+    /** 墙上此刻有内容的磁贴：slot → 条目键（热门歌曲是 data-library-entry，专辑是 data-library-card）。 */
+    const wallContent = (page: Page) => page.evaluate(() => Object.fromEntries(
+        [...document.querySelectorAll<HTMLElement>('.bravais-tile')]
+            .map(tile => [tile.dataset.bravaisSlot ?? '', tile.dataset.libraryEntry ?? tile.dataset.libraryCard ?? ''])
+            .filter(([, entry]) => entry),
+    ));
+    /** 从现在起数 stage 的翻牌次数（data-bravais-settling 出现一次算一次）与换过的层。 */
+    const watchStage = (page: Page) => page.evaluate(() => {
+        const root = document.querySelector('[data-library-stage="bravais"]')!;
+        const record = { flips: 0, layers: [] as string[] };
+        (window as unknown as { __bravaisStageWatch?: typeof record }).__bravaisStageWatch = record;
+        let settling = root.hasAttribute('data-bravais-settling');
+        let layer = root.getAttribute('data-bravais-layer');
+        new MutationObserver(() => {
+            const nextSettling = root.hasAttribute('data-bravais-settling');
+            if (nextSettling && !settling) record.flips += 1;
+            settling = nextSettling;
+            const nextLayer = root.getAttribute('data-bravais-layer');
+            if (nextLayer !== layer && nextLayer) record.layers.push(nextLayer);
+            layer = nextLayer;
+        }).observe(root, { attributes: true, attributeFilter: ['data-bravais-settling', 'data-bravais-layer'] });
+    });
+    const stageWatch = (page: Page) => page.evaluate(() => (
+        (window as unknown as { __bravaisStageWatch?: { flips: number; layers: string[] } }).__bravaisStageWatch!
+    ));
+    /** 等墙落定：翻牌放完，再多等一拍（落定后不该再有数据更新的翻牌）。 */
+    const settle = async (page: Page) => {
+        await waitForBravaisWall(page);
+        await page.waitForTimeout(500);
+        await waitForBravaisWall(page);
+    };
+    const openMain = async (mount: (id: string) => Promise<unknown>, page: Page) => {
+        await mountProbe(mount, page, 'bravais');
+        await openArtist(page, 'artist-main');
+        await waitForArtist(page, main.albumCount);
+        await waitForSuite(page, 'bravais');
+        await settle(page);
+    };
+    const songEntry = (index: number) => `song:${onlinePlaybackKey(PROBE_PROVIDER_A, onlineSongId(main.topSongPrefix, index))}`;
+    const albumTrackEntry = (index: number) => `${onlinePlaybackKey(PROBE_PROVIDER_A, onlineSongId(PROBE_ALBUM.prefix, index))}-0`;
+
+    test('top songs come first and albums after them; the filter narrows only the albums into a finite tiling', async ({ mount, page }) => {
+        await openMain(mount, page);

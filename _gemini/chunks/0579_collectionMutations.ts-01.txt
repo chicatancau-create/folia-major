@@ -1,0 +1,84 @@
+import type { SongResult } from '../../../types';
+import type { OmniCollection } from '../../../types/onlineMusic';
+import type {
+    CollectionMutationBranches,
+    CollectionMutationCapabilities,
+    CollectionMutationController,
+    CollectionMutationInputs,
+    CollectionMutationSnapshot,
+    LibraryEntryRef,
+    LibraryMutationFailureReason,
+    LibraryMutationResult,
+} from '../contracts/mutations';
+import { getPlaybackSongKey } from '../../../utils/appPlaybackGuards';
+import { buildDuplicateOccurrences, entryKeyAt, findEntryIndex } from '../model/collectionEntries';
+import {
+    isSerializedRemoval,
+    localPlaylistSongIdOf,
+    localSongIdOf,
+    resolveCollectionMutationBranches,
+    resolveCollectionMutationCapabilities,
+    resolveEntryRemovalKind,
+    type CollectionEntryRemovalKind,
+} from '../model/collectionMutationCapabilities';
+import { getProviderCacheKey } from '../../../services/onlineMusic/providerStorage';
+import { isCloudDriveCollection } from '../model/collectionIdentity';
+
+// src/library/core/services/collectionMutations.ts
+// 集合的变更动作层：删条目、订阅、改名、删除集合、重扫、导出、加入 / 新建 Navidrome 歌单、
+// 编辑实体、整理、匹配、每日推荐换日期。规则搬自 GridView，归属从网格实例挪到「集合会话」上：
+// - 一个集合会话一个控制器，宿主持有、renderer 订阅；换 renderer 不丢进行中的状态；
+// - 上游确认之后才改资源（权威提交，立即以 urgent 通知），动画只是 renderer 自己的事；
+// - 同一条目 / 同一动作进行中再次提交返回 busy，只发一次请求；
+// - dispose 之后控制器的状态冻结、不再通知；已发出的上游请求照常完成，确认后的删除仍交给资源
+//   （在线资源可能留在 LRU 里，重进时被复用，必须与上游一致；已销毁的资源没有订阅者，写入无副作用）。
+
+/** 控制器用到的 omni 子集；单测注入假的，应用里由 collectionMutationDeps 装配。 */
+export type CollectionMutationOmni = {
+    canEditCollectionTracks(collection: OmniCollection): boolean;
+    canSubscribeCollection(collection: OmniCollection): boolean;
+    getSubscriptionStatus(collection: OmniCollection): Promise<boolean>;
+    subscribe(collection: OmniCollection, subscribed: boolean): Promise<void>;
+    likeSong(song: SongResult, liked: boolean): Promise<void>;
+    updateCollectionTracks(collection: OmniCollection, operation: 'add' | 'del', tracks: SongResult[]): Promise<void>;
+    dislikeSong(song: SongResult): Promise<{ replacement?: SongResult; limitReached?: boolean }>;
+    getRecommendationHistoryDates(): Promise<string[]>;
+    getRecommendationHistorySongs(date: string): Promise<SongResult[]>;
+    getDailySongs(refresh?: boolean): Promise<SongResult[]>;
+};
+
+export type CollectionMutationDeps = {
+    omni: CollectionMutationOmni;
+    /** 删一条应用缓存（在线歌单删歌后作废 `playlist_detail_${id}`）。 */
+    removeCacheEntry: (key: string) => Promise<void>;
+};
+
+export type CollectionMutationControllerOptions = CollectionMutationInputs & CollectionMutationDeps;
+
+const OK: LibraryMutationResult = { ok: true };
+const fail = (reason: LibraryMutationFailureReason, message?: string): LibraryMutationResult => (
+    message === undefined ? { ok: false, reason } : { ok: false, reason, message }
+);
+const failed = (error: unknown) => fail('failed', error instanceof Error ? error.message : String(error));
+
+/** 资源当前曲目里这个条目的原始下标（重复序号按 collectionEntries 的规则）；不在了返回 -1。 */
+const resolveRawIndex = (tracks: readonly SongResult[], entryKey: string): number => (
+    findEntryIndex(tracks, buildDuplicateOccurrences(tracks as SongResult[], null).occurrences, entryKey)
+);
+const entryKeyAtRawIndex = (tracks: readonly SongResult[], index: number): string | null => (
+    entryKeyAt(tracks, buildDuplicateOccurrences(tracks as SongResult[], null).occurrences, index)
+);
+
+/** 跟随的善后（刷新曲库、刷新账户、作废缓存）失败不影响结果：上游已经改了。 */
+const followUp = (label: string, run: () => Promise<void> | void) => {
+    try {
+        void Promise.resolve(run()).catch(error => console.warn(`[LibraryUi] ${label} failed:`, error));
+    } catch (error) {
+        console.warn(`[LibraryUi] ${label} failed:`, error);
+    }
+};
+
+const sameShallow = <T extends object>(left: T, right: T) => {
+    const keys = Object.keys(left) as Array<keyof T>;
+    return keys.length === Object.keys(right).length && keys.every(key => Object.is(left[key], right[key]));
+};

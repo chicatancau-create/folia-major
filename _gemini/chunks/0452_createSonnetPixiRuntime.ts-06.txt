@@ -1,0 +1,95 @@
+        // had no paragraphs at all. Covering an empty frame would only add a flash. And a swap
+        // that is not a track change gets no dissolve at all - see SonnetSongContext.seed.
+        const isCoverWorthwhile = next.seed !== this.options.songSeed
+            && !this.songSwap
+            && this.lastWidth > 0
+            && this.options.program.paragraphs.length > 0
+            && !signal?.aborted;
+
+        // Warmed before the cover starts, so the dissolve is never waiting on a decode.
+        const pendingIcons = await this.loadIconTextures(next.theme);
+        if (this.destroyed || signal?.aborted) {
+            this.releaseIconUrls(pendingIcons.urls);
+            return;
+        }
+        if (!isCoverWorthwhile) {
+            this.commitSongContext(next, pendingIcons);
+            return;
+        }
+
+        await new Promise<void>(resolve => {
+            const onAbort = () => this.settleSongSwap();
+            this.songSwap = {
+                pending: next,
+                pendingIcons,
+                staged: null,
+                startedAt: performance.now(),
+                settle: resolve,
+                detachAbort: () => signal?.removeEventListener('abort', onAbort),
+            };
+            signal?.addEventListener('abort', onAbort, { once: true });
+            // The ticker is stopped while paused, so the cover would freeze halfway. Run it for
+            // the length of the dissolve and hand the pause back at the end.
+            if (this.options.paused) this.app.start();
+        });
+    }
+
+    /** The swap itself, at the instant the cover is opaque. */
+    private commitSongContext(
+        next: SonnetSongContext,
+        icons: SonnetIconTextures,
+        staged?: { scene: SceneView; index: number } | null,
+    ) {
+        this.options.songSeed = next.seed;
+        this.options.program = next.program;
+        this.options.theme = next.theme;
+        // Acquire-then-release: a url both themes want keeps a live refcount throughout.
+        this.releaseIconUrls(this.iconUrls);
+        this.iconTextures.clear();
+        icons.textures.forEach((texture, key) => this.iconTextures.set(key, texture));
+        icons.urls.forEach(url => this.iconUrls.add(url));
+        // clearScenes only walks the cache, and a staged scene is deliberately not in it yet, so
+        // it survives the teardown of the song it is replacing.
+        this.clearScenes();
+        if (staged) {
+            staged.scene.container.visible = true;
+            this.sceneCache.adopt(staged.index, staged.scene);
+            // Adopted as the active paragraph so the frame that commits builds nothing at all.
+            this.activeParagraphIndex = staged.index;
+        }
+        if (this.lastWidth > 0 && this.lastHeight > 0) {
+            this.drawCredits(this.lastWidth, this.lastHeight);
+            this.drawOverlay(this.lastWidth, this.lastHeight);
+        }
+    }
+
+    /** Finishes an in-flight handover immediately, committing whatever it was still holding. */
+    private settleSongSwap() {
+        const swap = this.songSwap;
+        if (!swap) return;
+        this.songSwap = null;
+        swap.detachAbort();
+        if (this.destroyed) {
+            if (swap.pendingIcons) this.releaseIconUrls(swap.pendingIcons.urls);
+            // Never adopted, so nothing else will ever free it.
+            if (swap.staged) this.destroyScene(swap.staged.scene);
+        } else {
+            if (swap.pending && swap.pendingIcons) {
+                this.commitSongContext(swap.pending, swap.pendingIcons, swap.staged);
+            } else if (swap.staged) {
+                this.destroyScene(swap.staged.scene);
+            }
+            if (this.options.paused) this.app.stop();
+        }
+        this.disposeSwapCover();
+        swap.settle();
+    }
+
+    private disposeSwapCover() {
+        if (!this.swapCover) return;
+        this.app.stage.removeChild(this.swapCover);
+        this.swapCover.destroy();
+        this.swapCover = null;
+    }
+
+    /**

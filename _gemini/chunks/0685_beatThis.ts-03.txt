@@ -1,0 +1,94 @@
+    for (let index = 1; index < peaks.length; index += 1) {
+        const peak = peaks[index];
+        if (peak - mean <= width) {
+            count += 1;
+            mean += (peak - mean) / count;
+        } else {
+            merged.push(Math.round(mean));
+            mean = peak;
+            count = 1;
+        }
+    }
+    merged.push(Math.round(mean));
+    return merged;
+};
+
+/**
+ * Beat This!'s own post-processing, which is the point of the paper: no DBN.
+ *
+ * A dynamic Bayesian network is what every previous tracker used to turn frame scores into beats,
+ * and it works by imposing a tempo and a metre - exactly the assumptions our own `estimateDownbeat`
+ * dies on. Here a beat is simply a local maximum over seven frames that is also positive, which
+ * imposes nothing at all. Keep it that way: any smoothing added here reintroduces the assumption
+ * the model was built to avoid.
+ */
+export const beatsFromLogits = (
+    beatLogits: Float32Array | readonly number[],
+    downbeatLogits: Float32Array | readonly number[],
+    fps = BEAT_THIS_FPS,
+): BeatGrid => {
+    const pick = (logits: Float32Array | readonly number[]): number[] => {
+        const peaks: number[] = [];
+        for (let index = 0; index < logits.length; index += 1) {
+            const value = logits[index];
+            if (!(value > 0)) continue;
+            let isPeak = true;
+            for (let offset = -3; offset <= 3 && isPeak; offset += 1) {
+                const other = index + offset;
+                if (other >= 0 && other < logits.length && logits[other] > value) isPeak = false;
+            }
+            if (isPeak) peaks.push(index);
+        }
+        return deduplicate(peaks, 1);
+    };
+
+    const beats = pick(beatLogits).map(frame => frame / fps);
+    const downbeats = pick(downbeatLogits).map(frame => frame / fps);
+    if (!beats.length) return { beats, downbeats: [] };
+
+    // A downbeat IS a beat, so each one is moved onto the nearest one rather than left a frame or
+    // two off it. Two heads reading the same audio disagree by a frame often enough that leaving
+    // them apart would put a bar line 20ms off its own beat - and everything downstream measures
+    // the distance between the two grids.
+    const snapped = downbeats.map((time) => {
+        let best = beats[0];
+        for (const beat of beats) {
+            if (Math.abs(beat - time) < Math.abs(best - time)) best = beat;
+        }
+        return best;
+    });
+    return { beats, downbeats: [...new Set(snapped)].sort((a, b) => a - b) };
+};
+
+/**
+ * Frames the model will accept in one call. Thirty seconds at 50fps.
+ *
+ * Not a batching convenience - the export refuses anything longer, which is how this was found:
+ * a whole four-minute track returns `invalid expand shape` from inside the attention block, not a
+ * wrong answer. Chunking is also what the official Python inference does, so it is the only way to
+ * reproduce the reference output at all.
+ */
+export const MODEL_CHUNK_FRAMES = 1500;
+/**
+ * Frames discarded from each end of every chunk's prediction.
+ *
+ * A frame near a chunk edge has only half its context, and the model is a transformer over the
+ * whole window - so its answer there is worse than the same frame's answer from the neighbouring
+ * chunk, where it sits in the middle. The chunks overlap by twice this and each keeps only its
+ * confident middle.
+ */
+const BORDER_FRAMES = 6;
+
+export interface MelChunk {
+    /** Up to MODEL_CHUNK_FRAMES × 128, zero-padded where the chunk runs off either end. */
+    data: Float32Array;
+    frames: number;
+    /** Frame index in the whole piece of this chunk's first row. Negative before the start. */
+    start: number;
+}
+
+/** Where each chunk begins, following the reference implementation exactly. */
+const chunkStarts = (frames: number): number[] => {
+    const stride = MODEL_CHUNK_FRAMES - 2 * BORDER_FRAMES;
+    const starts: number[] = [];
+    for (let start = -BORDER_FRAMES; start < frames - BORDER_FRAMES; start += stride) {

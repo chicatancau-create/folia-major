@@ -1,0 +1,144 @@
+        onWindowFullscreenChanged: () => () => {},
+      },
+    });
+
+    window.alert = () => {};
+
+    if (!payload.localImportFixture) {
+      return;
+    }
+
+    // 这段函数由 Playwright 的 Babel 编译后原样送进浏览器。`#private` 字段会被改写成调用
+    // `_classPrivateFieldInitSpec` 等辅助函数，而浏览器里没有它们，构造时直接 ReferenceError。
+    // 所以这里只能用 TS 的 `private`（编译期擦除）。
+    class MockAudio extends EventTarget {
+      duration = 126;
+      private srcValue = '';
+
+      set src(value: string) {
+        this.srcValue = value;
+        void this.srcValue;
+        setTimeout(() => {
+          this.dispatchEvent(new Event('loadedmetadata'));
+        }, 0);
+      }
+
+      get src() {
+        return this.srcValue;
+      }
+    }
+
+    const OriginalWorker = window.Worker;
+    class MockWorker {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      onerror: ((event: Event) => void) | null = null;
+      private readonly url: string;
+
+      constructor(url: string | URL) {
+        this.url = String(url);
+
+        if (!this.url.includes('metadataParser.worker')) {
+          return new OriginalWorker(url as string, { type: 'module' }) as unknown as MockWorker;
+        }
+      }
+
+      postMessage(message: { type: string; requestId: string; file?: File; cover?: Blob; }) {
+        if (!this.url.includes('metadataParser.worker')) {
+          return;
+        }
+
+        if (message.type === 'hash-cover' && message.cover) {
+          setTimeout(() => {
+            this.onmessage?.({
+              data: {
+                type: 'result',
+                requestId: message.requestId,
+                data: {
+                  cover: message.cover,
+                  coverAssetId: `sha256:${'f'.repeat(64)}`,
+                },
+              },
+            } as MessageEvent);
+          }, 0);
+          return;
+        }
+
+        if (message.type !== 'parse-metadata' || !message.file) {
+          return;
+        }
+
+        const baseName = message.file.name.replace(/\.[^.]+$/, '');
+        const [artist = 'Fixture Artist', title = baseName] = baseName.split(' - ');
+        const response = {
+          type: 'result',
+          requestId: message.requestId,
+          data: {
+            title,
+            artist,
+            album: 'Fixture Album',
+            duration: 126000,
+          },
+        };
+
+        setTimeout(() => {
+          this.onmessage?.({ data: response } as MessageEvent);
+        }, 0);
+      }
+
+      terminate() {}
+
+      addEventListener() {}
+
+      removeEventListener() {}
+    }
+
+    Object.defineProperty(window, 'Worker', {
+      configurable: true,
+      value: MockWorker,
+    });
+    Object.defineProperty(window, 'Audio', {
+      configurable: true,
+      value: MockAudio,
+    });
+
+    const createFileHandle = (entry: typeof localImportFixture.entries[number]) => ({
+      kind: 'file' as const,
+      name: entry.name,
+      async getFile() {
+        return new File([entry.content], entry.name, {
+          type: entry.type,
+          lastModified: entry.lastModified,
+        });
+      },
+    });
+
+    const createDirectoryHandle = (fixture: typeof localImportFixture) => {
+      const fileHandles = fixture.entries.map(createFileHandle);
+
+      return {
+        kind: 'directory' as const,
+        name: fixture.rootName,
+        async *values() {
+          for (const handle of fileHandles) {
+            yield handle;
+          }
+        },
+        async getFileHandle(name: string) {
+          const handle = fileHandles.find(item => item.name === name);
+          if (!handle) {
+            throw new DOMException(`Missing file: ${name}`, 'NotFoundError');
+          }
+          return handle;
+        },
+        async getDirectoryHandle() {
+          throw new DOMException('Nested directories are not defined in this fixture', 'NotFoundError');
+        },
+        async queryPermission() {
+          return 'granted';
+        },
+        async requestPermission() {
+          return 'granted';
+        },
+      };
+    };
+

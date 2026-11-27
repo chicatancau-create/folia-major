@@ -1,0 +1,77 @@
+    case kCGEventLeftMouseDown: return 'down';
+    case kCGEventLeftMouseUp: return 'up';
+    case kCGEventLeftMouseDragged: return 'drag';
+    case kCGEventRightMouseDown: return 'rdown';
+    case kCGEventRightMouseUp: return 'rup';
+    case kCGEventRightMouseDragged: return 'rdrag';
+    case kCGEventMouseMoved: return 'move';
+    case kCGEventScrollWheel: return 'scroll';
+    case kCGEventTapDisabledByTimeout: return 'disabled-timeout';
+    case kCGEventTapDisabledByUserInput: return 'disabled-userinput';
+    default: return null;
+  }
+}
+
+// Our wallpaper level is exactly one below the desktop-icon layer: above the system wallpaper
+// picture (so the window is actually visible as the wallpaper) but under the icons (so they
+// keep showing). Kept as a pure function so the arithmetic is unit-testable without FFI.
+function computeDesktopLevel(iconWindowLevel) {
+  return iconWindowLevel - 1;
+}
+
+// Fully transparent windows never occlude the wallpaper. At desktop-adjacent (negative) layers
+// macOS keeps invisible container surfaces (it reserves a desktop-widget zone above the Finder
+// desktop layer); counting them as covering makes the wallpaper behind them dead to mouse input.
+// Normal-layer (>= 0) transparent overlays can still own clicks while invisible, so they stay
+// covering. Pure so the decision is unit-testable without the CGWindowList FFI.
+function isTransparentDesktopSurface(layer, alpha) {
+  return layer < 0 && typeof alpha === 'number' && alpha <= 0;
+}
+
+// Does the window frame span the whole display that contains the probe point? The Finder desktop
+// window (icons + empty desktop) and the Dock's full-display surface are reported at exactly the
+// display frame on every measured macOS, while real covering content (icon windows, a visible
+// Dock bar) is reported at its own smaller size. A few pixels of slop cover menu-bar/Dock overlap
+// and WindowServer rounding. Pure so the decision is unit-testable without the CGWindowList FFI.
+function isFullDisplaySurface(bounds, displayFrame) {
+  if (!bounds || !displayFrame) return false;
+  return bounds.x <= displayFrame.x + FULL_DISPLAY_SLOP_PX
+    && bounds.y <= displayFrame.y + FULL_DISPLAY_SLOP_PX
+    && bounds.x + bounds.width >= displayFrame.x + displayFrame.width - FULL_DISPLAY_SLOP_PX
+    && bounds.y + bounds.height >= displayFrame.y + displayFrame.height - FULL_DISPLAY_SLOP_PX;
+}
+
+// Parses a Dock crash-marker file. Markers written by this build are JSON
+// { autohide: '0'|'absent', delay: string|'absent' } — both prior values, so a crash recovery can
+// restore the user's reveal delay instead of deleting it. The very first markers held only the
+// autohide value; for those the delay prior is unknowable and treated as 'absent' (the historical
+// recovery deleted the zeroed key). Returns null for unreadable/unknown content so the caller can
+// drop the marker instead of acting on it. Pure so recovery is unit-testable without fs.
+function parseDockMarker(content) {
+  const trimmed = String(content || '').trim();
+  if (!trimmed) return null;
+  let autohide;
+  let delay;
+  if (trimmed[0] === '{') {
+    try {
+      const parsed = JSON.parse(trimmed);
+      autohide = parsed.autohide;
+      delay = parsed.delay;
+    } catch (e) {
+      return null;
+    }
+  } else {
+    autohide = trimmed;
+    delay = 'absent';
+  }
+  // A marker is only ever written when the Dock is about to be hidden, which never happens when
+  // the user's prior autohide is already '1'; anything else is not a marker we wrote.
+  if (autohide !== '0' && autohide !== 'absent') return null;
+  if (typeof delay !== 'string' || delay.length === 0) delay = 'absent';
+  return { autohide, delay };
+}
+
+// Marker file name (inside userData): records the user's pre-wallpaper Dock state (autohide and
+// reveal delay) so a hard crash while the Dock is hidden can be recovered on the next launch.
+const MAC_WALLPAPER_DOCK_MARKER = '.wallpaper-dock-autohidden';
+

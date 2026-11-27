@@ -1,0 +1,106 @@
+    /** 没有卡片时缝里的说明（登录过期、未配置、空曲库、空列表）；fb3：未登录时不给（缝里只有「连接在线平台」入口）。 */
+    emptyMessage?: string;
+    /** 缝的元数据行（来源）。 */
+    meta: string;
+    sections?: readonly BravaisHomeSection[];
+    onSelectSection?: (key: string) => void;
+    menu?: readonly BravaisSeamMenuItem[];
+    /** 来源自己的按钮（Navidrome 的刷新），插在搜索之后、app 入口之前。 */
+    sourceTools?: readonly BravaisHomeTool[];
+    account?: BravaisHomeAccount | null;
+    /** 本地 folders / albums / artists 的批量配置（有它才有目录树面板）。 */
+    batchConfig?: LibraryDirectoryBatchConfig;
+    /** 面板标题（section 名）。 */
+    panelTitle: string;
+    declaredActions: LibraryDeclaredActions;
+    isInteractive: boolean;
+    onOpen: (card: LibraryHomeCard) => void;
+    /** 点了直接播放、不进新层的卡（私人 FM）。 */
+    isDirect?: (card: LibraryHomeCard) => boolean;
+    /** 直达入口从这些卡片里挑（不给就用 items：只看当前页签）。 */
+    shortcutCards?: readonly LibraryHomeCard[];
+    /** 不经墙打开直达入口的那张卡（不给就是 onOpen；Navidrome 要按卡片自己的 section 定集合类型）。 */
+    openShortcut?: (card: LibraryHomeCard) => void;
+};
+
+const never = () => false;
+
+const BravaisHomeDirectory: React.FC<BravaisHomeDirectoryProps> = ({
+    chrome,
+    layerKey,
+    source,
+    section,
+    directoryKey,
+    hiddenScope,
+    items,
+    isLoading,
+    emptyMessage,
+    meta,
+    sections,
+    onSelectSection,
+    menu,
+    sourceTools,
+    account,
+    batchConfig,
+    panelTitle,
+    declaredActions,
+    isInteractive,
+    onOpen,
+    isDirect = never,
+    shortcutCards,
+    openShortcut,
+}) => {
+    const { t } = useTranslation();
+
+    // 墙显示的就是打开着的目录（与 TUI 一样；已经打开着——例如刚从网格的 GridMap 切过来——就接着用它的会话）。
+    useEffect(() => {
+        useLibraryDirectorySessionStore.getState().openDirectory(directoryKey);
+    }, [directoryKey]);
+
+    const panelFor = useBravaisUiStore(state => state.panelFor);
+    const panelOpen = Boolean(batchConfig) && panelFor === layerKey;
+    const openPanel = useCallback(() => {
+        if (!batchConfig) return;
+        if (useBravaisSeamStore.getState().level !== 'full') useBravaisSeamStore.getState().setLevel('full');
+        openBravaisPanel(layerKey);
+    }, [batchConfig, layerKey]);
+    // 面板开在这一层、但这一行没有批量（切到了本地歌单）：收起它。
+    useEffect(() => {
+        if (!batchConfig && useBravaisUiStore.getState().panelFor === layerKey) closeBravaisPanel();
+    }, [batchConfig, layerKey]);
+
+    const declaresFilter = declaredActions.actions.includes('directory-filter');
+    const { query, setQuery, port } = useLibraryDirectoryQuery(directoryKey);
+    const effectiveQuery = useBravaisSeamFilter({
+        port,
+        query,
+        isActive: isInteractive && declaresFilter,
+        // 非批量模式下 `/` 是全局搜索；面板开着时它是过滤字符（与面板之前的目录过滤一致）。
+        reserved: () => (useBravaisUiStore.getState().panelFor === layerKey ? [] : ['/']),
+    });
+    const { selectedIds, setSelected, toggleSelected, replaceSelection } = useLibraryDirectorySelection(directoryKey);
+    const { visibilityMode, setVisibilityMode, toggleManageHidden, toggleHiddenOnly } = useLibraryDirectoryVisibility(directoryKey);
+    const { hiddenIds, toggleHidden } = useHiddenCollections(hiddenScope);
+
+    // 关面板 = 退出批量模式：丢掉选择（过滤词是这一页的，留着），墙翻回无限拼贴（还有过滤词时是有限拼贴）。
+    const panelOpenRef = useRef(panelOpen);
+    useEffect(() => {
+        const wasOpen = panelOpenRef.current;
+        panelOpenRef.current = panelOpen;
+        if (wasOpen && !panelOpen) useLibraryDirectorySessionStore.getState().resetSelection(directoryKey);
+    }, [directoryKey, panelOpen]);
+
+    const entries = useMemo(() => items.map(toHomeEntry), [items]);
+    const hasHideableItems = useMemo(() => entries.some(isHideableDirectoryItem), [entries]);
+    const { visibleItems, displayItems, context } = useLibraryDirectoryScope({
+        items: entries,
+        hiddenIds,
+        visibilityMode,
+        query: effectiveQuery,
+        selectedIds,
+    });
+    const { capabilities, run } = useLibraryDirectoryActions(batchConfig, context);
+
+    // 缝里的过滤输入位（首页窄缝、目录面板里同一个）：读写目录会话的 query。
+    const filter = useMemo<BravaisSeamFilter | undefined>(() => (declaresFilter ? {
+        query,

@@ -1,0 +1,79 @@
+        // the writer opens, so a switch that only wrote the setting down would take effect at the
+        // next launch and read, today, as having done nothing.
+        const runtimeChanged = next.runtimeLogEnabled !== state.runtimeLogEnabled || next.runtimeLogMode !== state.runtimeLogMode;
+        const memoryChanged = next.memoryMonitorEnabled !== state.memoryMonitorEnabled
+            || next.memoryLogEnabled !== state.memoryLogEnabled
+            || next.memoryLogMode !== state.memoryLogMode
+            || next.memoryIntervalMs !== state.memoryIntervalMs;
+
+        state = next;
+        for (const [key, storeKey] of Object.entries(STORE_KEYS)) store.set(storeKey, state[key]);
+
+        if (runtimeChanged) { closeRuntime(); openRuntime(); }
+        if (memoryChanged) { stopMemory(); startMemory(); }
+        return describe();
+    };
+
+    // ---- wiring ------------------------------------------------------------
+
+    ipcMain.handle('debug-get-state', () => describe());
+    ipcMain.handle('debug-set-state', (_event, patch) => apply(patch && typeof patch === 'object' ? patch : {}));
+    // One-way and batched by the renderer: a per-line round trip on a subsystem that logs forty
+    // lines in a burst is exactly the overhead this module must not add.
+    ipcMain.on('debug-runtime-lines', (_event, lines) => {
+        if (!Array.isArray(lines)) return;
+        for (const entry of lines) {
+            if (!entry) continue;
+            writeRuntime(entry.at || Date.now(), entry.level || 'log', entry.tag || null, entry.text ?? '');
+        }
+    });
+    // The renderer's answer about itself, sent back one tick after each sample it receives.
+    ipcMain.on('debug-renderer-memory', (_event, report) => rememberReport(report));
+    ipcMain.handle('debug-open-logs', async (_event, which) => {
+        const { shell } = require('electron');
+        const path = require('path');
+        const target = which === 'runtime' || which === 'memory' ? path.join(root, which) : root;
+        try {
+            require('fs').mkdirSync(target, { recursive: true });
+            return (await shell.openPath(target)) === '';
+        } catch {
+            return false;
+        }
+    });
+
+    // Main's own console into the same file. Patched rather than routed through call sites so that
+    // everything already logging - the analysis worker's tee, update checks, window handoff - lands
+    // in the runtime log without any of them knowing this module exists.
+    for (const level of ['log', 'info', 'warn', 'error']) {
+        const original = console[level].bind(console);
+        console[level] = (...args) => {
+            try {
+                writeRuntime(Date.now(), level, 'main', args.map(value => (
+                    typeof value === 'string' ? value : (value instanceof Error ? (value.stack || value.message) : JSON.stringify(value))
+                )).join(' '));
+            } catch { /* never let logging break the thing that logged */ }
+            original(...args);
+        };
+    }
+
+    app.on('will-quit', () => {
+        stopMemory();
+        closeRuntime();
+        host = null;
+    });
+
+    host = {
+        runtimeLine: (tag, text) => writeRuntime(Date.now(), 'log', tag, text),
+        describe,
+        apply,
+        stop: () => { stopMemory(); closeRuntime(); host = null; },
+    };
+
+    openRuntime();
+    startMemory();
+    writeRuntime(Date.now(), 'info', 'Debug', `runtime log ${state.runtimeLogEnabled ? state.runtimeLogMode : 'off'}, memory monitor ${state.memoryMonitorEnabled ? `${state.memoryIntervalMs}ms ${state.memoryLogEnabled ? state.memoryLogMode : 'no file'}` : 'off'}, root ${root}`);
+
+    return host;
+};
+
+module.exports = { createDebugHost, runtimeLine, migrateMemoryLogEnabled, readFdCounts, DEFAULTS };

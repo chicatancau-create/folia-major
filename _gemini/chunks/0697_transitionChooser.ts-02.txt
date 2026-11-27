@@ -1,0 +1,94 @@
+ * but brief is not the same as absent, and this is the number that says so.
+ */
+const HOT_START_SCALE = 0.6;
+
+/** Longer for a style that wants room, shorter for one that wants none. */
+const STYLE_SCALE: Record<TransitionStyle, number> = {
+    beatCut: 1,
+    bassSwap: 1,
+    tailRide: 1.4,
+    plainBlend: 1,
+};
+
+const usableKey = (estimate: KeyEstimate | null | undefined): KeyEstimate | null => (
+    estimate && estimate.key >= 0 && estimate.confidence >= MIN_KEY_CONFIDENCE ? estimate : null
+);
+
+/**
+ * The key of the END of a track that a transition actually touches.
+ *
+ * Songs change key, and this only ever asks about twenty seconds of one. A whole-track average is
+ * the answer to a different question, and it is used only as the fallback - for a track whose ends
+ * were too percussive to read, or one completed from a level history that carries no spectrum at
+ * all.
+ */
+const endKey = (
+    profile: TrackProfile | null | undefined,
+    which: 'intro' | 'outro',
+): KeyEstimate | null => {
+    if (!profile) return null;
+    const endpoint = which === 'outro' ? profile.outroKey : profile.introKey;
+    return usableKey(endpoint) ?? usableKey({
+        key: profile.key, major: profile.major, confidence: profile.keyConfidence,
+    });
+};
+
+/**
+ * How two keys sit together, in the grades that change what we do.
+ *
+ * Used to pick a transition, never to modify one. Bending the outgoing track's pitch onto the incoming
+ * one looks obvious and is wrong twice over: it would need a real pitch shift, not a rate change, on a
+ * full mix, in the one moment of the transition where an artefact has nothing to hide behind - and it
+ * would leave the outgoing track out of tune with the three minutes just heard. A clash is answered by
+ * not giving it time, which costs nothing.
+ */
+export const keyRelation = (
+    from: TrackProfile | null | undefined,
+    to: TrackProfile | null | undefined,
+): KeyRelation => {
+    const a = endKey(from, 'outro');
+    const b = endKey(to, 'intro');
+    if (!a || !b) return 'unknown';
+
+    const interval = ((b.key - a.key) % 12 + 12) % 12;
+    if (a.major === b.major) {
+        // Same key, or one step either way round the circle of fifths.
+        if (interval === 0 || interval === 7 || interval === 5) return 'compatible';
+        // Two steps round: one accidental apart. Not a clash, and better than an arbitrary pair.
+        if (interval === 2 || interval === 10) return 'adjacent';
+    } else if ((a.major && interval === 9) || (!a.major && interval === 3)) {
+        // Relative minor / relative major: the same seven notes.
+        return 'compatible';
+    } else if (interval === 0) {
+        // The parallel major and minor - C against C minor. A shared tonic, one note different, and
+        // one of the more usable moves on the wheel even though it is not the same scale.
+        return 'adjacent';
+    }
+    // A semitone apart or a tritone apart: the two most dissonant things two mixes can do at once.
+    if (interval === 1 || interval === 11 || interval === 6) return 'clashing';
+    return 'neutral';
+};
+
+export interface StyleChoice {
+    style: TransitionStyle;
+    relation: KeyRelation;
+    /** How the two tempos sit, and what would be done about it. */
+    tempo: TempoMatch;
+    /** Multiplier the planner applies to its default length. */
+    lengthScale: number;
+    /**
+     * Mid and top correction, in dB, for the incoming deck at the start of the blend.
+     *
+     * The incoming track arrives wearing the outgoing one's character and returns to its own by the
+     * time the two change places. Zero when either tone is unmeasured, which is the honest default.
+     */
+    tiltDb: [number, number];
+    /** The outgoing track is thrown into a delay as it goes, instead of simply stopping. */
+    echoThrow: boolean;
+    reason: string;
+}
+
+/**
+ * Picks the kind of transition, most seamless first.
+ *
+ * Ordered rather than scored: each rule states a condition under which one particular join is

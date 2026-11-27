@@ -1,0 +1,76 @@
+import * as THREE from 'three';
+import {
+    DIORAMA_PARTICLE_DENSITY_MAX,
+    DIORAMA_PARTICLE_DENSITY_MIN,
+    DIORAMA_PARTICLE_DENSITY_STEP,
+} from '../../../types';
+import {
+    DIORAMA_PARTICLE_AUDIO_SCALE_MAX,
+    DIORAMA_STEP_DISTANCE,
+    hashSeed,
+    seededUnit,
+    type DioramaVec,
+} from './cameraPath';
+import { type DioramaParticleClusterAnchor } from './dioramaGeometry';
+import {
+    DIORAMA_PARTICLE_CORRIDOR_RADIUS,
+    type DioramaParticleCorridorSpan,
+} from './dioramaParticleCorridor';
+import { buildDioramaStructuredSurface } from './dioramaParticleSurfaces';
+
+// src/components/visualizer/diorama/dioramaParticleModel.ts
+// Builds the deterministic point buffers for BOTH geometry modes (formation clouds and the path tunnel)
+// against one shared attribute layout, and owns the shared audio-response shaping + performance cap.
+// Keeping one layout means a single shader/material renders whichever mode is active.
+export const DIORAMA_MAX_PARTICLE_POINTS = 65536;
+// Per-unit point counts are FIXED (they only follow the density slider), NOT divided by how many units
+// are currently mounted. That is the fix for the abrupt re-tessellation on every line advance: a given
+// cloud/tunnel-section tessellates identically no matter how many neighbours are on screen, so the
+// overlapping region is pixel-identical frame to frame and the mounted window can slide without a jump.
+const DIORAMA_MAX_CLOUD_POINTS_PER_CLUSTER = 1024;
+const DIORAMA_MAX_CORRIDOR_POINTS_PER_SPAN = 2048;
+
+const FAMILY_INDEX: Record<DioramaParticleClusterAnchor['kind'], number> = {
+    box: 0,
+    sphere: 1,
+    cone: 2,
+    torus: 3,
+};
+
+// Shared attribute layout consumed by dioramaParticleShaders.ts. Every point carries a base local
+// offset from its anchor, a unit displacement direction, the anchor it breathes around, a scale pair,
+// a palette/noise phase and a small style triple. Nothing mode-specific leaks into the shader.
+export interface DioramaParticleGeometryData {
+    positions: Float32Array;   // vec3 base local offset from anchor
+    normals: Float32Array;     // vec3 unit displacement direction
+    anchors: Float32Array;     // vec3 world centre to translate + pulse around
+    // vec3 (uniformScale, yStretch, localRadius). localRadius is the primitive's OWN size in its local
+    // units (~0.7 for a cloud lattice, the tunnel radius for the corridor). The shader displaces by a
+    // fraction of it, so one amplitude number reads the same on a small cloud and on the tunnel.
+    scales: Float32Array;
+    phases: Float32Array;      // float palette + ripple phase
+    styles: Float32Array;      // vec3 (familyIndex, colorSlot, isFar)
+    // vec2 wave coordinate (w1, w2). Neighbouring points get near-identical values, so the shader's
+    // coherent travelling-wave field moves them together instead of scattering them independently.
+    // Corridor: (longitudinal-along-tunnel, ring-angle). Clouds: (in-cluster plane projections).
+    waves: Float32Array;
+    pointCount: number;
+    pointsPerUnit: number;     // points per cluster (clouds) or per span (corridor)
+    /**
+     * The coarsest neighbour gap in this buffer, in the unit space the shader reads its ripple field in
+     * (radius-normalised for both modes). Drives the shader's wavenumber ceiling - see resolveWaveNumberMax.
+     */
+    spacing: number;
+}
+
+const normalizeDensity = (density: number): number => {
+    const clamped = Math.min(DIORAMA_PARTICLE_DENSITY_MAX, Math.max(DIORAMA_PARTICLE_DENSITY_MIN, density));
+    return Math.max(
+        DIORAMA_PARTICLE_DENSITY_MIN,
+        Math.floor(clamped / DIORAMA_PARTICLE_DENSITY_STEP) * DIORAMA_PARTICLE_DENSITY_STEP,
+    );
+};
+
+/**
+ * The shortest wavelength a lattice of this spacing can carry, as a wavenumber (k = 2*PI/wavelength).
+ * Four samples per wavelength is the practical floor: at two (true Nyquist) neighbouring points land on

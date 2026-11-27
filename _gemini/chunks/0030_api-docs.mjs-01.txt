@@ -1,0 +1,100 @@
+#!/usr/bin/env node
+// dev/folium/api-docs.mjs
+// Generates docs/folium/api.md, the Folium API reference, from the public
+// contract in src/mods/folium/contract.ts (the single source of the client
+// API). The contract is written in a regular style (JSDoc, `// ----` section
+// markers, one member per `;`), so a small scanner is enough; TypeScript's JS
+// compiler API is not available with the native TypeScript 7 package.
+//
+//   node dev/folium/api-docs.mjs           write docs/folium/api.md
+//   node dev/folium/api-docs.mjs --check   exit 1 when the file is out of date
+//
+// test/unit/mod-system/foliumApiDocs.test.ts runs the check, so a contract
+// change without regenerating the reference fails the unit tests.
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+export const CONTRACT_PATH = path.join(ROOT, 'src', 'mods', 'folium', 'contract.ts');
+export const OUTPUT_PATH = path.join(ROOT, 'docs', 'folium', 'api.md');
+
+// ---------------------------------------------------------------- scanning
+
+/* Index just past the comment or string starting at `i`, or -1 when none starts there. */
+const skipCommentOrString = (text, i) => {
+    if (text.startsWith('//', i)) {
+        const end = text.indexOf('\n', i);
+        return end === -1 ? text.length : end;
+    }
+    if (text.startsWith('/*', i)) return text.indexOf('*/', i + 2) + 2;
+    const quote = text[i];
+    if (quote === '\'' || quote === '"' || quote === '`') {
+        let j = i + 1;
+        while (j < text.length && text[j] !== quote) j += text[j] === '\\' ? 2 : 1;
+        return j + 1;
+    }
+    return -1;
+};
+
+/* Index of the first `stop` character at bracket depth 0 from `start` (strings and comments skipped). */
+const findAtDepthZero = (text, start, stops) => {
+    let depth = 0;
+    for (let i = start; i < text.length; i += 1) {
+        const skipped = skipCommentOrString(text, i);
+        if (skipped !== -1) {
+            i = skipped - 1;
+            continue;
+        }
+        const char = text[i];
+        if (depth === 0 && stops.includes(char)) return i;
+        if ('({['.includes(char)) depth += 1;
+        else if (')}]'.includes(char)) depth -= 1;
+    }
+    return -1;
+};
+
+/* JSDoc or line-comment text without comment markers, one paragraph per blank line. */
+const cleanComment = (raw) => raw
+    .replace(/^\/\*\*?/, '')
+    .replace(/\*\/$/, '')
+    .split('\n')
+    .map((line) => line.replace(/^\s*(\*|\/\/)\s?/, '').trimEnd())
+    .join('\n')
+    .trim();
+
+const squash = (value) => value.replace(/\s+/g, ' ').replace(/\(\s+/g, '(').replace(/,\s*\)/g, ')').replace(/\s+\)/g, ')').trim();
+
+/*
+ * Splits an interface body into members. Comments directly above a member
+ * (no blank line between) become its description.
+ */
+const parseMembers = (body) => {
+    const members = [];
+    let i = 0;
+    let doc = [];
+    while (i < body.length) {
+        const char = body[i];
+        if (char === '\n' && /^\n[ \t]*\n/.test(body.slice(i))) doc = [];
+        if (/\s/.test(char)) {
+            i += 1;
+            continue;
+        }
+        if (body.startsWith('/*', i) || body.startsWith('//', i)) {
+            const end = skipCommentOrString(body, i);
+            doc.push(cleanComment(body.slice(i, end)));
+            i = end;
+            continue;
+        }
+        const end = findAtDepthZero(body, i, [';']);
+        const raw = body.slice(i, end === -1 ? body.length : end).trim();
+        i = end === -1 ? body.length : end + 1;
+        const match = /^(readonly\s+)?('[^']+'|"[^"]+"|[A-Za-z_$][\w$]*)(\?)?\s*([\s\S]*)$/.exec(raw);
+        if (!match) continue;
+        const [, readonly, name, optional, rest] = match;
+        const isMethod = rest.startsWith('(') || rest.startsWith('<');
+        members.push({
+            name: name.replace(/^['"]|['"]$/g, ''),
+            readonly: Boolean(readonly),
+            optional: Boolean(optional),

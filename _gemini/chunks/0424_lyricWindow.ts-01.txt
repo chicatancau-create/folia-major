@@ -1,0 +1,118 @@
+// Copyright (c) 2026 chthollyphile
+import type { Container } from 'pixi.js';
+import type { Line } from '../../../../types';
+import { compressLight, lightAt, type ResolvedBeam } from '../light/rig';
+import type { LightSprites } from '../light/sprites';
+import { hexOf, mixRgb, WHITE, type Rgb } from '../color';
+import { createTextMeasurer, frameBand } from './lineWrap';
+import { flashEnvelope } from './reveal';
+import { MAX_WORD_SCALE } from './wordStyle';
+import { keywordColorsOf, lineTimingOf, type LineView, type Point } from './windowLines';
+import type { WordColorMatcher } from '../../wordColoring';
+import { KEYWORD_HALO_GAIN } from './keywordColors';
+import type { DecaySpec, LineTransform, WindowRegion, WindowTypography } from './windowTypes';
+import {
+    clamp01,
+    decayAmount,
+    DISSOLVE_FROM,
+    DISSOLVE_SPAN,
+    lerp,
+    lerpPoint,
+    LIGHT_UP,
+    resolveSpotX,
+    SLIDE,
+    smooth,
+    TRACK_SAMPLES,
+    TRACK_TIME,
+} from './windowTiming';
+import { createWindowLineStore } from './windowLineStore';
+import { createWindowGeometry, toWorld } from './windowGeometry';
+import { createWindowProtection } from './windowProtection';
+
+// src/components/visualizer/lumiere/text/lyricWindow.ts
+// 局部平铺窗口：只排当前行附近的几行（fume 的错落版式，但不是整首歌）。未来行是未点亮的刻字，
+// 过去行是余光，当前行最大。当前行换到下一行时，各行换到新的槽位，最老的一行淡出进烟里。
+//
+// 纵横：每个字同时有横排位置与竖排位置（各有单行与折成两行 / 两列两种，见 lineWrap）。三种排版：横排为主、竖排为主、纵横交错。纵横交错时中心是
+// 当前行的横排，周围的行按种子各有落点（上一行在上半圈、下一行在下半圈，角度与远近随机，横竖都可能、
+// 还会倾斜）。换槽位时每个字沿自己的贝塞尔曲线飞过去（朝向不变也会甩出去再绕回来），身后拖一条细径迹：
+// 径迹记录的是字在画面上真正走过的路（叠加了行本身的移动、转动与缩放），像云室里的粒子。字号按分词有差异。
+//
+// 崩解：字点亮一会儿之后开始沿各自的方向（多数向上）漂离排版位置并转动，越往后越快；
+// 还没唱到的行反过来，字从散开的位置逐渐聚拢。所有字都有一点呼吸般的晃动。
+//
+// 间隙（lineClearance）：邻行的漂移不朝当前行走，当前行只在槽位附近绕小圈；非当前行的字落进当前行的
+// 墨迹框（外扩一点）时压暗，当前行始终清楚。
+//
+// 按需构建（windowLines）：只有当前行附近几行（还在滑动的行往前再多三行、往后三行）有字形纹理、排版与精灵，
+// 往后预先建两行（每帧最多一行），离开后释放；整首歌一个单元时构建也只花几行的钱。
+//
+// 点亮：每个字的亮度 = 点亮进度 × (底光 + 该字位置的光场强度)，唱到的一瞬有四芒闪点，受光强的字
+// 下面垫一层柔光晕——这就是参考图里化学式被光柱照到的部分局部发光。全部是 t 的纯函数。
+//
+// 拆分：时间与缓动 windowTiming、槽位 windowSlots、按需构建的行 windowLineStore、几何（槽位、行变换、字位置）
+// windowGeometry、当前行保护框 windowProtection；这里只装配各层、画径迹与每帧的字。
+type PixiModule = typeof import('pixi.js');
+
+export type { DecaySpec, WindowRegion, WindowTypography } from './windowTypes';
+export { decayAmount, flightPoint, flightProgress, resolveLinePhase, resolveSpotX, resolveWindowCursor } from './windowTiming';
+export { freePlacements } from './windowSlots';
+
+export interface LyricWindowOptions {
+    width: number;
+    height: number;
+    lines: Line[];
+    font: string;
+    weight: number;
+    resolution: number;
+    region: WindowRegion;
+    /** 当前行的字号（逻辑像素）。 */
+    heroPx: number;
+    /** 当前行之外显示几行：1 = 上一行，2 = 上一行 + 下一行。 */
+    neighbors: 1 | 2;
+    /** 默认排版。 */
+    typography: WindowTypography;
+    /**
+     * 逐镜头的排版：第 lineIndex 行成为当前行时用哪种排版（它所在镜头的排版）。不给则全都用 typography。
+     * 每次换行的起点槽位用上一次换行的排版，所以排版切换处也连续，字沿曲线飞过去。
+     */
+    typographyOf?: (lineIndex: number) => WindowTypography;
+    decay: DecaySpec;
+    /** 每次换槽位都让字沿曲线飞、拖出径迹（不给则只有纵横交错或朝向变化时才飞）。 */
+    alwaysFly?: boolean;
+    /** 漂移与绕行的倍率（片尾卡用 0：字停在原位，只留呼吸）。默认 1。 */
+    drift?: number;
+    seed: string;
+    sprites: LightSprites;
+    letterSpacing?: number;
+    /** 关键字着色的匹配器（主题 wordColors，prepareLumiereKeywords）；不给或为空则不着色。 */
+    keywords?: readonly WordColorMatcher[];
+}
+
+export interface LyricWindowFrame {
+    time: number;
+    beams: readonly ResolvedBeam[];
+    litColor: Rgb;
+    unlitColor: Rgb;
+    unlitAlpha: number;
+    /** 整体亮度（进退场）。 */
+    intensity: number;
+    /** 隐藏全部径迹，不改变字的飞行路径；不给时保持原有效果。 */
+    hideTrails?: boolean;
+}
+
+export type { GlyphFlight } from './windowLines';
+
+export interface GlyphAnchor {
+    x: number;
+    y: number;
+    fontPx: number;
+}
+
+export interface LyricWindow {
+    view: Container;
+    /** 径迹、光晕、字、闪点几层；bloom 挂在 view 上。 */
+    update: (frame: LyricWindowFrame) => void;
+    /** 每行可见字（非空白）的点亮时刻，给爆闪选引爆的字。 */
+    glyphTimes: (lineIndex: number) => Array<{ glyphIndex: number; start: number }>;
+    /** 某个字在时刻 time 的位置（逻辑像素，含崩解偏移）与字号。 */

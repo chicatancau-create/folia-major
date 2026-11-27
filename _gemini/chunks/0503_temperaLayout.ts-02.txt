@@ -1,0 +1,80 @@
+const resolveWordScales = (segments: TemperaSegment[], seed: number, lineIndex: number) => {
+    const lengths = segments.map(segment => (segment.isWordLike ? segment.graphemes.length : 0));
+    const maxLength = Math.max(0, ...lengths);
+    const heroCandidates = lengths.flatMap((length, index) => (
+        length > 0 && length >= maxLength - 1 ? [index] : []
+    ));
+    const heroIndex = heroCandidates.length > 0
+        ? heroCandidates[Math.floor(temperaHash01(seed, lineIndex, 101) * heroCandidates.length) % heroCandidates.length]
+        : -1;
+    // A wide gap between the hero and the rest is what gives the shot a center of gravity.
+    return segments.map((_, index) => (
+        index === heroIndex
+            ? 1.34 + temperaHash01(seed, lineIndex * 31 + index, 103) * 0.26
+            : 0.7 + temperaHash01(seed, lineIndex * 31 + index, 107) * 0.16
+    ));
+};
+
+// Greedy packing with a seeded per-row fill budget, which is what makes the rows ragged.
+// A new lyric line always starts a new row so the reading order stays obvious.
+const packRows = (words: TemperaWordUnit[], maxWidth: number, seed: number): LayoutRow[] => {
+    const rows: LayoutRow[] = [];
+    let current: TemperaWordUnit[] = [];
+    let currentWidth = 0;
+    const budgetFor = (rowIndex: number) => maxWidth * (0.72 + temperaHash01(seed, rowIndex, 109) * 0.28);
+    const flush = () => {
+        if (current.length === 0) return;
+        rows.push({ words: current, width: currentWidth, height: 0 });
+        current = [];
+        currentWidth = 0;
+    };
+
+    words.forEach(word => {
+        const newLine = current.length > 0 && word.lineIndex !== current[0].lineIndex;
+        const advance = current.length === 0 ? word.width : word.width + word.leadingGap;
+        if (newLine || (current.length > 0 && currentWidth + advance > budgetFor(rows.length))) flush();
+        currentWidth += current.length === 0 ? word.width : advance;
+        current.push(word);
+    });
+    flush();
+    return rows;
+};
+
+/**
+ * Word segmentation exists to pick font sizes, not to space the text out. The gap before a
+ * word is a real space only when the source actually had whitespace there; a plain
+ * segmentation boundary (every CJK word break) gets nothing but an optical hair.
+ */
+const buildWordUnits = (
+    ctx: TemperaMeasureContext,
+    lines: TemperaSegment[][],
+    fontSize: number,
+    seed: number,
+) => lines.flatMap((segments, lineIndex) => {
+    const scales = resolveWordScales(segments, seed, lineIndex);
+    let previousEnd: number | null = null;
+    return segments.flatMap((segment, segmentIndex) => {
+        const unit = buildTemperaWordUnit(ctx, segment, lineIndex, segmentIndex, fontSize, scales[segmentIndex]);
+        if (!unit) return [];
+        const spaced = previousEnd !== null && segment.startOffset > previousEnd;
+        unit.leadingGap = previousEnd === null ? 0 : fontSize * (spaced ? 0.26 : 0.035);
+        previousEnd = segment.endOffset;
+        return [unit];
+    });
+});
+
+/** Shortest entrance any glyph gets, whatever else the shot's pace says. */
+const MIN_SETTLE_SECONDS = 0.34;
+/**
+ * Default for how much of the way to the shot's lyric end an entrance stretches, past the
+ * floor. Exposed as a tuning (`glyphSettleStretch`); this is the single dial between the two
+ * behaviours that were tried on their own:
+ *
+ * - 0 gives every glyph the same short window regardless of where it sits in the shot. Dense,
+ *   quickly cut songs read percussively that way - each glyph snaps in ~0.09s and then holds -
+ *   but a slow phrase lands everything in the first second and then nothing moves.
+ * - 1 lands the whole shot exactly on its lyric end. That keeps a slow phrase alive the whole
+ *   way through, but leaves a fast shot with no moment at rest at all: the mean dwell before
+ *   the cut goes to zero, every glyph is still travelling, and the type reads as mush.
+ *
+ * Half keeps most of the shot settled before it cuts while still giving a long phrase an

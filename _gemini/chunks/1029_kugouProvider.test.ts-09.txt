@@ -1,0 +1,76 @@
+            const failure = classifyPlaybackError(error, { stage: 'resolve-url', providerId: 'kugou' });
+            expect(failure.reason).toBe('unknown');
+            expect(resolvePlaybackFailurePolicy(failure, 'play').autoRetryDelaysMs).toEqual([]);
+        });
+
+        it('keeps the sign-in hint when a legacy HTTP 403 follows empty answers without a session', async () => {
+            transportState.hasAuthenticatedSearchSession = false;
+            requestMock.mockResolvedValue({ status: 3 });
+            legacyPlayInfoMock.mockRejectedValue(new OnlineProviderError(
+                'network', 'KuGou legacy playInfo failed: 403', 'kugou', undefined, 403, undefined,
+                { stage: 'legacy_play_info' },
+            ));
+            const song = normalizeKugouSong({ FileHash: 'hash', SongName: 'Song' });
+
+            const error = await kugouProvider.playback!.getAudioSource(song, 'standard').catch(caught => caught);
+
+            expect(error).toMatchObject({ code: 'not-playable', details: { signInMayHelp: true } });
+            expect(classifyPlaybackError(error, { stage: 'resolve-url', providerId: 'kugou' })).toMatchObject({
+                reason: 'unknown', hint: 'sign-in-may-help',
+            });
+        });
+
+        it('concludes network when an empty answer is followed by network failures', async () => {
+            requestMock
+                .mockResolvedValueOnce({ status: 3 })
+                .mockRejectedValue(networkError());
+            legacyPlayInfoMock.mockResolvedValue({ status: 3 });
+            const song = normalizeKugouSong({ FileHash: 'hash', SongName: 'Song' });
+
+            await expect(kugouProvider.playback!.getAudioSource(song, 'lossless')).rejects.toMatchObject({
+                code: 'network',
+            });
+            expect(requestMock).toHaveBeenCalledTimes(3);
+        });
+
+        it('stops the song_url chain after a timeout and only tries legacy', async () => {
+            requestMock.mockRejectedValue(timeoutError());
+            legacyPlayInfoMock.mockResolvedValue({ status: 3 });
+
+            const error = await kugouProvider.playback!.getAudioSource(metadataSong(), 'hires').catch(caught => caught);
+
+            expect(requestMock).toHaveBeenCalledTimes(1);
+            expect(legacyPlayInfoMock).toHaveBeenCalledTimes(1);
+            expect(error).toMatchObject({ code: 'timeout', providerId: 'kugou' });
+        });
+
+        it('throws after a single request when the KuGou service is not configured', async () => {
+            requestMock.mockRejectedValue(new OnlineProviderError(
+                'unavailable', 'VITE_KUGOU_API_BASE is not configured', 'kugou', undefined, undefined, undefined,
+                { stage: 'config', transient: false },
+            ));
+
+            await expect(kugouProvider.playback!.getAudioSource(metadataSong(), 'hires')).rejects.toMatchObject({
+                code: 'unavailable',
+                details: { transient: false },
+            });
+            expect(requestMock).toHaveBeenCalledTimes(1);
+            expect(legacyPlayInfoMock).not.toHaveBeenCalled();
+        });
+
+        it('throws after a single request when KuGouMusicApi rate-limits playback', async () => {
+            requestMock.mockRejectedValue(new OnlineProviderError(
+                'network', 'KuGouMusicApi request failed: 429', 'kugou', undefined, 429, 25_000,
+            ));
+
+            await expect(kugouProvider.playback!.getAudioSource(metadataSong(), 'hires')).rejects.toMatchObject({
+                code: 'rate-limited',
+                retryAfterMs: 25_000,
+            });
+            expect(requestMock).toHaveBeenCalledTimes(1);
+            expect(legacyPlayInfoMock).not.toHaveBeenCalled();
+        });
+
+        it('returns a lower quality after the preferred one comes back empty', async () => {
+            requestMock
+                .mockResolvedValueOnce({ status: 3 })

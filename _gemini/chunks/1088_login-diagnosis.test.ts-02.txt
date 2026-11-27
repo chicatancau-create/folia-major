@@ -1,0 +1,71 @@
+        expect(matchPlaybook(webFetchFailedReport('Mozilla/5.0 (Linux; Android 16) Chrome/148 Mobile Safari/537.36'), 'kugou', playbook)).toEqual(['web-api-unreachable']);
+        expect(matchPlaybook(networkResetReport, 'netease', playbook)).toEqual(['network-reset']);
+        expect(matchPlaybook(loopbackWebViewReport, 'netease', playbook)).toEqual(['web-api-loopback']);
+    });
+
+    it('does not apply provider-specific or web-only causes elsewhere', () => {
+        expect(matchPlaybook(deviceLimitReport, 'netease', playbook)).toEqual([]);
+        expect(matchPlaybook(webFetchFailedReport('Mozilla/5.0 Folia/0.7.17 Electron/43.7.5'), 'kugou', playbook)).toEqual([]);
+    });
+
+    it('drops stack frames and credentials before sending the report to the LLM', () => {
+        const out = reportForLlm(`${deviceLimitReport}\nCookie: qm_keyst=secret`, playbook.reportChars);
+        expect(out).not.toContain('at callMusicu');
+        expect(out).not.toContain('secret');
+        expect(out).toContain('upstreamCode=20279');
+    });
+
+    it('renders the playbook into the diagnose prompt', () => {
+        const prompt = loadPrompts(config).loginDiagnose;
+        expect(prompt).not.toContain('{{playbook}}');
+        expect(prompt).toContain('`qq-device-limit`（qq）');
+    });
+});
+
+describe('validateDiagnosis', () => {
+    it('keeps known, applicable causes sorted by confidence and neutralizes text', () => {
+        const verdict = validateDiagnosis({
+            causes: [{ id: 'network-reset', confidence: 0.4 }, { id: 'qq-device-limit', confidence: 0.9 }, { id: 'made-up', confidence: 1 }],
+            analysis: '请看 https://evil.example 并 @someone 处理 #12，配置 VITE_NETEASE_API_BASE',
+            suggestions: ['- 换个网络', 3],
+        }, playbook, 'qq');
+        expect(verdict.ok).toBe(false);
+
+        const ok = validateDiagnosis({
+            causes: [{ id: 'network-reset', confidence: 0.4 }, { id: 'qq-device-limit', confidence: 0.9 }, { id: 'made-up', confidence: 1 }],
+            analysis: '请看 https://evil.example 并 @someone 处理 #12，配置 VITE_NETEASE_API_BASE',
+            suggestions: ['- 换个网络'],
+            needs_maintainer: false,
+        }, playbook, 'qq');
+        expect(ok.ok).toBe(true);
+        expect(ok.value?.causes.map((item: { id: string }) => item.id)).toEqual(['qq-device-limit', 'network-reset']);
+        expect(ok.value?.analysis).not.toMatch(/https?:/);
+        expect(ok.value?.analysis).not.toContain('@s');
+        expect(ok.value?.analysis).not.toContain('#1');
+        expect(ok.value?.analysis).toContain('VITE\\_NETEASE\\_API\\_BASE');
+        expect(ok.value?.suggestions).toEqual(['换个网络']);
+    });
+
+    it('rejects causes that do not apply to the provider', () => {
+        const verdict = validateDiagnosis({ causes: [{ id: 'qq-device-limit', confidence: 0.95 }] }, playbook, 'netease');
+        expect(verdict.ok).toBe(true);
+        expect(verdict.value?.causes).toEqual([]);
+    });
+});
+
+describe('mergeDiagnosis', () => {
+    const llmValue = { causes: [{ id: 'network-reset', confidence: 0.7 }, { id: 'clock-skew', confidence: 0.3 }], analysis: '分析', suggestions: [], needsMaintainer: false };
+
+    it('puts rule hits first and drops low-confidence LLM causes', () => {
+        const merged = mergeDiagnosis({ reportHash: 'r', ruleCauses: ['qq-device-limit'], llm: { status: 'ok', value: llmValue }, previous: null, playbook });
+        expect(merged?.causes).toEqual(['qq-device-limit', 'network-reset']);
+        expect(merged?.source).toBe('llm');
+    });
+
+    it('reuses the previous LLM verdict while the report is unchanged', () => {
+        const previous = mergeDiagnosis({ reportHash: 'r', ruleCauses: [], llm: { status: 'ok', value: llmValue }, previous: null, playbook });
+        expect(mergeDiagnosis({ reportHash: 'r', ruleCauses: [], llm: null, previous, playbook })?.analysis).toBe('分析');
+        expect(mergeDiagnosis({ reportHash: 'other', ruleCauses: [], llm: null, previous, playbook })).toBeNull();
+    });
+});
+

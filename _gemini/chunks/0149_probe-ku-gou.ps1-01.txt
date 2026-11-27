@@ -1,0 +1,134 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$Path,
+
+    [ValidateSet('GET', 'POST')]
+    [string]$Method = 'GET',
+
+    [string]$QueryJson = '{}',
+
+    [string]$BodyJson,
+
+    [switch]$NoTimestamp,
+
+    [string]$OutputPath,
+
+    [ValidateRange(1, 300)]
+    [int]$TimeoutSec = 30,
+
+    [switch]$DryRun
+)
+
+$ErrorActionPreference = 'Stop'
+
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
+$envPath = Join-Path $repoRoot '.env.local'
+$credentialsPath = Join-Path $repoRoot '.dev-credentials\kugou.json'
+
+# Read one named environment variable from the repository's dotenv file.
+function Get-EnvValue {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$FilePath,
+        [Parameter(Mandatory = $true)]
+        [string]$Name
+    )
+
+    if (-not (Test-Path -LiteralPath $FilePath)) {
+        throw "Missing environment file: .env.local"
+    }
+
+    foreach ($line in Get-Content -LiteralPath $FilePath) {
+        if ($line -match "^\s*$([regex]::Escape($Name))\s*=\s*(.*)\s*$") {
+            $value = $matches[1].Trim()
+            if (($value.StartsWith('"') -and $value.EndsWith('"')) -or ($value.StartsWith("'") -and $value.EndsWith("'"))) {
+                return $value.Substring(1, $value.Length - 2)
+            }
+            return $value
+        }
+    }
+
+    throw "Missing $Name in .env.local"
+}
+
+# Read the ignored credential file without exposing its contents in errors or logs.
+function Read-CredentialFile {
+    param([Parameter(Mandatory = $true)][string]$FilePath)
+
+    if (-not (Test-Path -LiteralPath $FilePath)) {
+        throw "Missing development credentials: .dev-credentials/kugou.json"
+    }
+
+    $text = (Get-Content -LiteralPath $FilePath -Raw).Trim()
+    if (-not $text) {
+        throw "Development credentials file is empty: .dev-credentials/kugou.json"
+    }
+
+    try {
+        return $text | ConvertFrom-Json -AsHashtable
+    } catch {
+        throw "Development credentials must contain valid JSON: .dev-credentials/kugou.json"
+    }
+}
+
+# Read a case-insensitive key from either a JSON hashtable or object.
+function Get-MapValue {
+    param(
+        [AllowNull()][object]$Map,
+        [Parameter(Mandatory = $true)][string]$Name
+    )
+
+    if ($null -eq $Map) { return $null }
+    if ($Map -is [System.Collections.IDictionary]) {
+        foreach ($key in $Map.Keys) {
+            if ([string]::Equals([string]$key, $Name, [System.StringComparison]::OrdinalIgnoreCase)) {
+                return $Map[$key]
+            }
+        }
+        return $null
+    }
+
+    $property = $Map.PSObject.Properties | Where-Object { $_.Name -ieq $Name } | Select-Object -First 1
+    if ($null -ne $property) { return $property.Value }
+    return $null
+}
+
+# Find the first non-empty credential value across supported JSON blocks.
+function Get-FirstMapValue {
+    param(
+        [AllowEmptyCollection()][object[]]$Maps,
+        [Parameter(Mandatory = $true)][string[]]$Names
+    )
+
+    foreach ($map in $Maps) {
+        foreach ($name in $Names) {
+            $value = Get-MapValue -Map $map -Name $name
+            if ($null -ne $value -and [string]$value -ne '') { return $value }
+        }
+    }
+    return $null
+}
+
+# Convert cookie strings, arrays, or name/value maps to one Cookie header value.
+function ConvertTo-CookieString {
+    param([AllowNull()][object]$Value)
+
+    if ($null -eq $Value) { return '' }
+    if ($Value -is [string]) { return $Value.Trim() }
+    if ($Value -is [System.Collections.IDictionary]) {
+        return (($Value.Keys | ForEach-Object { "$($_)=$($Value[$_])" }) -join '; ')
+    }
+    if ($Value -is [System.Collections.IEnumerable]) {
+        return (($Value | ForEach-Object { [string]$_ }) -join '; ')
+    }
+    return [string]$Value
+}
+
+# Normalize a JSON object into string-valued HTTP headers.
+function ConvertTo-StringMap {
+    param([AllowNull()][object]$Value)
+
+    $result = @{}
+    if ($null -eq $Value) { return $result }
+    if ($Value -is [System.Collections.IDictionary]) {

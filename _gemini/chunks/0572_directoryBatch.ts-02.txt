@@ -1,0 +1,107 @@
+            name: names.join(' / '),
+            depth: visualDepth,
+            children: terminal.children.map(child => compactNode(child, visualDepth + 1, false)),
+        };
+    };
+
+    return roots.map(root => compactNode(root, 0, true));
+};
+
+// Keeps search-matching folders and their ancestors so tree context is never lost.
+export const filterDirectoryTreesByItems = (
+    roots: LibraryDirectoryNode[],
+    items: readonly LibraryDirectoryItem[],
+    query = '',
+): LibraryDirectoryNode[] => {
+    const itemPaths = items.map(normalizeItemPath);
+
+    const filterNode = (node: LibraryDirectoryNode): LibraryDirectoryNode | null => {
+        const nodePath = normalizeNodePath(node.path);
+        const children = node.children
+            .map(filterNode)
+            .filter((child): child is LibraryDirectoryNode => Boolean(child));
+        const isContextOrMatch = itemPaths.some(path => (
+            path === nodePath || path.startsWith(`${nodePath}/`)
+        ));
+        const matchesIgnoredFolder = node.ignored && query.trim() && matchesDirectorySearch(node, query);
+        return isContextOrMatch || matchesIgnoredFolder || children.length > 0 ? { ...node, children } : null;
+    };
+
+    return roots.map(filterNode).filter((root): root is LibraryDirectoryNode => Boolean(root));
+};
+
+// Resolves one tree node against the currently filtered directory items and the selected ids.
+export const resolveDirectoryNodeSelection = (
+    nodePath: string,
+    displayItems: readonly LibraryDirectoryItem[],
+    selectedItemIds: ReadonlySet<string>,
+): LibraryDirectoryNodeSelection => {
+    const normalizedPath = normalizeNodePath(nodePath);
+    const itemIds = displayItems
+        .filter(item => {
+            const itemPath = normalizeItemPath(item);
+            return itemPath === normalizedPath || itemPath.startsWith(`${normalizedPath}/`);
+        })
+        .map(item => String(item.id));
+    const directItemIds = displayItems
+        .filter(item => normalizeItemPath(item) === normalizedPath)
+        .map(item => String(item.id));
+    const selectedCount = itemIds.reduce(
+        (count, itemId) => count + (selectedItemIds.has(itemId) ? 1 : 0),
+        0,
+    );
+    const directSelectedCount = directItemIds.reduce(
+        (count, itemId) => count + (selectedItemIds.has(itemId) ? 1 : 0),
+        0,
+    );
+    const hasOnlyDirectItemsSelected = directItemIds.length > 0
+        && directSelectedCount === directItemIds.length
+        && selectedCount === directSelectedCount;
+
+    return {
+        itemIds,
+        directItemIds,
+        selectedCount,
+        state: selectedCount === 0
+            ? 'none'
+            : selectedCount === itemIds.length
+                ? 'all'
+                : hasOnlyDirectItemsSelected
+                    ? 'direct'
+                    : 'partial',
+    };
+};
+
+// Cycles a directory between subtree selection, no selection, and direct tracks only.
+export const resolveNextDirectoryNodeSelectionTarget = (
+    selection: LibraryDirectoryNodeSelection,
+): LibraryDirectoryNodeSelectionTarget => {
+    if (selection.state === 'all') return 'none';
+    if (selection.state === 'none' && selection.directItemIds.length > 0 && selection.directItemIds.length < selection.itemIds.length) {
+        return 'direct';
+    }
+    return 'all';
+};
+
+const LOCAL_FOLDER_BATCH_ACTIONS: LibraryDirectoryBatchActionId[] = [
+    'play',
+    'enqueue',
+    'create-playlist',
+    'remove',
+    'rescan-root',
+    'remove-root',
+    'clear-ignore',
+];
+const TRACK_BATCH_ACTIONS: LibraryDirectoryBatchActionId[] = ['play', 'enqueue', 'create-playlist'];
+
+/**
+ * 一个 section 提供的批量动作，按固定顺序（面板按钮与命令都按这个顺序）。
+ * 批量 section 都是本地曲库的：文件夹有全部七个（删除、重扫根、移除根、恢复忽略目录只对文件夹有意义），
+ * 专辑与歌手只有播放、入队、新建歌单。
+ */
+export const resolveDirectoryBatchActions = (
+    config: { selectionType: LibraryDirectorySelectionType },
+): LibraryDirectoryBatchActionId[] => (
+    config.selectionType === 'folders' ? [...LOCAL_FOLDER_BATCH_ACTIONS] : [...TRACK_BATCH_ACTIONS]
+);
+

@@ -1,0 +1,81 @@
+/** Bounding rect of the first `count` ranks - the part of the world that has content. */
+export const getRankedContentBounds = (order: readonly WallSlot[], count: number): Bounds | null => {
+    const used = order.slice(0, Math.max(0, count));
+    if (!used.length) return null;
+    return {
+        left: Math.min(...used.map(slot => slot.x)),
+        right: Math.max(...used.map(slot => slot.x + slot.width)),
+        top: Math.min(...used.map(slot => slot.y)),
+        bottom: Math.max(...used.map(slot => slot.y + slot.height)),
+    };
+};
+
+export type WallCameraRange = {
+    minX: number;
+    maxX: number;
+    minY: number;
+    maxY: number;
+    /** Content fits across / down the screen: the content clamp collapsed onto the anchor. */
+    lockedX: boolean;
+    lockedY: boolean;
+};
+
+export const FINITE_CAMERA_PAD = 60;
+
+/**
+ * Clamp for a finite layer's view centre: the content rect (plus a small pad) minus the screen on
+ * either side of the split, locked onto the anchor when the content fits; then widened so the anchor
+ * itself may sit anywhere the whole opening fits, and so the anchor point is always reachable.
+ */
+export const getFiniteCameraRange = ({
+    contentBounds,
+    anchor,
+    view,
+    seamWidth,
+    pad = FINITE_CAMERA_PAD,
+}: {
+    contentBounds: Bounds | null;
+    anchor: WallPoint;
+    view: WallView;
+    /** The layer's target opening (not the animated one). */
+    seamWidth: number;
+    pad?: number;
+}): WallCameraRange => {
+    const { scale } = view;
+    const lineX = getViewLineX(view);
+    const leftSpan = (lineX - seamWidth / 2) / scale;
+    const rightSpan = (view.width - lineX - seamWidth / 2) / scale;
+    const halfHeight = view.height / 2 / scale;
+    const content = contentBounds ?? { left: anchor.x, right: anchor.x, top: anchor.y, bottom: anchor.y };
+
+    let minX = content.left + leftSpan - pad;
+    let maxX = content.right - rightSpan + pad;
+    let minY = content.top + halfHeight - pad;
+    let maxY = content.bottom - halfHeight + pad;
+    const lockedX = minX > maxX;
+    const lockedY = minY > maxY;
+    if (lockedX) minX = maxX = anchor.x;
+    if (lockedY) minY = maxY = anchor.y;
+
+    const seam = getSeamCameraSpan({ anchorX: anchor.x, openWidth: seamWidth, view });
+    return {
+        minX: Math.min(minX, seam.min),
+        maxX: Math.max(maxX, seam.max),
+        minY: Math.min(minY, anchor.y),
+        maxY: Math.max(maxY, anchor.y),
+        lockedX,
+        lockedY,
+    };
+};
+
+/** Where a released camera settles: the nearest point inside the range. */
+export const clampToCameraRange = (center: WallViewCenter, range: WallCameraRange): WallViewCenter => ({
+    x: Math.min(range.maxX, Math.max(range.minX, center.x)),
+    y: Math.min(range.maxY, Math.max(range.minY, center.y)),
+});
+
+/** One drag step on one axis: full speed inside the range, resisted outside it (rubber band). */
+export const stepCameraAxis = (value: number, delta: number, min: number, max: number, resistance = 0.35) => {
+    const next = value + delta;
+    return next < min || next > max ? value + delta * resistance : next;
+};

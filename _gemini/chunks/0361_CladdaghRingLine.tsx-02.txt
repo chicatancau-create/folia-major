@@ -1,0 +1,82 @@
+            const charColor = matchedRange ? matchedRange.color : null;
+
+            return {
+                ...t,
+                charColor,
+            };
+        });
+
+        return buildMeasuredSpacingInfo(data, fontSpec, baseFontSize, Rx, textSpacingScale, letterSpacingOffset);
+    }, [line, theme.wordColors, fontSpec, baseFontSize, Rx, textSpacingScale, letterSpacingOffset]);
+
+    const charRefs = useRef<(HTMLSpanElement | null)[]>([]);
+    const previousTimeRef = useRef(currentTime.get());
+    const holdResetFrameRef = useRef(false);
+
+    useLayoutEffect(() => {
+        // What each glyph span currently shows. Most of these strings repeat frame to frame (a sung
+        // glyph keeps its colour and glow; the ring often holds still), and comparing them is far
+        // cheaper than handing the same declaration back to the style engine to parse. Fresh on
+        // every effect run: React only rewrites these properties when a dependency of this effect
+        // changes, which re-runs it.
+        const written = new WeakMap<HTMLSpanElement, GlyphStyle>();
+        const writeGlyph = (el: HTMLSpanElement, next: GlyphStyle) => {
+            const previous = written.get(el);
+            if (previous?.transform !== next.transform) el.style.transform = next.transform;
+            if (previous?.opacity !== next.opacity) el.style.opacity = next.opacity;
+            if (previous?.color !== next.color) el.style.color = next.color;
+            if (previous?.textShadow !== next.textShadow) el.style.textShadow = next.textShadow;
+            if (previous?.filter !== next.filter) el.style.filter = next.filter;
+            written.set(el, next);
+        };
+
+        const handler = (latestTime: number) => {
+            if (shouldHoldCladdaghFrameForPlaybackReset(previousTimeRef.current, latestTime, centerLineIndex)) {
+                holdResetFrameRef.current = true;
+            }
+            previousTimeRef.current = latestTime;
+
+            // MotionValue time resets before React commits the matching line index.
+            // Preserve the completed frame instead of rendering the old last line at time zero.
+            if (holdResetFrameRef.current && centerLineIndex > 0) {
+                return;
+            }
+            holdResetFrameRef.current = false;
+
+            const mvsLength = spacingInfo.length;
+            if (mvsLength === 0) return;
+
+            const curLineOffset = lineOffset.get();
+            const power = normalizePower(audioPower.get());
+            const intensity = theme.animationIntensity || 'normal';
+            let intensityMultiplier = 0.25;
+            let maxScale = 1.25;
+
+            if (intensity === 'calm') {
+                intensityMultiplier = 0.08;
+                maxScale = 1.08;
+            } else if (intensity === 'chaotic') {
+                intensityMultiplier = 0.95;
+                maxScale = 1.95;
+            }
+
+            // Scale radius, bounded to avoid excessive translation
+            const scaleFactor = Math.min(1 + power * intensityMultiplier, maxScale);
+            const currentRx = Rx * scaleFactor;
+            const currentRy = Ry * scaleFactor;
+
+            const isUpcomingLine = lineIndex > centerLineIndex;
+            const upcomingEntryProgress = isUpcomingLine
+                ? clamp((latestTime - (line.startTime - CLADDAGH_NEXT_LINE_ENTRY_LEAD_SECONDS)) / CLADDAGH_NEXT_LINE_ENTRY_LEAD_SECONDS, 0, 1)
+                : 0;
+            const lineDiffFromCenter = Math.abs(curLineOffset - lineIndex * Math.PI) / Math.PI;
+
+            // Calculate overlap mitigation factors based on current and next line lengths
+            const currentLine = lines[centerLineIndex];
+            const currentLen = currentLine ? getVisualLength(currentLine.fullText) : 0;
+            const targetLine = lines[lineIndex];
+            const targetLen = targetLine ? getVisualLength(targetLine.fullText) : 0;
+
+            let lengthFadeFactor = 1.0;
+            let lengthScaleFactor = 1.0;
+

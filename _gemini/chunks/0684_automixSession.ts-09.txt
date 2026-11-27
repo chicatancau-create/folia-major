@@ -1,0 +1,63 @@
+            // start at the window's first sample (real log: `25% build, 0.81s`, from 0.00s, on a
+            // swap at 0.81s) - hung off the bus it would be the one thing at full level while the
+            // element it replaces is still fading, which is 8ms of doubled drums.
+            expansionStop = connectExpansion(
+                context, channels, rate, outgoing.output, at + expansion.from, outLevel,
+            );
+            if (!expansionStop) expansionNote = `${expansion.reason}, but it could not be scheduled`;
+        }
+
+        const ok = scheduleStemWindow(
+            context, outgoing, outCurves,
+            args.tailChain.fade, at, wall, 'out',
+        ) && scheduleStemWindow(
+            context, incoming, inCurves,
+            args.activeChain.fade, at, wall, 'in',
+        );
+        if (!ok) {
+            // The last silent way to decline. Everything else here says why it gave up; this one
+            // tore the chains down and returned to the crossfade without a word, which from the
+            // outside is identical to the gesture having worked.
+            console.log('[Automix] stems could not be scheduled, using the master crossfade');
+            expansionStop?.();
+            expansionStop = null;
+            stemChains.forEach(chain => chain.stop());
+            stemChains = [];
+            return false;
+        }
+
+        /**
+         * How long the blend goes with no lead vocal at all - the outgoing one already gone, the
+         * incoming one not yet due.
+         *
+         * Printed on every transition rather than only when it is bad, because this is the number
+         * that was wrong and nothing named it. A blend where the listener heard both tracks lose
+         * their vocal is not two edits; it is one HOLE, and the log described its two edges on
+         * separate lines in different units so the distance between them was never on screen.
+         * Measured across one session: every blend that sounded right came out at about -0.5s -
+         * the incoming voice arriving while the outgoing one is still leaving, so the handover is
+         * a pass - and the one the listener flagged came out at +13.8s.
+         */
+        const vocalGap = handover.vocalIn - handover.exit.to;
+        console.log(
+            `[Automix] stems: voice ${{ rest: 'cut in a rest', recede: 'receding', release: 'riding a held note out' }[handover.exit.kind]}`
+            + ` ${handover.exit.from.toFixed(2)}-${handover.exit.to.toFixed(2)}s`
+            + ` (quietest half-second ${handover.exit.loudDb.toFixed(0)}dB under the mix),`
+            + ` drums at ${handover.swap.toFixed(2)}s${bars.length ? ' on a bar line' : ''},`
+            + ` bass at ${handover.bassAt.toFixed(2)}s,`
+            + (incomingSings
+                ? ` next voice at ${handover.vocalIn.toFixed(2)}s`
+                : ' the next track does not sing in this window, so no deadline')
+            // Whether the ride moved it. This is the one place the gesture changes its own
+            // choreography, so it says so rather than leaving a reader to subtract two numbers.
+            + (handover.vocalIn > handover.dueAt + 0.005
+                ? ` (held back from ${handover.dueAt.toFixed(2)}s to meet the note)`
+                : '')
+            + (vocalGap > 0
+                ? `, ${vocalGap.toFixed(2)}s with neither voice`
+                : `, voices overlap by ${(-vocalGap).toFixed(2)}s`)
+            // What is left of the blend once the outgoing track has handed over everything it had.
+            // Printed because it is the quantity that went wrong and nothing named it: a blend
+            // reading 16.64s looks like a length decision, and it was a placement one.
+            + `, ${(wall - Math.max(handover.bassAt, handover.vocalIn)).toFixed(2)}s of blend after that`
+            // What the voice is actually DOING as it leaves, which is the question neither the

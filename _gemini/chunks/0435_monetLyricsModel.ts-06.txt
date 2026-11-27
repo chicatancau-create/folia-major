@@ -1,0 +1,90 @@
+export const resolveMonetSubtitleTracks = (line: Line, mode: SubtitleContentMode): SubtitleTrack[] => (
+    resolveLyricSubtitleTracks(line, mode, isReadableSubtitleText)
+);
+
+/**
+ * Measures one subtitle row. The first row keeps the single-subtitle look and spacing; the second
+ * steps down in size and starts GAP_EM (of its own font size) below the first. Each row is capped
+ * at MONET_TRANSLATION_LINE_LIMIT rows and reports whether the cap cut it.
+ */
+const measureMonetSubtitleTrack = (
+    track: SubtitleTrack,
+    isSecondary: boolean,
+    inputs: MonetLineLayoutInputs,
+): MonetSubtitleTrackLayout => {
+    const fontPx = isSecondary ? inputs.translationFontPx * SECONDARY_TRACK_SIZE_FACTOR : inputs.translationFontPx;
+    const fontWeight = isSecondary ? inputs.secondaryTranslationFontWeight : inputs.translationFontWeight;
+    const fontSpec = `${fontWeight} ${fontPx}px ${inputs.translationFontStack}`;
+    const lineHeightPx = measureMonetLineHeight(track.text, fontSpec, fontPx, fontPx * 1.28);
+    const paddingTopPx = isSecondary ? fontPx * SECONDARY_TRACK_GAP_EM : Math.max(fontPx * 0.45, 7);
+    const paddingBottomPx = Math.max(fontPx * 0.18, 5);
+    const rawLineCount = measureTextLineCount(track.text, fontSpec, inputs.maxWidthPx, lineHeightPx);
+    const lineCount = Math.min(rawLineCount, MONET_TRANSLATION_LINE_LIMIT);
+    const contentHeightPx = lineCount * lineHeightPx;
+
+    return {
+        role: track.role,
+        text: track.text,
+        fontPx,
+        fontWeight,
+        lineCount,
+        lineHeightPx,
+        contentHeightPx,
+        paddingTopPx,
+        paddingBottomPx,
+        heightPx: contentHeightPx + paddingTopPx + paddingBottomPx,
+        isClipped: rawLineCount > lineCount,
+    };
+};
+
+/**
+ * Cache key for a measured line. Besides geometry it carries the subtitle mode and the resolved row
+ * texts, so switching romanization / translation / both never reuses a box measured for another mode.
+ */
+export const buildMonetLayoutCacheKey = (
+    entry: Pick<MonetVisibleLineEntry, 'index' | 'line' | 'status'>,
+    inputs: MonetLineLayoutInputs,
+): string => [
+    entry.index,
+    entry.line.startTime,
+    entry.line.endTime,
+    entry.line.fullText,
+    inputs.subtitleContentMode,
+    // Only an active line measures subtitle rows, so other lines don't churn when the subtitle text changes.
+    entry.status === 'active'
+        ? resolveMonetSubtitleTracks(entry.line, inputs.subtitleContentMode).map(track => `${track.role}:${track.text}`).join('\u0002')
+        : '',
+    entry.status,
+    inputs.fontPx,
+    inputs.translationFontPx,
+    inputs.fontStack,
+    inputs.translationFontStack,
+    inputs.fontWeight,
+    inputs.translationFontWeight,
+    inputs.secondaryTranslationFontWeight,
+    inputs.maxWidthPx,
+].join('\u0001');
+
+/** Measures the text box Monet will reserve before animating the rail, keeping layout off the hot path. */
+export const measureMonetLineLayout = ({
+    line,
+    status,
+    fontPx,
+    translationFontPx,
+    fontStack,
+    translationFontStack,
+    fontWeight = 600,
+    translationFontWeight = 500,
+    secondaryTranslationFontWeight = SECONDARY_TRACK_FONT_WEIGHT_FALLBACK,
+    maxWidthPx,
+    showSubtitleTranslation = true,
+    subtitleContentMode,
+}: MeasureMonetLineLayoutOptions): MonetMeasuredLineLayout => {
+    const fontSpec = `${fontWeight} ${fontPx}px ${fontStack}`;
+    const resolvedTranslationFontStack = translationFontStack ?? fontStack;
+    const lineHeightPx = measureMonetLineHeight(line.fullText, fontSpec, fontPx, fontPx * 1.18);
+    const textPaddingTopPx = Math.max(fontPx * 0.16, 8);
+    const textPaddingBottomPx = Math.max(fontPx * 0.34, 14);
+    const { lineCount: textLineCount, maxLineWidthPx } = measureLyricLineStats(line, fontSpec, maxWidthPx);
+    const textLimit = status === 'active' ? MONET_ACTIVE_TEXT_LINE_LIMIT : MONET_INACTIVE_TEXT_LINE_LIMIT;
+    const visibleTextLineCount = Math.min(textLineCount, textLimit);

@@ -1,0 +1,93 @@
+import React, { useMemo, useState, useEffect, useRef } from 'react';
+import { motion, AnimatePresence, useMotionValueEvent } from 'framer-motion';
+import { useTranslation } from 'react-i18next';
+import { DEFAULT_PARTITA_TUNING, Line } from '../../../types';
+import { getLineRenderEndTime } from '../../../utils/lyrics/renderHints';
+import { shouldPreheatLine, useVisualizerRuntime } from '../runtime';
+import { type VisualizerSharedProps } from '../definition';
+import VisualizerShell from '../VisualizerShell';
+import VisualizerSubtitleOverlay from '../VisualizerSubtitleOverlay';
+import { buildGlowWordLayoutVariants, glowWordBodyVariants } from '../glowWordVariants';
+import { getGlowWordLineContainerMotion, resolveGlowWordRenderProfile } from '../glowWordTiming';
+import {
+    EMPTY_PARTITA_LAYOUT,
+    PARTITA_PREHEAT_WINDOW,
+    type PartitaSequentialLayout,
+    getOrBuildPartitaLayout,
+    resolvePartitaTuning,
+} from './partitaLayout';
+import { PartitaChunk } from './PartitaChunk';
+
+// This one is still word-driven, but unlike Classic it needs to pre-build a column/chunk structure first.
+// The flow is basically: ask runtime for the active line, optionally preheat the upcoming line,
+// split the active line into chunks, place those chunks into columns, then let the words animate inside that structure.
+// The important bit is that the layout should feel stable while the words are moving through it.
+//
+// For a single lyric line, the state handling is:
+// waiting -> layout is already there, but the words stay in a light "not entered yet" state.
+// active -> this is where the stagger, highlight, and line energy actually happen.
+// passed -> words fall back into a softer exit state, and the chunk keeps a little bit of structure for the afterimage.
+
+type VisualizerPartitaProps = VisualizerSharedProps;
+
+const VisualizerPartita: React.FC<VisualizerPartitaProps> = (props) => {
+    const {
+        currentTime,
+        currentLineIndex,
+        lines,
+        theme,
+        subtitleTheme,
+        audioPower,
+        audioBands,
+        showText = true,
+        partitaTuning = DEFAULT_PARTITA_TUNING,
+        lyricsFontScale = 1,
+        subtitleFontScale = 1,
+        subtitleOverlayOpacity,
+        subtitleOverlayBackground,
+        subtitleUpcomingLyricsBlur,
+        isPlayerChromeHidden = false,
+        hideTranslationSubtitle = false,
+        showSubtitleTranslation = true,
+        subtitleContentMode,
+    } = props;
+    const { t } = useTranslation();
+    const [windowHeight, setWindowHeight] = useState(800);
+    const resolvedPartitaTuning = useMemo(() => resolvePartitaTuning(partitaTuning), [partitaTuning]);
+    const layoutCacheRef = useRef<Map<string, PartitaSequentialLayout>>(new Map());
+
+    useEffect(() => {
+        setWindowHeight(window.innerHeight);
+        const handleResize = () => setWindowHeight(window.innerHeight);
+        window.addEventListener('resize', handleResize);
+        return () => window.removeEventListener('resize', handleResize);
+    }, []);
+
+    const {
+        activeLine,
+        upcomingLine,
+        recentCompletedLine,
+        nextLines,
+    } = useVisualizerRuntime({
+        currentTime,
+        currentLineIndex,
+        lines,
+        getLineEndTime: getLineRenderEndTime,
+    });
+    const activeLineRenderProfile = activeLine ? resolveGlowWordRenderProfile(activeLine) : null;
+    const activeLineContainerMotion = getGlowWordLineContainerMotion(activeLineRenderProfile);
+
+    const sequentialLayout = useMemo(() => {
+        if (!activeLine) {
+            return EMPTY_PARTITA_LAYOUT;
+        }
+
+        return getOrBuildPartitaLayout(layoutCacheRef.current, activeLine, theme, windowHeight, resolvedPartitaTuning);
+    }, [activeLine, theme, windowHeight, resolvedPartitaTuning]);
+
+    const nextLineRef = useRef<Line | null>(upcomingLine);
+    useEffect(() => {
+        nextLineRef.current = upcomingLine;
+    }, [upcomingLine]);
+
+    useMotionValueEvent(currentTime, 'change', (latest: number) => {

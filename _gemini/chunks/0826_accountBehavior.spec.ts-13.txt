@@ -1,0 +1,70 @@
+        await expect.poll(() => calls(page, 'cancel')).toEqual([expect.objectContaining({ providerId: ACCOUNT_GAMMA, key })]);
+        await expect(loginDialog(page).getByText('Pick a sign-in method to generate the QR code')).toBeVisible();
+        expect(await countCalls(page, 'create', ACCOUNT_QUILL)).toBe(0);
+        // 旧会话停了就不再轮询。
+        const checks = await countCalls(page, 'check', ACCOUNT_GAMMA);
+        await page.waitForTimeout(2_500);
+        expect(await countCalls(page, 'check', ACCOUNT_GAMMA)).toBe(checks);
+
+        // 关窗时没有活着的会话可取消：取消记录仍只有 gamma 那一条。
+        await gridCloseButton(page).click();
+        await expect(loginDialog(page)).toHaveCount(0);
+        await page.waitForTimeout(300);
+        expect(await calls(page, 'cancel')).toEqual([expect.objectContaining({ providerId: ACCOUNT_GAMMA, key })]);
+    });
+});
+
+// 登录会话与待确认切换在账户 controller 里（宿主持有，换 suite 不重建）：换 suite 只换 account surface，新 suite 接着显示
+// 同一个会话 / 同一个待确认请求，并能在那边答复。A6 起 TUI 有自己的 account surface，不再回退网格。
+test.describe('[switch] grid and TUI share the account flows', () => {
+    test.beforeEach(async ({ page, mount }) => {
+        await mountAccount(mount, page, 'grid');
+    });
+
+    test('[switch] with the TUI selected, its own account surface (not the grid fallback) answers a sign-in and a switch request', async ({ page }) => {
+        await setSuite(page, 'tui');
+        await expect(switcher(page)).toHaveCount(0);
+
+        // 登录：TUI 的登录框（不是网格弹窗），扫码确认后问要不要激活，在 TUI 里答复。
+        await scriptQr(page, ACCOUNT_GAMMA, ['scanned', 'confirmed']);
+        expect(await startLogin(page, ACCOUNT_GAMMA)).toBe('started');
+        await expect(loginDialog(page)).toBeVisible();
+        await expect(loginDialog(page)).toHaveAttribute('data-tui-account-login', ACCOUNT_GAMMA);
+        await expect(loginDialog(page)).toHaveAccessibleName('Scan with Netease App');
+        await expectQrKey(page, await lastKey(page, ACCOUNT_GAMMA));
+        await expect(statusText(page, 'scanned')).toBeVisible();
+        await expectConfirmFor(page, TUI_DRIVER, ACCOUNT_GAMMA);
+        await expect(gridConfirmDialog(page)).toHaveCount(0);
+        await expect(loginDialog(page)).toHaveCount(0);
+        await TUI_DRIVER.answerConfirm(page, 'Confirm');
+        await expect.poll(() => activeProvider(page)).toBe(ACCOUNT_GAMMA);
+        expect((await calls(page, 'switch-cleanup')).map(call => call.providerId)).toEqual([ACCOUNT_GAMMA]);
+        expect(await accountStatus(page, ACCOUNT_GAMMA)).toBe('authenticated');
+
+        // 切换：TUI 的确认；Esc 取消保持原平台，Enter 确认切过去并清理一次。
+        await requestSwitch(page, ACCOUNT_ALPHA);
+        await expectConfirmFor(page, TUI_DRIVER, ACCOUNT_ALPHA);
+        await TUI_DRIVER.answerConfirm(page, 'Cancel');
+        await expect.poll(() => switchResult(page)).toBe('declined:cancelled');
+        expect(await activeProvider(page)).toBe(ACCOUNT_GAMMA);
+
+        await requestSwitch(page, ACCOUNT_ALPHA);
+        await expectConfirmFor(page, TUI_DRIVER, ACCOUNT_ALPHA);
+        await TUI_DRIVER.answerConfirm(page, 'Confirm');
+        await expect.poll(() => switchResult(page)).toBe('switched');
+        expect(await activeProvider(page)).toBe(ACCOUNT_ALPHA);
+        expect((await calls(page, 'switch-cleanup')).map(call => call.providerId)).toEqual([ACCOUNT_GAMMA, ACCOUNT_ALPHA]);
+        await expect(tuiHome(page)).toBeVisible();
+    });
+
+    test('[switch] the QQ-style two-step sign-in works in the TUI with keys only', async ({ page }) => {
+        await setSuite(page, 'tui');
+
+        expect(await startLogin(page, ACCOUNT_QUILL)).toBe('started');
+        await expect(loginDialog(page)).toHaveAttribute('data-tui-account-login', ACCOUNT_QUILL);
+        // 第一步：还没选方式，不要码；↓ 移到微信、Enter 选它。
+        expect(await countCalls(page, 'create', ACCOUNT_QUILL)).toBe(0);
+        await TUI_DRIVER.chooseMethod(page, 'WeChat scan');
+        await expect.poll(() => calls(page, 'create', ACCOUNT_QUILL)).toEqual([
+            expect.objectContaining({ methodId: 'wechat' }),
+        ]);

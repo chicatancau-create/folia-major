@@ -1,0 +1,74 @@
+        loadAudioSourceMock.mockImplementation(() => load.promise);
+        let wantsPlayback = true;
+        const recovery = controller.recoverOnlinePlaybackSource({
+            autoplay: true, shouldAutoplay: () => wantsPlayback,
+        });
+        wantsPlayback = false;
+        wantsPlayback = true;
+        load.finish({ kind: 'ok', audioSrc: streamUrl('two') });
+        await expect(recovery).resolves.toEqual({ status: 'recovered' });
+        expect(setAudioSrcMock).toHaveBeenCalledWith(streamUrl('two'));
+        expect(shouldAutoPlayRef.current).toBe(true);
+    });
+});
+
+describe('online playback recovery results', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        loadAudioSourceMock.mockReset();
+    });
+
+    it('asks the loader for a refresh and passes bypassMediaCache through', async () => {
+        const { controller } = createController('blob:folia/cached');
+        loadAudioSourceMock.mockResolvedValue({ kind: 'ok', audioSrc: streamUrl('two') });
+
+        await controller.recoverOnlinePlaybackSource({ failedSrc: 'blob:folia/cached', autoplay: true, bypassMediaCache: true });
+        expect(loadAudioSourceMock).toHaveBeenCalledWith(song, 'high', null, { stage: 'refresh', bypassMediaCache: true });
+    });
+
+    it('reports a loader failure with its reason and the refresh stage, touching neither queue nor cache', async () => {
+        const { controller, persistLastPlaybackCache } = createController(streamUrl('one'));
+        loadAudioSourceMock.mockResolvedValue({
+            kind: 'failed',
+            failure: { reason: 'session-expired', stage: 'resolve-url', providerId: 'qq' },
+        });
+
+        const result = await controller.recoverOnlinePlaybackSource({ failedSrc: streamUrl('one'), autoplay: true });
+        expect(result).toEqual({
+            status: 'failed',
+            failure: { reason: 'session-expired', stage: 'refresh', providerId: 'qq' },
+        });
+        expect(setAudioSrcMock).not.toHaveBeenCalled();
+        expect(setPlayQueueMock).not.toHaveBeenCalled();
+        expect(persistLastPlaybackCache).not.toHaveBeenCalled();
+    });
+
+    it('classifies a thrown loader error instead of reporting a bare failure', async () => {
+        const { controller } = createController(streamUrl('one'));
+        loadAudioSourceMock.mockRejectedValue(new TypeError('Failed to fetch'));
+        vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+        const result = await controller.recoverOnlinePlaybackSource({ failedSrc: streamUrl('one'), autoplay: true });
+        expect(result).toMatchObject({ status: 'failed', failure: { reason: 'network', stage: 'refresh', providerId: 'qq' } });
+        expect(setPlayQueueMock).not.toHaveBeenCalled();
+    });
+
+    it('reports stale when the song changes while the refresh is in flight', async () => {
+        const { controller, currentSongRef } = createController(streamUrl('one'));
+        const load = pendingLoad();
+        loadAudioSourceMock.mockImplementation(() => load.promise);
+
+        const recovery = controller.recoverOnlinePlaybackSource({ failedSrc: streamUrl('one'), autoplay: true });
+        currentSongRef.current = getPlaybackSongKey(otherSong);
+        load.finish({ kind: 'ok', audioSrc: streamUrl('two') });
+
+        await expect(recovery).resolves.toEqual({ status: 'stale' });
+        expect(setAudioSrcMock).not.toHaveBeenCalled();
+    });
+
+    // 同一首歌重新点播落地：key 不变、代次变了。旧刷新的结果不能暂停新播放，也不能把它的音源和进度换回出错时的样子。
+    it.each([
+        ['fails', { kind: 'failed', failure: { reason: 'network', stage: 'resolve-url', providerId: 'qq' } }],
+        ['succeeds', { kind: 'ok', audioSrc: 'blob:folia/old-refresh', blobUrl: 'blob:folia/old-refresh' }],
+    ] as const)('reports stale when the same song is played again while its refresh %s', async (_outcome, loaded) => {
+        const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);

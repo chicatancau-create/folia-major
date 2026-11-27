@@ -1,0 +1,88 @@
+import { describe, expect, it } from 'vitest';
+import { applyLyricStaffPolicy, buildLyricStaffPreview } from '@/utils/lyrics/staffCreditsPolicy';
+import { parseLyricsByFormat } from '@/utils/lyrics/parserCore';
+import type { Line, LyricData } from '@/types';
+
+// test/unit/lyrics/staffCreditsPolicy.test.ts
+
+const parse = (lrc: string) => parseLyricsByFormat('lrc', lrc);
+const texts = (lyrics: { lines: { fullText: string }[] } | null) =>
+    (lyrics?.lines ?? []).map(line => line.fullText).filter(text => text !== '......');
+
+const DENSE_HEAD = [
+    '[00:00.00]作词 : A',
+    '[00:00.20]作曲 : B',
+    '[00:00.40]编曲 : C',
+    '[00:00.60]制作人 : D',
+].join('\n');
+
+describe('lyric staff credit policy', () => {
+    it('keeps a dense staff block but spreads it across a long intro', () => {
+        const lyrics = parse(`${DENSE_HEAD}\n[00:40.00]第一句歌词`);
+        const preview = buildLyricStaffPreview(lyrics);
+
+        expect(preview.decision.verdict).toBe('retime');
+        expect(preview.decision.blockLineCount).toBe(4);
+
+        const result = applyLyricStaffPolicy(lyrics);
+        expect(texts(result)).toEqual(['作词 : A', '作曲 : B', '编曲 : C', '制作人 : D', '第一句歌词']);
+
+        const staffLines = result!.lines.filter(line => line.fullText.includes(' : '));
+        const gaps = staffLines.slice(1).map((line, index) => line.startTime - staffLines[index].startTime);
+        gaps.forEach(gap => expect(gap).toBeGreaterThanOrEqual(1.5));
+    });
+
+    it('leaves an already readable staff block untouched', () => {
+        const lyrics = parse('[00:00.00]作词 : A\n[00:05.00]作曲 : B\n[00:10.00]编曲 : C\n[00:40.00]第一句歌词');
+        const preview = buildLyricStaffPreview(lyrics);
+
+        expect(preview.decision.verdict).toBe('keep');
+        expect(applyLyricStaffPolicy(lyrics)).toEqual(lyrics);
+    });
+
+    it('hides the whole block when the intro is only long enough for part of it', () => {
+        const lyrics = parse('[00:00.50]作词 : A\n[00:00.70]作曲 : B\n[00:00.90]编曲 : C\n[00:01.10]混音 : D\n[00:05.00]第一句歌词');
+        const preview = buildLyricStaffPreview(lyrics);
+
+        expect(preview.decision.verdict).toBe('hide');
+        expect(texts(applyLyricStaffPolicy(lyrics))).toEqual(['第一句歌词']);
+    });
+
+    it('extends the block past the dictionary through neighbouring credit-shaped lines', () => {
+        const lyrics = parse([
+            '[00:00.00]作词 Lyricist：A',
+            '[00:00.20]作曲 Composer：B',
+            '[00:00.40]指挥 Conductor：C',
+            '[00:00.60]绞弦琴 Hurdy-Gurdy：D',
+            '[00:02.00]第一句歌词',
+        ].join('\n'));
+
+        expect(buildLyricStaffPreview(lyrics).decision.blockLineCount).toBe(4);
+        expect(texts(applyLyricStaffPolicy(lyrics))).toEqual(['第一句歌词']);
+    });
+
+    it('does not stop at long bilingual credit labels', () => {
+        const lyrics = parse([
+            '[00:00.00]作词 Lyricist：哈尼 Hani / 项柳 Hsiang Liu',
+            '[00:00.20]作曲 Composer：菀迪萌 Dimeng Yuan (HOYO-MiX)',
+            '[00:00.40]编曲 Arranger：菀迪萌 Dimeng Yuan (HOYO-MiX)',
+            '[00:00.60]斯瓦希里语顾问 Swahili Language Consultant：Sarah Mirza',
+            '[00:00.80]指挥 Conductor：Robert Ziegler',
+            '[00:01.00]乐队 Orchestra：伦敦交响乐团 London Symphony Orchestra',
+            '[00:01.20]印第安笛 Native American Flute / 排箫 Pan Flute / 盖那笛 Quena：Genshin Folk Ensemble',
+            '[00:03.00]第一句歌词',
+        ].join('\n'));
+
+        expect(buildLyricStaffPreview(lyrics).decision.blockLineCount).toBe(7);
+        expect(texts(applyLyricStaffPolicy(lyrics))).toEqual(['第一句歌词']);
+    });
+
+    it('matches bilingual cover and subtitle roles without spaces between languages', () => {
+        const lyrics = parse([
+            '[00:00.00]歌词字幕Subtitles：郭欣翔Hsin-Hsiang Kuo',
+            '[00:00.20]单曲封面及标准字设计Cover&Title Card Designer ：吴建龙FKWU',
+            '[00:00.40]单曲封面摄影Cover Photographer：郭欣翔Hsin-Hsiang Kuo',
+            '[00:03.00]第一句歌词',
+        ].join('\n'));
+
+        expect(buildLyricStaffPreview(lyrics).decision.blockLineCount).toBe(3);

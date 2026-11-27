@@ -1,0 +1,99 @@
+import { Line } from '../../../types';
+import { getLineRenderHints, getLineTransitionTiming } from '../../../utils/lyrics/renderHints';
+import type { CameraViewTarget, FumeArticleLayout, FumeBlock, ViewportSize } from './fumeTypes';
+import { clamp, easeInOutCubic, mix } from './fumeMath';
+import { resolvePrintedGraphemeCount } from './fumeReveal';
+import { resolveGlyphAdvance, widthBetweenOffsets } from './fumeTextMeasure';
+
+// src/components/visualizer/fume/fumeCamera.ts
+// Where the fume camera should look: focus points inside a block, retarget durations, the overview shot and its flight bridge.
+
+export const CAMERA_SCALE_MIN = 0.22;
+export const CAMERA_SCALE_MAX = 2.24;
+export const OVERVIEW_CAMERA_SOURCE = -2;
+
+const FUME_CAMERA_TELEPORT_TRIGGER_SCREENS = 2.75;
+
+export const resolveSteppedBlockFocusPoint = (
+    block: FumeBlock,
+    printedCount: number,
+) => {
+    if (block.renderLines.length === 0) {
+        return {
+            x: block.x + block.width * 0.5,
+            y: block.y + block.height * 0.5,
+        };
+    }
+
+    const effectiveOffset = clamp(printedCount, 0, block.graphemes.length);
+    const targetLine = block.renderLines.find(renderLine => effectiveOffset <= renderLine.end)
+        ?? block.renderLines[block.renderLines.length - 1]!;
+    const localOffset = clamp(effectiveOffset, targetLine.start, targetLine.end);
+    const progressWidth = widthBetweenOffsets(
+        block.prepared,
+        block.segmentMetas,
+        targetLine.start,
+        localOffset,
+    );
+    const minX = block.x + targetLine.left;
+    const maxX = minX + targetLine.width;
+
+    return {
+        x: clamp(minX + progressWidth, minX, maxX),
+        y: block.y + targetLine.top + block.lineHeight * 0.5,
+    };
+};
+
+export const resolveSmoothBlockFocusPoint = (
+    block: FumeBlock,
+    printedProgress: number,
+) => {
+    if (block.renderLines.length === 0) {
+        return {
+            x: block.x + block.width * 0.5,
+            y: block.y + block.height * 0.5,
+        };
+    }
+
+    const effectiveOffset = clamp(printedProgress, 0, block.graphemes.length);
+    const findRenderLineIndex = (offset: number) => {
+        const exactIndex = block.renderLines.findIndex(renderLine => offset <= renderLine.end);
+        return exactIndex >= 0 ? exactIndex : block.renderLines.length - 1;
+    };
+
+    const resolvePointOnRenderLine = (lineIndex: number, offset: number) => {
+        const targetLine = block.renderLines[lineIndex] ?? block.renderLines[block.renderLines.length - 1]!;
+        const clampedOffset = clamp(offset, targetLine.start, targetLine.end);
+        const baseOffset = Math.floor(clampedOffset);
+        const fractionalOffset = clampedOffset - baseOffset;
+        const baseWidth = widthBetweenOffsets(
+            block.prepared,
+            block.segmentMetas,
+            targetLine.start,
+            baseOffset,
+        );
+        const localGlyphIndex = baseOffset - targetLine.start;
+        const glyphAdvance = localGlyphIndex >= 0 && localGlyphIndex < targetLine.graphemes.length
+            ? resolveGlyphAdvance(targetLine, localGlyphIndex)
+            : 0;
+        const minX = block.x + targetLine.left;
+        const maxX = minX + targetLine.width;
+
+        return {
+            x: clamp(minX + baseWidth + glyphAdvance * fractionalOffset, minX, maxX),
+            y: block.y + targetLine.top + block.lineHeight * 0.5,
+        };
+    };
+
+    const targetLineIndex = findRenderLineIndex(effectiveOffset);
+    let point = resolvePointOnRenderLine(targetLineIndex, effectiveOffset);
+    const currentLine = block.renderLines[targetLineIndex]!;
+    const crossLineBlendWindow = 0.7;
+
+    if (targetLineIndex > 0 && effectiveOffset < currentLine.start + crossLineBlendWindow) {
+        const previousLine = block.renderLines[targetLineIndex - 1]!;
+        const blend = easeInOutCubic(clamp(
+            1 - ((effectiveOffset - previousLine.end) / crossLineBlendWindow),
+            0,
+            1,
+        ));

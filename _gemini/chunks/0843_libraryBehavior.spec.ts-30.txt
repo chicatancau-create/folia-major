@@ -1,0 +1,72 @@
+        expect(await stack(page)).toEqual(['Navi Album']);
+    });
+
+    test('switching from the grid keeps the focused song: the wall puts the keyboard focus on it', async ({ mount, page }) => {
+        await mountProbe(mount, page);
+        await open(page, 'online-public');
+        await waitForScope(page, expectedPlayableIndexes(fixture['online-public'].rawIndexes).length);
+        await pressOnGrid(page, 'ArrowRight');
+        await page.waitForTimeout(400);
+        await pressOnGrid(page, 'Enter');
+        await expect.poll(() => calls(page, 'playSong')).toHaveLength(1);
+        const focusedKey = (await lastCall(page, 'playSong'))!.ids[0];
+
+        await setRenderer(page, 'bravais');
+        await waitForRenderer(page, 'bravais');
+        await expect(page.locator('.bravais-tile[data-bravais-focused]')).toHaveAttribute('data-library-entry', `${focusedKey}-0`);
+        await clearLog(page);
+        await playFocused(page, 'bravais');
+        await expect.poll(async () => (await lastCall(page, 'playSong'))?.ids).toEqual([focusedKey]);
+        expect(await requests(page, 'playlistTracks')).toEqual([]);
+    });
+});
+
+test.describe('[bravais-only] host dialogs', () => {
+    test('match-song from the focus card and edit-entity from the seam open host dialogs above the wall', async ({ mount, page }) => {
+        const isOnTop = (selector: string) => page.evaluate((dialogSelector) => {
+            const dialog = document.querySelector(dialogSelector);
+            if (!dialog) return false;
+            const rect = dialog.getBoundingClientRect();
+            const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+            return Boolean(hit && dialog.contains(hit));
+        }, selector);
+
+        await mountProbe(mount, page, 'bravais');
+        await open(page, 'local-all');
+        await waitForScope(page, 8);
+        const card = await focusBravaisEntry(page, localKey(1));
+        await card.locator('[data-bravais-action="more"]').click();
+        await card.locator('[data-bravais-action="match-song"]').click();
+        await expect(page.getByRole('dialog')).toBeVisible();
+        expect(await isOnTop('[role="dialog"]')).toBe(true);
+        // 对话框开着时墙不接键盘（hasBlockingWindow）：Esc 不收起聚焦卡。
+        await page.keyboard.press('Escape');
+        await expect(page.locator(`.bravais-tile[data-bravais-expanded][data-library-entry="${localKey(1)}-0"]`)).toHaveCount(1);
+        await page.getByRole('dialog').locator('button:has(svg.lucide-x)').first().click();
+        await expect(page.getByRole('dialog')).toHaveCount(0);
+
+        await backAndSettle(page);
+        await open(page, 'local-album');
+        await waitForScope(page, 4);
+        await page.locator('[data-bravais-seam-action="more"]').click();
+        await page.locator('[data-bravais-seam-menu] [data-bravais-seam-action="edit-entity"]').click();
+        await expect(page.getByRole('dialog')).toBeVisible();
+        expect(await isOnTop('[role="dialog"]')).toBe(true);
+    });
+});
+
+// N1（折叠紧邻往返）在 bravais 上：stage 按导航深度判断换层种类，所以「要进入的正好是上一层」经宿主走返回之后，
+// 墙看到的是深度变浅——按返回翻一次（相机 / 起点从布局记忆恢复、离开的那一层不写记忆），不是再 push 一次，也不翻两次；
+// 打开时记下的起点（pendingOrigin）在这次换层里被取走丢掉，不留给以后。曲目链接只通向专辑 / 歌手，两个集合页之间的
+// 往返用探针的 push 构造（与宿主收到 onPushCollection 之后同一条路）。B8 起歌手页也由 bravais 渲染：专辑 ↔ 歌手的
+// 折回同样是换层一次、反向翻一次（更多歌手页的用例在 artistBehavior 的 [bravais-only]）。
+test.describe('[bravais-only] N1 fold', () => {
+    const stageRoot = (page: Page) => page.locator('[data-library-stage="bravais"]');
+    const layerKey = (page: Page) => stageRoot(page).getAttribute('data-bravais-layer');
+    const layoutMemory = (page: Page, key: string) => page.evaluate(
+        sessionKey => window.sessionStorage.getItem(`folia_bravais_layout:v1:${sessionKey}`),
+        key,
+    );
+    /** 从现在起数 stage 的翻牌次数（data-bravais-settling 出现一次算一次）与换过的层。 */
+    const watchStage = (page: Page) => page.evaluate(() => {
+        const root = document.querySelector('[data-library-stage="bravais"]')!;

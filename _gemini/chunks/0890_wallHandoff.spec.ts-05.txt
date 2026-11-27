@@ -1,0 +1,64 @@
+        localStorage.setItem('playback_entry_view', 'stay');
+        localStorage.setItem('playback_entry_view_chosen', 'true');
+        localStorage.removeItem('reduce_motion_lattice');
+        localStorage.removeItem('reduce_motion_collectionMorph');
+    });
+    await mockNeteaseApi(page, 'guest');
+    await openApp(page);
+    await page.getByRole('button', { name: 'Folder' }).last().click();
+    await page.getByRole('button', { name: 'Import Folder' }).last().click();
+    await expect(page.getByText('All Songs').first()).toBeVisible();
+    await page.getByRole('heading', { name: 'All Songs' }).first().click();
+    await expect(page.getByText('Midnight Train').first()).toBeVisible();
+    await page.getByTestId('dev-library-renderer-switch').locator('[data-renderer="bravais"]').click();
+    await expect(page.locator('.bravais-tile[data-library-entry]').first()).toBeAttached();
+    await expect(stage(page)).not.toHaveAttribute('data-bravais-settling', /.*/, { timeout: 15_000 });
+
+    // 屏幕中部的一首：点开聚焦卡、立即播放（留在原处），再把「播放后进入的视图」换成 Lattice。
+    const slot = await page.evaluate(() => {
+        const seamRect = document.querySelector('[data-bravais-seam]')?.getBoundingClientRect();
+        const fits = (rect: DOMRect) => rect.left > 200 && rect.top > 120
+            && rect.right < window.innerWidth - 200 && rect.bottom < window.innerHeight - 200
+            && (!seamRect || seamRect.width < 1 || rect.right < seamRect.left - 4 || rect.left > seamRect.right + 4);
+        return [...document.querySelectorAll<HTMLElement>('.bravais-tile[data-library-entry]')]
+            .find(element => fits(element.getBoundingClientRect()))?.dataset.bravaisSlot ?? null;
+    });
+    expect(slot).not.toBeNull();
+    await page.locator(`[data-bravais-slot="${slot}"] article`).click();
+    const card = page.locator('[data-bravais-expanded]');
+    await expect(card).toHaveCount(1);
+    await card.locator('[data-bravais-action="play"]').click();
+    // 播放是异步的（本地文件）：等它真的开始了再改设置，免得「播放后进入的视图」读到新值、直接跳去 Lattice。
+    await expect.poll(() => page.evaluate(async () => {
+        const path = '/src/stores/usePlaybackStore.ts';
+        const { usePlaybackStore } = await import(/* @vite-ignore */ path);
+        return (usePlaybackStore.getState().currentSong?.name ?? null) as string | null;
+    })).toBe('Midnight Train');
+    await page.waitForTimeout(500);
+    await page.evaluate(async () => {
+        const path = '/src/stores/usePlaybackEntryViewStore.ts';
+        const { usePlaybackEntryViewStore } = await import(/* @vite-ignore */ path);
+        usePlaybackEntryViewStore.getState().setPlaybackEntryView('lattice');
+    });
+    await expect(card.locator('[data-bravais-action="enter"]')).toHaveAccessibleName('Open Lattice');
+    await expect(stage(page)).not.toHaveAttribute('data-bravais-settling', /.*/, { timeout: 15_000 });
+    await page.waitForTimeout(700);
+
+    // 合缝之后（两半墙靠拢，卡片会挪）首页墙报上来的那张卡（会话的 align.card），就是 Lattice 展开的海报要落的位置。
+    await page.evaluate(async () => {
+        const path = '/src/stores/useWallHandoffStore.ts';
+        const { useWallHandoffStore } = await import(/* @vite-ignore */ path);
+        const w = window as unknown as { __handoffAlign: unknown };
+        w.__handoffAlign = null;
+        useWallHandoffStore.subscribe((state: { session: { align: unknown } | null }) => {
+            if (state.session?.align) w.__handoffAlign = state.session.align;
+        });
+    });
+    await card.locator('[data-bravais-action="enter"]').click();
+    await expect.poll(() => page.evaluate(() => (window as unknown as { __handoffAlign: unknown }).__handoffAlign !== null)).toBe(true);
+    const align = await page.evaluate(() => (window as unknown as {
+        __handoffAlign: { card: { x: number; y: number; width: number; height: number } | null };
+    }).__handoffAlign);
+    expect(align.card).not.toBeNull();
+    const homeCard = align.card!;
+    await expect(stage(page)).toHaveCount(0, { timeout: 10_000 });

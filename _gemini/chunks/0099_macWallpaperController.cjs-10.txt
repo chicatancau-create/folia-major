@@ -1,0 +1,89 @@
+        | (1n << BigInt(kCGEventScrollWheel));
+      const onWallpaper = (x, y) => !s.hitTest || s.hitTest(x, y);
+      s.cb = s.koffi.register((proxy, type, event) => {
+        try {
+          if (type === kCGEventTapDisabledByTimeout || type === kCGEventTapDisabledByUserInput) {
+            // The system disabled the tap (timeout or user input); re-arm it in place.
+            if (s.tap) s.fn.CGEventTapEnable(s.tap, true);
+            return event;
+          }
+          const kind = classifyMacTapEventType(type);
+          if (!kind || !forward) return event;
+          const loc = s.fn.CGEventGetLocation(event);
+          const x = loc.x;
+          const y = loc.y;
+          if (kind === 'down') {
+            s.leftDownDesktop = onWallpaper(x, y) && isDesktopPoint(x, y);
+            if (s.leftDownDesktop) forward({ kind, x, y });
+          } else if (kind === 'up') {
+            if (s.leftDownDesktop) forward({ kind, x, y });
+            s.leftDownDesktop = false;
+          } else if (kind === 'rdown') {
+            s.rightDownDesktop = onWallpaper(x, y) && isDesktopPoint(x, y);
+            if (s.rightDownDesktop) forward({ kind, x, y });
+          } else if (kind === 'rup') {
+            if (s.rightDownDesktop) forward({ kind, x, y });
+            s.rightDownDesktop = false;
+          } else if (kind === 'drag' || kind === 'rdrag') {
+            // Dragging follows the remembered desktop start; no per-event CGWindowList probe.
+            const startedOnDesktop = kind === 'drag' ? s.leftDownDesktop : s.rightDownDesktop;
+            if (startedOnDesktop) forward({ kind, x, y });
+          } else if (kind === 'move') {
+            // Time-throttle hover forwarding: timestamp compare, no timer to leak.
+            const now = Date.now();
+            if (now - (s.lastMoveAt || 0) >= MOVE_THROTTLE_MS) {
+              s.lastMoveAt = now;
+              if (onWallpaper(x, y) && isDesktopPoint(x, y)) forward({ kind, x, y });
+            }
+          } else if (kind === 'scroll') {
+            if (onWallpaper(x, y) && isDesktopPoint(x, y)) {
+              const dy = Number(s.fn.CGEventGetIntegerValueField(event, 11)); // ScrollWheelEventDeltaAxis1
+              const dx = Number(s.fn.CGEventGetIntegerValueField(event, 12)); // ScrollWheelEventDeltaAxis2
+              forward({ kind, x, y, dx, dy });
+            }
+          }
+        } catch (e) {
+          // never let a tap callback throw into WindowServer
+        }
+        return event;
+      }, s.koffi.pointer(s.TapProto));
+
+      s.tap = s.fn.CGEventTapCreate(1 /*session*/, 0 /*headInsert*/, 1 /*listenOnly*/, mask, s.cb, null);
+      if (!s.tap) {
+        // Permission missing -> NULL; unregister the trampoline so it does not leak.
+        try {
+          s.koffi.unregister(s.cb);
+        } catch (e) {
+          // ignore
+        }
+        s.cb = null;
+        s.forward = null;
+        s.hitTest = null;
+        return false;
+      }
+      s.fn.CGEventTapEnable(s.tap, true);
+      s.source = s.fn.CFMachPortCreateRunLoopSource(null, s.tap, 0);
+      const rl = s.fn.CFRunLoopGetMain(); // Electron's main thread runs this CFRunLoop -> callback fires
+      s.fn.CFRunLoopAddSource(rl, s.source, s.consts.commonModes);
+      return true;
+    } catch (e) {
+      try {
+        stop(); // free of `this`: start must keep working even if detached from the controller
+      } catch (_) {
+        // ignore
+      }
+      return false;
+    }
+  }
+
+  function stop() {
+    const s = eventTapState;
+    if (!s || !s.ok) return;
+    try {
+      if (s.tap) s.fn.CGEventTapEnable(s.tap, false);
+      if (s.source) {
+        const rl = s.fn.CFRunLoopGetMain();
+        s.fn.CFRunLoopRemoveSource(rl, s.source, s.consts.commonModes);
+      }
+      // Free what we own (source + tap follow the CF Create rule, +1 each), then the koffi
+      // callback trampoline. Order: disable + remove from the runloop FIRST so no in-flight

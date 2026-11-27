@@ -1,0 +1,49 @@
+        save(next);
+        set({ byScope: next });
+    },
+}));
+
+/** Raw stored values of every scope; used by config export and the export window. */
+export const snapshotFoliumParams = (): ParamsByScope => useFoliumParamStore.getState().byScope;
+
+/** Visual config import: replaces every stored value. */
+export const importFoliumParams = (raw: unknown) => useFoliumParamStore.getState().replaceAll(normalizeFoliumParamsPayload(raw));
+
+/** Export window: take the injected values without writing them to disk. */
+export const hydrateFoliumParamsForExport = (raw: unknown) => {
+    persistenceEnabled = false;
+    useFoliumParamStore.setState({ byScope: normalizeFoliumParamsPayload(raw) });
+};
+
+/*
+ * A FoliumParamAccess bound to one scope and schema. Reads merge defaults and
+ * re-validate; writes are filtered through the schema. The merged object is
+ * cached per stored-values identity, so `get()` is stable between changes and
+ * safe to call every frame.
+ */
+export const createFoliumParamAccess = (scope: string, schema: readonly FoliumParam[]): FoliumParamAccess => {
+    let cachedSource: ScopeValues | undefined;
+    let cachedMerged: FoliumParamValues = Object.freeze(mergeFoliumParamValues(schema, undefined));
+    const read = (): FoliumParamValues => {
+        const stored = useFoliumParamStore.getState().byScope[scope];
+        if (stored !== cachedSource) {
+            cachedSource = stored;
+            cachedMerged = Object.freeze(mergeFoliumParamValues(schema, stored));
+        }
+        return cachedMerged;
+    };
+    return {
+        schema,
+        get: read,
+        set: (patch) => {
+            const filtered = filterFoliumParamPatch(schema, patch ?? {});
+            if (Object.keys(filtered).length > 0) {
+                useFoliumParamStore.getState().setValues(scope, filtered);
+            }
+        },
+        reset: () => useFoliumParamStore.getState().resetScope(scope),
+        subscribe: (listener) => useFoliumParamStore.subscribe((state, previous) => {
+            if (state.byScope[scope] !== previous.byScope[scope]) listener();
+        }),
+    };
+};

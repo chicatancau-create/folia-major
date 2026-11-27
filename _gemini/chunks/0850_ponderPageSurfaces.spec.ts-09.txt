@@ -1,0 +1,73 @@
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(500);
+
+    // 换页换的是整块右栏：标签高亮不跟着挪的话，画面会停在「还选着上一页」。
+    await page.locator('[data-probe-open="vis-playground-subtitle"]').click();
+    stage = page.locator('[data-testid="ponder-stage"]');
+    await expect(stage.locator('[data-ponder-surface-state="section-subtitle"]')).toHaveCSS('opacity', '1', { timeout: 12000 });
+    const subtitleTab = await stage.locator('[data-ponder-surface-state="section-subtitle"] [data-ponder-editor-tab]')
+        .evaluateAll(nodes => nodes.findIndex(node => node.hasAttribute('data-ponder-editor-tab-active')));
+    expect(subtitleTab).toBe(3);
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(500);
+
+    await page.locator('[data-probe-open="theme-park-saving"]').click();
+    stage = page.locator('[data-testid="ponder-stage"]');
+    await expect(stage.locator('[data-ponder-surface-state="save-blocked"]')).toHaveCSS('opacity', '1', { timeout: 12000 });
+    await expect(stage.locator('[data-ponder-park-tab-details]')).toBeVisible();
+});
+
+test('控制面板那两章：模式列表压下来，FM 下这一格换成电台', async ({ page }) => {
+    await page.locator('[data-probe-open="panel-controls-mode-list"]').click();
+    let stage = page.locator('[data-testid="ponder-stage"]');
+    await expect(stage).toBeVisible();
+    await settled(stage);
+    // 「点中间那块名称」这句话只有在锚点正好压在那块上时才成立。
+    await expectAligned(stage, 'modeName', '[data-ponder-panel-mode-name]');
+    await expect(stage.locator('[data-ponder-surface-state="controls-mode-list"]')).toHaveCSS('opacity', '1', { timeout: 12000 });
+    await expect(stage.locator('[data-ponder-panel-mode-list-footer]')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(500);
+
+    await page.locator('[data-probe-open="panel-queue-radio"]').click();
+    stage = page.locator('[data-testid="ponder-stage"]');
+    await expect(stage.locator('[data-ponder-surface-state="fm-tab"]')).toHaveCSS('opacity', '1', { timeout: 12000 });
+    // 换的是同一格标签，所以高亮仍然落在第三格上。
+    const activeIndex = await stage.locator('[data-ponder-surface-state="fm-tab"] [data-ponder-panel-tab]')
+        .evaluateAll(nodes => nodes.findIndex(node => node.hasAttribute('data-active')));
+    expect(activeIndex).toBe(2);
+    await expect(stage.locator('[data-ponder-panel-fm-mode]')).toBeVisible();
+});
+
+test('字幕底色不透明，且压在外框和浮层卡之上', async ({ page }) => {
+    await page.locator('[data-probe-open="lattice-chrome-slots"]').click();
+    const stage = page.locator('[data-testid="ponder-stage"]');
+    await expect(stage).toBeVisible();
+
+    const caption = stage.locator('div.rounded-lg.px-3\\.5').first();
+    await expect(caption).toBeAttached();
+    const look = await caption.evaluate(node => {
+        const style = getComputedStyle(node);
+        const layer = node.closest('[aria-hidden="true"]') as HTMLElement;
+        return { background: style.backgroundColor, layerZ: layer ? getComputedStyle(layer).zIndex : null };
+    });
+    // 半透明会让压在底下的标题栏文字透上来，两段字叠成一团。
+    expect(look.background).not.toMatch(/rgba\([^)]*,\s*0?\.\d+\s*\)/);
+    // 外框和浮层卡都在它下面；字幕层自己 pointer-events-none，不挡点击。
+    expect(Number(look.layerZ)).toBeGreaterThan(20);
+    await expect(stage.getByTestId('ponder-related-targets')).toHaveCSS('z-index', '20');
+});
+
+test('字幕不落在上下两条外框上', async ({ page }) => {
+    // 摆位算法把外框算成 reserved，但那是加权评分不是硬禁止 —— 权重给小了，
+    // 「少盖住一点骨架」就会把字幕留在标题栏上，正是这条要挡住的。
+    for (const probe of ['lattice-chrome-slots', 'player-page-layout', 'panel-queue-tab']) {
+        await page.locator(`[data-probe-open="${probe}"]`).click();
+        const stage = page.locator('[data-testid="ponder-stage"]');
+        await expect(stage).toBeVisible();
+
+        for (let tick = 0; tick < 3; tick += 1) {
+            await page.waitForTimeout(2200);
+            const clashes = await page.evaluate(() => {
+                const out: string[] = [];
+                document.querySelectorAll('[data-testid="ponder-stage"] div').forEach(node => {

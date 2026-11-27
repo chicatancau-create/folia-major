@@ -1,0 +1,77 @@
+    // Half-wave rectified around the mean: only above-average onsets carry the pulse.
+    const centred = new Float64Array(count);
+    let energy = 0;
+    for (let index = 0; index < count; index += 1) {
+        const value = Math.max(0, envelope[index] - mean);
+        centred[index] = value;
+        energy += value * value;
+    }
+    if (energy <= 0) return null;
+
+    // Correlated past `maxLag`, because the harmonic test asks about multiples of candidates that
+    // are themselves at the top of the range. Bounded by a third of the envelope as well: a lag
+    // with only a handful of samples left to correlate over is one loud coincidence away from
+    // outscoring everything, and this is the same reasoning as the length guard above.
+    const topLag = Math.min(Math.floor(count / 3), maxLag * TEMPO_HARMONICS);
+    const correlation = new Float64Array(topLag + 1);
+    for (let lag = minLag; lag <= topLag; lag += 1) {
+        let sum = 0;
+        for (let index = lag; index < count; index += 1) {
+            sum += centred[index] * centred[index - lag];
+        }
+        // Divided by the overlap: a long lag correlates over fewer samples and would otherwise
+        // lose to a short one purely by construction.
+        correlation[lag] = sum / (count - lag);
+    }
+
+    let bestLag = 0;
+    let bestScore = 0;
+    let scoreSum = 0;
+    let scored = 0;
+
+    for (let lag = minLag; lag <= maxLag; lag += 1) {
+        // Weighted 1/k: the candidate itself is the claim, and each further multiple is weaker
+        // evidence for it, because a real performance drifts across a lag four beats long in a way
+        // it does not across one.
+        let sum = 0;
+        for (let harmonic = 1; harmonic <= TEMPO_HARMONICS; harmonic += 1) {
+            const at = lag * harmonic;
+            if (at > topLag) break;
+            sum += correlation[at] / harmonic;
+        }
+        const score = sum * tempoPrior(60 / (lag * hopSec));
+        scoreSum += score;
+        scored += 1;
+        if (score > bestScore) {
+            bestScore = score;
+            bestLag = lag;
+        }
+    }
+
+    const average = scored ? scoreSum / scored : 0;
+    if (!bestLag || bestScore <= 0 || average <= 0) return null;
+
+    // The period to a FRACTION of a hop, which is the difference between having a beat grid and not.
+    //
+    // `bestLag` is a whole number of hops because the correlation was sampled at whole hops, and at 512
+    // samples per hop the rungs of that ladder are 5 to 7 BPM apart around 130. Nothing in a real
+    // library lands on a rung: against synthesised click tracks, seven tempos out of eight came back
+    // between 0.3% and 1.1% wrong, and the eighth - period exactly 34 hops - came back exact. That error
+    // is invisible in a BPM readout and fatal one layer down, because every consumer EXTRAPOLATES it. A
+    // grid laid from one end of a four minute track walks off the music by five beats, so
+    // `estimateDownbeat` medians over bars no longer on the music and correctly reports no pattern.
+    // Handing the same detector the true period made it answer instantly. It was never the detector.
+    //
+    // Two ways the correlation carries more precision than its sampling:
+    //
+    // - The peak has a SHAPE. Three samples across it fix a parabola, whose vertex is where the peak
+    //   actually is. Standard, and it costs three array reads.
+    // - The peak repeats at every multiple of the period, and the h-th multiple sits h times further
+    //   along the lag axis - so reading it there and dividing by h divides the error by h too. The
+    //   multiples are already computed: the harmonic sum above needed them.
+    //
+    // Together the residual is a few hundredths of a hop rather than half of one.
+    const refinePeriod = (lag: number): number => {
+        for (let harmonic = TEMPO_HARMONICS; harmonic >= 1; harmonic -= 1) {
+            const centre = lag * harmonic;
+            if (centre + 1 > topLag) continue;

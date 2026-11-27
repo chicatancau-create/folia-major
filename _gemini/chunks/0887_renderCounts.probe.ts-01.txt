@@ -1,0 +1,67 @@
+import { expect, test } from '@playwright/test';
+import { APP_VERSION, GUIDE_VERSION_STORAGE_KEY } from '../helpers/appState';
+
+// test/ui/renderCounts.probe.ts
+// Locks in which subtrees a given interaction is allowed to re-render, using the probe in
+// src/dev/renderCount.ts.
+//
+// Run with `npm run test:render`. Deliberately NOT part of `npm run test:ui`: a render count is only
+// attributable on a machine that is not otherwise busy. Under the parallel suite the app never goes
+// idle - the control window alone shows ~24 App renders - and the numbers stop meaning anything.
+// A test that is only sometimes measuring is worse than one you have to run on purpose.
+//
+// Why this exists: App re-renders on any store write anywhere in the app, so every view model it
+// assembles must hold its memo for the tree below to be skipped. One callback that changes identity
+// every render - anywhere in a chain six hooks deep - silently defeats all of them at once, and
+// nothing else in the suite notices. That is exactly the state this repo was in: React.memo on
+// Home / PlayerPanel / AppOverlays / AppDialogs bought literally zero skipped renders, measured.
+//
+// When one of these fails, the question is never "which component regressed" but "which dependency
+// stopped being stable". Recover that by dropping a useRef-based comparator next to the failing
+// useMemo that records changed dependency names on `window`, then run this file and read them off.
+//
+// StrictMode is on in dev, so each commit runs a body twice; counts are halved on the way out.
+
+
+type Counts = Record<string, number>;
+
+const arm = (page: import('@playwright/test').Page) => page.evaluate(() => {
+    (window as unknown as { __renderCounts: Counts }).__renderCounts = {};
+});
+
+const collect = async (page: import('@playwright/test').Page) => {
+    const raw = await page.evaluate(() => ({ ...(window as unknown as { __renderCounts: Counts }).__renderCounts }));
+    const counts: Counts = {};
+    for (const [name, n] of Object.entries(raw)) {
+        counts[name] = n / 2;
+    }
+    return counts;
+};
+
+const show = (label: string, counts: Counts) => {
+    const rows = Object.entries(counts).sort((a, b) => b[1] - a[1]);
+    console.log(`\n### ${label}\n${rows.map(([n, c]) => `    ${n.padEnd(22)} ${c}`).join('\n') || '    (nothing rendered)'}`);
+};
+
+const openApp = async (page: import('@playwright/test').Page, view: 'player' | 'home') => {
+    await page.addInitScript(([version, guideKey, startView]) => {
+        localStorage.clear();
+        localStorage.setItem('library_suite_prompt_seen', 'true');
+        localStorage.setItem('i18nextLng', 'zh-CN');
+        localStorage.setItem('open_player_on_launch', startView === 'player' ? 'true' : 'false');
+        localStorage.setItem('visualizer_mode', 'classic');
+        localStorage.setItem('static_mode', 'true');
+        localStorage.setItem(guideKey, version);
+        // Armed from the first script so the mount itself is counted; see the wait after goto.
+        (window as unknown as { __renderCounts: Counts }).__renderCounts = {};
+    }, [APP_VERSION, GUIDE_VERSION_STORAGE_KEY, view]);
+    await page.route('**/__mock_netease__/**', async (route) => {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
+    });
+    // Deliberately no seeded track. A loaded queue drags in audio-source resolution, lyric
+    // auto-match and prefetch, all of which resolve on their own schedule and land inside the
+    // measurement window as renders that have nothing to do with the write being measured. None of
+    // the writes here need a song: they are settings, and the point is which subtree reads them.
+    await page.goto('/');
+    // The dev server hands each fresh page hundreds of modules, so App can take seconds to mount.
+    // Nothing renders before that, and `waitForQuiet` would read the gap as settled and let the

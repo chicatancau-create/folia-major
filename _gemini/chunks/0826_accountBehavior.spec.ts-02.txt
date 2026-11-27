@@ -1,0 +1,61 @@
+const startLogin = (page: Page, providerId: string) => page.evaluate(id => window.__accountProbe!.startLogin(id), providerId);
+const requestSwitch = (page: Page, providerId: string) => page.evaluate(id => window.__accountProbe!.requestSwitch(id), providerId);
+const switchResult = (page: Page) => page.evaluate(() => window.__accountProbe!.switchResult());
+
+// ---- 两套共用的定位：登录界面（网格的弹窗与 TUI 的登录框都是 role=dialog，accessible name = 标题） ----
+const loginDialog = (page: Page) => page.getByRole('dialog');
+const qrImage = (page: Page) => loginDialog(page).getByAltText('QR Code');
+const expectQrKey = async (page: Page, key: string | undefined) => {
+    expect(key).toBeTruthy();
+    await expect(qrImage(page)).toHaveAttribute('src', new RegExp(encodeURIComponent(key!).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+};
+const retryButton = (page: Page) => loginDialog(page).getByRole('button', { name: 'Refresh QR code' });
+const diagnosticsButton = (page: Page) => loginDialog(page).getByRole('button', { name: 'Copy diagnostics' });
+const methodButton = (page: Page, label: 'QQ scan' | 'WeChat scan') => loginDialog(page).getByRole('button', { name: label });
+const restartButton = (page: Page) => loginDialog(page).getByRole('button', { name: /Restart backend|Restarting…/ });
+const STATUS = {
+    waiting: 'Please scan the QR code',
+    scanned: 'Scanned! Confirm on your phone.',
+    expired: 'QR Code expired. Refresh to try again.',
+    error: 'Login Error',
+} as const;
+const statusText = (page: Page, key: keyof typeof STATUS) => loginDialog(page).getByText(STATUS[key], { exact: true });
+
+// ---- grid 驱动的定位：切换器、连接面板、App 同形的确认框（ConfirmDialog，标题是「切换在线音乐平台」） ----
+const switcher = (page: Page) => page.getByTestId('online-provider-switcher');
+const switcherToggle = (page: Page) => switcher(page).getByRole('button', { name: 'Switch online music provider' });
+const menu = (page: Page) => switcher(page).getByRole('menu');
+const menuItem = (page: Page, providerId: string) => (
+    menu(page).getByRole('menuitemradio').filter({ hasText: shortName(providerId) })
+);
+const openSwitcher = async (page: Page) => {
+    if (await switcherToggle(page).getAttribute('aria-expanded') !== 'true') await switcherToggle(page).click();
+    await expect(menu(page)).toBeVisible();
+};
+const closeSwitcher = async (page: Page) => {
+    if (await switcherToggle(page).getAttribute('aria-expanded') === 'true') await page.keyboard.press('Escape');
+    await expect(menu(page)).toHaveCount(0);
+};
+const gridLogoutButtons = (page: Page) => menu(page).getByRole('button', { name: 'Logout' });
+const gridCloseButton = (page: Page) => loginDialog(page).getByRole('button', { name: 'Close login' });
+// TUI 的账户层也挂 data-folia-keyboard-window、标题也是这句，所以排除掉它（[data-tui-account]）；bravais 的缝同理（[data-bravais-seam]）。
+const gridConfirmDialog = (page: Page): Locator => (
+    page.locator('[data-folia-keyboard-window]:not([data-tui-account]):not([data-bravais-seam])')
+        .filter({ has: page.getByRole('heading', { name: 'Switch online music provider' }) })
+);
+const gridConnectPanel = (page: Page) => page.getByRole('group', { name: 'Connect platform accounts' });
+
+// ---- tui 驱动的定位：平台列表、登录框里的登录方式、确认 ----
+const tuiHome = (page: Page) => page.locator('[data-library-home="tui"]');
+const tuiAccounts = (page: Page) => page.locator('[data-tui-accounts]');
+const tuiAccountRow = (page: Page, providerId: string) => tuiAccounts(page).locator(`[data-tui-account-provider="${providerId}"]`);
+const tuiLogoutButtons = (page: Page) => tuiAccounts(page).locator('[data-tui-account-logout]');
+const tuiConfirm = (page: Page) => page.locator('[data-tui-account-confirm]');
+/** 打开平台列表：未登录时它就是在线页签的内容，已登录时按 F2。 */
+const tuiOpenAccounts = async (page: Page) => {
+    if (await tuiAccounts(page).count() === 0) await page.keyboard.press('F2');
+    await expect(tuiAccounts(page)).toBeVisible();
+};
+/** 平台列表里把焦点移到某个平台上：Home 回到第一行，再按 ↓。 */
+const tuiFocusProvider = async (page: Page, providerId: string) => {
+    await tuiOpenAccounts(page);

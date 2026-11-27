@@ -1,0 +1,98 @@
+import * as THREE from 'three';
+import { DIORAMA_HERO_DISTANCE } from './cameraPath';
+import { resolveGlobal, type SequencerState } from './dioramaSequencer';
+import { type DioramaLineRaster } from './dioramaTextRaster';
+import { DIORAMA_MOTE_LINES_AHEAD, DIORAMA_MOTE_LINES_BEHIND, dioramaMoteSlot, extendDioramaFrame, writeDioramaMoteLine } from './dioramaMoteField';
+import {
+    ACTIVE_LINE_OPACITY,
+    LINE_FONT_SIZE,
+    SOUL_ACTIVE_LIFT_EM,
+    SOUL_ACTIVE_SWELL,
+    SOUL_DETACH_LIFT_EM,
+    SOUL_DETACH_SWELL,
+    SOUL_HANDOFF_SECONDS,
+    SOUL_MAX_OPACITY,
+    UNIT_GLOW_MAX_OPACITY,
+    UNSUNG_UNIT_OPACITY,
+    clamp01,
+    resolveNeighborLineOpacity,
+    resolveOutgoingLineOpacity,
+    smoothstep01,
+    stepEnvelope,
+} from './dioramaSceneConstants';
+import { resolveDioramaUnitFill, resolveFrameFitScale, resolveGradientEnergy, resolveTextLife } from './dioramaSceneUnits';
+import { type DampedThemeColors, type LyricUnit, type VisibleLineEntry } from './dioramaSceneTypes';
+
+// src/components/visualizer/diorama/dioramaSceneFrame.ts
+// 镜台场景每帧的写入（由 DioramaScene 的 useFrame 调用，不持有 React 状态）：背景尘埃窗口跟着读头回收，
+// 邻行按英雄距离定尺寸并按距离 / 偏移定透明度与颜色，当前行逐单元的显现与三种跟唱效果。
+
+// Gradient colour temporaries (no per-frame alloc), all derived live from the theme's damped colours
+// so a manual/AI theme switch re-colours the gradient automatically. _sungTint = the theme accent,
+// made hue-safe when the palette is degenerate (see useFrame); _gradDeep = a darker, HUE-PRESERVING
+// version the sung glyphs are dyed toward; _neutral = scratch for building a neutral grey.
+const _sungTint = new THREE.Color();
+const _gradDeep = new THREE.Color();
+const _neutral = new THREE.Color();
+
+export interface DioramaMoteWindowInput {
+    /** slot -> the line index currently written there; updated in place. */
+    written: number[];
+    motePositions: Float32Array;
+    sequencer: SequencerState;
+    globalIndex: number;
+    total: number;
+    moteCircumference: number;
+    moteRadial: number;
+    seed: string | number | undefined;
+}
+
+/**
+ * Recycles the mote window onto the read head. Every line from -BEHIND to +AHEAD maps to its own
+ * ring slot, so this is a no-op when the read head has not moved and rewrites exactly the lines that
+ * entered the window when it has. Returns whether any slot was rewritten.
+ */
+export const recycleDioramaMoteWindow = ({
+    written, motePositions, sequencer, globalIndex, total, moteCircumference, moteRadial, seed,
+}: DioramaMoteWindowInput) => {
+    const lastLine = Math.max(0, total - 1);
+    let dirty = false;
+    for (let line = globalIndex - DIORAMA_MOTE_LINES_BEHIND; line <= globalIndex + DIORAMA_MOTE_LINES_AHEAD; line += 1) {
+        const slot = dioramaMoteSlot(line);
+        if (written[slot] === line) continue;
+        const anchorLine = Math.min(Math.max(line, 0), lastLine);
+        const resolved = resolveGlobal(sequencer, anchorLine);
+        if (!resolved) continue;
+        writeDioramaMoteLine(
+            motePositions,
+            extendDioramaFrame(resolved.frame, line - anchorLine),
+            line,
+            moteCircumference,
+            moteRadial,
+            seed,
+        );
+        written[slot] = line;
+        dirty = true;
+    }
+    return dirty;
+};
+
+export interface DioramaNeighborLinesInput {
+    visibleLines: readonly VisibleLineEntry[];
+    globalIndex: number;
+    transitionOutgoingIndex: number | null;
+    meshes: ReadonlyMap<number, THREE.Mesh>;
+    materials: ReadonlyMap<number, THREE.MeshBasicMaterial>;
+    rasters: ReadonlyMap<number, DioramaLineRaster>;
+    camPos: THREE.Vector3;
+    fov: number;
+    aspect: number;
+    lyricsFontScale: number;
+    damped: DampedThemeColors;
+}
+
+/**
+ * Fits each neighbour line to read well at the HERO distance (times its staging scale and the global
+ * 字号 scale) - no billboarding, no live-distance rescale - and sets its opacity and tone.
+ */
+export const updateDioramaNeighborLines = ({

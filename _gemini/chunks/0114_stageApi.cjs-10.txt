@@ -1,0 +1,97 @@
+        code: 'INVALID_STAGE_JSON',
+        details: {
+          reason: error instanceof Error ? error.message : String(error),
+        },
+      });
+    }
+    return {
+      fields: {
+        title: typeof payload.title === 'string' ? payload.title : '',
+        artist: typeof payload.artist === 'string' ? payload.artist : '',
+        album: typeof payload.album === 'string' ? payload.album : '',
+        coverUrl: typeof payload.coverUrl === 'string' ? payload.coverUrl : '',
+        audioUrl: typeof payload.audioUrl === 'string' ? payload.audioUrl : '',
+        lyricsText: typeof payload.lyricsText === 'string' ? payload.lyricsText : '',
+        lyricsFormat: typeof payload.lyricsFormat === 'string' ? payload.lyricsFormat : '',
+      },
+      files: {},
+      sessionId: path.basename(workingDirectory),
+      workingDirectory,
+    };
+  };
+
+  // Parse uploaded audio in Node so Stage can reuse embedded lyrics and cover art
+  // without forcing external tools to send duplicate metadata.
+  const extractStageEmbeddedAudioMetadata = async (audioFile) => {
+    const { parseFile } = await loadMusicMetadata();
+    const parsed = await parseFile(audioFile.filePath, {
+      mimeType: audioFile.contentType || undefined,
+      path: audioFile.fileName || 'stage-audio',
+      size: audioFile.size,
+    });
+
+    const collectLyricCandidates = (tags) => {
+      const lyricCandidates = [];
+
+      for (const tag of tags) {
+        const { text, hasTimeline } = extractLyricText(tag);
+        if (typeof text !== 'string' || !text.trim()) {
+          continue;
+        }
+
+        const normalizedText = normalizeLyricCandidateText(text);
+        if (lyricCandidates.some((candidate) => candidate.text === normalizedText)) {
+          continue;
+        }
+
+        lyricCandidates.push({
+          text: normalizedText,
+          isTranslation: isTranslationLyricTag(tag),
+          hasTimeline,
+        });
+      }
+
+      return lyricCandidates;
+    };
+
+    let lyricCandidates = collectLyricCandidates(parsed.common.lyrics || []);
+    if (lyricCandidates.length === 0) {
+      const nativeLyricTags = [];
+      for (const tags of Object.values(parsed.native || {})) {
+        for (const tag of tags) {
+          const id = typeof tag.id === 'string' ? tag.id.toLowerCase() : '';
+          if (id.includes('lyric') || id.includes('uslt') || id.includes('sylt')) {
+            nativeLyricTags.push(tag);
+          }
+        }
+      }
+      lyricCandidates = collectLyricCandidates(nativeLyricTags);
+    }
+
+    const timedCandidates = lyricCandidates.filter((candidate) => candidate.hasTimeline);
+    const lyricSource = timedCandidates.length > 0 ? timedCandidates : lyricCandidates;
+    const translationCandidates = lyricSource.filter((candidate) => candidate.isTranslation);
+    const originalCandidates = lyricSource.filter((candidate) => !candidate.isTranslation);
+    const bestOriginal = chooseBestLyricCandidate(originalCandidates) || chooseBestLyricCandidate(lyricSource);
+    const bestTranslation = chooseBestLyricCandidate(
+      translationCandidates.filter((candidate) => candidate.text !== bestOriginal?.text),
+    );
+    const picture = Array.isArray(parsed.common.picture) ? parsed.common.picture[0] : null;
+
+    return {
+      title: parsed.common.title,
+      artist: parsed.common.artist,
+      album: parsed.common.album,
+      durationMs: Number.isFinite(parsed.format.duration) ? Math.max(0, Math.floor(parsed.format.duration * 1000)) : null,
+      lyrics: bestOriginal?.text,
+      translationLyrics: bestTranslation?.text,
+      coverBuffer: picture?.data ? Buffer.from(picture.data) : null,
+      coverMimeType: picture?.format || null,
+    };
+  };
+
+  const createStageMediaSessionFromPayload = async (parsedPayload) => {
+    const fields = parsedPayload.fields || {};
+    const files = parsedPayload.files || {};
+    const sessionId = typeof parsedPayload.sessionId === 'string' && parsedPayload.sessionId.trim()
+      ? parsedPayload.sessionId.trim()

@@ -1,0 +1,82 @@
+    //
+    // Three points around a maximum define a parabola, whose vertex is the sub-bin position - the same
+    // refinement the tempo estimator uses on its peaks. Clamped to the bin because a near-flat top makes
+    // the denominator vanish and the vertex fly off.
+    const lean = (index: number) => {
+        const left = novelty[index - 1];
+        const right = novelty[index + 1];
+        const curve = left - 2 * novelty[index] + right;
+        if (!(Math.abs(curve) > 1e-12)) return 0;
+        return Math.max(-0.5, Math.min(0.5, (left - right) / (2 * curve)));
+    };
+
+    // One bin inside the scored range at each end, never on its edge: novelty is zero outside it, and a
+    // zero next to a real value wins "is a local maximum" by default. On real tracks that artefact put
+    // four songs out of six at exactly the same boundary. With the kernel now reaching the ends,
+    // `NOVELTY_MIN_SEC` is what actually sets the floor - which is what it was written to be.
+    const earliest = Math.max(first + 1, Math.ceil(NOVELTY_MIN_SEC / binSec));
+    const boundaries: number[] = [];
+    for (let index = earliest; index < last; index += 1) {
+        const isPeak = novelty[index] > novelty[index - 1] && novelty[index] >= novelty[index + 1];
+        if (isPeak && novelty[index] > threshold) boundaries.push((index + lean(index)) * binSec);
+    }
+    return boundaries;
+};
+
+/** Least-squares slope of a dB series, per second. */
+const slopePerSec = (values: readonly number[], hopSec: number) => {
+    const count = values.length;
+    if (count < 2) return 0;
+    const meanX = (count - 1) / 2;
+    const meanY = values.reduce((sum, value) => sum + value, 0) / count;
+    let top = 0;
+    let bottom = 0;
+    for (let index = 0; index < count; index += 1) {
+        const dx = index - meanX;
+        top += dx * (values[index] - meanY);
+        bottom += dx * dx;
+    }
+    return bottom > 0 ? (top / bottom) / hopSec : 0;
+};
+
+/** The half of a profile that is a function of a level envelope and nothing else. */
+export interface TrackEdges {
+    leadIn: number;
+    /** Seconds from the start of the measured span to the end of its last sounding frame. */
+    soundingEnd: number;
+    /**
+     * Seconds to where the track stops HOLDING its level, which is well before it stops sounding.
+     *
+     * `soundingEnd` is a silence threshold - forty dB under the track's own peak, some thirty dB under
+     * the music on a modern master. Everything between the two is the decay: the last chord ringing off,
+     * a produced fade-out, reverb. Scheduling a handover backwards from `soundingEnd` therefore runs the
+     * whole of it against a track already fifteen to thirty dB down, a crossfade with nothing on one
+     * side.
+     *
+     * Equal to `soundingEnd` on a track that stops at full level - the two questions only come apart
+     * where there is a decay to come apart over.
+     */
+    bodyEnd: number;
+    startsHot: boolean;
+    endsHot: boolean;
+    introSlope: number;
+    outroSlope: number;
+    loudness: number;
+    /**
+     * Level of the opening and closing EDGE_WINDOW_SEC of sound, in the same unit as `loudness`.
+     *
+     * A whole-track average cannot answer the question a song change actually asks: going from a
+     * hushed outro into a track that opens on its chorus is a step up, and the reverse is a hole,
+     * and both want a longer overlap for the ear to walk across. Two averages of the two ends is
+     * the cheapest thing that answers it, and the frames were already being read.
+     */
+    headDb: number;
+    tailDb: number;
+}
+
+/**
+ * Everything about a track's two ends, from a series of frame levels in dBFS.
+ *
+ * Split out of the analysis because these same questions get asked of two sources: a decoded file
+ * offline, and the deck analyser's own readings as a track plays out. The tail of an uncached track
+ * cannot be downloaded - strip a file's header and nothing decodes what is left - but it does not have

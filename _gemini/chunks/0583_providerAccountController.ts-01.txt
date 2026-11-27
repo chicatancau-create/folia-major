@@ -1,0 +1,107 @@
+import type { OnlineProviderId, ProviderAccountSummary, QrLoginMethod } from '../../../types/onlineMusic';
+import type {
+    LibraryAccountController,
+    LibraryAccountControllerDeps,
+    LibraryAccountLogger,
+    LibraryAccountLogoutState,
+    LibraryAccountSnapshot,
+    LibraryBackendRestartResult,
+    LibraryLoginCloseResult,
+    LibraryLoginCompletion,
+    LibraryLoginDiagnosticResult,
+    LibraryLoginPhase,
+    LibraryLoginRequestResult,
+    LibraryLoginSessionSnapshot,
+    LibraryLogoutResult,
+    LibraryProviderSwitchReason,
+    LibraryProviderSwitchRequest,
+    LibrarySelectProviderResult,
+    LibraryStartLoginResult,
+    LibrarySwitchCancelResult,
+    LibrarySwitchConfirmResult,
+    LibrarySwitchResult,
+} from '../contracts/account';
+import {
+    canRetryLogin,
+    isLoginRetryCoolingDown,
+    describeLoginError,
+    isAwaitingLoginMethod,
+    resolveActiveProviderId,
+    resolveLoginBackendState,
+    resolveLoginSessionCopy,
+    resolveLogoutEligibility,
+    resolveProviderSelection,
+    shouldResumeLoginAfterBackendRestart,
+} from '../model/accountRules';
+import {
+    createProviderLoginSession,
+    type ProviderLoginConfirmedEvent,
+    type ProviderLoginSessionSnapshot,
+} from './providerLoginSession';
+
+// src/library/core/services/providerAccountController.ts
+// 在线账户 controller（Library v2 · A3）：组合 A2 的扫码登录会话，持有切换确认、单一在途登录与登出，
+// 实现 contracts/account 的 LibraryAccountController。无 React、不直接碰 omni / store：全部经注入的端口
+// （默认装配在 providerAccountDeps，宿主传入刷新、登出与切换清理）。
+// - 切换：每次都生成待确认请求（自增 id），确认后依次 切换清理 → 作废在途请求 → 写当前平台 → 刷新新账户；
+//   新请求把旧的按 declined/superseded 结算，过期 id 返回 stale；
+// - 登录：同一时间一个；startLogin 先停旧会话，登录方式的解析带代次（晚到的结果作废）；
+//   扫码确认后的回调只刷新账户，回调结束后由 controller 决定收起、显示刷新失败或发起 activate-after-login 确认；
+// - 当前平台：存的平台不在列表里时回落网易并写回（不经确认、不清理、不动账户缓存）；
+// - 快照在没有变化时保持对象身份（useSyncExternalStore 友好）。
+
+const IDLE_LOGOUT: LibraryAccountLogoutState = Object.freeze({ providerId: null, status: 'idle' });
+
+/** 控制器自己的日志出口（未注入时打到 console，前缀与会话的 [ProviderQrLogin] 区分）。 */
+const consoleAccountLogger: LibraryAccountLogger = (level, event, detail) => {
+    console[level](`[LibraryAccount] ${event}`, detail);
+};
+
+// 切换清理与后端重启的错误只记原文；登录 / 刷新 / 登出错误经 accountRules 的 describeLoginError，
+// 带上错误类别、HTTP 状态与后端原始响应。
+const describeError = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+/**
+ * controller 内部的登录状态（快照里的 login 由它和会话快照派生）。
+ * - resolving-methods / choosing-method：还没向后端要码，sessionId 为 null；
+ * - session：已经 start 过登录会话，sessionId 是会话回执里的 id（用来认领会话快照与确认事件）。
+ */
+type LoginState = {
+    /** 快照里的会话代次：startLogin 与每次要码（选方式、重试、重启后续上）都换新。 */
+    id: number;
+    providerId: OnlineProviderId;
+    methods: readonly QrLoginMethod[];
+    selectedMethodId: string | null;
+    stage: 'resolving-methods' | 'choosing-method' | 'session';
+    sessionId: number | null;
+};
+
+type PendingSwitch = {
+    request: LibraryProviderSwitchRequest;
+    /** 确认后要不要刷新新账户：switch 刷新；activate-after-login 不刷新（登录确认时刚刷新过）。 */
+    refreshAfterCommit: boolean;
+    resolve: (result: LibrarySwitchResult) => void;
+};
+
+const NO_METHODS: readonly QrLoginMethod[] = Object.freeze([]);
+
+// provider 摘要逐字段比较：omni 每次都新建摘要对象（availability 也是新的），内容没变时沿用旧对象。
+const sameSummary = (a: ProviderAccountSummary, b: ProviderAccountSummary): boolean => {
+    const keys = new Set([...Object.keys(a), ...Object.keys(b)] as Array<keyof ProviderAccountSummary>);
+    for (const key of keys) {
+        if (key === 'availability') {
+            if (JSON.stringify(a.availability) !== JSON.stringify(b.availability)) return false;
+        } else if (!Object.is(a[key], b[key])) {
+            return false;
+        }
+    }
+    return true;
+};
+
+/** 把新读到的 provider 列表与上一份对齐：未变的摘要沿用旧对象，整份都没变时沿用旧数组。 */
+const reconcileProviders = (
+    previous: ProviderAccountSummary[],
+    incoming: ProviderAccountSummary[],
+): ProviderAccountSummary[] => {
+    const previousById = new Map(previous.map(summary => [summary.providerId, summary]));
+    const reconciled = incoming.map(summary => {

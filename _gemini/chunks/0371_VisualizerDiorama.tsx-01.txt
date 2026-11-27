@@ -1,0 +1,62 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Canvas } from '@react-three/fiber';
+import { AnimatePresence, motion } from 'framer-motion';
+import { useTranslation } from 'react-i18next';
+import { DEFAULT_DIORAMA_TUNING, type Line } from '../../../types';
+import { isInterludeLine } from '../../../utils/lyrics/parserCore';
+import { useVisualizerRuntime } from '../runtime';
+import { type VisualizerSharedProps } from '../definition';
+import VisualizerShell from '../VisualizerShell';
+import VisualizerSubtitleOverlay from '../VisualizerSubtitleOverlay';
+import { resolveSubtitleFontSizes } from '../subtitleFontSizes';
+import CameraRig from './CameraRig';
+import DioramaScene from './DioramaScene';
+import { type DioramaVec, getFrame, resolveDioramaMotionParams } from './cameraPath';
+import {
+    activeSegment,
+    appendSegment,
+    createSequencerState,
+    pruneSegments,
+    updateActiveSegmentLines,
+} from './dioramaSequencer';
+import { pickTransitionOffset, TRANSITION_DURATION } from './dioramaTransition';
+
+// src/components/visualizer/diorama/VisualizerDiorama.tsx
+// A 3D "flythrough" style: lyric lines are actual staged text objects along a winding path in world
+// space, and the camera physically travels the path with per-line cinematic shots. The in-scene 3D
+// text is the ONE visible copy of the current lyric line; the shared flat VisualizerSubtitleOverlay
+// is still rendered like every other style, because it carries the TRANSLATION (and next-line hints)
+// - which the 3D scene does not duplicate - and it is what the shared subtitle settings (hide toggle,
+// opacity) control. The 3D lyrics are canvas-rasterised (see dioramaTextRaster.ts): the browser's own
+// text engine consumes the project's full CSS font stack - theme font style, weight, the user's
+// uploaded custom font, per-glyph fallback - so the 3D text inherits the shared subtitle font
+// settings exactly, with perfect stroke rendering for every script.
+//
+// SEAMLESS 3D CAMERA TRANSITION (切歌 + 单曲循环): there is NO fade/black/overlay masking the switch.
+// Every song and every single-loop round is a corridor SEGMENT (dioramaSequencer.ts) placed at its own
+// spot in one shared world. On a song change / loop restart we spawn the next segment at a deliberate
+// OFFSET (dioramaTransition.ts) far from the current one - beyond the fog, so it starts invisible - then
+// the camera flies one eased Bezier arc over to it (CameraRig). As it approaches, the new scene emerges
+// from the fog while the outgoing scene it is leaving recedes back into the fog: one continuous take, the
+// picture never hidden. During the ~2s flight BOTH scenes are mounted (see transitionOutgoingIndex).
+type VisualizerDioramaProps = VisualizerSharedProps;
+
+// The mounted window reaches this far behind the current line (mirrors DioramaScene's LINES_BEHIND with
+// margin): segments whose lines are all further behind than this are safe to prune - but never while a
+// transition still needs the outgoing segment mounted.
+const PRUNE_MARGIN_BEHIND = 4;
+// A single-loop restart / return-to-top lands the line index at (or within one of) the very first line
+// after the song had progressed past it. Ordinary forward play never moves the index backward, and a
+// mid-song scrub lands away from the top (index > this) so it is left to the camera's own seek-snap.
+const LOOP_RESTART_MAX_INDEX = 1;
+
+// While a transition is live, the scene mounts a second window around this outgoing global index (the
+// line the camera is leaving) and the camera flies the arc keyed by `epoch`. Null once the flight ends.
+interface DioramaTransitionState {
+    epoch: number;
+    outgoingIndex: number;
+}
+
+// ── Instrumental (no-lyric) flythrough ──────────────────────────────────────────────────────────
+// A pure-music track has no lyric lines, so the lyric-driven corridor would collapse to a single
+// static frame - a blank, dead scene. Instead we synthesise a corridor of PHANTOM lines: empty-text

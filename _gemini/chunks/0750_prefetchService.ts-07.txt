@@ -1,0 +1,103 @@
+            songsToPrefetch.push(queue[idx]);
+        }
+    }
+
+    console.log(`[Prefetch] Will prefetch ${songsToPrefetch.length} songs near index ${currentIndex}`);
+
+    // The track playing right now is the other half of every transition it is about to be in, and
+    // it is not in the prefetch set, so it would otherwise only ever be analysed on a second
+    // listen. Its own prefetch entry usually still holds the URL it was resolved from.
+    analyseForAutomix(currentSong, prefetchCache.get(currentSongKey)?.audioUrl);
+
+    // Prefetch using requestIdleCallback for non-blocking execution
+    const prefetchWithIdle = (songs: SongResult[], index: number) => {
+        if (signal.aborted || index >= songs.length) return;
+
+        const song = songs[index];
+
+        if ('requestIdleCallback' in window) {
+            requestIdleCallback(
+                async () => {
+                    if (signal.aborted) return;
+                    await prefetchSong(song, audioQuality, signal, userId);
+                    prefetchWithIdle(songs, index + 1);
+                },
+                { timeout: 5000 }
+            );
+        } else {
+            // Fallback for browsers without requestIdleCallback
+            setTimeout(async () => {
+                if (signal.aborted) return;
+                await prefetchSong(song, audioQuality, signal, userId);
+                prefetchWithIdle(songs, index + 1);
+            }, 100);
+        }
+    };
+
+    prefetchWithIdle(songsToPrefetch, 0);
+};
+
+/**
+ * Clear prefetch cache for songs not in the current queue
+ * Call this after queue shuffle to free memory
+ */
+export const cleanupPrefetchCache = (currentQueue: SongResult[]): void => {
+    const queueIds = new Set(currentQueue.map((song) => getPrefetchSongKey(song)));
+
+    for (const songKey of prefetchCache.keys()) {
+        if (!queueIds.has(songKey)) {
+            prefetchCache.delete(songKey);
+        }
+    }
+
+    console.log(`[Prefetch] Cleanup complete, cache size: ${prefetchCache.size}`);
+};
+
+export const invalidatePrefetchedLyrics = (): void => {
+    for (const [songKey, cached] of prefetchCache.entries()) {
+        prefetchCache.set(songKey, {
+            ...cached,
+            lyrics: null,
+            lyricRaw: null,
+            lyricPreferenceSource: null,
+        });
+    }
+
+    console.log(`[Prefetch] Invalidated lyrics for ${prefetchCache.size} prefetched songs`);
+};
+
+// Aborts provider-bound work and releases every in-memory prefetch entry.
+export const clearPrefetchRuntime = (): void => {
+    currentPrefetchAbortController?.abort();
+    currentPrefetchAbortController = null;
+    prefetchCache.clear();
+};
+
+/**
+ * 正在播放那首的预取窗口（前 PREFETCH_COUNT_PREV 首、它自己、后 PREFETCH_COUNT_NEXT 首）的身份串；
+ * 当前歌不在队列里时是空串。队列被编辑（拖拽排序、下一首播放、移到末尾、移除）前后这个串变了，才需要重新预取。
+ */
+export const getPrefetchWindowKey = (currentSong: SongResult, queue: readonly SongResult[]): string => {
+    const currentSongKey = getPrefetchSongKey(currentSong);
+    const currentIndex = queue.findIndex(song => getPrefetchSongKey(song) === currentSongKey);
+    if (currentIndex < 0) return '';
+    return queue
+        .slice(Math.max(0, currentIndex - PREFETCH_COUNT_PREV), currentIndex + PREFETCH_COUNT_NEXT + 1)
+        .map(getPrefetchSongKey)
+        .join('|');
+};
+
+/**
+ * 队列被就地编辑（拖拽排序、下一首播放、移到末尾、移除、批量操作、Electron 舞台的 move / remove）之后要不要重新预取：
+ * 正在播放那首前后的预取窗口变了才要。编辑后当前歌不在队列里（窗口键为空）时不要——prefetchNearbySongs 表达不了
+ * 「当前歌不在队列里」：invalidateAndRefetch 会先按新队列清缓存（把当前歌自己的预取删掉）、中止进行中的邻近预取，
+ * 然后因为找不到当前歌直接返回、不再重启，setAnalysisScope 还会把原来的下一首踢出分析范围。保留旧窗口的预取更正确：
+ * 下一次切歌（handleNextTrack 在当前歌不在队列里时回到队首）会照常按新队列预取。
+ */
+export const shouldRefreshPrefetchAfterQueueEdit = (
+    currentSong: SongResult | null,
+    previousQueue: readonly SongResult[],
+    nextQueue: SongResult[],
+): currentSong is SongResult => {
+    if (!currentSong || nextQueue === previousQueue || nextQueue.length <= 1) return false;
+    const nextWindowKey = getPrefetchWindowKey(currentSong, nextQueue);

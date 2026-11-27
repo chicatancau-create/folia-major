@@ -1,0 +1,73 @@
+        });
+        const setReduced = (enabled: boolean) => page.evaluate(async value => {
+            const modulePath = '/src/stores/useMotionSettingsStore.ts';
+            const { useMotionSettingsStore } = await import(/* @vite-ignore */ modulePath);
+            useMotionSettingsStore.getState().handleToggleReducedMotionSurface('collectionMorph', value);
+        }, enabled);
+        const neutral = { enter: { duration: 0.18, ease: [0.16, 1, 0.3, 1] }, exit: { opacity: 0 } };
+        await setReduced(true);
+        await expect.poll(readBackdrop).toEqual(neutral);
+        await setReduced(false);
+        await expect.poll(async () => (await readBackdrop())?.enter).toEqual({ duration: 0.62, ease: [0.22, 1, 0.36, 1] });
+        await setRenderer(page, 'tui');
+        await waitForRenderer(page, 'tui');
+        await expect.poll(readBackdrop).toEqual(neutral);
+        await setReduced(true);
+        await expect.poll(readBackdrop).toEqual(neutral);
+        await setRenderer(page, 'grid');
+        await waitForRenderer(page, 'grid');
+        await expect.poll(readBackdrop).toEqual(neutral);
+    });
+});
+
+test.describe('browser back and the suite transitions', () => {
+    const watchExitLayer = (page: Page) => page.evaluate(() => {
+        const flag = window as unknown as { __exitSeen?: number };
+        flag.__exitSeen = 0;
+        let present = false;
+        new MutationObserver(() => {
+            const now = Boolean(document.querySelector('[data-folia-collection-morph="exit-backdrop"]'));
+            if (now && !present) flag.__exitSeen = (flag.__exitSeen ?? 0) + 1;
+            present = now;
+        }).observe(document.body, { childList: true, subtree: true });
+    });
+    const exitLayersSeen = (page: Page) => page.evaluate(() => (window as unknown as { __exitSeen?: number }).__exitSeen ?? 0);
+    const openNestedAlbum = async (page: Page) => {
+        await open(page, 'online-public');
+        await waitForScope(page, expectedPlayableIndexes(fixture['online-public'].rawIndexes).length);
+        const songKey = onlinePlaybackKey(PROBE_PROVIDER_A, 'public-1');
+        await page.locator(cardSelector(songKey)).getByText(PROBE_ALBUM.name, { exact: true }).first().dispatchEvent('click');
+        await expect.poll(() => stack(page)).toEqual(['Public Playlist', PROBE_ALBUM.name]);
+        await waitForScope(page, PROBE_ALBUM.rawIndexes.length);
+        // 等嵌套层的级联入场落定，退场才有 hero 可量。
+        await page.waitForTimeout(1500);
+    };
+
+    test('[grid] browser back from a nested album plays the reverse transition', async ({ mount, page }) => {
+        await mountProbe(mount, page);
+        await openNestedAlbum(page);
+        await watchExitLayer(page);
+        await back(page);
+        await expect.poll(() => stack(page)).toEqual(['Public Playlist']);
+        await expect.poll(() => exitLayersSeen(page)).toBe(1);
+        await expect(page.locator('[data-folia-collection-morph="exit-backdrop"]')).toHaveCount(0, { timeout: 5_000 });
+        await waitForScope(page, expectedPlayableIndexes(fixture['online-public'].rawIndexes).length);
+    });
+
+    // 应用内返回先跑 beforeBack 再弹栈；随后的弹栈通知认出这次弹栈、不再跑第二遍。
+    test('[grid] Escape from a nested album still plays it', async ({ mount, page }) => {
+        await mountProbe(mount, page);
+        await openNestedAlbum(page);
+        await watchExitLayer(page);
+        await pressOnGrid(page, 'Escape');
+        await expect.poll(() => stack(page)).toEqual(['Public Playlist']);
+        await expect.poll(() => exitLayersSeen(page)).toBe(1);
+        await expect(page.locator('[data-folia-collection-morph="exit-backdrop"]')).toHaveCount(0, { timeout: 5_000 });
+        await page.waitForTimeout(300);
+        expect(await exitLayersSeen(page)).toBe(1);
+    });
+});
+
+test.describe('renderer switch', () => {
+    test('switching keeps the filter, the scope, the focused song and the play queue, and never refetches', async ({ mount, page }) => {
+        await mountProbe(mount, page);

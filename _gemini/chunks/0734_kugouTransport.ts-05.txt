@@ -1,0 +1,87 @@
+    // last-resort mobile endpoint. The Web build uses the same /api/lyric-proxy helper.
+    if (typeof window !== 'undefined' && window.electron?.fetchLyricProxy) {
+        const response = await window.electron.fetchLyricProxy(targetUrlString, { method: 'GET' });
+        if (!response.ok) {
+            // The main process rejects when it cannot reach the endpoint, so ok:false is always m.kugou.com's answer.
+            throw legacyPlayInfoHttpError(response.status, response.status);
+        }
+        try {
+            return JSON.parse(response.bodyText) as any;
+        } catch (error) {
+            throw legacyPlayInfoBodyError(error);
+        }
+    }
+
+    const requestUrl = typeof window !== 'undefined' && window.electron
+        ? targetUrlString
+        : `/api/lyric-proxy?url=${encodeURIComponent(targetUrlString)}`;
+    const response = await fetch(requestUrl, {
+        method: 'GET',
+        credentials: 'omit',
+        headers: {
+            'User-Agent': 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36',
+        },
+    });
+    if (!response.ok) {
+        throw legacyPlayInfoHttpError(
+            response.status,
+            requestUrl === targetUrlString || !isLyricProxyOwnFailureStatus(response.status) ? response.status : undefined,
+        );
+    }
+    try {
+        return await response.json();
+    } catch (error) {
+        throw legacyPlayInfoBodyError(error);
+    }
+};
+
+const clearWebDeviceIdentity = (): void => {
+    removeProviderSessionValue('kugou', 'dfid');
+    const storedCookie = readProviderSessionValue('kugou', 'cookie');
+    if (!storedCookie) return;
+    const retained = storedCookie.split(';').filter(entry => entry.trim() && !/^\s*dfid=/i.test(entry));
+    if (retained.length > 0) {
+        writeProviderSessionValue('kugou', 'cookie', retained.join(';'));
+    } else {
+        removeProviderSessionValue('kugou', 'cookie');
+    }
+};
+
+const persistWebSession = (response: any): void => {
+    const cookies = response?.cookie || response?.data?.cookie;
+    if (typeof cookies === 'string' && cookies) writeProviderSessionValue('kugou', 'cookie', cookies);
+    if (Array.isArray(cookies) && cookies.length) writeProviderSessionValue('kugou', 'cookie', cookies.join('; '));
+
+    const payload = response?.data || response?.body?.data || response?.body || response;
+    const token = payload?.token;
+    const userId = payload?.userid ?? payload?.user_id;
+    const dfid = payload?.dfid;
+    if (token) writeProviderSessionValue('kugou', 'token', String(token));
+    if (userId) writeProviderSessionValue('kugou', 'userid', String(userId));
+    if (dfid) writeProviderSessionValue('kugou', 'dfid', String(dfid));
+};
+
+/**
+ * Removes credentials written by older desktop builds. Electron only retains the non-sensitive
+ * account id in renderer storage; every reusable credential stays in the encrypted IPC bridge.
+ */
+const persistElectronAccountHint = (operation: KugouOperation, response: any): void => {
+    ['cookie', 'token', 'dfid'].forEach(key => removeProviderSessionValue('kugou', key));
+    if (operation === 'logout') {
+        removeProviderSessionValue('kugou', 'userid');
+        return;
+    }
+    const payload = response?.data || response?.body?.data || response?.body || response;
+    const userId = payload?.userid ?? payload?.user_id;
+    if (userId) writeProviderSessionValue('kugou', 'userid', String(userId));
+};
+
+export const getKugouTransportAvailability = () => {
+    if (typeof window !== 'undefined' && window.electron?.kugouRequest) return { configured: true } as const;
+    return getWebApiBase()
+        ? { configured: true } as const
+        : { configured: false, reason: 'not-configured' as const };
+};
+
+// Routes one provider request through Electron IPC or an explicitly configured Web backend.
+export const requestKugou = async <T = unknown>(operation: KugouOperation, params: KugouParams = {}): Promise<T> => {

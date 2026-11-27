@@ -1,0 +1,60 @@
+/** Past this the readings are not describing a steady playback and nothing should be built on them. */
+const MAX_TRUSTED_ERROR_SEC = 0.05;
+
+export interface DeckClock {
+    /** One reading. Driven by the same timer that feeds the level analyser. */
+    sample: (media: number, context: number) => void;
+    /** Where the deck will be at a given audio-clock time, or null while nothing is established. */
+    positionAt: (contextTime: number) => number | null;
+    /** When the deck will reach a given media position, or null. The inverse, and the useful half. */
+    reaches: (mediaPosition: number, notBefore: number) => number | null;
+    /** The measured rate, which is the element's playbackRate as the audio actually ran. */
+    rate: () => number | null;
+    fit: () => ClockFit | null;
+    reset: () => void;
+}
+
+export const createDeckClock = (): DeckClock => {
+    let samples: ClockSample[] = [];
+    let cached: ClockFit | null = null;
+
+    const refit = () => {
+        cached = fitClock(samples);
+        return cached;
+    };
+
+    const trusted = () => {
+        const fit = cached ?? refit();
+        return fit && fit.error <= MAX_TRUSTED_ERROR_SEC && fit.rate > 0.1 ? fit : null;
+    };
+
+    return {
+        sample: (media, context) => {
+            if (!Number.isFinite(media) || !Number.isFinite(context)) return;
+            const fit = cached;
+            if (fit && Math.abs(media - (fit.offset + fit.rate * context)) > BREAK_SEC) {
+                samples = [];
+                cached = null;
+            }
+            samples.push({ media, context });
+            while (samples.length && context - samples[0].context > WINDOW_SEC) samples.shift();
+            refit();
+        },
+        positionAt: contextTime => {
+            const fit = trusted();
+            return fit ? fit.offset + fit.rate * contextTime : null;
+        },
+        reaches: (mediaPosition, notBefore) => {
+            const fit = trusted();
+            if (!fit) return null;
+            const when = (mediaPosition - fit.offset) / fit.rate;
+            return when >= notBefore ? when : null;
+        },
+        rate: () => trusted()?.rate ?? null,
+        fit: () => cached,
+        reset: () => {
+            samples = [];
+            cached = null;
+        },
+    };
+};

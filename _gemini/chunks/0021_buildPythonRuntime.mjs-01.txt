@@ -1,0 +1,67 @@
+import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { dirname, join, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { gunzipSync, unzipSync, zip } from 'fflate';
+
+// build/buildPythonRuntime.mjs
+// Builds the Python runtime that htdemucs separation runs in, one archive per platform.
+//
+// WHY there is a Python here at all is at the top of htdemucs_runner.py: `enable_mem_reuse` is
+// bound only by onnxruntime's Python API, and turning it off is what takes a separation from
+// 2543MB to under 500MB. onnxruntime-node cannot reach the flag, so the model runs in an
+// interpreter we ship rather than in the one Electron already has.
+//
+// This file exists because the first runtime was assembled BY HAND. It worked, and it was
+// unreproducible and undocumented and lived in a temp folder, which meant the other three
+// platforms could not be built at all and the Windows one could not be rebuilt. A hand-made
+// binary artifact that the app downloads is exactly the thing that should have a recipe.
+//
+//   node build/buildPythonRuntime.mjs                # every platform
+//   node build/buildPythonRuntime.mjs win32-x64      # just one
+//
+// Writes dist-runtime/folia-runtime-<platform>.zip and prints the manifest block to paste into
+// shared/modelManifest.json. Cross-building is the point: every platform is assembled from this
+// one machine, out of prebuilt CPython distributions and platform-tagged wheels, so no step
+// needs the target OS. Nothing is COMPILED here - it is download, unpack, delete, re-archive.
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const OUT = join(HERE, '..', 'dist-runtime');
+const CACHE = join(OUT, '.cache');
+
+/**
+ * The CPython build. python-build-standalone publishes relocatable interpreters for every
+ * platform - the same thing uv installs - which is what makes cross-building possible.
+ *
+ * `install_only_stripped` rather than `install_only`: same interpreter with debug symbols
+ * removed, and on Windows that alone is 48MB against 26MB. Nothing here ever debugs CPython.
+ */
+const CPYTHON = { release: '20260825', version: '3.11.16' };
+const PBS = (triple) => 'https://github.com/astral-sh/python-build-standalone/releases/download'
+    + `/${CPYTHON.release}/cpython-${CPYTHON.version}+${CPYTHON.release}-${triple}-install_only_stripped.tar.gz`;
+
+/**
+ * Pinned, because this is a binary artifact users download and a floating version would mean two
+ * listeners on the same app version running different inference.
+ *
+ * onnxruntime 1.29 is not a free choice. The model's iSTFT is a real DFT operator with `inverse`
+ * and `onesided` both set, and ORT rejected that combination as a shape-inference error until
+ * 1.25 - measured, 1.22 and 1.23 both refuse to LOAD the model. That floor is also what decides
+ * the platform table below, because 1.25 is where the macOS x86_64 wheel stops existing.
+ *
+ * The dependency list is explicit and installed with --no-deps. onnxruntime declares more than it
+ * needs to import (protobuf, sympy, coloredlogs); these five are what the runner actually touches,
+ * and it is the set the hand-built runtime shipped with and ran on.
+ */
+const WHEELS = ['onnxruntime==1.29.0', 'numpy==2.4.6', 'flatbuffers', 'packaging', 'psutil'];
+const PY_TAG = '3.11';
+
+/**
+ * Keyed by `${process.platform}-${process.arch}`, which is what the app asks for at runtime.
+ *
+ * darwin-x64 is deliberately ABSENT rather than broken. Every onnxruntime that can load this model
+ * is arm64-only on macOS, and every onnxruntime with an Intel Mac wheel refuses the model, so there
+ * is no build to make. A missing key is how the settings page knows to say the machine is not
+ * supported instead of offering a download that could not work. Same for the arm64 Linux and

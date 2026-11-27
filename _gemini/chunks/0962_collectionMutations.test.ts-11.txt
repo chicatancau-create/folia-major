@@ -1,0 +1,55 @@
+        expect(omni.updateCollectionTracks).toHaveBeenCalledTimes(1);
+        // 上游已经删了：资源仍要与上游一致（在线资源可能留在 LRU 里，重进时被复用）。
+        expect(ids(resource.getSnapshot().tracks)).toEqual(['s1']);
+        expect(port.onCollectionMutated).toHaveBeenCalledTimes(1);
+
+        // 销毁之后的新动作一律不做。
+        expect(await controller.removeEntry(entryIn(resource, 0))).toEqual({ ok: false, reason: 'stale' });
+        expect(await controller.toggleSubscribe()).toEqual({ ok: false, reason: 'stale' });
+        expect(await controller.rename('x')).toEqual({ ok: false, reason: 'stale' });
+        expect(omni.updateCollectionTracks).toHaveBeenCalledTimes(1);
+        expect(omni.subscribe).not.toHaveBeenCalled();
+    });
+
+    it('drops a late dislike result for the session but keeps the resource in step', async () => {
+        const { resource } = await onlineResource(daily, [onlineSong('d0'), onlineSong('d1')]);
+        const upstream = deferred<{ limitReached?: boolean; replacement?: SongResult }>();
+        const omni = fakeOmni({ dislikeSong: vi.fn(() => upstream.promise) });
+        const { controller } = setup({ descriptor: daily, resource, omni });
+
+        const pending = controller.removeEntry(entryIn(resource, 0));
+        controller.dispose();
+        upstream.resolve({ limitReached: true });
+        expect(await pending).toEqual({ ok: false, reason: 'limit-reached' });
+        expect(controller.getSnapshot().dailyLimitReached).toBe(false);
+    });
+});
+
+describe('resource edit bridge: removeAt', () => {
+    it('removes exactly one entry and refuses a position that moved', async () => {
+        const navi = await navidromeResource([naviSong('a'), naviSong('b'), naviSong('a')]);
+        expect(navi.removeAt(2, 'navidrome:b')).toBe(false);
+        expect(navi.removeAt(2, 'navidrome:a')).toBe(true);
+        expect(ids(navi.getSnapshot().tracks)).toEqual(['a', 'b']);
+        expect(navi.getSnapshot().hint).toBe('urgent');
+
+        const local = createStaticCollectionResource('k', [localSong('a'), localSong('b')]);
+        expect(local.removeAt(5, 'local:a')).toBe(false);
+        expect(local.removeAt(0, 'local:a')).toBe(true);
+        expect(ids(local.getSnapshot().tracks)).toEqual(['local-b']);
+    });
+
+    it('online: removes a single entry with a tombstone and invalidates the cache, but refuses a song that has other entries', async () => {
+        const { resource, writes } = await onlineResource(ownedPlaylist(), [onlineSong('s0'), onlineSong('s1'), onlineSong('s0')]);
+        const key = (id: string) => `online:p:${id}`;
+
+        expect(resource.removeAt(0, key('s0'))).toBe(false);
+        expect(ids(resource.getSnapshot().tracks)).toEqual(['s0', 's1', 's0']);
+        expect(resource.removeAt(1, key('s1'))).toBe(true);
+        expect(ids(resource.getSnapshot().tracks)).toEqual(['s0', 's0']);
+        await settle();
+        expect(writes.at(-1)).toMatchObject({ snapshotTime: expect.any(Number) });
+        expect(writes.at(-1)?.snapshotTime).not.toBe(1000);
+        expect(ids(writes.at(-1)!.tracks)).toEqual(['s0', 's0']);
+    });
+});

@@ -1,0 +1,63 @@
+    const byId = new Map<string, CommandSearchEntry>();
+
+    entries.forEach(entry => {
+        byId.set(entry.command.id, entry);
+        entry.triggers.forEach(trigger => {
+            const bucket = triggerIndex.get(trigger);
+            if (bucket) {
+                bucket.push(entry.command);
+                return;
+            }
+            triggerIndex.set(trigger, [entry.command]);
+        });
+    });
+
+    return { entries, triggerIndex, byId };
+};
+
+/**
+ * 索引缓存，照抄 queueEvaluation.ts 的形状：命令数组身份 -> 语言 -> 索引。
+ *
+ * 失效条件只有两个，都写在键里：命令数组换了实例（WeakMap，随数组一起回收），或界面语言变了
+ * （每个语言一个条目，至多三个）。索引不依赖任何其它运行时状态——尤其不依赖 context，
+ * 所以换歌、调音量这些让 context 重建的事件不会让它失效（可用集不变时上游会返回同一个数组）。
+ *
+ * 这一层未命中时的代价由上面的条目缓存兜住：重建的只是两张查找表，不是 125 条条目的文本推导。
+ */
+const indexCache = new WeakMap<CommandPaletteCommand[], Map<string, CommandSearchIndex>>();
+
+export const getCommandSearchIndex = (
+    commands: CommandPaletteCommand[],
+    locale = 'en',
+): CommandSearchIndex => {
+    let byLocale = indexCache.get(commands);
+    if (!byLocale) {
+        byLocale = new Map();
+        indexCache.set(commands, byLocale);
+    }
+
+    const cached = byLocale.get(locale);
+    if (cached) {
+        return cached;
+    }
+
+    const built = buildCommandSearchIndex(commands, locale);
+    byLocale.set(locale, built);
+    return built;
+};
+
+/** 空格转 pill 用：给定一个完整触发词，返回声明了它的命令（注册表顺序）。 */
+export const findCommandsByTrigger = (
+    commands: CommandPaletteCommand[],
+    term: string,
+    locale = 'en',
+): CommandPaletteCommand[] => (
+    getCommandSearchIndex(commands, locale).triggerIndex.get(normalizeSearchText(term)) ?? []
+);
+
+/** UI 提示词。索引里没有这条命令时回落到 id，绝不返回空串。 */
+export const getCommandPrimaryTerm = (
+    commands: CommandPaletteCommand[],
+    command: CommandPaletteCommand,
+    locale = 'en',
+): string => getCommandSearchIndex(commands, locale).byId.get(command.id)?.primaryTerm ?? command.id;

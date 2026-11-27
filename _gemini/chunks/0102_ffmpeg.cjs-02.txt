@@ -1,0 +1,60 @@
+        candidates.push(path.join(process.resourcesPath, packagedDirName, FFMPEG_BINARY_NAME));
+    }
+
+    // 4. System PATH lookup is handled separately (no path to join).
+    return candidates;
+};
+
+const firstResolvable = (candidates) => candidates.find((candidate) => pathExists(candidate)) ?? null;
+
+const probeVersion = (ffmpegPath) => new Promise((resolve) => {
+    execFile(ffmpegPath, ['-version'], { timeout: 8000, windowsHide: true }, (error, stdout) => {
+        if (error) {
+            resolve(null);
+            return;
+        }
+        const firstLine = String(stdout ?? '').split(/\r?\n/)[0] ?? '';
+        const match = /ffmpeg version ([^\s]+)/.exec(firstLine);
+        resolve(match ? match[1] : firstLine || 'unknown');
+    });
+});
+
+/*
+ * Returns the full resolution result:
+ * { available, path?, version?, probed?, candidates }
+ * The result is cached by the caller (modSystem) so repeated IPC queries
+ * never re-probe or re-stat the filesystem.
+ */
+const resolveFfmpeg = async ({ appGetAppPath, packagedDirName = MODS_RUNTIME_DIR }) => {
+    const candidates = buildCandidates(appGetAppPath, packagedDirName);
+    const directHit = firstResolvable(candidates);
+
+    if (directHit) {
+        return { available: true, path: directHit, version: await probeVersion(directHit), probed: true, candidates };
+    }
+
+    // PATH fallback: `ffmpeg` bare name.
+    const fromPath = await new Promise((resolve) => {
+        execFile(
+            process.platform === 'win32' ? 'where' : 'which',
+            [FFMPEG_BINARY_NAME === 'ffmpeg.exe' ? 'ffmpeg' : 'ffmpeg'],
+            { timeout: 8000, windowsHide: true },
+            (error, stdout) => {
+                if (error) {
+                    resolve(null);
+                    return;
+                }
+                const firstLine = String(stdout ?? '').split(/\r?\n/)[0];
+                resolve(firstLine && pathExists(firstLine.trim()) ? firstLine.trim() : null);
+            }
+        );
+    });
+
+    if (fromPath) {
+        return { available: true, path: fromPath, version: await probeVersion(fromPath), probed: true, candidates };
+    }
+
+    return { available: false, path: null, version: null, probed: true, candidates };
+};
+
+module.exports = { resolveFfmpeg, FFMPEG_BINARY_NAME, MODS_RUNTIME_DIR, TRANSCODE_RUNTIME_DIR, RUNTIME_SLOTS };

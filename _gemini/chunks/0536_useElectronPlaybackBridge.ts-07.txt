@@ -1,0 +1,100 @@
+            void window.electron?.publishStagePlayerSnapshot(buildCurrentStagePlayerSnapshot()).catch((error) => {
+                console.warn('[Stage] Failed to publish player snapshot', error);
+            });
+        };
+
+        publish();
+        const intervalId = window.setInterval(publish, 1000);
+
+        return () => {
+            window.clearInterval(intervalId);
+        };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [activePlaybackContext, audioSrc, cachedCoverUrl, coverUrl, currentSong, duration, effectiveLoopMode, getSyntheticStageLyricsTime, isFmMode, isNowPlayingStageActive, isStagePlayerSnapshotEnabled, playQueue, playerState]);
+
+    useEffect(() => {
+        if (!window.electron?.onRemoteControlCommand) {
+            return;
+        }
+
+        const runCommand = (command: RemoteControlCommand) => {
+            if (onRemoteExportCommand?.(command)) {
+                return;
+            }
+
+            if (command.type === 'set-main-window-border-visible') {
+                setShowTransparentWindowBorder(command.visible);
+                return;
+            }
+
+            if (command.type === 'cycle-player-chrome-visibility-mode') {
+                onRemotePlayerChromeVisibilityModeCycle?.();
+                return;
+            }
+
+            if (command.type === 'open-export') {
+                return;
+            }
+
+            if (command.type === 'toggle-like') {
+                if (canLikeCurrentSong && !isNowPlayingControlDisabledRef.current) onLike?.();
+                return;
+            }
+
+            if (command.type === 'cycle-loop-mode') {
+                if (!isNowPlayingControlDisabledRef.current) onRemoteCycleLoopMode?.();
+                return;
+            }
+
+            if (isNowPlayingControlDisabledRef.current || !taskbarHasTrackRef.current) {
+                return;
+            }
+
+            if (command.type === 'previous') {
+                mediaSessionPrevRef.current();
+                return;
+            }
+
+            if (command.type === 'next') {
+                void mediaSessionNextRef.current();
+                return;
+            }
+
+            if (command.type === 'pause') {
+                mediaSessionPauseRef.current();
+                return;
+            }
+
+            if (command.type === 'play') {
+                void mediaSessionPlayRef.current();
+                return;
+            }
+
+            if (command.type === 'seek') {
+                const audioElement = audioRef.current;
+                if (!Number.isFinite(command.time)) {
+                    return;
+                }
+
+                const safeDuration = Number.isFinite(duration) && duration > 0 ? duration : audioElement?.duration;
+                const upperBound = typeof safeDuration === 'number' && Number.isFinite(safeDuration) && safeDuration > 0
+                    ? safeDuration
+                    : command.time;
+                const nextTime = Math.max(0, Math.min(command.time, upperBound));
+                // During a blend the visible track is the outgoing one; route through the same
+                // cancel-and-resume the window's bar uses instead of moving the hidden incoming deck.
+                if (onRemoteTransitionSeek?.(nextTime)) {
+                    // Handled: the re-play seeks the deck itself once it reloads.
+                } else if (audioElement) {
+                    audioElement.currentTime = nextTime;
+                } else if (activePlaybackContext === 'stage') {
+                    syncStageLyricsClock?.(nextTime, duration, taskbarPlayerStateRef.current);
+                }
+                currentTime.set(nextTime);
+                void window.electron?.publishRemoteControlSnapshot(buildRemoteSnapshot());
+                publishDiscordPresenceSnapshot();
+                void publishStagePlayerPlaybackUpdate();
+                return;
+            }
+
+            if (taskbarPlayerStateRef.current === PlayerState.PLAYING) {

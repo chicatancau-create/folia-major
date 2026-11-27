@@ -1,0 +1,86 @@
+        calls.detailCalls[0].reject(new Error('detail'));
+        await flush();
+        expect(resource.getSnapshot()).toMatchObject({ status: 'error', error: 'load-failed', detail: null });
+        expect(resource.canReuse(online)).toBe(false);
+        resource.reload();
+        expect(resource.getSnapshot()).toMatchObject({ status: 'loading', error: null });
+        await answerFirstScreen(calls, 1);
+        expect(resource.getSnapshot()).toMatchObject({ status: 'ready', error: null });
+    });
+
+    it('pausing mid-sync parks the page offset; a late page is dropped and ensure resumes from there', async () => {
+        const calls = onlineDeps();
+        const resource = createArtistResource('k', online, calls.deps);
+        resource.ensure(online);
+        await answerFirstScreen(calls);
+        calls.albumCalls[0].reply.resolve(albumPage(0, 50, true));
+        await flush();
+        resource.pause();
+        expect(resource.getSnapshot().albumSync).toEqual({ state: 'interrupted', offset: 50, reason: 'paused' });
+        calls.albumCalls[1].reply.resolve(albumPage(50, 50, true));
+        await flush();
+        expect(resource.getSnapshot().albums).toHaveLength(50);
+        expect(resource.canReuse(online)).toBe(true);
+
+        resource.ensure(online);
+        expect(calls.albumCalls.map(call => call.offset)).toEqual([0, 50, 50]);
+        calls.albumCalls[2].reply.resolve(albumPage(50, 5, false));
+        await flush();
+        expect(resource.getSnapshot().albums).toHaveLength(55);
+        expect(calls.detailCalls).toHaveLength(1);
+    });
+
+    it('pausing during the first screen is not reusable; ensure after it starts over', async () => {
+        const calls = onlineDeps();
+        const resource = createArtistResource('k', online, calls.deps);
+        resource.ensure(online);
+        resource.pause();
+        expect(resource.canReuse(online)).toBe(false);
+        await answerFirstScreen(calls, 0);
+        expect(resource.getSnapshot().status).toBe('loading');
+        resource.ensure(online);
+        expect(calls.detailCalls).toHaveLength(2);
+        await answerFirstScreen(calls, 1);
+        expect(resource.getSnapshot().status).toBe('ready');
+    });
+
+    it('writes nothing and notifies nobody once disposed during a load', async () => {
+        const calls = onlineDeps();
+        const resource = createArtistResource('k', online, calls.deps);
+        const listener = vi.fn();
+        resource.subscribe(listener);
+        resource.ensure(online);
+        listener.mockClear();
+        resource.dispose();
+        await answerFirstScreen(calls);
+        expect(listener).not.toHaveBeenCalled();
+        expect(resource.getSnapshot().status).toBe('loading');
+        resource.ensure(online);
+        resource.reload();
+        expect(calls.detailCalls).toHaveLength(1);
+        expect(resource.canReuse(online)).toBe(false);
+    });
+});
+
+describe('Navidrome artist resource', () => {
+    const naviDeps = (source: Partial<NavidromeArtistSource> | null) => {
+        const { deps } = onlineDeps();
+        deps.connectNavidrome = () => source && ({
+            getArtist: async () => null,
+            getAlbum: async () => null,
+            coverArtUrl: id => `cover:${id}`,
+            toSong: subsonic => song(subsonic.id),
+            ...source,
+        });
+        return deps;
+    };
+    const subsonicAlbum = (id: string, songIds: string[]): SubsonicAlbum => ({
+        id, name: id, artist: 'A', artistId: 'navi-ar', songCount: songIds.length, duration: 1, created: '', coverArt: `art-${id}`,
+        song: songIds.map(songId => ({ id: songId }) as SubsonicSong),
+    });
+
+    it('loads the albums and the first albums\' songs as top songs', async () => {
+        const deps = naviDeps({
+            getArtist: async () => ({ id: 'navi-ar', name: 'Navi', album: [subsonicAlbum('a1', []), subsonicAlbum('a2', [])] }),
+            getAlbum: async (id) => subsonicAlbum(id, [`${id}-s1`, `${id}-s2`]),
+        });

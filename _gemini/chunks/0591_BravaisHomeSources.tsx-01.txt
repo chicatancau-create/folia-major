@@ -1,0 +1,79 @@
+import React, { useMemo, useRef } from 'react';
+import { useTranslation } from 'react-i18next';
+import type { LocalLibraryGroup, LocalPlaylist, LocalSong } from '../../../types';
+import type { LibraryCollectionDescriptor } from '../../core/contracts/collection';
+import type { LibraryDirectoryBatchController, LibraryHiddenScope } from '../../core/contracts/directory';
+import type { LibraryLocalCatalogSnapshot } from '../../core/contracts/home';
+import type {
+    LibraryHomeActionsController,
+    LibraryHomeCard,
+    LibraryHomeListState,
+    LibraryHomeOnlineSource,
+    LibraryHomeTabKey,
+    LibraryLocalDirectoryTreesResource,
+    LibraryNavidromeHomeResource,
+} from '../../core/contracts/homeModel';
+import type { LibraryDeclaredActions, LibraryHomeActionId } from '../../core/contracts/suite';
+import type { LibraryAccountController } from '../../core/contracts/account';
+import { isPersonalFmCard } from '../../core/model/homeCards';
+import { resolveLocalHomeActions, type LocalHomeRow } from '../../core/model/localHomeModel';
+import { isNavidromeHomeSection, resolveNavidromeCollectionType } from '../../core/model/navidromeHomeModel';
+import type { LibraryHomeOnlineList } from '../../core/bindings/useLibraryHomeOnline';
+import { useLibraryHomeLocal, useLocalDirectoryTrees, useLocalHomeBatchConfig } from '../../core/bindings/useLibraryHomeLocal';
+import { useLibraryHomeNavidrome } from '../../core/bindings/useLibraryHomeNavidrome';
+import { useLibraryHomeActions } from '../../core/bindings/useLibraryHomeActions';
+import { useLibraryHomeListRegistration } from '../../core/bindings/useLibraryHomeSurfaceRegistration';
+import type { BravaisHomeTool } from './bravaisHomeModels';
+import type { BravaisSeamMenuItem } from './bravaisSeamModels';
+import type { BravaisHomeChrome } from './useBravaisHomeChrome';
+import BravaisHomeDirectory from './BravaisHomeDirectory';
+import { useBravaisHomeAccount } from './useBravaisHomeAccount';
+
+// src/library/suites/bravais/BravaisHomeSources.tsx
+// bravais 首页三个来源的墙（设计稿 §10.5）：在线（账户歌单 / 电台 / 收藏专辑）、本地（文件夹 / 专辑 / 歌手 / 歌单
+// 四行是缝里的二级切换）、Navidrome（五个 section）。与 TUI 的 LibraryTuiHomeLists 同一个结构：每个来源只在显示时
+// 挂载（Navidrome 概览、本地文件夹树都是进页签时 ensure），数据、section、动作与打开都来自 Library Core 的首页模型与
+// 首页资源；每个来源把自己的列表交给首页 surface 句柄（useLibraryHomeListRegistration），行为探针读它。
+// 墙本身（目录会话、批量、隐藏、层描述）是 BravaisHomeDirectory。私人 FM 卡直接播放（openOnlineCard 判定），不进新层。
+// 特殊集合的直达入口：在线页签看当前页签自己的卡（我喜欢的音乐、云盘在歌单页签，私人 FM、每日推荐在电台页签——电台数据
+// 只在电台页签读，别的页签不为入口多发请求）；本地看文件夹与歌单两行（全部歌曲、「我喜欢」），Navidrome 看歌单 section
+// （随机、收藏），都不限当前 section。
+
+type BravaisHomeSourceCommonProps = {
+    chrome: BravaisHomeChrome;
+    directoryKey: string;
+    hiddenScope: LibraryHiddenScope;
+    declaredActions: LibraryDeclaredActions;
+    isInteractive: boolean;
+    homeActions: LibraryHomeActionsController;
+    onOpenGridView: (collection: LibraryCollectionDescriptor) => void;
+};
+
+const LOCAL_ACTION_IDS: Record<string, LibraryHomeActionId> = {
+    'import-folder': 'home-import-folder',
+    'refresh-folders': 'home-refresh-folders',
+    'import-playlist': 'home-import-playlist',
+};
+
+export const BravaisHomeOnline: React.FC<BravaisHomeSourceCommonProps & {
+    tab: LibraryHomeTabKey;
+    online: LibraryHomeOnlineSource;
+    list: LibraryHomeOnlineList;
+    /** B10：账户 controller（窄缝里的平台切换与登出）。 */
+    account: LibraryAccountController;
+}> = ({ tab, online, list, account: accountController, homeActions, onOpenGridView, ...common }) => {
+    const { t } = useTranslation();
+    const showList = online.accountView === 'authenticated';
+    useLibraryHomeListRegistration({
+        enabled: showList,
+        getState: (): LibraryHomeListState => ({
+            tab,
+            directoryKey: common.directoryKey,
+            hiddenScope: common.hiddenScope,
+            sections: [],
+            items: list.items,
+            isLoading: list.isLoading,
+            actions: [],
+            batchSelectionType: null,
+        }),
+        setSection: () => false,

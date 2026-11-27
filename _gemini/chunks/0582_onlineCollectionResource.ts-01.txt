@@ -1,0 +1,79 @@
+import type { SongResult } from '../../../types';
+import type { MediaId, OmniCollection, OmniPage, ProviderCollection } from '../../../types/onlineMusic';
+import { OmniError } from '../../../types/onlineMusic';
+import type { OnlineGridViewCollectionDescriptor } from '../contracts/collection';
+import type { CollectionLoadError, CollectionResource, CollectionResourceContext } from '../contracts/resource';
+import { getPlaybackSongKey } from '../../../utils/appPlaybackGuards';
+import { collectionRevision } from '../model/collectionIdentity';
+import { createCollectionResourceState } from './collectionResourceState';
+import {
+    isOnlineTracksCacheValid,
+    parseCachedOnlineTracks,
+    resolveOnlineTracksCacheKey,
+    resolveOnlineTracksTargetTime,
+    type OnlineTracksCacheEntry,
+    type OnlineTracksCacheProgress,
+} from './onlineCollectionCache';
+import {
+    ONLINE_COLLECTION_BACKGROUND_PAGE_SIZE,
+    ONLINE_COLLECTION_FIRST_PAGE_SIZE,
+    syncRemainingCollectionPages,
+} from './onlineCollectionSync';
+
+// src/library/core/services/onlineCollectionResource.ts
+// 在线集合资源：读缓存 → 取首页 → 后台补页，以及详情、重新加载、续传。逻辑搬自 GridView 的
+// loadTracks / fetchRemainingTracks，判定规则不变；不同的是请求归属在资源上，而不是某个网格实例上：
+// - 每个异步步骤都比对代数，资源被重新加载、暂停或销毁后，晚到的结果既不提交也不写缓存；
+// - 删除过的歌记成墓碑，后续分页不会把它带回来。
+
+export type OnlineCollectionResourceDeps = {
+    getCollectionTracks: (collection: OmniCollection, page: { limit: number; offset: number }) => Promise<OmniPage<SongResult>>;
+    getCollectionDetail: (collection: OmniCollection) => Promise<ProviderCollection | null>;
+    getPersonalFm: () => Promise<SongResult[]>;
+    getDailySongs: () => Promise<SongResult[]>;
+    readCache: (collection: OnlineGridViewCollectionDescriptor, currentUserId?: MediaId | null) => Promise<OnlineTracksCacheEntry>;
+    writeCache: (cacheKey: string, tracks: SongResult[], snapshotTime: number, progress?: OnlineTracksCacheProgress) => Promise<void>;
+    /** 补页间隔与重试退避用的等待；单测里换成立即返回。 */
+    wait?: (ms: number) => Promise<void>;
+};
+
+const toLoadError = (error: unknown): CollectionLoadError => (
+    error instanceof OmniError && error.code === 'not-public'
+        ? { kind: 'not-public' }
+        : { kind: 'generic', message: error instanceof Error ? error.message : String(error) }
+);
+
+const isPersonalFm = (collection: OnlineGridViewCollectionDescriptor) => collection.type === 'radio' && collection.id === 'personal_fm';
+const isDailyRecommendations = (collection: OnlineGridViewCollectionDescriptor) => collection.type === 'daily_recommendations';
+
+export const createOnlineCollectionResource = (key: string, deps: OnlineCollectionResourceDeps): CollectionResource => {
+    const state = createCollectionResourceState(key, 'online');
+    let descriptor: OnlineGridViewCollectionDescriptor | null = null;
+    let context: CollectionResourceContext = {};
+    let started = false;
+    let disposed = false;
+    let loading = false;
+    /** 首页加载与重新加载的代数；补页另有自己的代数。 */
+    let loadGeneration = 0;
+    let syncGeneration = 0;
+    /** 上游原始 offset（含重复条目），续传从这里开始。 */
+    let upstreamOffset = 0;
+    /** pause 时补页还没走完的位置；再次 ensure 时从这里接着补。 */
+    let pausedSyncOffset: number | null = null;
+    const tombstones = new Set<string>();
+
+    const cacheKey = () => (descriptor ? resolveOnlineTracksCacheKey(descriptor, context.currentUserId) : '');
+    const withoutTombstones = (tracks: SongResult[]) => (
+        tombstones.size === 0 ? tracks : tracks.filter(track => !tombstones.has(getPlaybackSongKey(track)))
+    );
+
+    // 详情只取一次；没有总数的详情沿用之前拿到的总数。
+    const fetchDetail = (collection: OnlineGridViewCollectionDescriptor) => {
+        if (collection.type !== 'album' && collection.type !== 'playlist') return;
+        const generation = loadGeneration;
+        deps.getCollectionDetail(collection)
+            .then(detail => {
+                if (disposed || !detail || generation !== loadGeneration) return;
+                const previous = state.get().detail;
+                state.set({
+                    detail: {

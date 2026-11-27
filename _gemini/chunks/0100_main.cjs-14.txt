@@ -1,0 +1,92 @@
+    // frame) makes the exit animation land exactly there.
+    let macWallpaperRestoreBounds = null;
+    if (macWallpaperSavedState && macWallpaperSavedState.bounds) {
+      // Entering wallpaper from native full screen records the full-display frame; macOS
+      // restores the real pre-fullscreen frame only for the window itself, so fall back to the
+      // persisted normal bounds when the saved frame looks like a full-display rect.
+      macWallpaperRestoreBounds = macWallpaperSavedState.bounds;
+      try {
+        const displayBounds = screen.getPrimaryDisplay().bounds;
+        const looksLikeFullDisplay = macWallpaperRestoreBounds.x === displayBounds.x
+          && macWallpaperRestoreBounds.y === displayBounds.y
+          && macWallpaperRestoreBounds.width === displayBounds.width
+          && macWallpaperRestoreBounds.height === displayBounds.height;
+        if (looksLikeFullDisplay) {
+          const storedNormal = getStoredWindowState();
+          if (storedNormal.bounds && !storedNormal.isMaximized) {
+            macWallpaperRestoreBounds = storedNormal.bounds;
+          }
+        }
+      } catch (error) {
+        // ignore
+      }
+    }
+    if (isMacSimpleFullScreen(mainWindow)) {
+      if (macWallpaperRestoreBounds) {
+        try {
+          // Updates Electron's recorded original frame so its exit animation lands here.
+          mainWindow.setBounds(macWallpaperRestoreBounds, false);
+        } catch (error) {
+          // ignore
+        }
+      }
+      try {
+        mainWindow.setSimpleFullScreen(false);
+      } catch (error) {
+        // ignore
+      }
+    }
+    if (macWallpaperSavedState) {
+      mainWindow.setResizable(macWallpaperSavedState.resizable);
+      mainWindow.setMovable(macWallpaperSavedState.movable);
+      // setResizable(false) + simple full screen flip maximizable as an AppKit side effect and
+      // neither setter restores it; put it back explicitly (after setResizable, which rewrites
+      // the zoom-button style mask).
+      try {
+        mainWindow.setMaximizable(macWallpaperSavedState.maximizable !== false);
+      } catch (error) {
+        // ignore
+      }
+      if (!isTransparentPlayerBackgroundEnabled() && store.get('enable_player_page_native_blur') === true) {
+        try {
+          mainWindow.setVibrancy('fullscreen-ui');
+        } catch (error) {
+          // ignore
+        }
+      }
+    } else {
+      mainWindow.setResizable(true);
+      mainWindow.setMovable(true);
+      try {
+        mainWindow.setMaximizable(true);
+      } catch (error) {
+        // ignore
+      }
+    }
+    if (macWallpaperRestoreBounds) {
+      mainWindow.setBounds(macWallpaperRestoreBounds, false);
+    }
+    // Restore the geometry guard only after the saved bounds are back, so the restore-induced
+    // move/resize events cannot persist an intermediate geometry.
+    mainWindow.__wallpaperGeometry = false;
+    mainWindow.show();
+    mainWindow.focus();
+  } catch (error) {
+    console.warn('[WallpaperMac] exit wallpaper mode restore issue:', error && error.message);
+  } finally {
+    macWallpaperSavedState = null;
+    store.set(WALLPAPER_MODE_SETTING_KEY, false);
+    notifyMacWallpaperModeChanged();
+    // Runs after Electron's simple-full-screen exit restored its (possibly stale) capture;
+    // this is the last word on the app-level AutoHide bits.
+    clearMacWallpaperAutoHideLeftovers();
+  }
+  return true;
+}
+
+// The transparent-background toggle rebuilds the main window (the `transparent` flag is fixed at
+// window creation), destroying the window the wallpaper session was sunk into. The session's
+// per-window state — level, geometry, click-through, saved state — dies with it, so re-assert the
+// full wallpaper posture on the replacement. Without this the window comes back as an ordinary
+// window while the stored wallpaper_mode stays on: the renderer keeps its wallpaper chrome but the
+// mode is visually gone (the in-place macOS path otherwise never rebuilds the window).

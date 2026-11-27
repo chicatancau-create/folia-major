@@ -1,0 +1,117 @@
+    const withoutLyricSuffix = kind === 'translationLyric'
+        ? relativePath.replace(/\.t\.(lrc|vtt)$/i, '')
+        : relativePath.replace(/\.(lrc|vtt|ttml|qrc|yrc|krc|fia)$/i, '');
+
+    // Support both "track.lrc" and "track.mp3.lrc" style sidecar lyrics.
+    return getAudioBasePath(withoutLyricSuffix);
+}
+
+// Sidecar lyric base paths whose winning file differs between two format orders. Only these
+// tracks need their lyrics re-read after the user reorders formats.
+function collectLyricBasePathsAffectedByFormatOrder(
+    files: LocalLibrarySnapshotFile[],
+    previousOrder: readonly LocalLyricFileFormat[],
+    nextOrder: readonly LocalLyricFileFormat[],
+): Set<string> {
+    const pickWinners = (order: readonly LocalLyricFileFormat[]) => {
+        const winners = new Map<string, { relativePath: string; priority: number; }>();
+        files.forEach((file) => {
+            if (file.kind !== 'lyric' && file.kind !== 'translationLyric') {
+                return;
+            }
+            const key = `${file.kind}:${getSidecarLyricBasePath(file.relativePath, file.kind)}`;
+            const priority = getLocalLyricFilePriority(file.name, order);
+            const existing = winners.get(key);
+            if (!existing || priority < existing.priority) {
+                winners.set(key, { relativePath: file.relativePath, priority });
+            }
+        });
+        return winners;
+    };
+
+    const previousWinners = pickWinners(previousOrder);
+    const affected = new Set<string>();
+    pickWinners(nextOrder).forEach((winner, key) => {
+        if (previousWinners.get(key)?.relativePath !== winner.relativePath) {
+            affected.add(key.slice(key.indexOf(':') + 1));
+        }
+    });
+    return affected;
+}
+
+function getSnapshotFileKind(fileName: string): LocalLibrarySnapshotFile['kind'] {
+    const lowerName = fileName.toLowerCase();
+    if (TRANSLATION_LYRIC_EXTENSIONS.test(lowerName)) {
+        return 'translationLyric';
+    }
+    if (LYRIC_EXTENSIONS.test(lowerName)) {
+        return 'lyric';
+    }
+    if (getFolderCoverPriority(lowerName) !== -1) {
+        return 'cover';
+    }
+    if (isAudioFileName(fileName)) {
+        return 'audio';
+    }
+    return 'other';
+}
+
+function buildFileSignature(relativePath: string, size: number, lastModified: number): string {
+    return `${relativePath}::${size}::${lastModified}`;
+}
+
+function hashString(input: string): string {
+    let hash = SNAPSHOT_HASH_SEED;
+    for (let index = 0; index < input.length; index += 1) {
+        hash ^= input.charCodeAt(index);
+        hash = Math.imul(hash, 16777619);
+    }
+
+    return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+function hashSnapshotNode(
+    relativePath: string,
+    files: LocalLibrarySnapshotFile[],
+    children: LocalLibrarySnapshotNode[]
+): string {
+    const normalizedFiles = files
+        .map(file => `${file.kind}:${file.relativePath}:${file.size}:${file.lastModified}`)
+        .sort()
+        .join('|');
+    const normalizedChildren = children
+        .map(child => `${child.relativePath}:${child.hash}`)
+        .sort()
+        .join('|');
+
+    return hashString(`${relativePath}__${normalizedFiles}__${normalizedChildren}`);
+}
+
+function getDurationFromParsedMetadata(durationSeconds?: number): number {
+    if (typeof durationSeconds !== 'number' || !isFinite(durationSeconds) || durationSeconds <= 0) {
+        return 0;
+    }
+
+    return Math.round(durationSeconds * 1000);
+}
+
+async function mapWithConcurrency<T, R>(
+    items: T[],
+    concurrency: number,
+    mapper: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+    if (items.length === 0) {
+        return [];
+    }
+
+    const results = new Array<R>(items.length);
+    let nextIndex = 0;
+
+    const worker = async () => {
+        while (true) {
+            const currentIndex = nextIndex++;
+            if (currentIndex >= items.length) {
+                return;
+            }
+
+            results[currentIndex] = await mapper(items[currentIndex], currentIndex);

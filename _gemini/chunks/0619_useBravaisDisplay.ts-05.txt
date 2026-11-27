@@ -1,0 +1,72 @@
+                    ?? findDisplayItemSlot(previous, [...decision.removed][0], seamPoint())?.key
+                    ?? null;
+                const originSlot = slotFromKey(originKey);
+                const origin = pointOrigin(originSlot ? { x: originSlot.centerX, y: originSlot.centerY } : seamPoint());
+                const masked = maskRemovedEntries(previous, decision.removed);
+                const flip = planFlipFor(previous, masked, origin);
+                controlsNow.collapseFocusCard();
+                commit({ ...masked, flips: flip?.steps ?? masked.flips, flipToken: flipTokenRef.current }, displayedDepthRef.current);
+                markSettling(flip?.durationMs);
+                if (flip && flip.durationMs > 0) {
+                    holdRef.current = {
+                        origin,
+                        timer: setTimeout(() => {
+                            releasedOriginRef.current = holdRef.current?.origin ?? origin;
+                            holdRef.current = null;
+                            setHoldRelease(value => value + 1);
+                        }, flip.durationMs + REMOVAL_SETTLE_MS),
+                    };
+                    return;
+                }
+                releasedOriginRef.current = null;
+            }
+
+            const finite = resolveFinite(layer, previous.finite);
+            const draft = { ...createBravaisDisplay(layer, previous.startSlotKey, undefined, wallLook), finite };
+            const origin: FlipOrigin = released
+                ?? (decision.kind === 'filter'
+                    ? { kind: 'seam-edges', x: frameRef.current.anchorX ?? frameRef.current.center.x }
+                    : pointOrigin(startPoint));
+            // B11：整墙入场还在放（入场途中数据到达）：不另排翻牌，磁贴在抬起 / 落回途中直接换成新内容。
+            const entering = Boolean(previous.entrance && performance.now() < previous.entrance.until);
+            const fresh = entering ? null : planFlipFor(previous, draft, origin);
+            // 整墙有内容在翻：聚焦卡收起（它所在的块也可能在翻）。
+            if (fresh && fresh.steps.size > 0) controlsNow.collapseFocusCard();
+            const flips = mergeFlipSteps(previous, draft, fresh?.steps ?? new Map(), slotsRef.current, performance.now() < waveUntilRef.current);
+            commit({ ...draft, flips, flipToken: flipTokenRef.current }, displayedDepthRef.current);
+            markSettling(fresh?.durationMs);
+            return;
+        }
+
+        // 换层：上一层若还在按住移除的第一段，直接放弃。
+        if (holdRef.current) {
+            clearTimeout(holdRef.current.timer);
+            holdRef.current = null;
+        }
+        releasedOriginRef.current = null;
+        const kind = resolveShiftKind({
+            fromDepth: displayedDepthRef.current,
+            toDepth: depth,
+            fromOrigin: displayedOriginRef.current,
+            toOrigin: navigation.origin,
+        });
+        const leaving = kind === 'back' || kind === 'exit';
+        const hadKeyboardFocus = controlsNow.getFocusedSlotKey() !== null;
+        controlsNow.collapseFocusCard();
+        // 起点只给 push 用（整墙入场没有起点磁贴：被点的不在墙上）；任何换层都把它取走丢掉。
+        const taken = takeBravaisPendingOrigin(previous.layer.key);
+        const pending = kind === 'push' || kind === 'replace' ? taken : null;
+        if (!leaving) remember(previous);
+        releasePanelOnLayerChange(kind === 'enter' ? 'push' : kind === 'exit' ? 'back' : kind, layer.key);
+
+        let center = frameRef.current.center;
+        let startSlotKey: string | null;
+        let origin: FlipOrigin;
+        let focusKey: string | null = null;
+        let focusFromSession = false;
+        if (leaving) {
+            const memory = readBravaisLayout(layer.sessionKey);
+            center = memory?.center ?? center;
+            if (memory?.anchorX !== undefined && memory.anchorX !== null) frameRef.current.anchorX = memory.anchorX;
+            // B8：记忆里的起点是 null（这一层第一次画时没有起点，循环偏移按 0 算）也照记忆恢复，墙回到离开时的样子；
+            // 只有没有记忆时才取离缝最近的 slot（以前一律取最近的，返回到这种层时整面墙换了一种排法）。

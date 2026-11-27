@@ -1,0 +1,65 @@
+        expect(commandOf(commands, 'fixture-wall-seam-spine')).toMatchObject({
+            title: 'Fold the seam to a spine',
+            description: 'Collapse the info strip to its narrow spine',
+            keywords: ['seam spine', 'collapse seam', '书脊'],
+        });
+        expect(commandOf(commands, 'fixture-wall-seam-spine').executeShortcut).toBeUndefined();
+        expect(commandOf(commands, 'fixture-wall-locate-playing').executeShortcut).toBe('c');
+    });
+
+    it('is available only while its own suite is registered on home, and its handler says so', () => {
+        const commands = buildSuiteChromeCommands([WALL, TILES]);
+
+        expect(enabledIds(commands, contextWith(null))).toEqual([]);
+        expect(enabledIds(commands, contextWith(handle('fixture-wall', { 'seam-spine': true })))).toEqual(['fixture-wall-seam-spine']);
+        expect(enabledIds(commands, contextWith(handle('fixture-wall', { 'seam-spine': true, 'locate-playing': true }))))
+            .toEqual(['fixture-wall-seam-spine', 'fixture-wall-locate-playing']);
+        // 另一套 suite 的外观在前台：这套的动作一律不可用，哪怕动作 id 相同。
+        expect(enabledIds(commands, contextWith(handle('fixture-tiles', { 'locate-playing': true })))).toEqual(['fixture-tiles-locate-playing']);
+        // 外观只在首页视图成立：离开首页时（还没来得及注销）也不提供。
+        for (const view of ['player', 'lattice'] as const) {
+            expect(enabledIds(commands, contextWith(handle('fixture-wall', { 'seam-spine': true }), view))).toEqual([]);
+        }
+        // 没有 context（契约测试、固定命令选择器）时不可用，与 grid / artist surface 的命令一致。
+        expect(commandOf(commands, 'fixture-wall-seam-spine').isAvailable?.(undefined)).toBe(false);
+    });
+
+    it('runs the registered handler of its own suite and nothing else', async () => {
+        const [spine] = buildSuiteChromeCommands([WALL]);
+        const wall = handle('fixture-wall', { 'seam-spine': true });
+        expect(await spine.execute('', contextWith(wall))).toBe(true);
+        expect(wall.run).toHaveBeenCalledWith('seam-spine');
+
+        const tiles = handle('fixture-tiles', { 'seam-spine': true });
+        expect(await spine.execute('', contextWith(tiles))).toBe(false);
+        expect(tiles.run).not.toHaveBeenCalled();
+        expect(await spine.execute('', contextWith(null))).toBe(false);
+    });
+
+    it('resolves a shared execute key to the chrome command on home and to Lattice on the wall', () => {
+        setSuiteChromeCommands(buildSuiteChromeCommands([WALL, TILES]));
+        const keyed = COMMAND_PALETTE_COMMANDS.filter(command => (
+            command.scope === 'suite-chrome' || command.id === 'lattice-focus-current'
+        ));
+        const resolveC = (context: CommandPaletteContext) => {
+            const resolution = resolveExecuteShortcut(buildExecuteShortcutIndex(keyed.filter(command => isCommandPaletteCommandEnabled(command, context))), 'c');
+            return resolution.status === 'exact' ? resolution.command.id : resolution.status;
+        };
+
+        const wall = handle('fixture-wall', { 'locate-playing': true });
+        expect(resolveC(contextWith(wall))).toBe('fixture-wall-locate-playing');
+        expect(resolveC(contextWith(handle('fixture-tiles', { 'locate-playing': true })))).toBe('fixture-tiles-locate-playing');
+        expect(resolveC(contextWith(wall, 'lattice'))).toBe('lattice-focus-current');
+    });
+});
+
+describe('installing suite chrome commands', () => {
+    const staticIds = () => COMMAND_PALETTE_COMMANDS.filter(command => command.scope !== 'suite-chrome').map(command => command.id);
+
+    it('appends them to the list and replaces the previous batch instead of duplicating it', () => {
+        const before = COMMAND_PALETTE_COMMANDS.map(command => command.id);
+        setSuiteChromeCommands(buildSuiteChromeCommands([WALL]));
+        setSuiteChromeCommands(buildSuiteChromeCommands([WALL, TILES]));
+        expect(COMMAND_PALETTE_COMMANDS.map(command => command.id)).toEqual([
+            ...before,
+            'fixture-wall-seam-spine',

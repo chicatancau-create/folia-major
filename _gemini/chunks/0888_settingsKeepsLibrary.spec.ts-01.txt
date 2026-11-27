@@ -1,0 +1,80 @@
+import { expect, test, type Page } from '@playwright/test';
+import { installBaseState, mockNeteaseApi, openApp } from './helpers/appFixtures';
+
+// test/ui/settingsKeepsLibrary.spec.ts
+// 设置弹窗盖在资料库首页上时资料库原地留着（2026-10-09，用户要求）：
+// - 首页外壳、当前 suite 的 surface / stage 都挂着，并且在设置的半透明遮罩下面照常显示（不淡出、不 visibility: hidden）；
+// - 只是不可交互：首页层不接指针，墙 / 网格的按键让给设置；
+// - 关掉设置后原样回来：同一个 DOM 节点、没有重新请求首页数据；网格的当前卡不变；bravais 的墙没有重新入场
+//   （stage 根节点从没挂上 data-bravais-settling），相机与聚焦的磁贴原地不变，实色墙下的 visualizer 整个过程都不挂。
+// 首页层的显示 / 交互规则在 buildHomeSurfacePresentation，visualizer 的遮挡规则在 playerVisualizerMount（单测各有覆盖）。
+
+test.use({ screenshot: 'only-on-failure' });
+
+const homeLayer = (page: Page) => page.locator('[data-wall-handoff-layer="home"]');
+const settingsDialog = (page: Page) => page.locator('[data-ponder-page-scope="settings-page"]');
+const stage = (page: Page) => page.locator('[data-library-stage="bravais"]');
+const focusedTitle = (page: Page) => page.locator('[data-grid3d-slider] + div h3');
+/** visualizer 挂着没有：它是播放页视觉层里唯一的子树。 */
+const visualizerMounted = (page: Page) => page.getByTestId('player-visual-surface').evaluate(element => element.childElementCount > 0);
+
+const boot = async (page: Page, suite: 'bravais' | 'grid') => {
+    // 保留真实的 matchMedia：设置弹窗的宽版布局按 (min-width: 768px) 分支。
+    await installBaseState(page, { neteaseMode: 'logged-in', preserveNativeMediaQueries: true });
+    await page.addInitScript((suiteId) => {
+        localStorage.setItem('library_suite', suiteId);
+        if (suiteId === 'bravais') {
+            localStorage.setItem('library_wall_look', 'solid');
+            // 信息条始终透明默认开（2026-10-09）；这条看的是「实色墙 = 实色缝」下 visualizer 不重挂，显式关掉。
+            localStorage.setItem('library_wall_seam_clear', 'false');
+        }
+        // 打开设置弹窗要这两个桥接方法（与 bravaisSettingsGroup 同一份最小桥）。
+        Object.assign((window as Window & { electron?: Record<string, unknown> }).electron ?? {}, {
+            getSettings: async () => ({}),
+            getCacheDirectory: async () => ({ path: '', isDefault: true }),
+        });
+    }, suite);
+    await mockNeteaseApi(page, 'logged-in');
+    await openApp(page);
+};
+
+/** 记下首页数据请求（mock 的网易接口）：设置开关前后数一遍，不应该多。 */
+const countHomeRequests = (page: Page) => {
+    const urls: string[] = [];
+    page.on('request', (request) => {
+        if (request.url().includes('__mock_netease__')) urls.push(request.url());
+    });
+    return urls;
+};
+
+const setSettingsOpen = (page: Page, open: boolean) => page.evaluate(async (next) => {
+    const path = '/src/stores/useSettingsModalStore.ts';
+    const { useSettingsModalStore } = await import(/* @vite-ignore */ path);
+    if (next) useSettingsModalStore.getState().openSettings('options');
+    else useSettingsModalStore.getState().closeSettings();
+}, open);
+
+/** 首页层此刻的显示状态：显示着（visibility 与整层 opacity）、接不接指针。 */
+const homeLayerState = (page: Page) => homeLayer(page).evaluate((layer) => {
+    const fade = layer.firstElementChild as HTMLElement;
+    return {
+        visibility: getComputedStyle(layer).visibility,
+        display: getComputedStyle(layer).display,
+        pointerEvents: getComputedStyle(layer).pointerEvents,
+        opacity: Number(getComputedStyle(fade).opacity),
+    };
+});
+
+/**
+ * 逐帧记下设置开关期间首页有没有动过：首页层的 opacity 最小值、stage 根节点有没有挂过 data-bravais-settling、
+ * visualizer 有没有挂上过、被标记的节点是不是一直在文档里。
+ */
+const startSampling = (page: Page, selector: string) => page.evaluate((markSelector) => {
+    const w = window as unknown as { __keepSamples: { minOpacity: number; settling: boolean; visualizer: boolean; detached: boolean }; __keepStop: boolean; __keepNode: Element | null };
+    w.__keepNode = document.querySelector(markSelector);
+    w.__keepStop = false;
+    w.__keepSamples = { minOpacity: 1, settling: false, visualizer: false, detached: false };
+    const tick = () => {
+        if (w.__keepStop) return;
+        const layer = document.querySelector('[data-wall-handoff-layer="home"]');
+        const fade = layer?.firstElementChild as HTMLElement | null | undefined;

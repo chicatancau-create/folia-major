@@ -1,0 +1,62 @@
+    const r = new THREE.Vector3(rightR, u, 0).project(camera);
+    const worst = Math.max(Math.abs(l.x), Math.abs(r.x), Math.abs(l.y), Math.abs(r.y));
+    return Math.max(0, worst - 1);
+};
+
+const modes = [
+    { name: 'calm    x0.4', move: 0.6 * 0.4, drift: 0.4 * 0.4, weave: 0.5 * 0.4 },
+    { name: 'normal  x1.0', move: 1, drift: 0.62, weave: 1 },
+    { name: 'chaotic x1.6', move: 1.35 * 1.6, drift: 0.85 * 1.6, weave: 1.35 * 1.6 },
+];
+
+// Stand-in lines: getDioramaShot only reads their timings when weighting the shot choice.
+const lines: Line[] = Array.from({ length: 24 }, (_, i) => ({
+    startTime: i * 4, endTime: i * 4 + 3, text: 'x', words: [],
+} as unknown as Line));
+
+const SEEDS = ['a', 'song-2', 'zz9', 'folia', '77', 'q', 'seed-x', 'mmm'];
+const DRIFT_TIMES = [0, 14, 28, 42, 57, 71, 85, 99, 113, 127];
+
+for (const mode of modes) {
+    const tally = { sung: { n: 0, off: 0, worst: 0 }, held: { n: 0, off: 0, worst: 0 }, settled: { n: 0, off: 0, worst: 0 }, 'settled+lock': { n: 0, off: 0, worst: 0 }, 'settled+ceil': { n: 0, off: 0, worst: 0 } };
+
+    for (const seed of SEEDS) {
+        for (let i = 0; i < lines.length; i += 1) {
+            const p = getDioramaTextPlacement(i, seed, mode.weave);
+            const kind = getDioramaShot(i, lines, seed, 'normal');
+            const ctx = { hero: DIORAMA_HERO_DISTANCE, lift: DIORAMA_CAMERA_LIFT, seed, lineIndex: i, moveScale: mode.move };
+            const heldShot = resolveShotOffset(kind, { ...ctx, progress: 1, wordProgress: 1 });
+            const sungShot = resolveShotOffset(kind, { ...ctx, progress: 0.5, wordProgress: 0.5 });
+            // The shipped settle, at a hold long enough to have fully resolved. CameraRig applies it
+            // to moveScale, the truck and the look offset - all three, exactly as here.
+            const settle = resolveHoldSettle(60);
+            const settledShot = resolveShotOffset(kind, { ...ctx, progress: 1, wordProgress: 1, moveScale: mode.move * settle });
+
+            for (const frac of [0.25, 0.5, 0.75, 1]) {
+                const width = maxRenderedWidth * frac * p.scale;
+                const leftR = p.offsetR - width / 2;
+                const rightR = p.offsetR + width / 2;
+                const heldTruck = resolveReadHeadTruck(1, width, visibleHalf);
+                const sungTruck = resolveReadHeadTruck(0.5, width, visibleHalf);
+
+                for (const t of DRIFT_TIMES) {
+                    const d = resolveCameraDrift(t, seed, mode.drift);
+                    const shots: Array<[keyof typeof tally, typeof heldShot, number, number, number]> = [
+                        // mid-line, alignment at the shot's ceiling - the designed framing
+                        ['sung', sungShot, sungTruck, p.lookR, ALIGN_SHOT_CEILING[kind]],
+                        // held, alignment released - what an instrumental actually shows
+                        ['held', heldShot, heldTruck, p.lookR, 0],
+                        // held with the whole reading composition released - the shipped fix
+                        ['settled', settledShot, heldTruck * settle, p.lookR * settle, 0],
+                        // ...and the reading alignment brought back instead of released, which is
+                        // what "the camera stops locking onto the lyric" is actually about.
+                        ['settled+lock', settledShot, heldTruck * settle, p.lookR * settle, 1],
+                        ['settled+ceil', settledShot, heldTruck * settle, p.lookR * settle, ALIGN_SHOT_CEILING[kind]],
+                    ];
+                    for (const [key, shot, truck, lookR, align] of shots) {
+                        const baseR = p.offsetR + truck;
+                        const pos = new THREE.Vector3(
+                            baseR + shot.right + d.swayX,
+                            p.offsetU + shot.up + d.swayY + d.lift,
+                            shot.back + d.dist,
+                        );

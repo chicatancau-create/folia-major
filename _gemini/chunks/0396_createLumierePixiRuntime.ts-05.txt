@@ -1,0 +1,90 @@
+            this.clearScenes();
+        }
+        this.credits.invalidate();
+        if (themeChanged) this.drawOverlay();
+    }
+
+    /** 就地应用 tuning：每帧现读的字段直接改，bloom 强度写进 filter，烘焙进场景的字段防抖重建。 */
+    setTuning(tuning: LumiereTuning) {
+        if (this.destroyed || tuning === this.options.tuning) return;
+        const previousTuning = this.options.tuning;
+        this.options.tuning = tuning;
+        this.applySceneTuning();
+        if (
+            previousTuning.overlayFrame !== tuning.overlayFrame
+            || previousTuning.textOnly !== tuning.textOnly
+            || previousTuning.themeColorMix !== tuning.themeColorMix
+        ) this.drawOverlay();
+        if (this.options.paused) this.renderOnce();
+    }
+
+    setShowText(showText: boolean) {
+        if (this.destroyed || showText === this.options.showText) return;
+        this.options.showText = showText;
+        this.sceneCache.forEach(entry => {
+            entry.unit.scene.text.visible = showText;
+        });
+        if (this.songSwap.staged) this.songSwap.staged.unit.scene.text.visible = showText;
+        this.applySceneTuning();
+        if (this.options.paused) this.renderOnce();
+    }
+
+    private applySceneTuning() {
+        const previous = { ...this.sceneTuning };
+        const next = toLumiereSceneTuning(this.options.tuning, { showText: this.options.showText });
+        Object.assign(this.sceneTuning, next);
+        this.refreshQuality();
+        if (requiresLumiereSceneRebuild(previous, next)) this.scheduleRebuild();
+    }
+
+    setStaticMode(staticMode: boolean) {
+        if (this.destroyed || staticMode === this.options.staticMode) return;
+        this.options.staticMode = staticMode;
+        if (this.options.paused) this.renderOnce();
+    }
+
+    setAudioSources(audioPower: MotionValue<number>, audioBands: AudioBands) {
+        this.audio.setSources({ audioPower, audioBands });
+    }
+
+    setSongMetadata(metadata: LumiereSongMetadata) {
+        if (this.destroyed) return;
+        const current = this.options.metadata;
+        if (current.title === metadata.title && current.artist === metadata.artist && current.album === metadata.album) return;
+        this.options.metadata = { ...metadata };
+        this.credits.invalidate();
+        if (this.options.paused) this.renderOnce();
+    }
+
+    setPaused(paused: boolean) {
+        if (this.destroyed) return;
+        this.options.paused = paused;
+        if (paused) {
+            this.app.stop();
+            this.renderOnce();
+        } else {
+            this.app.start();
+        }
+    }
+
+    destroy() {
+        if (this.destroyed) return;
+        this.destroyed = true;
+        // 先放掉等交接的人，否则 pixiRuntimeHost 的 drain 循环会一直停在这个 promise 上。
+        this.songSwap.settle(false);
+        if (this.rebuildTimer !== null) clearTimeout(this.rebuildTimer);
+        this.rebuildTimer = null;
+        this.resizeObserver?.disconnect();
+        this.resizeObserver = null;
+        this.app.stop();
+        this.app.ticker.remove(this.renderFrame);
+        this.sceneCache.destroyAll();
+        this.credits?.destroy();
+        this.darkField?.destroy();
+        this.overlayLayer?.removeChildren().forEach(child => child.destroy({ children: true, context: true }));
+        // 光点纹理与直通 filter 由运行时持有，场景与片尾卡都已销毁，这里最后释放。
+        this.sprites?.destroy();
+        this.passthrough?.destroy();
+        this.app.destroy({ removeView: true }, { children: true });
+    }
+}

@@ -1,0 +1,68 @@
+     * state still names the PREVIOUS song. The session reads that as "the queue moved" and drops a blend
+     * nobody moved anything under.
+     *
+     * playSong sets the ref synchronously, at the moment it commits to the track, so the ref and the deck
+     * can never disagree the way the state and the deck can.
+     */
+    const handleActiveDeckPlaying = useCallback(() => {
+        const key = currentSongKeyRef.current;
+        session.handleActiveDeckPlaying(typeof key === 'string' ? key : null);
+    }, [currentSongKeyRef, session]);
+
+    const handleTailEnded = useCallback(() => session.handleTailEnded(), [session]);
+
+    /** True while a deck other than the active one may still be sounding. */
+    const isTransitionAudible = useCallback(() => session.getPhase() !== 'idle', [session]);
+
+    /**
+     * For the paths that stop everything outright rather than pausing.
+     *
+     * Those clear the active deck only; without this the deck fading out in the background would
+     * keep playing with no control left pointing at it.
+     */
+    const abortTransition = useCallback(() => { session.abort(); }, [session]);
+
+    /**
+     * Cancels a blend back onto the deck still playing the OUTGOING track, without a reload.
+     *
+     * For a seek that lands mid-blend: the listener is dragging the outgoing track's bar, and that
+     * track is already loaded and sounding on its own deck. Ordinary abort settles onto the incoming
+     * deck, which then has to be re-played from scratch to get back to the outgoing song - the whole
+     * song-change path, for a track that never left. This keeps it instead: the outgoing deck becomes
+     * active and keeps playing, the caller need only move it to where the bar was dragged - or stop
+     * it, for a pause that lands mid-blend.
+     *
+     * Returns true when the blend it cancelled was still ARMED, which a caller that is stopping has
+     * to act on: the advance is already in flight with an autoplay intent behind it, and that intent
+     * now points at the deck being kept. See `suppressAutoplayRef`.
+     */
+    const cancelBlendKeepingTail = useCallback(() => session.abort(true), [session]);
+
+    // Both decks are measured continuously while playing, not only once a blend is imminent: the
+    // tempo estimate needs seconds of history behind it, and by the time a transition is planned
+    // there is none left to gather. One timer for both decks, and only while there is sound.
+    //
+    // `tailSrc` is the other half of "there is sound". A transition in flight drops the player
+    // state to IDLE for as long as the incoming deck is loading - the whole lead - while the
+    // outgoing deck plays on. Stopping the measurements there would hand the blend a beat grid and
+    // a level reading from seconds ago, which is precisely the moment they have to be current.
+    useEffect(() => {
+        if (!isEnabled || (playerState !== PlayerState.PLAYING && tailSrc === null)) return;
+        const timer = setInterval(() => {
+            const context = audioContextRef.current;
+            if (!context) return;
+            const now = context.currentTime;
+            (['A', 'B'] as const).forEach(deck => chainsRef.current[deck]?.analyser.tick(now));
+            // The same tick, one property read wider: each deck's own position against the audio
+            // clock. Forty of these a second is what lets a line be fitted through the staircase
+            // `currentTime` reports, and that line is the difference between placing a handover
+            // near a bar and placing it on one. See deckClock.
+            session.sampleDecks(now);
+        }, ANALYSER_INTERVAL_MS);
+        return () => clearInterval(timer);
+    }, [audioContextRef, isEnabled, playerState, session, tailSrc]);
+
+    /**
+     * Separates the two ends a transition will need, as soon as the track that needs them starts.
+     *
+     * The lead time is the whole point. Separation is seconds of transformer per window - four times

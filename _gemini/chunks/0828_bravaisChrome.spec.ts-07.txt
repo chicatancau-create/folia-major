@@ -1,0 +1,80 @@
+        await expect(button).toHaveCount(0);
+
+        // 有歌：回到播放页。
+        await page.evaluate(() => window.__homeProbe!.setNowPlaying('online:probe:loaded', false));
+        await expect(button).toHaveAccessibleName('Back to the player');
+        await expect(button).toHaveAttribute('title', 'Back to the player');
+        await page.mouse.move(700, 500);
+        await expect.poll(() => button.evaluate(node => Number(getComputedStyle(node).opacity))).toBe(0);
+        await expect(button).not.toHaveClass(/\bis-revealed\b/);
+
+        // 鼠标进左上角热区：出现，点了回到播放页。
+        await page.mouse.move(60, 60);
+        await expect(button).toHaveClass(/\bis-revealed\b/);
+        await expect.poll(() => button.evaluate(node => Number(getComputedStyle(node).opacity))).toBe(1);
+        await button.click();
+        await expect.poll(async () => (await calls(page, 'backToPlayer')).length).toBe(1);
+
+        // 离开热区就藏起来；键盘聚焦时出现（可聚焦）。
+        await page.mouse.move(700, 500);
+        await expect(button).not.toHaveClass(/\bis-revealed\b/);
+        await page.keyboard.press('Shift');
+        await button.focus();
+        await expect(button).toBeFocused();
+        await expect.poll(() => button.evaluate(node => Number(getComputedStyle(node).opacity))).toBe(1);
+        await page.keyboard.press('Enter');
+        await expect.poll(async () => (await calls(page, 'backToPlayer')).length).toBe(2);
+
+        // 歌没了：首页根层上又不画了。
+        await page.evaluate(() => window.__homeProbe!.setNowPlaying(null));
+        await expect(button).toHaveCount(0);
+    });
+
+    test('off the home root the hidden back button is the info strip back: panel first, then the layer', async ({ mount, page }) => {
+        await mountBravais(mount, page);
+        // 集合层上有没有歌都在，语义与缝里的 ‹ 相同（返回），不是回到播放页。
+        await openCard(page);
+        const button = back(page);
+        await expect(button).toHaveAccessibleName('Back');
+        await expect(button).toHaveAttribute('title', 'Back');
+
+        // 列表面板开着：先关面板（与 ‹、Esc 一致），不退层。
+        await page.locator('[data-bravais-seam-action="list"]').click();
+        await expect(stage(page).locator('[data-bravais-seam="panel"]')).toBeAttached();
+        await settled(page);
+        await page.mouse.move(700, 500);
+        await page.mouse.move(60, 60);
+        await expect(button).toHaveClass(/\bis-revealed\b/);
+        await expect(button).toHaveAccessibleName('Back');
+        await button.click();
+        await expect(stage(page).locator('[data-bravais-seam="full"]')).toBeAttached();
+        expect(await stack(page)).toHaveLength(1);
+
+        // 再点：退回首页（缝里 ‹ 的同一个 onDone），墙翻回首页层。
+        await settled(page);
+        await button.click();
+        await expect.poll(() => stack(page)).toHaveLength(0);
+        await expect(stage(page)).toHaveAttribute('data-bravais-layer', 'home:playlist', { timeout: 10_000 });
+        expect(await calls(page, 'backToPlayer')).toHaveLength(0);
+        // 回到首页根层、没有歌：按钮不画。
+        await expect(button).toHaveCount(0);
+    });
+
+    test('the focus card plays from an icon-only button and offers insert-into-queue on a queued song', async ({ mount, page }) => {
+        await mountBravais(mount, page);
+        await openCard(page);
+        const { card, playbackKey } = await expandSong(page);
+
+        const play = card.locator('[data-bravais-action="play"]');
+        await expect(play).toHaveAccessibleName('Play now');
+        await expect(play).toHaveAttribute('title', 'Play now');
+        expect((await play.innerText()).trim()).toBe('');
+
+        const enqueue = card.locator('[data-bravais-action="enqueue"]');
+        await expect(enqueue).toHaveAccessibleName('Add to queue');
+
+        // 已在队列：静止时「已在队列」，悬停 / 键盘聚焦时「插入队列」，点了仍交给入队（应用按入队规则挪位置）。
+        await page.evaluate(key => window.__homeProbe!.setPlayQueue([key]), playbackKey);
+        await expect(enqueue).toHaveAttribute('data-bravais-queued', 'true');
+        await page.mouse.move(2, 600);
+        await expect(enqueue).toHaveAccessibleName('In queue');

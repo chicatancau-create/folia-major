@@ -1,0 +1,100 @@
+import type { SongResult, UnifiedSong } from '../../types';
+import { OnlineProviderError } from '../../types/onlineMusic';
+import type {
+    AudioQualityPreference,
+    MediaId,
+    OnlineMusicProvider,
+    ProviderCollection,
+    ProviderLyricsResult,
+    ProviderSongAvailability,
+    ProviderSongReplacement,
+    ProviderArtistSummary,
+    ProviderUser,
+    QrLoginState,
+} from '../../types/onlineMusic';
+import { getPersonalFmRequestOptions } from '../../stores/usePersonalFmModeStore';
+import { parseNeteaseChorusRanges, processNeteaseLyrics } from '../../utils/lyrics/neteaseProcessing';
+import { toFiniteNumber } from '../../utils/replayGain';
+import { createProviderSongMetadata } from '../../utils/songMetadata';
+import { getNeteaseRemoteApiBase, neteaseApi } from '../netease';
+import { readProviderSessionValue, writeProviderSessionValue } from './providerStorage';
+import {
+    classifyNeteaseSongUrlResponse,
+    resolveNeteaseSongAvailability,
+    toNeteaseRequestError,
+} from './neteasePlaybackFailure';
+import { collectLoginBackendDiagnostics } from './loginBackendDiagnostics';
+import { canRunLoginSelfCheck, runLoginSelfCheck } from './loginSelfCheck';
+import { formatDiagnosticClock } from '../../utils/qrLoginDiagnosticReport';
+import { isConnectionResetMessage, isNetworkFailureMessage } from '../../../shared/networkErrorText.mjs';
+
+// src/services/onlineMusic/neteaseProvider.ts
+
+export const toNeteaseId = (id: MediaId): number => {
+    const numericId = Number(id);
+    if (!Number.isFinite(numericId)) throw new Error(`Invalid NetEase id: ${String(id)}`);
+    return numericId;
+};
+
+const mapQuality = (quality: AudioQualityPreference): string => {
+    if (quality === 'standard') return 'standard';
+    if (quality === 'high') return 'exhigh';
+    return quality;
+};
+
+/**
+ * The `level`/`bitrate` pair the listening report carries, which is NetEase's own client vocabulary
+ * and therefore stays inside this adapter. Defaults match the documented ones for `/scrobble/v1`.
+ */
+const mapScrobbleQuality = (quality?: AudioQualityPreference): { level: string; bitrate: number } => {
+    if (quality === 'standard') return { level: 'standard', bitrate: 128 };
+    if (quality === 'lossless') return { level: 'lossless', bitrate: 999 };
+    if (quality === 'hires') return { level: 'hires', bitrate: 1999 };
+    return { level: 'exhigh', bitrate: 320 };
+};
+
+/** This provider's normalized view of a song, shared by `songMetadata` and the listening report. */
+const getNeteaseSongMetadata = (song: SongResult) => createProviderSongMetadata(normalizeNeteaseSong(song));
+
+const normalizeUser = (raw: any): ProviderUser => ({
+    id: raw?.userId ?? raw?.id ?? 0,
+    nickname: raw?.nickname || '',
+    avatarUrl: raw?.avatarUrl,
+    backgroundUrl: raw?.backgroundUrl,
+    vipType: raw?.vipType,
+});
+
+const normalizeArtistSummary = (raw: any): ProviderArtistSummary | null => {
+    const name = String(raw?.name || '');
+    if (!name) return null;
+    return {
+        id: raw?.id ?? 0,
+        name,
+    };
+};
+
+const normalizeStringList = (value: unknown): string[] => (
+    Array.isArray(value)
+        ? value.map(item => String(item || '')).filter(Boolean)
+        : []
+);
+
+// 网易云 `/user/playlist` 给「我喜欢的音乐」的标记：`specialType: 5`（普通歌单是 0）。
+const NETEASE_LIKED_PLAYLIST_SPECIAL_TYPE = 5;
+
+/**
+ * `/user/playlist` 的条目是不是这个账号自己的「我喜欢的音乐」：`specialType: 5` 且创建者就是这个账号。
+ * 收藏的别人的「喜欢的音乐」也是 5，标成 isLiked 会让「从歌单移除」变成取消自己账号的喜欢，所以必须比对创建者。
+ */
+const isOwnNeteaseLikedPlaylist = (raw: any, userId: MediaId): boolean => {
+    if (Number(raw?.specialType) !== NETEASE_LIKED_PLAYLIST_SPECIAL_TYPE) return false;
+    const creatorId = raw?.creator?.userId ?? raw?.userId;
+    return creatorId !== undefined && creatorId !== null && String(creatorId) === String(userId);
+};
+
+const normalizeCollection = (raw: any, type = 'playlist'): ProviderCollection => {
+    const artists = (Array.isArray(raw?.artists)
+        ? raw.artists
+        : raw?.artist
+            ? [raw.artist]
+            : [])

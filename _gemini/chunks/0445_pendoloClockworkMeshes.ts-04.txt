@@ -1,0 +1,99 @@
+        const a = i * angleStep + angleStep * 0.5;
+        mesh.appendCircleStroke(midR * Math.cos(a), midR * Math.sin(a), holeR, lineWidth, rgba, 24);
+    }
+};
+
+const appendHairspringLocal = (
+    mesh: PendoloMeshBuilder,
+    startR: number, endR: number, coils: number,
+    stroke: string, lineWidth: number,
+) => {
+    const totalAngle = coils * Math.PI * 2;
+    const steps = Math.round(coils * 60);
+    const pts: Array<{ x: number; y: number }> = [];
+    for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const angle = t * totalAngle;
+        const r = startR + (endR - startR) * Math.pow(t, 0.9);
+        pts.push({ x: r * Math.cos(angle), y: r * Math.sin(angle) });
+    }
+    mesh.appendPolyline(pts, lineWidth, parseRgba(stroke), false);
+};
+
+const appendJewelLocal = (
+    mesh: PendoloMeshBuilder,
+    outerR: number, innerR: number,
+    strokeOuter: string, strokeInner: string, outerWidth: number, innerWidth: number,
+) => {
+    mesh.appendCircleStroke(0, 0, outerR, outerWidth, parseRgba(strokeOuter), 28);
+    mesh.appendCircleStroke(0, 0, innerR, innerWidth, parseRgba(strokeInner), 20);
+};
+
+const fixedOrigin = (x: number, y: number) => () => ({ x, y });
+const fixedRotation = (angle: number) => () => angle;
+
+/**
+ * Builds a rest-pose mesh scene. Same-transform pieces share a partId for one draw call.
+ */
+export const buildPendoloClockworkCachedScene = (
+    input: PendoloClockworkFrameInput,
+): PendoloCachedScene => {
+    const key = buildPendoloClockworkCacheKey(input);
+    const mesh = new PendoloMeshBuilder();
+    const parts: PendoloCachedPart[] = [];
+    const partKeys = new Map<string, number>();
+
+    if (input.showGearDecor === 'none') {
+        return { key, data: mesh.toFloat32(), parts, vertexCount: 0 };
+    }
+
+    const { centerX, centerY, baseRadius, primaryTextColor, accentTextColor, showGearDecor } = input;
+    const anchors = resolvePendoloClockworkAnchors(input);
+    const palette = buildPendoloClockworkPalette(primaryTextColor, accentTextColor, showGearDecor);
+    const m = palette.decorOpacityMultiplier;
+    const mainOrigin = fixedOrigin(centerX, centerY);
+
+    const pushPart = (
+        transformKey: string,
+        build: () => void,
+        getOrigin: PendoloCachedPart['getOrigin'],
+        getRotation: PendoloCachedPart['getRotation'],
+    ) => {
+        let partId = partKeys.get(transformKey);
+        if (partId === undefined) {
+            if (parts.length >= PENDOLO_MAX_PARTS) {
+                console.warn('[pendoloClockworkMeshes] exceeded PENDOLO_MAX_PARTS');
+                return;
+            }
+            partId = parts.length;
+            partKeys.set(transformKey, partId);
+            parts.push({ getOrigin, getRotation });
+        }
+        mesh.setActivePartId(partId);
+        build();
+    };
+
+    pushPart('main-static', () => {
+        const ringRgba = parseRgba(palette.primaryAlpha15);
+        for (const r of [0.3, 0.6, 0.85, 1.15, 1.4].map((f) => baseRadius * f)) {
+            mesh.appendCircleStroke(0, 0, r, 1, ringRgba);
+        }
+        const bevel = parseRgba(palette.bevelRing);
+        mesh.appendCircleStroke(0, 0, baseRadius * 0.88, 0.8, bevel);
+        mesh.appendCircleStroke(0, 0, baseRadius * 0.92, 0.8, bevel);
+        appendJewelLocal(mesh, 4.5, 2.5, palette.jewelStrokeColor, palette.jewelFillColor, 1.2, 0.8);
+    }, mainOrigin, fixedRotation(0));
+
+    pushPart('main-ticks', () => {
+        const outerTickR = baseRadius * 1.15;
+        for (let i = 0; i < 60; i++) {
+            const angle = (i * Math.PI * 2) / 60;
+            const isMajor = i % 5 === 0;
+            const tickLen = isMajor ? 12 : 6;
+            mesh.appendLine(
+                outerTickR * Math.cos(angle),
+                outerTickR * Math.sin(angle),
+                (outerTickR + tickLen) * Math.cos(angle),
+                (outerTickR + tickLen) * Math.sin(angle),
+                isMajor ? 1.5 : 1,
+                parseRgba(isMajor ? palette.accentAlpha35 : palette.primaryAlpha15),

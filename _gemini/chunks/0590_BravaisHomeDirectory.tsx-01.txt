@@ -1,0 +1,67 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import type { LibraryDirectoryBatchConfig, LibraryHiddenScope } from '../../core/contracts/directory';
+import type { LibraryHomeCard } from '../../core/contracts/homeModel';
+import type { LibraryDeclaredActions } from '../../core/contracts/suite';
+import type { LibraryHomeCardSource } from '../../core/model/homeSpecialCards';
+import { isHideableDirectoryItem } from '../../core/model/directoryVisibility';
+import { useLibraryDirectorySessionStore } from '../../core/state/useLibraryDirectorySessionStore';
+import { useLibraryDirectoryQuery } from '../../core/bindings/useLibraryDirectoryQuery';
+import { useLibraryDirectorySelection } from '../../core/bindings/useLibraryDirectorySelection';
+import { useLibraryDirectoryVisibility } from '../../core/bindings/useLibraryDirectoryVisibility';
+import { useLibraryDirectoryScope } from '../../core/bindings/useLibraryDirectoryScope';
+import { useLibraryDirectoryActions } from '../../core/bindings/useLibraryDirectoryActions';
+import { useHiddenCollections } from '../../core/bindings/useHiddenCollections';
+import type { BravaisItemKind, BravaisLayer, BravaisSeamModel } from './bravaisLayer';
+import type { BravaisHomeAccount, BravaisHomeSection, BravaisHomeShortcut, BravaisHomeTool } from './bravaisHomeModels';
+import type { BravaisLayerEntries, BravaisSeamFilter, BravaisSeamMenuItem } from './bravaisSeamModels';
+import { createHomeItemCache, projectHomeShortcuts, projectHomeWallItems, resolveHomeWallMode, toHomeEntry } from './bravaisHomeProjection';
+import type { BravaisHomeChrome } from './useBravaisHomeChrome';
+import { useBravaisDirectoryPanel } from './useBravaisDirectoryPanel';
+import { useBravaisHomeDirectorySurface } from './useBravaisHomeDirectorySurface';
+import { useBravaisLayerRegistration } from './useBravaisLayerRegistration';
+import { useBravaisUiStore } from './bravaisUiStore';
+import { openBravaisFilter, useBravaisSeamFilter } from './useBravaisSeamFilter';
+import { closeBravaisPanel, openBravaisPanel } from './bravaisPanelHistory';
+import { useBravaisSeamStore } from './bravaisSeamLevel';
+
+// src/library/suites/bravais/BravaisHomeDirectory.tsx
+// 首页一个来源的墙（设计稿 §10.5）：当前页签 / section 的卡片就是一个目录（与 GridMap、TUI 读写同一份目录会话：
+// 隐藏视图、批选、目录过滤，换 suite 不丢），投影成首页层推进 stage。墙一直是这个目录（显示它就 openDirectory 它）。
+// - 浏览：去掉隐藏的，无限拼贴；歌单类磁贴悬停右上角有眼睛按钮（隐藏后那一格翻成墙面、后面的 rank 前移）。
+// - 管理隐藏（视图模式，不是导航）：整面翻牌，已隐藏的也翻上来、灰度 + 半透明，眼睛按钮常驻、原地变色不重排；
+//   「只看隐藏」退化为有限拼贴；退出整面翻回浏览。
+// - 目录树面板（本地有批量的几行，窄缝的 ▤）= 批量模式：面板一打开墙就退化为以缝为中心的有限拼贴，没选中的灰度 +
+//   半透明，点卡片只切换选中；面板里的输入位就是这一页的过滤（同一个目录 query）。关面板 = 退出批量模式：丢掉选择
+//   （过滤词留着，墙仍按它收窄），翻回无限拼贴（有过滤词时是有限拼贴）。
+// - 当前页过滤（设计稿 §7.6）：过滤词是目录会话的 query（与 GridMap、TUI 读写同一份；换页签 / section 换目录、离开首页时
+//   由 core 的目录开关规则丢掉）。墙上打字进缝里的输入位（useBravaisSeamFilter），过滤时墙退化为以缝为中心的有限拼贴。
+//   非批量模式下 `/` 留给全局搜索（「搜索在线平台」），不是过滤字符。
+// - 特殊集合（我喜欢的音乐、私人 FM、全部歌曲…）：磁贴的类型标签换样式；缝里二级切换下面是它们的直达入口，数据来自
+//   shortcutCards（这个来源里不限当前 section 的卡片），只列此刻真有、没被隐藏的（projectHomeShortcuts）。
+// 这个组件只渲染 null；被探针读 props（directoryKey、items、hiddenScope、batchConfig、layerKey、onOpen）。
+
+const NO_KEYS: ReadonlySet<string> = new Set();
+
+const KIND_LABEL_KEYS: Record<BravaisItemKind, string> = {
+    track: 'libraryBravais.kind.track',
+    playlist: 'libraryBravais.kind.playlist',
+    album: 'libraryBravais.kind.album',
+    artist: 'libraryBravais.kind.artist',
+    folder: 'libraryBravais.kind.folder',
+    feed: 'libraryBravais.kind.feed',
+};
+
+export type BravaisHomeDirectoryProps = {
+    chrome: BravaisHomeChrome;
+    /** 首页层的身份：`home:<页签>`（本地四行、Navidrome 的 section 不换层，只整面翻牌）。 */
+    layerKey: string;
+    /** 卡片来源（特殊集合按来源判定）。 */
+    source: LibraryHomeCardSource;
+    /** 二级切换的 section（在线页签给页签自己）：进了墙的过滤身份。 */
+    section: string;
+    directoryKey: string;
+    hiddenScope: LibraryHiddenScope;
+    /** 当前页签 / section 的全部卡片（隐藏的也在）。 */
+    items: LibraryHomeCard[];
+    isLoading: boolean;

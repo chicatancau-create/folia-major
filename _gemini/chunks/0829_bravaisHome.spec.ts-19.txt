@@ -1,0 +1,64 @@
+        await expect(other.locator('[data-bravais-account-avatar="badge"]')).toBeVisible();
+        await expect(other).toHaveAccessibleName(new RegExp(`^${PROBE_PROVIDER_B} · ${homeUserName(PROBE_PROVIDER_B)} · Switch to `));
+        await expect(accountList(page).getByText('Not signed in', { exact: true })).toHaveCount(0);
+    });
+
+    test('the collection more menu is opaque too', async ({ page }) => {
+        await card(page, 'card:playlist:owned').locator('article').dispatchEvent('click');
+        await settled(page);
+        const more = seam(page).locator('.bravais-seam-actions [data-bravais-seam-action="more"]');
+        await more.click();
+        const menu = seam(page).locator('[data-bravais-seam-menu]');
+        await expect(menu).toBeVisible();
+        const background = await menu.evaluate(node => getComputedStyle(node).backgroundColor);
+        const alpha = /rgba?\(([^)]+)\)/.exec(background)?.[1].split(/[ ,/]+/).filter(Boolean)[3];
+        expect(alpha === undefined || Number(alpha) === 1).toBe(true);
+        expect(await menu.evaluate(node => getComputedStyle(node).boxShadow)).not.toBe('none');
+    });
+    // fb8：「⋯」里的「回到播放页」与左上角返回同一个判断——没有当前歌曲时不显示（点了会进空的播放页），有了才出现、点了回播放页。
+    test('the more menu offers back to the player only while a song is loaded', async ({ page }) => {
+        const more = seam(page).locator('.bravais-seam-tools [data-bravais-seam-action="more"]');
+        const menu = seam(page).locator('[data-bravais-seam-menu]');
+        const player = menu.locator('[data-bravais-seam-action="player"]');
+        await more.click();
+        await expect(menu).toBeVisible();
+        await expect(player).toHaveCount(0);
+        await expect(menu.locator('[role="separator"]')).toHaveCount(0);
+        // 菜单开着时歌加载进来：那一项（与分隔线）出现。
+        await page.evaluate(() => window.__homeProbe!.setNowPlaying('online:probe:loaded', false));
+        await expect(player).toBeVisible();
+        await expect(player).toHaveText('Back to the player');
+        await page.evaluate(() => window.__homeProbe!.clearLog());
+        await player.click();
+        await expect.poll(() => calls(page, 'backToPlayer')).toHaveLength(1);
+        // 歌没了：又不显示。
+        await page.evaluate(() => window.__homeProbe!.setNowPlaying(null));
+        await more.click();
+        await expect(menu).toBeVisible();
+        await expect(player).toHaveCount(0);
+    });
+
+    // fb11：舞台模式开着时（宿主给了 onOpenStagePlayer 且 stageEnabled）舞台入口单独占工具格最上面一行（窄缝里图标 +
+    // 短名，宽同两格；书脊上一列最上面的一个图标），不再在「⋯」里；舞台关着时工具格与菜单都与原来一样。
+    test('with the stage on its entry gets a row of its own in the tools; with it off the tools and the menu are as before', async ({ page }) => {
+        const tools = () => seam(page).locator('.bravais-seam-tools [data-bravais-seam-action]').evaluateAll(elements => elements.map(
+            element => (element as HTMLElement).dataset.bravaisSeamAction,
+        ));
+        const more = seam(page).locator('.bravais-seam-tools [data-bravais-seam-action="more"]');
+        const menu = seam(page).locator('[data-bravais-seam-menu]');
+        const stageTool = seam(page).locator('.bravais-seam-tools [data-bravais-seam-action="stage"]');
+        // 舞台关着：工具格搜索、设置（探针没有队列）、「⋯」；菜单里也没有舞台。
+        expect(await tools()).toEqual(['search', 'settings', 'more']);
+        await more.click();
+        await expect(menu).toBeVisible();
+        await expect(menu.locator('[data-bravais-seam-action="stage"]')).toHaveCount(0);
+        await page.keyboard.press('Escape');
+        await expect(menu).toHaveCount(0);
+
+        await page.evaluate(() => window.__homeProbe!.setStage({ enabled: true }));
+        await expect.poll(tools).toEqual(['stage', 'search', 'settings', 'more']);
+        await expect(stageTool).toHaveAccessibleName('Stage player');
+        await expect(stageTool).toHaveText('Stage');
+        await expect(stageTool).toHaveAttribute('data-stage-active', 'false');
+        // 一整行：宽同两格，在其余工具上面。
+        const wide = (await stageTool.boundingBox())!;

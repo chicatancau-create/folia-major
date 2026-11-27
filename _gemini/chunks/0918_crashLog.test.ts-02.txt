@@ -1,0 +1,90 @@
+        const file = crashLog.reportError('uncaughtException', new Error('boom'), { blocking: true });
+
+        const body = fs.readFileSync(file, 'utf8');
+        expect(body).toContain('Kind       uncaughtException');
+        expect(body).toContain('Folia      9.9.9');
+        expect(body).toContain('Error: boom');
+        expect(dialog.showMessageBoxSync).toHaveBeenCalledTimes(1);
+        expect(shell.showItemInFolder).toHaveBeenCalledWith(file);
+    });
+
+    it('leaves the folder alone when the dialog is dismissed', () => {
+        const { crashLog, dialog, shell } = build();
+        dialog.showMessageBoxSync.mockReturnValue(1);
+
+        crashLog.reportError('uncaughtException', new Error('boom'), { blocking: true });
+
+        expect(shell.showItemInFolder).not.toHaveBeenCalled();
+    });
+
+    it('only blocks the process for the fatal path', async () => {
+        const { crashLog, dialog } = build();
+
+        // 渲染进程崩溃时主进程还活着，而 app 级监听器先于窗口级监听器触发（Electron 43 实测）。
+        // 同步对话框会把壁纸恢复挡在模态框后面，所以这条路径必须是异步的、而且延后一拍。
+        crashLog.report('render-process-gone', 'Reason     crashed');
+        expect(dialog.showMessageBoxSync).not.toHaveBeenCalled();
+        expect(dialog.showMessageBox).not.toHaveBeenCalled();
+
+        await new Promise(resolve => setImmediate(resolve));
+        expect(dialog.showMessageBox).toHaveBeenCalledTimes(1);
+    });
+
+    it('writes the file before yielding, so a relaunch cannot lose it', () => {
+        const { crashLog } = build();
+
+        const file = crashLog.report('render-process-gone', 'Reason     crashed');
+
+        expect(fs.existsSync(file)).toBe(true);
+    });
+
+    it('records a survivable failure without putting a modal over the app', () => {
+        const { crashLog, dialog } = build();
+
+        const file = crashLog.reportError('unhandledRejection', new Error('later'), { announceToUser: false });
+
+        expect(fs.existsSync(file)).toBe(true);
+        expect(dialog.showMessageBoxSync).not.toHaveBeenCalled();
+    });
+
+    it('uses the one dialog Electron has before ready', () => {
+        const exeDir = path.join(workspace, 'install');
+        fs.mkdirSync(exeDir, { recursive: true });
+        const dialog = { showMessageBoxSync: vi.fn(), showMessageBox: vi.fn(), showErrorBox: vi.fn() };
+        const crashLog = createCrashLog({
+            app: fakeApp({ exe: path.join(exeDir, 'Folia'), userData: path.join(workspace, 'userData') }, false),
+            dialog,
+            shell: { showItemInFolder: vi.fn() },
+            getLocale: () => locale,
+        });
+
+        crashLog.reportError('uncaughtException', new Error('during startup'), { blocking: true });
+
+        expect(dialog.showErrorBox).toHaveBeenCalledTimes(1);
+        expect(dialog.showMessageBoxSync).not.toHaveBeenCalled();
+    });
+
+    it('keeps the newest twenty files, so a crash loop cannot fill a disk', () => {
+        const { crashLog } = build();
+        for (let index = 0; index < 25; index += 1) {
+            crashLog.report('render-process-gone', `run ${index}`, { announceToUser: false });
+        }
+
+        // 数量对不代表留对了。一个崩溃循环里的报告全落在同一毫秒，只靠数字后缀区分，
+        // 而字典序里 `-10` 排在 `-2` 前面——照那个顺序删，被删掉的正好是最新的几份。
+        const survivors = fs.readdirSync(crashLog.dir)
+            .filter(name => name.startsWith('crash-'))
+            .map(name => fs.readFileSync(path.join(crashLog.dir, name), 'utf8'));
+        expect(survivors.length).toBe(20);
+        for (let index = 5; index < 25; index += 1) {
+            expect(survivors.some(body => body.includes(`run ${index}\n`))).toBe(true);
+        }
+        for (let index = 0; index < 5; index += 1) {
+            expect(survivors.some(body => body.includes(`run ${index}\n`))).toBe(false);
+        }
+    });
+
+    it('orders a same-millisecond burst by its numeric suffix, not as text', () => {
+        const dir = path.join(workspace, 'ordering');
+        fs.mkdirSync(dir, { recursive: true });
+        const stamp = '2026-09-08T11-47-53-237Z';

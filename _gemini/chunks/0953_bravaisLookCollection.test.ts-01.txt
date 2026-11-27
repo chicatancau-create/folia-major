@@ -1,0 +1,80 @@
+import { describe, expect, it } from 'vitest';
+import { isReservedSlot } from '@/components/wall/blockReservedSlots';
+import { collectWallSlots, getWallSlot, type WallSlot } from '@/components/wall/wallSlots';
+import type { BravaisItem, BravaisLayer } from '@/library/suites/bravais/bravaisLayer';
+import {
+    createBravaisDisplay,
+    diffDisplays,
+    resolveSlotFace,
+    resolveSlotItem,
+    type BravaisDisplay,
+} from '@/library/suites/bravais/bravaisDisplay';
+import { canReuseFinitePlan, planBravaisFinite } from '@/library/suites/bravais/bravaisFiniteWall';
+import { findDisplayItemSlot } from '@/library/suites/bravais/bravaisItemSlots';
+import { detectRemovedEntries, maskRemovedEntries } from '@/library/suites/bravais/bravaisRemoval';
+
+// test/unit/library/bravais/bravaisLookCollection.test.ts
+// B6b③ 透光 × B7 集合页（合并后）：部分透明的结构窗贯穿 B7 的所有 slot 计算——有限拼贴（rank i → 第 i 个非窗 slot、
+// 剩下的空 slot 是窗、换窗数时不沿用旧规划）、补页周期（新页只填原本的墙面，窗不动）、remove-entry 的两段翻牌（rank
+// 前移时跳过窗）、列表定位（反查落在显示那一项的非窗 slot 上）。
+
+const metrics = { cellSize: 128, gap: 8 };
+const view = { width: 1140, height: 1100, scale: 0.76 };
+const items = (prefix: string, count: number): BravaisItem[] => Array.from({ length: count }, (_, index) => ({
+    key: `${prefix}${index}`,
+    kind: 'track',
+    title: `${prefix}${index}`,
+    subtitle: '',
+    badge: String(index + 1),
+}));
+const layer = (entries: BravaisItem[], mode: BravaisLayer['mode'] = 'infinite', wall?: BravaisLayer['wall']): BravaisLayer => ({
+    key: 'c',
+    sessionKey: 'c',
+    surface: 'collection',
+    mode,
+    items: entries,
+    seam: { title: 'c', crumb: 'c', meta: '' },
+    isInteractive: true,
+    focusedEntryKey: null,
+    nowPlayingKey: null,
+    queuedKeys: new Set(),
+    wall,
+});
+const partial = (windowsPerBlock: number) => ({ look: 'partial' as const, windowsPerBlock });
+const around = (center: { x: number; y: number }, radius = 1600) => collectWallSlots(
+    { left: center.x - radius, right: center.x + radius, top: center.y - radius, bottom: center.y + radius },
+    metrics,
+);
+const reserved = (slot: WallSlot, k: number) => isReservedSlot(slot.column, slot.row, slot.slotIndex, k);
+
+/** 有限态的显示：与 useBravaisDisplay 一样，用显示的每块窗数规划。 */
+const finiteDisplay = (entries: BravaisItem[], count: number, k: number): BravaisDisplay => {
+    const base = createBravaisDisplay(layer(entries, 'finite'), null, undefined, partial(k));
+    const finite = planBravaisFinite({ count, anchorX: 0, center: { x: 0, y: 0 }, view, reservedPerBlock: base.reservedPerBlock });
+    return { ...base, finite };
+};
+
+describe('finite tiling skips the structural windows', () => {
+    it('puts rank i on the i-th non-window slot and turns every other empty slot into a window', () => {
+        const all = items('t', 60);
+        const display = finiteDisplay(all.slice(0, 25), all.length, 3);
+        const order = display.finite!.order;
+        expect(order.some(slot => reserved(slot, 3))).toBe(false);
+        order.slice(0, 25).forEach((slot, rank) => {
+            expect(resolveSlotFace(display, slot)).toEqual({ item: all[rank], kind: 'content' });
+        });
+        // 有内容的 rank 之后、以及有限世界里的窗位，在透明档都是窗（不是空画框）。
+        for (const slot of around({ x: 0, y: 0 }, 900)) {
+            if (resolveSlotItem(display, slot)) continue;
+            expect(resolveSlotFace(display, slot).kind).toBe('window');
+        }
+    });
+
+    it('holds fewer items per block as k grows, and replans when the window count changes', () => {
+        const plan = (k: number) => planBravaisFinite({ count: 60, anchorX: 0, center: { x: 0, y: 0 }, view, reservedPerBlock: k });
+        const three = plan(3);
+        const six = plan(6);
+        const perBlock = new Map<string, number>();
+        for (const slot of six.order) perBlock.set(`${slot.column},${slot.row}`, (perBlock.get(`${slot.column},${slot.row}`) ?? 0) + 1);
+        expect(Math.max(...perBlock.values())).toBe(6);
+        expect(six.order.some(slot => reserved(slot, 6))).toBe(false);

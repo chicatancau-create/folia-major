@@ -1,0 +1,63 @@
+
+    it('remembers that the limit was reached and stops asking upstream', async () => {
+        const { resource } = await onlineResource(daily, dailyTracks());
+        const omni = fakeOmni({ dislikeSong: vi.fn(async () => ({ limitReached: true })) });
+        const { controller } = setup({ descriptor: daily, resource, omni });
+
+        expect(await controller.removeEntry(entryIn(resource, 0))).toEqual({ ok: false, reason: 'limit-reached' });
+        expect(controller.getSnapshot().dailyLimitReached).toBe(true);
+        expect(controller.getSnapshot().capabilities.removeEntry).toMatchObject({ supported: true, enabled: false, reason: 'limit-reached' });
+        expect(await controller.removeEntry(entryIn(resource, 1))).toEqual({ ok: false, reason: 'limit-reached' });
+        expect(omni.dislikeSong).toHaveBeenCalledTimes(1);
+        expect(ids(resource.getSnapshot().tracks)).toEqual(['d0', 'd1', 'd2']);
+    });
+
+    it('reports failed when upstream gives neither a replacement nor a limit, or throws', async () => {
+        const { resource } = await onlineResource(daily, dailyTracks());
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+        const empty = setup({ descriptor: daily, resource, omni: fakeOmni({ dislikeSong: vi.fn(async () => ({})) }) });
+        expect(await empty.controller.removeEntry(entryIn(resource, 0))).toEqual({ ok: false, reason: 'failed' });
+
+        const throwing = setup({ descriptor: daily, resource, omni: fakeOmni({ dislikeSong: vi.fn(async () => { throw new Error('boom'); }) }) });
+        expect(await throwing.controller.removeEntry(entryIn(resource, 0))).toEqual({ ok: false, reason: 'failed', message: 'boom' });
+        expect(throwing.controller.getSnapshot().dailyLimitReached).toBe(false);
+    });
+
+    it('dislikes one song at a time', async () => {
+        const { resource } = await onlineResource(daily, dailyTracks());
+        const upstream = deferred<{ replacement?: SongResult }>();
+        const omni = fakeOmni({ dislikeSong: vi.fn(() => upstream.promise) });
+        const { controller } = setup({ descriptor: daily, resource, omni });
+
+        const first = controller.removeEntry(entryIn(resource, 0));
+        expect(await controller.removeEntry(entryIn(resource, 2))).toEqual({ ok: false, reason: 'busy' });
+        upstream.resolve({ replacement: onlineSong('r') });
+        expect(await first).toEqual({ ok: true });
+        expect(omni.dislikeSong).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('daily recommendation dates', () => {
+    it('loads the history dates once, when someone first looks', async () => {
+        const { resource } = await onlineResource(daily, [onlineSong('d0')]);
+        const { controller, omni } = setup({ descriptor: daily, resource });
+        expect(omni.getRecommendationHistoryDates).not.toHaveBeenCalled();
+
+        controller.subscribe(() => {});
+        controller.subscribe(() => {});
+        await settle();
+        expect(omni.getRecommendationHistoryDates).toHaveBeenCalledTimes(1);
+        expect(controller.getSnapshot().dailyHistoryDates).toEqual(['2024-01-02']);
+    });
+
+    it('switches through the resource, records the date only on success, and locks editing on history', async () => {
+        const { resource } = await onlineResource(daily, [onlineSong('d0')]);
+        const { controller, omni } = setup({ descriptor: daily, resource });
+
+        expect(await controller.setDailyDate('2024-01-02')).toEqual({ ok: true });
+        expect(omni.getRecommendationHistorySongs).toHaveBeenCalledWith('2024-01-02');
+        expect(ids(resource.getSnapshot().tracks)).toEqual(['h-0', 'h-1']);
+        expect(controller.getSnapshot().dailyDate).toBe('2024-01-02');
+        expect(controller.getSnapshot().capabilities.removeEntry.supported).toBe(false);
+        expect(controller.getSnapshot().capabilities.editCollection.supported).toBe(false);
+        expect(await controller.removeEntry(entryIn(resource, 0))).toEqual({ ok: false, reason: 'unsupported' });

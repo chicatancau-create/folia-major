@@ -1,0 +1,77 @@
+        toggleLike: () => control().toggleLike(),
+    });
+};
+
+/*
+ * The embed iframe. Sandbox keeps the page away from the host document (no
+ * same-origin with Folia, no top navigation, no popups escaping); the origin
+ * check against the manifest runs here, at the only place mods can create one
+ * through the API.
+ */
+const DEFAULT_EMBED_ALLOW = ['autoplay', 'encrypted-media', 'picture-in-picture', 'fullscreen'];
+
+const createEmbed = (
+    mod: ModRuntimeInfo,
+    container: HTMLElement,
+    url: string,
+    options: { title?: string; allow?: string[] } = {},
+): FoliumDisposer => {
+    requirePermission(mod, NET_EMBED);
+    let parsed: URL;
+    try {
+        parsed = new URL(url);
+    } catch {
+        throw new Error(`embed-invalid-url:${url}`);
+    }
+    if (parsed.protocol !== 'https:' || !(mod.embedOrigins ?? []).includes(parsed.origin)) {
+        throw new Error(`embed-origin-not-declared:${parsed.origin} (add it to "embedOrigins" in mod.json)`);
+    }
+    if (!(container instanceof HTMLElement)) {
+        throw new Error('embed requires a container element');
+    }
+    const frame = document.createElement('iframe');
+    frame.src = parsed.toString();
+    frame.title = options.title ?? parsed.hostname;
+    frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-presentation allow-forms');
+    frame.setAttribute('allow', (options.allow ?? DEFAULT_EMBED_ALLOW).join('; '));
+    frame.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
+    frame.style.cssText = 'border:0;width:100%;height:100%;display:block;';
+    container.appendChild(frame);
+    return () => frame.remove();
+};
+
+export const createFoliumUiService = (mod: ModRuntimeInfo, context: FoliumContextKind): FoliumUiService => Object.freeze({
+    toast: (message: string, options: { type?: 'info' | 'success' | 'error'; durationMs?: number } = {}) => {
+        requireActions('ui', context).toast(String(message), options.type ?? 'info', options.durationMs);
+    },
+    openPlayerPanel: (tabId?: string) => {
+        requireActions('ui', context).openPlayerPanel(tabId ? `folium:${mod.id}:${tabId}` : null);
+    },
+    navigate: (view: 'home' | 'player') => {
+        if (view !== 'home' && view !== 'player') throw new Error(`ui.navigate: unknown view "${String(view)}"`);
+        requireActions('ui', context).navigate(view);
+    },
+    openVolume: () => requireActions('ui', context).openVolume(),
+    pickFile: async (options: { accept?: 'video' | 'audio' | 'image' | 'any'; persist?: boolean } = {}) => {
+        if (context !== 'main') throw new Error(`ui-unavailable-in-${context}-context`);
+        const response = await invokeModPickFile(mod.id, options.accept ?? 'any', options.persist === true);
+        if (!response.ok) throw new Error(response.error ?? 'pick-file-failed');
+        return (response.result as FoliumFileHandle | null) ?? null;
+    },
+    restoreFile: async (grantId: string) => {
+        if (context !== 'main') throw new Error(`ui-unavailable-in-${context}-context`);
+        if (typeof grantId !== 'string' || !grantId) return null;
+        const response = await invokeModRestoreFile(mod.id, grantId);
+        if (!response.ok) throw new Error(response.error ?? 'restore-file-failed');
+        return (response.result as FoliumFileHandle | null) ?? null;
+    },
+    releaseFile: async (grantId: string) => {
+        if (context !== 'main') throw new Error(`ui-unavailable-in-${context}-context`);
+        if (typeof grantId !== 'string' || !grantId) return;
+        const response = await invokeModReleaseFile(mod.id, grantId);
+        if (!response.ok) throw new Error(response.error ?? 'release-file-failed');
+    },
+    embed: (container: HTMLElement, url: string, options?: { title?: string; allow?: string[] }) => {
+        if (context !== 'main') throw new Error(`ui-unavailable-in-${context}-context`);
+        return createEmbed(mod, container, url, options);
+    },

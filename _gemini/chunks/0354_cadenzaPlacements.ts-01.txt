@@ -1,0 +1,101 @@
+import { type LayoutLine } from '@chenglou/pretext';
+import { Theme } from '../../../types';
+import type { WordFragment, WordPlacement } from './cadenzaTypes';
+import { clamp, isCJK, splitGraphemes } from './cadenzaEnvelopes';
+
+// src/components/visualizer/cadenza/cadenzaPlacements.ts
+// 片段 → 屏幕落点：强调权重、位置、旋转、缩放、入场偏移与 passed 漂移，全部由行种子确定。
+
+const buildEmphasisMap = (
+    lineData: Array<{
+        line: LayoutLine;
+        lineStart: number;
+        lineEnd: number;
+        fragments: WordFragment[];
+    }>,
+    isInterlude: boolean,
+) => {
+    const emphasisMap = new Map<number, number>();
+
+    if (isInterlude) {
+        return emphasisMap;
+    }
+
+    const primaryFragments = lineData
+        .flatMap(lineView => lineView.fragments)
+        .filter(fragment => fragment.isPrimaryFragment);
+
+    // A lyric word can be split across wrapped layout lines (for example "no-no" -> "no-" + "no").
+    // Those fragments must not all inherit the same centered hero placement, or they stack on top
+    // of one another. Only consider intact primary fragments as emphasis candidates.
+    const candidates = primaryFragments
+        .filter(fragment => !fragment.isSplitAcrossLines && fragment.text.trim().length > 0)
+        .map(fragment => {
+            const graphemeCount = Math.max(fragment.wordGraphemeCount, splitGraphemes(fragment.word.text).length, 1);
+            const semanticWeight = isCJK(fragment.word.text) ? 0.18 : Math.min(graphemeCount * 0.08, 0.36);
+            const centerBias = 1 - Math.abs(fragment.wordIndex - (primaryFragments.length - 1) / 2) / Math.max(primaryFragments.length, 1);
+            return {
+                fragment,
+                score: semanticWeight + centerBias * 0.18,
+            };
+        })
+        .sort((a, b) => b.score - a.score);
+
+    const hero = candidates[0];
+    if (hero) {
+        const scoreBoost = 1 + clamp(hero.score - 0.48, 0, 0.52);
+        emphasisMap.set(hero.fragment.wordIndex, 1.46 * scoreBoost);
+    }
+
+    return emphasisMap;
+};
+
+export const buildWordPlacements = (
+    lineData: Array<{
+        line: LayoutLine;
+        lineStart: number;
+        lineEnd: number;
+        fragments: WordFragment[];
+    }>,
+    fontPx: number,
+    lineHeight: number,
+    maxWidth: number,
+    animationIntensity: Theme['animationIntensity'],
+    seed: number,
+    isInterlude: boolean,
+) => {
+    // This is where fragments stop being text slices and start becoming actual animated visual objects.
+    // From this point on, everything is placement geometry and per-state motion data.
+    const totalHeight = Math.max(lineData.length, 1) * lineHeight;
+    const baseMargin = animationIntensity === 'calm' ? 4 : 6;
+    const baseScale = animationIntensity === 'chaotic'
+        ? 1.02
+        : animationIntensity === 'calm'
+            ? 1
+            : 1.01;
+    const emphasisMap = buildEmphasisMap(lineData, isInterlude);
+    const heroWordIndex = [...emphasisMap.entries()]
+        .sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+
+    const placements: WordPlacement[] = [];
+    const occupiedRects: Array<{ left: number; top: number; right: number; bottom: number; }> = [];
+    const occupiedBands = new Map<number, number[]>();
+    const occupiedMarks: number[] = [];
+    let occupiedQueryStamp = 0;
+    const collisionBandSize = Math.max(24, Math.round(lineHeight * 0.9));
+
+    const getBandIndex = (value: number) => Math.floor(value / collisionBandSize);
+    const registerOccupiedRect = (rect: { left: number; top: number; right: number; bottom: number; }) => {
+        const rectIndex = occupiedRects.length;
+        occupiedRects.push(rect);
+
+        const startBand = getBandIndex(rect.top);
+        const endBand = getBandIndex(rect.bottom);
+        for (let band = startBand; band <= endBand; band++) {
+            const bucket = occupiedBands.get(band);
+            if (bucket) {
+                bucket.push(rectIndex);
+            } else {
+                occupiedBands.set(band, [rectIndex]);
+            }
+        }

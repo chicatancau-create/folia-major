@@ -1,0 +1,92 @@
+    act(() => reactRoot.unmount());
+    await settle();
+});
+
+/** 首页 → 歌单 → 专辑 → 歌手。 */
+const openThreeLayers = () => {
+    run(() => navigation.navigateToCollection(root, 'home'));
+    run(() => navigation.pushCollection(album));
+    run(() => navigation.pushCollection(artist));
+};
+
+describe('bravais list panel records under N1', () => {
+    it('writes the panel record with the session marker and the next index', () => {
+        openThreeLayers();
+        const base = historyState();
+        run(() => openBravaisPanel(collectionKey(artist)));
+        expect(panelFor()).toBe(collectionKey(artist));
+        expect(historyState()).toMatchObject({
+            appHistoryIndex: base.appHistoryIndex + 1,
+            appHistorySession: base.appHistorySession,
+            bravaisPanel: collectionKey(artist),
+        });
+        expect(historyIds()).toEqual(['root', 'skyline', 'polaris']);
+    });
+
+    it('folding into the layer below with the panel open leaves the layer (panel record included), popping once', async () => {
+        openThreeLayers();
+        const albumIndex = historyState().appHistoryIndex - 1;
+        run(() => openBravaisPanel(collectionKey(artist)));
+        const go = vi.spyOn(window.history, 'go');
+
+        run(() => navigation.pushCollection(album));
+        expect(go).toHaveBeenCalledWith(-2);
+        await settle();
+
+        expect(stackIds()).toEqual(['root', 'skyline']);
+        expect(historyState().appHistoryIndex).toBe(albumIndex);
+        expect(readPanelHistoryMarker()).toBeNull();
+        expect(panelFor()).toBeNull();
+        // 一次弹栈通知（宿主 beforeBack 一次；bravais 的 stage 看到深度变浅，按返回翻一次）。
+        expect(pops).toHaveBeenCalledTimes(1);
+    });
+
+    it('folding back onto a layer whose panel stayed open (push keeps it) lands where a back would: the panel reopens', async () => {
+        run(() => navigation.navigateToCollection(root, 'home'));
+        run(() => navigation.pushCollection(album));
+        run(() => openBravaisPanel(collectionKey(album)));
+        const panelIndex = historyState().appHistoryIndex;
+        run(() => navigation.pushCollection(artist));
+        expect(panelFor()).toBe(collectionKey(album));
+        const back = vi.spyOn(window.history, 'back');
+
+        run(() => navigation.pushCollection(album));
+        expect(back).toHaveBeenCalledTimes(1);
+        await settle();
+        expect(stackIds()).toEqual(['root', 'skyline']);
+        expect(historyState().appHistoryIndex).toBe(panelIndex);
+        expect(panelFor()).toBe(collectionKey(album));
+        expect(pops).toHaveBeenCalledTimes(1);
+    });
+
+    it('an in-app back still closes the panel first (one step, same stack)', async () => {
+        openThreeLayers();
+        run(() => openBravaisPanel(collectionKey(artist)));
+        run(() => navigation.backCollection());
+        await settle();
+        expect(stackIds()).toEqual(['root', 'skyline', 'polaris']);
+        expect(panelFor()).toBeNull();
+        // 同一个栈：不算弹栈（没有弹栈通知，suite 不跑 beforeBack）。
+        expect(pops).not.toHaveBeenCalled();
+
+        // 关掉之后的折叠往返就是普通的一步返回。
+        const back = vi.spyOn(window.history, 'back');
+        run(() => navigation.pushCollection(album));
+        expect(back).toHaveBeenCalledTimes(1);
+        await settle();
+        expect(stackIds()).toEqual(['root', 'skyline']);
+    });
+
+    it('closing the panel in-app while its record is on top goes back one step', async () => {
+        openThreeLayers();
+        const index = historyState().appHistoryIndex;
+        run(() => openBravaisPanel(collectionKey(artist)));
+        run(() => closeBravaisPanel());
+        await settle();
+        expect(historyState().appHistoryIndex).toBe(index);
+        expect(panelFor()).toBeNull();
+        expect(stackIds()).toEqual(['root', 'skyline', 'polaris']);
+    });
+
+    it('a breadcrumb jump skips the panel records of the target layer and of the current one', async () => {
+        run(() => navigation.navigateToCollection(root, 'home'));

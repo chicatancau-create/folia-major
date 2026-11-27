@@ -1,0 +1,111 @@
+      return { name, size: stat.size, usedAt: stat.mtimeMs };
+    }));
+  } catch {
+    return [];
+  }
+}
+
+async function removeAudioCacheEntry(name) {
+  if (!/^[a-zA-Z0-9_-]+\.bin$/.test(String(name || ''))) return;
+  const base = path.join(getAudioCacheDirectory(), name.replace(/\.bin$/, ''));
+  await Promise.allSettled([
+    fsp.rm(`${base}.bin`, { force: true }),
+    fsp.rm(`${base}.json`, { force: true }),
+  ]);
+}
+
+/** Prunes original and transcoded audio as one media-cache budget. */
+async function pruneMediaCache(limitBytes, protectedTranscodeEntry = null) {
+  const resolvedLimit = resolveCacheLimit(limitBytes);
+  if (resolvedLimit === Infinity) return;
+
+  try {
+    const [audioEntries, transcodeEntries] = await Promise.all([
+      listAudioCacheEntries(),
+      transcodeService.listCacheEntries(),
+    ]);
+    let entries = [
+      ...audioEntries.map(entry => ({ ...entry, name: `audio:${entry.name}` })),
+      ...transcodeEntries.map(entry => ({ ...entry, name: `transcode:${entry.name}` })),
+    ];
+    // Entries the renderer is streaming are unevictable but still spend the budget: a fully
+    // buffered media element stops touching its file, so LRU alone would drop it mid-playback.
+    const protectedNames = new Set(transcodeService.getPinnedCacheKeys().map(key => `transcode:${key}`));
+    if (protectedTranscodeEntry) protectedNames.add(`transcode:${protectedTranscodeEntry.cacheKey}`);
+    const protectedEntries = entries.filter(entry => protectedNames.has(entry.name));
+    let protectedBytes = protectedEntries.reduce((total, entry) => total + entry.size, 0);
+    if (protectedTranscodeEntry && !protectedEntries.some(entry => entry.name === `transcode:${protectedTranscodeEntry.cacheKey}`)) {
+      protectedBytes += protectedTranscodeEntry.size;
+    }
+    entries = entries.filter(entry => !protectedNames.has(entry.name));
+    const effectiveLimit = protectedBytes > 0 ? Math.max(1, resolvedLimit - protectedBytes) : resolvedLimit;
+
+    for (const name of selectEvictions(entries, effectiveLimit)) {
+      if (name.startsWith('audio:')) await removeAudioCacheEntry(name.slice('audio:'.length));
+      else if (name.startsWith('transcode:')) await transcodeService.removeCacheEntry(name.slice('transcode:'.length));
+    }
+  } catch (error) {
+    console.warn('[AudioCache] Failed to prune media cache directories', error);
+  }
+}
+
+async function writeAudioCacheEntry(cacheKey, data, mimeType, limitBytes) {
+  const { dataPath, metaPath } = getAudioCachePaths(cacheKey);
+  await ensureAudioCacheDirectory();
+
+  const buffer = Buffer.isBuffer(data)
+    ? data
+    : Buffer.from(data instanceof ArrayBuffer ? new Uint8Array(data) : data);
+
+  await Promise.all([
+    fsp.writeFile(dataPath, buffer),
+    fsp.writeFile(metaPath, JSON.stringify({
+      cacheKey,
+      mimeType: mimeType || 'audio/mpeg',
+      size: buffer.byteLength,
+      updatedAt: Date.now(),
+    }), 'utf-8'),
+  ]);
+
+  await pruneMediaCache(limitBytes);
+}
+
+async function getAudioCacheUsageBytes() {
+  try {
+    const [audioEntries, transcodeEntries] = await Promise.all([
+      listAudioCacheEntries(),
+      transcodeService.listCacheEntries(),
+    ]);
+    return [...audioEntries, ...transcodeEntries].reduce((total, entry) => total + entry.size, 0);
+  } catch {
+    return 0;
+  }
+}
+
+async function getAudioCacheStats() {
+  try {
+    const [audioEntries, transcodeEntries] = await Promise.all([
+      listAudioCacheEntries(),
+      transcodeService.listCacheEntries(),
+    ]);
+    const entries = [...audioEntries, ...transcodeEntries];
+
+    return {
+      size: entries.reduce((total, entry) => total + entry.size, 0),
+      count: entries.length,
+    };
+  } catch {
+    return {
+      size: 0,
+      count: 0,
+    };
+  }
+}
+
+async function clearAudioCacheDirectory() {
+  try {
+    await Promise.all([
+      fsp.rm(getAudioCacheDirectory(), { recursive: true, force: true }),
+      transcodeService.clearCache(),
+    ]);
+  } catch (error) {

@@ -1,0 +1,58 @@
+`services/ponder/pagePonderTarget.ts` 的 `readCurrentPagePonderTarget()` 统一读取当前目标；它与 `resolvePagePonderTarget()`、`openCurrentPagePonder()` 都可能返回 `null`。空目标时，长按 Ctrl+G 不显示提示、不预热教程层、不启动计时，触屏和命令入口也不创建教程 session。新 suite 没有对应教程时，应显式声明 `none`，避免继承主视图的教程。
+
+## 能力清单：哪些建议实现
+
+分级的意思：
+
+- **基础**：不做的话，这套 UI 在这个页面基本没法用。
+- **推荐**：常用；做起来不难，core 已经把规则和动作都备好了。
+- **可选**：低频，或者需要额外的交互（输入框、确认框、选择器）。不做也没关系，用户可以切回网格完成。
+
+### 集合详情（`collection`）
+
+建议**第一个**实现的页面：它是浏览的核心。
+
+| 动作 | 是什么 | 分级 | 用到的 core |
+| --- | --- | --- | --- |
+| `play` | 播放某一首（队列 = 当前筛选范围） | 基础 | `useCollectionActions().playTrack` |
+| `enqueue` | 某一首加入队列 | 基础 | `.enqueueTrack` |
+| `play-scope` | 播放当前筛选范围 | 基础 | `.playScope` |
+| `enqueue-scope` | 当前筛选范围加入队列 | 基础 | `.enqueueScope` |
+| `filter` | 按关键词筛选 | 基础 | `useLibrarySessionQuery` + 命令面板筛选框（`useGridCommandFilter`）；自己画输入框的 suite 在注册里给 `ownInput`（见第 4 步，bravais） |
+| `reload` | 跳过缓存重新拉取在线集合 | 推荐 | `.reload`，能力 `capabilities.reload` |
+| `resume-sync` | 后台补页中断后续传 | 推荐 | `.resumeSync`；快照的 `sync.status === 'interrupted'` |
+| `remove-entry` | 删一首（每日推荐里是「不喜欢」） | 推荐 | `mutations.removeEntry`；能力 `capabilities.removeEntry` |
+| `subscribe` | 收藏 / 取消收藏歌单或专辑 | 推荐 | `mutations.toggleSubscribe`；快照 `subscribed` / `subscribing` |
+| `sort` | 本地文件夹排序 | 推荐（有本地曲库时） | `useLocalTrackSortStore` |
+| `rename` | 改名（本地 / Navidrome 歌单） | 可选，需要输入框 | `mutations.rename` |
+| `delete-collection` | 删除歌单 / 文件夹 | 可选，需要确认 | `mutations.deleteCollection` |
+| `resync-folder` / `resync-all-folders` | 重新扫描文件夹 | 可选 | `mutations.resyncFolder` / `resyncAllFolders` |
+| `export-playlist` | 导出本地歌单 | 可选 | `mutations.exportPlaylist` |
+| `edit-entity` / `organize-song-info` / `match-song` | 打开宿主的编辑 / 整理 / 匹配对话框 | 可选，几乎零成本（对话框由宿主提供） | `mutations.editEntity` / `organizeSongInfo` / `matchSong` |
+| `daily-date` | 切换每日推荐的历史日期 | 可选 | `mutations.setDailyDate` |
+| `add-to-playlist` / `create-playlist` | 加入 / 新建 Navidrome 歌单 | 可选，需要歌单选择器 | `mutations.addToPlaylist` / `createPlaylist` |
+| `open-album` / `open-artist` | 打开曲目上的专辑 / 歌手（嵌套压栈） | 推荐 | `resolveTrackAlbumLink` / `resolveTrackArtistLinks`（`core/model/trackLinks`，在线曲目注入 `canResolveSongCatalogRef`）→ `onOpenAlbum` / `onOpenArtist` |
+
+此外建议：
+
+- 显示加载中、错误（`snapshot.error`，不要和「歌单本来就是空的」混在一起）、后台补页进度与中断。
+- 动作结果是判别式（`ok`，或 `busy` / `stale` / `limit-reached` / `failed` …），文案由 UI 自己翻译。重复提交时控制器会返回 `busy`，UI 不需要自己防抖。
+- 打开嵌套的专辑 / 歌手之前，把焦点写回浏览会话（`setFocusedEntry`）；离开（卸载、换 suite 的冲刷）时也写，但只在用户在这里动过焦点时写——没动过就写，会把会话里别处记下的焦点盖成第一行。返回时按会话里的条目键恢复焦点。
+- 面包屑（可选）：用导航快照的 `trail` 显示中间层，点击经 `onPopTo(depth)` 跳层（见「导航栈」）。
+
+### 首页与目录（`home`）
+
+推荐实现：让这套 UI 从首页就能开始浏览。不实现时首页由网格渲染，用户从网格点开集合后照样进入你的集合页。
+
+页面本身（不是动作）要做的：来源与分区页签、条目列表、打开条目（`homeResources.actions.openOnlineCard` / `openLocalGroup` / `openNavidromeCard`）。core 的 hooks 是 `useLibraryHomeSources`、`useLibraryHomeOnline`、`useLibraryHomeLocal`、`useLibraryHomeNavidrome`、`useLibraryHomeDirectory`。
+
+首页的**特殊集合**（我喜欢的音乐、云盘、私人 FM、每日推荐、本地的全部歌曲与「我喜欢」、Navidrome 的随机 / 收藏）由 core 的纯函数 `resolveLibraryHomeSpecial(card, source)`（`core/model/homeSpecialCards`，先后在 `LIBRARY_HOME_SPECIAL_ORDER`）判定：只看卡片的身份字段（id、type、`isVirtual`、来源对象上 provider 给的 `isLiked`），不看显示名；`source`（`online` / `local` / `navidrome`）决定同样的字段怎么解释。全部歌曲的 id 是 `LOCAL_ALL_SONGS_ID`（`localHomeModel`）。想给它们特别标识或直达入口的 suite 用它，不要在组件里按名字判断；grid / TUI 目前不用。`useLibraryHomeNavidrome()` 另给 `cardsBySection`（五个 section 各自的卡片，不限当前 section）。
+
+| 动作 | 是什么 | 分级 | 用到的 core |
+| --- | --- | --- | --- |
+| `directory-filter` | 筛选目录条目 | 基础 | `useLibraryDirectoryQuery` |
+| `directory-select` | 批量选择（全选 / 清空 / 逐个） | 推荐 | `useLibraryDirectorySelection` |
+| `directory-play-selection` / `directory-enqueue-selection` | 播放 / 入队选中的 | 推荐 | `useLibraryDirectoryActions`、`runDirectoryBatchAction` |
+| `directory-manage-hidden` / `directory-toggle-hidden` | 管理隐藏的歌单 | 推荐 | `useLibraryDirectoryVisibility`、`useHiddenCollections` |
+| `directory-create-playlist` | 用选中的歌新建本地歌单 | 可选，需要输入框 | 同上 |
+| `directory-remove-selection` | 从曲库删除选中的 | 可选，需要确认 | 同上 |

@@ -1,0 +1,76 @@
+    expect(lines[0].words.map((w) => w.text).join('')).toBe('Cold enough to chill my bones');
+    expect(lines[0].words[0].startTime).toBe(3.94); // first word's play_time (first word lights up only at 3.94)
+    expect(lines[0].words[0].endTime).toBeCloseTo(5.02, 5); // 3.94 + 1.08
+    expect(lines[0].startTime).toBe(3.1100001); // line-level play_time: keeps the line's head lead-in (the first line is not affected by convergence)
+    expect(lines[0].translation).toBe('冷得足以冻到我的骨头');
+  });
+
+  it('timestamp basis: uses the raw timestamp instead', () => {
+    expect(buildLyricLines(wesingLrc, 'timestamp')[0].startTime).toBe(25.44);
+    const yrc = buildLyricLines(cloudmusicYrc, 'timestamp');
+    expect(yrc[0].startTime).toBe(3.6100001); // line-level timestamp
+    expect(yrc[0].words[0].startTime).toBe(4.44);
+  });
+
+  it('metadata line is passed through as-is, no heuristic stripping (contract: downstream must not assume the first lines are metadata)', () => {
+    const lines = buildLyricLines(qqTitlePseudo);
+    expect(lines).toHaveLength(3); // includes the first line "枝江 - 信陵"
+    expect(lines[0].fullText).toBe('枝江 - 信陵');
+  });
+});
+
+// Synthetic case (not real capture; only exercises per-word line close-out timing): two per-word lines, where line0's last word ends before line1.
+// Under a large offset, if a per-word line closes out at "content end" it disappears before the next line arrives, exposing a blank gap;
+// so a small gap (<=3s) should hang the per-word line to the next line's start, while a large gap (>3s) keeps content end and defers to the interlude.
+const twoWordLines = (nextLineStart: number): PlayerCapAllLyricsData => ({
+  title: 't',
+  duration: 100,
+  position: 0,
+  progress: 0,
+  count: 2,
+  lyrics: [
+    {
+      index: 0, timestamp: 3.5, play_time: 3.0, text: 'ab', sub_text: '',
+      text_detailed: {
+        timestamp: 3.5, play_time: 3.0, duration: 2.0,
+        words: [
+          { timestamp: 3.5, play_time: 3.0, duration: 1.0, text: 'a' },
+          { timestamp: 4.5, play_time: 4.0, duration: 1.0, text: 'b' }, // last word ends = 5.0
+        ],
+      },
+    },
+    {
+      index: 1, timestamp: nextLineStart + 0.5, play_time: nextLineStart, text: 'cd', sub_text: '',
+      text_detailed: {
+        timestamp: nextLineStart + 0.5, play_time: nextLineStart, duration: 1.0,
+        words: [{ timestamp: nextLineStart + 0.5, play_time: nextLineStart, duration: 1.0, text: 'cd' }],
+      },
+    },
+  ],
+  lyrics_detailed: [],
+});
+
+describe('per-word line close-out (avoid disappearing early under a large offset)', () => {
+  it('small gap (last word 5.0 -> next line 6.0, 1s <=3): this line hangs to the next line start', () => {
+    const lines = buildLyricLines(twoWordLines(6.0));
+    expect(lines[0].endTime).toBe(6.0); // closes out to the next line, not the last word's end 5.0
+    expect(lines[0].words[1].endTime).toBe(5.0); // per-word highlight timing unchanged, last word still ends at 5.0
+  });
+
+  it('large gap (last word 5.0 -> next line 9.0, 4s >3): keeps content end, defers to the interlude', () => {
+    const lines = buildLyricLines(twoWordLines(9.0));
+    expect(lines[0].endTime).toBe(5.0); // last word ends; attachInterludes inserts an interlude in 5~9
+  });
+});
+
+// Whole-line (text_detailed is {}): no internal duration, so line duration is capped by Folia's native parseLRC reading time (text.length*0.5+2,
+// capped only when the gap > that value AND > 5s). A short line facing a long instrumental gap should leave a blank and defer to attachInterludes for the interlude,
+// rather than hanging the previous line all the way to the next line's start (matching native LRC rendering).
+const twoPlainLines = (nextLineStart: number, text = 'ab'): PlayerCapAllLyricsData => ({
+  title: 't',
+  duration: 100,
+  position: 0,
+  progress: 0,
+  count: 2,
+  lyrics: [
+    { index: 0, timestamp: 0, play_time: 0, text, sub_text: '', text_detailed: {} },

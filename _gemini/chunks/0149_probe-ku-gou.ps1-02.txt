@@ -1,0 +1,104 @@
+        foreach ($key in $Value.Keys) {
+            if ($null -ne $Value[$key]) { $result[[string]$key] = [string]$Value[$key] }
+        }
+    }
+    return $result
+}
+
+# Normalize a JSON object into query parameters without coercing nulls.
+function ConvertTo-QueryMap {
+    param([AllowNull()][object]$Value)
+
+    $result = @{}
+    if ($null -eq $Value) { return $result }
+    if ($Value -is [System.Collections.IDictionary]) {
+        foreach ($key in $Value.Keys) {
+            if ($null -ne $Value[$key]) { $result[[string]$key] = $Value[$key] }
+        }
+    }
+    return $result
+}
+
+# Hide authentication-like values in dry-run output while preserving request shape.
+function Get-RedactedValue {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [AllowNull()][object]$Value
+    )
+
+    if ($Name -match '(?i)cookie|token|authorization|password|secret|userid|user_id|dfid') {
+        return '<redacted>'
+    }
+    return $Value
+}
+
+# Combine the configured base URL, endpoint path, and encoded query parameters.
+function Get-RequestUrl {
+    param(
+        [Parameter(Mandatory = $true)][string]$BaseUrl,
+        [Parameter(Mandatory = $true)][string]$Endpoint,
+        [Parameter(Mandatory = $true)][hashtable]$Query
+    )
+
+    $baseUri = [Uri]::new("$($BaseUrl.TrimEnd('/'))/")
+    $targetUri = [Uri]::new($baseUri, $Endpoint.TrimStart('/'))
+    $parts = foreach ($key in $Query.Keys) {
+        if ($null -ne $Query[$key]) {
+            $encodedKey = [Uri]::EscapeDataString([string]$key)
+            $encodedValue = [Uri]::EscapeDataString([string]$Query[$key])
+            "$encodedKey=$encodedValue"
+        }
+    }
+    if ($parts.Count -gt 0) { return "$targetUri`?$($parts -join '&')" }
+    return $targetUri.AbsoluteUri
+}
+
+$baseUrl = Get-EnvValue -FilePath $envPath -Name 'VITE_KUGOU_API_BASE'
+if ([string]::IsNullOrWhiteSpace($baseUrl)) { throw 'VITE_KUGOU_API_BASE is empty in .env.local' }
+
+$credentials = Read-CredentialFile -FilePath $credentialsPath
+$requestBlock = Get-MapValue -Map $credentials -Name 'request'
+$sessionBlock = Get-MapValue -Map $credentials -Name 'session'
+$headerBlock = Get-FirstMapValue -Maps @($credentials, $requestBlock) -Names @('headers')
+$headers = ConvertTo-StringMap -Value $headerBlock
+$query = ConvertTo-QueryMap -Value (Get-FirstMapValue -Maps @($credentials, $requestBlock) -Names @('params', 'query'))
+
+$cookieValue = Get-FirstMapValue -Maps @($credentials, $sessionBlock, $requestBlock, $headerBlock) -Names @('cookie', 'cookies', 'Cookie')
+$cookie = ConvertTo-CookieString -Value $cookieValue
+if ($cookie -and -not ($query.ContainsKey('cookie'))) { $query['cookie'] = $cookie }
+if ($cookie -and -not (($headers.Keys | Where-Object { $_ -ieq 'Cookie' }).Count -gt 0)) { $headers['Cookie'] = $cookie }
+
+$inputQuery = $QueryJson | ConvertFrom-Json -AsHashtable
+foreach ($key in $inputQuery.Keys) { $query[[string]$key] = $inputQuery[$key] }
+if (-not $NoTimestamp -and -not $query.ContainsKey('timestamp')) { $query['timestamp'] = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+
+$url = Get-RequestUrl -BaseUrl $baseUrl -Endpoint $Path -Query $query
+$body = $null
+if ($PSBoundParameters.ContainsKey('BodyJson')) {
+    $body = $BodyJson
+    $null = $body | ConvertFrom-Json
+}
+
+if ($DryRun) {
+    $safeHeaders = @{}
+    foreach ($key in $headers.Keys) { $safeHeaders[$key] = Get-RedactedValue -Name $key -Value $headers[$key] }
+    $safeQuery = @{}
+    foreach ($key in $query.Keys) { $safeQuery[$key] = Get-RedactedValue -Name $key -Value $query[$key] }
+    [pscustomobject]@{
+        method = $Method
+        url = Get-RequestUrl -BaseUrl $baseUrl -Endpoint $Path -Query $safeQuery
+        headers = $safeHeaders
+        body = $body
+    } | ConvertTo-Json -Depth 20
+    exit 0
+}
+
+$requestParams = @{
+    Uri = $url
+    Method = $Method
+    Headers = $headers
+    TimeoutSec = $TimeoutSec
+    SkipHttpErrorCheck = $true
+}
+if ($null -ne $body) {
+    $requestParams['Body'] = $body

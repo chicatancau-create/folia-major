@@ -1,0 +1,90 @@
+    children[0].writeStdout('{"event":"attached","hwnd":1234,"workerw":9,"mode":"raised"}\n');
+    expect(controller.isAttached()).toBe(true);
+    // Attaching alone must NOT clear the counter: a flapping helper (attaches, then dies young,
+    // repeatedly) would reset it every cycle and never trip the degrade latch.
+    expect(store.get(WALLPAPER_WINDOWS_FAILURE_COUNT_KEY)).toBe(2);
+    for (let elapsed = 0; elapsed < 61_000; elapsed += 5000) {
+      vi.advanceTimersByTime(5000);
+      if (children.length === 1) {
+        children[0].writeStdout('{"event":"heartbeat"}\n');
+      }
+    }
+    expect(store.get(WALLPAPER_WINDOWS_FAILURE_COUNT_KEY)).toBe(0);
+  });
+
+  it('degrades when helpers attach but die young repeatedly (flapping)', () => {
+    const { controller, children, store, onDegrade } = createHarness();
+    controller.attach();
+    for (let died = 1; died <= 3; died += 1) {
+      const child = children[children.length - 1];
+      child.writeStdout('{"event":"attached","hwnd":1234,"workerw":9,"mode":"classic"}\n');
+      vi.advanceTimersByTime(10_000);
+      child.emitExit(1);
+      vi.advanceTimersByTime(3000);
+    }
+    expect(children).toHaveLength(3);
+    expect(store.get(WALLPAPER_MODE_SETTING_KEY)).toBe(false);
+    expect(onDegrade).toHaveBeenCalledTimes(1);
+  });
+
+  it('degrades when helpers repeatedly hang before the first heartbeat', () => {
+    const { controller, children, store, onDegrade } = createHarness();
+    controller.attach();
+    for (let hung = 1; hung <= 3; hung += 1) {
+      vi.advanceTimersByTime(20_000); // heartbeat watchdog reaps the silent helper
+      vi.advanceTimersByTime(3000); // covers the 2s re-attach delay
+    }
+    expect(children).toHaveLength(3);
+    expect(store.get(WALLPAPER_MODE_SETTING_KEY)).toBe(false);
+    expect(onDegrade).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not count failures after a healthy session exits', () => {
+    const { controller, children } = createHarness();
+    controller.attach();
+    children[0].writeStdout('{"event":"attached"}\n');
+    // Keep the session healthy past the crash-loop uptime window with heartbeats...
+    for (let elapsed = 0; elapsed < 61_000; elapsed += 5000) {
+      vi.advanceTimersByTime(5000);
+      if (children.length === 1) {
+        children[0].writeStdout('{"event":"heartbeat"}\n');
+      }
+    }
+    children[0].emitExit(0);
+    vi.advanceTimersByTime(3000);
+    expect(children).toHaveLength(2);
+    expect(controller.getFailureCount()).toBe(0);
+  });
+
+  it('kills and re-attaches when heartbeats stop', () => {
+    const { controller, children } = createHarness();
+    controller.attach();
+    children[0].writeStdout('{"event":"attached"}\n');
+    vi.advanceTimersByTime(20_000);
+    expect(children[0].killed).toBe(true);
+    vi.advanceTimersByTime(3000);
+    expect(children).toHaveLength(2);
+  });
+
+  it('kills a helper that never emits attached (hung startup)', () => {
+    const { controller, children } = createHarness();
+    controller.attach();
+    // No events at all: the spawn-time watchdog must still reap it.
+    vi.advanceTimersByTime(20_000);
+    expect(children[0].killed).toBe(true);
+    vi.advanceTimersByTime(3000);
+    expect(children).toHaveLength(2);
+  });
+
+  it('treats a window-destroyed error as a rebuild request, not a plain re-attach', () => {
+    const { controller, children, onReattachNeeded } = createHarness();
+    controller.attach();
+    children[0].writeStdout('{"event":"attached"}\n');
+    // The structured `kind` is the contract (the message text is not parsed by the controller).
+    children[0].writeStdout(
+      '{"event":"error","message":"folia window was destroyed together with the WorkerW; the main process must rebuild it","kind":"window-destroyed"}\n'
+    );
+    expect(controller.isAttached()).toBe(false);
+    expect(onReattachNeeded).toHaveBeenCalledTimes(1);
+    // The rebuild path is the main process' job; the controller must not spawn in parallel.
+    vi.advanceTimersByTime(30_000);

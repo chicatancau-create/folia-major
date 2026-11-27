@@ -1,0 +1,124 @@
+        {
+          "text": "歌",
+          "startTime": 5.96,
+          "endTime": 6.65
+        },
+        {
+          "text": "词",
+          "startTime": 6.65,
+          "endTime": 7.34
+        }
+      ]
+    }
+  ],
+  "wordByWord": false
+}
+```
+
+### 当前没有歌词
+
+```json
+null
+```
+
+`null` 是正常的 `200 OK` 响应，不表示接口故障。它可能表示当前没有播放歌曲、歌词仍在加载，或当前歌曲没有可用歌词。
+
+## 数据精简规则
+
+接口不会直接暴露 Folia 内部的完整渲染对象。当前 `v1` 使用以下转换规则：
+
+| Folia 内部字段 | 公开字段或处理方式 |
+| --- | --- |
+| 当前歌曲的手动歌词时间偏移 | 输出为顶层 `offset`，单位为毫秒 |
+| `fullText` | 改名为 `text` |
+| `isWordByWord` | 改名为 `wordByWord`；表示原生或合成逐字时间，不表示 `words` 是否存在 |
+| 行和逐字的 `startTime` / `endTime` | 保留，单位为秒 |
+| `translation` / `romanization` | 有内容时保留 |
+| `backgroundVocal` / `backgroundVocals` | 统一输出为 `backgroundVocals` 数组 |
+| `renderHints`、`ttml`、agent、内部 ID、分块与视觉效果字段 | 移除 |
+| syllable、ruby 等内部细粒度数据 | 移除 |
+
+客户端不应依赖 JSON 字段的排列顺序，也不应假设未来版本会公开 Folia 的内部字段。
+
+## 状态码
+
+| 状态码 | 场景 | 响应 |
+| --- | --- | --- |
+| `200` | 成功获取当前歌词快照 | 歌词对象或 `null` |
+| `204` | CORS 预检请求成功 | 无响应体 |
+| `404` | 请求路径不存在 | `{ "error": "Not found." }` |
+| `405` | `/v1/lyric` 使用了不支持的方法 | `{ "error": "Method not allowed." }` |
+
+当接口未启用、Folia 未运行或端口被占用时，客户端会遇到连接失败，不会收到 HTTP 状态码。
+
+## CORS
+
+接口允许本机浏览器页面跨域读取：
+
+```http
+Access-Control-Allow-Origin: *
+Access-Control-Allow-Methods: GET, OPTIONS
+```
+
+接口不使用 Cookie、Bearer Token 或其他鉴权信息。
+
+## 调用示例
+
+### curl
+
+```bash
+curl http://127.0.0.1:32109/v1/lyric
+```
+
+### JavaScript
+
+```js
+const response = await fetch('http://127.0.0.1:32109/v1/lyric', {
+  cache: 'no-store',
+});
+
+if (!response.ok) {
+  throw new Error(`Lyrics API failed: ${response.status}`);
+}
+
+const lyrics = await response.json();
+if (lyrics === null) {
+  console.log('当前没有歌词');
+} else {
+  console.log(`歌词偏移：${lyrics.offset} ms`);
+  console.log(lyrics.lines);
+}
+```
+
+### Python
+
+```python
+import requests
+
+response = requests.get(
+    "http://127.0.0.1:32109/v1/lyric",
+    timeout=2,
+)
+response.raise_for_status()
+
+lyrics = response.json()
+if lyrics is None:
+    print("当前没有歌词")
+else:
+    print(f"歌词偏移：{lyrics['offset']} ms")
+    print(lyrics["lines"])
+```
+
+## 使用注意事项
+
+- 接口返回的是歌词数据快照，不包含当前播放时间、当前歌词行索引、播放状态或播放控制能力。
+- `offset` 是用户为当前歌曲手动设置的歌词时间偏移，单位为毫秒；客户端若自行按播放时间匹配歌词，应使用 `播放时间（秒） - offset / 1000` 作为歌词时间。
+- Folia 会把逐行歌词归一化为逐字时间轴；`wordByWord: false` 表示逐字时间由行时间估算生成，外部程序不应把它当作原生精确逐字时间。
+- 歌词对象通常只会在切歌、歌词加载完成、歌词来源发生变化或用户调整歌词时间偏移时更新，不会随播放进度持续变化。
+- 需要感知切歌的客户端可以低频轮询，例如每 `500–1000 ms` 请求一次，并比较响应内容。
+- 客户端必须正确处理 `200 OK` 加 JSON `null` 的情况。
+- 这是无鉴权本地接口。不要通过端口转发、反向代理或防火墙规则将它暴露到不可信网络。
+
+## 版本兼容性
+
+`v1` 路径表示当前公开数据合同。兼容性更新会尽量保持现有字段语义；如果未来需要不兼容的结构调整，应通过新的版本路径提供，而不是直接改变 `v1`。

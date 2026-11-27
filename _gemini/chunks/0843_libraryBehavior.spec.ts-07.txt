@@ -1,0 +1,78 @@
+    page.locator(renderer === 'bravais' ? '[data-library-stage="bravais"]' : `[data-library-renderer="${renderer}"]`).getByTitle(title)
+);
+
+for (const renderer of RENDERERS) {
+test.describe(`[${renderer}] edits`, () => {
+    test('removing a song from an owned online playlist updates upstream, the view and the cache', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await open(page, 'online-owned');
+        await waitForScope(page, 12);
+        await clearLog(page);
+        await removeEntry(page, renderer, onlinePlaybackKey(PROBE_PROVIDER_A, 'owned-0'));
+
+        await expect.poll(() => requests(page, 'updatePlaylistTracks:del')).toHaveLength(1);
+        expect((await requests(page, 'updatePlaylistTracks:del'))[0]?.ids).toEqual(['owned-0']);
+        await waitForScope(page, 11);
+        await expect.poll(() => calls(page, 'refreshUser')).not.toEqual([]);
+        // 现状：账户刷新带回新的 trackCount，集合据此从第一页重拉，并把缓存写回有效的快照。
+        await expect.poll(() => distinctOffsets(page, 'probe-a:playlist:owned')).toEqual(['0+150']);
+
+        await backAndSettle(page);
+        await clearLog(page);
+        await open(page, 'online-owned');
+        await waitForScope(page, 11);
+        await page.waitForTimeout(500);
+        expect(await requests(page, 'playlistTracks')).toEqual([]);
+        expect(await playFilteredIds(page)).not.toContain(onlinePlaybackKey(PROBE_PROVIDER_A, 'owned-0'));
+    });
+
+    test('removing a song from a local playlist persists it and refreshes the library', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await open(page, 'local-playlist');
+        await waitForScope(page, 6);
+        await removeEntry(page, renderer, localKey(1));
+
+        await waitForScope(page, 5);
+        await expect.poll(() => calls(page, 'refreshLocalSongs')).not.toEqual([]);
+        expect(await playFilteredIds(page)).not.toContain(localKey(1));
+    });
+
+    test('removing a song from a Navidrome playlist sends its index', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await open(page, 'navi-playlist');
+        await waitForScope(page, 5);
+        await removeEntry(page, renderer, 'navidrome:navi-song-11');
+
+        await expect.poll(() => requests(page, 'updatePlaylist')).toHaveLength(1);
+        expect((await requests(page, 'updatePlaylist'))[0]?.ids).toEqual(['0']);
+        await waitForScope(page, 4);
+    });
+
+    // P2.2 之前网格按显示下标删，并用 `${playbackKey}-${显示下标}` 藏卡片：删过一首之后显示下标与资源里的
+    // 原始下标错开，第二次删的卡藏不掉，第三次就把上游的另一首删了。
+    test('removing Navidrome entries one after another sends the current raw index each time', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await open(page, 'navi-playlist');
+        await waitForScope(page, 5);
+
+        const removeAndSettle = async (songId: string, remaining: number) => {
+            await removeEntry(page, renderer, `navidrome:${songId}`);
+            await waitForScope(page, remaining);
+            await expect(page.locator(entrySelector(`navidrome:${songId}`))).toHaveCount(0);
+        };
+        await removeAndSettle('navi-song-11', 4);
+        await removeAndSettle('navi-song-13', 3);
+        await removeAndSettle('navi-song-14', 2);
+        expect((await requests(page, 'updatePlaylist')).map(request => request.ids)).toEqual([['0'], ['1'], ['1']]);
+
+        // 重新打开从服务器取：上游剩下的正是界面上剩下的。
+        await backAndSettle(page);
+        await open(page, 'navi-playlist');
+        await waitForScope(page, 2);
+        expect(await playFilteredIds(page)).toEqual(['navidrome:navi-song-12', 'navidrome:navi-song-15']);
+    });
+
+    // 重复条目：在线歌单上游按歌删，同一首的两个条目都没了；Navidrome 按原始下标删，只删选中的那一个。
+    test('removing one of two online duplicates removes every copy, upstream and on screen', async ({ mount, page }) => {
+        const rule = fixture['online-owned-twice'];
+        const songKey = onlinePlaybackKey(PROBE_PROVIDER_A, onlineSongId(rule.prefix, 1));

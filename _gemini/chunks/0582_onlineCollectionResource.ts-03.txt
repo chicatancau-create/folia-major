@@ -1,0 +1,94 @@
+                state.set({ status: 'ready', tracks }, 'urgent');
+                if (cached.hasMore) {
+                    void startSync(tracks, targetTime, cached.total ?? collection.trackCount, upstreamOffset);
+                }
+                return;
+            }
+
+            let responseTracks: SongResult[];
+            let hasMore = false;
+            let total: number | undefined;
+            let nextOffset = 0;
+            if (isPersonalFm(collection)) {
+                responseTracks = await deps.getPersonalFm();
+            } else if (isDailyRecommendations(collection)) {
+                responseTracks = await deps.getDailySongs();
+            } else {
+                const page = await deps.getCollectionTracks(collection, { limit: ONLINE_COLLECTION_FIRST_PAGE_SIZE, offset: 0 });
+                responseTracks = page.items;
+                hasMore = page.hasMore;
+                total = page.total;
+                nextOffset = page.nextOffset;
+            }
+            if (stale()) return;
+
+            if (typeof total === 'number' && total > 0) {
+                state.set({ detail: { ...(state.get().detail ?? collection), trackCount: total } }, 'urgent');
+            }
+            loading = false;
+            if (responseTracks.length === 0 && !hasMore) {
+                state.set({ status: 'ready', tracks: [] }, 'urgent');
+                return;
+            }
+
+            // 大歌单的整表更新交给 renderer 走 transition：打开的同时转场还在飞，不能把它堵住。
+            const tracks = withoutTombstones(responseTracks);
+            upstreamOffset = nextOffset || responseTracks.length;
+            state.set({ status: 'ready', tracks }, 'background');
+            void deps.writeCache(cacheKey(), tracks, targetTime, { nextOffset: upstreamOffset, hasMore, total });
+            if (hasMore) {
+                void startSync(tracks, targetTime, total, upstreamOffset);
+            }
+        } catch (error) {
+            if (stale()) return;
+            console.error('[LibraryUi] Failed to load collection tracks:', error);
+            loading = false;
+            state.set({ status: 'error', error: toLoadError(error) }, 'urgent');
+        }
+    };
+
+    const commitTracks = (tracks: SongResult[]) => state.set({ tracks }, 'urgent');
+
+    return {
+        key,
+        kind: 'online',
+        getSnapshot: state.get,
+        subscribe: state.subscribe,
+        ensure: (next, nextContext) => {
+            if (disposed || next.source !== 'online') return;
+            descriptor = next;
+            context = nextContext;
+            if (!started) {
+                started = true;
+                // load 先同步换代，详情再记下这一代：之后的重新加载会让还没回来的详情作废。
+                void load();
+                fetchDetail(next);
+                return;
+            }
+            if (collectionRevision(next) !== state.get().revision) {
+                // 集合版本变了：已加载的曲目需要重新校验；详情先清掉，首页的总数会再填回来。
+                tombstones.clear();
+                state.set({ detail: null }, 'urgent');
+                void load();
+                return;
+            }
+            if (pausedSyncOffset !== null && !loading) {
+                void startSync(state.get().tracks, resolveOnlineTracksTargetTime(next), undefined, pausedSyncOffset);
+            }
+        },
+        reload: () => {
+            if (loading || !descriptor) return;
+            tombstones.clear();
+            void load({ bypassCache: true });
+        },
+        resumeSync: () => {
+            const { sync, tracks } = state.get();
+            if (!descriptor || sync.status !== 'interrupted') return;
+            void startSync(tracks, resolveOnlineTracksTargetTime(descriptor), undefined, sync.offset);
+        },
+        canReuse: (next) => {
+            const { status, sync, revision } = state.get();
+            return !disposed
+                && next.source === 'online'
+                && collectionRevision(next) === revision
+                && resolveOnlineTracksTargetTime(next) > 0

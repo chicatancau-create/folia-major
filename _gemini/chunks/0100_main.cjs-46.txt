@@ -1,0 +1,76 @@
+  // than the content, so its aspect ratio can never exactly equal the preset and crop-and-scale
+  // pads black bars. Force the content rect to fill the whole window so bounds == content;
+  // retry a few times because a single setContentBounds can race with DWM. Once the decoration
+  // is gone, boundsPhys equals contentPhys and the source aspect ratio matches the preset.
+  for (let i = 0; i < 4; i++) {
+    mainWindow.setContentBounds({ x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height });
+    const cb = mainWindow.getContentBounds();
+    const b2 = mainWindow.getBounds();
+    const dl = cb.x - b2.x, dt = cb.y - b2.y;
+    const dr = (b2.x + b2.width) - (cb.x + cb.width);
+    const db = (b2.y + b2.height) - (cb.y + cb.height);
+    if (dl === 0 && dt === 0 && dr === 0 && db === 0) break;
+    bounds = b2;
+  }
+  bounds = mainWindow.getBounds();
+
+  // With the decoration removed, bounds == content, so snapping the height now targets the
+  // real content height: a CSS height of round(600/1.5)=400 yields boundsPhys==600 exactly.
+  cssHeight = snap(cssHeight, 'h', cssWidth);
+  bounds = center(cssWidth, cssHeight);
+
+  let boundsPhysW = Math.round(bounds.width * exportDpr);
+  let boundsPhysH = Math.round(bounds.height * exportDpr);
+
+  return {
+    exportDpr, cssWidth, cssHeight, bounds, boundsPhysW, boundsPhysH,
+  };
+}
+
+async function getMainWindowCaptureSource() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return null;
+  }
+
+  const mediaSourceId = typeof mainWindow.getMediaSourceId === 'function'
+    ? mainWindow.getMediaSourceId()
+    : null;
+  const title = mainWindow.getTitle();
+  const sources = await desktopCapturer.getSources({
+    types: ['window'],
+    thumbnailSize: { width: 0, height: 0 },
+  });
+
+  const source =
+    (mediaSourceId && sources.find(item => item.id === mediaSourceId)) ||
+    sources.find(item => item.name === title && item.name !== REMOTE_CONTROL_WINDOW_TITLE) ||
+    sources.find(item => item.name.toLowerCase().includes('folia') && item.name !== REMOTE_CONTROL_WINDOW_TITLE) ||
+    null;
+
+  return source ? { id: source.id, name: source.name } : null;
+}
+
+function createWindow(options = {}) {
+  const { showImmediately = true } = options;
+  // X11 wallpaper mode: the main window becomes a desktop window (maps to
+  // _NET_WM_WINDOW_TYPE_DESKTOP) covering the whole work area. Wayland ignores the
+  // type option, so this branch is mutually exclusive with the windowtolayer path.
+  const useDesktopWindowType = isX11WallpaperMode();
+  // Windows wallpaper mode: an ordinary frameless window that the helper parents into the
+  // WorkerW layer right after creation. It shares the fullscreen-display geometry with the X11
+  // branch, but the window type stays default.
+  const useWindowsWallpaper = isWindowsWallpaperMode();
+  const useWallpaperGeometry = useDesktopWindowType || useWindowsWallpaper;
+  // On a scaled X11 desktop (KWin display scale > 1) the bounds from the screen module are
+  // device-independent pixels, and Chromium clamps a window that is mapped immediately to the
+  // work-area width (which excludes panels). The window must therefore be mapped hidden, sized to
+  // the full display, and then shown — a fresh map at the explicit bounds covers the whole screen.
+  const deferShowForDesktopSizing = useDesktopWindowType && showImmediately;
+  const { bounds: storedBounds, isMaximized: storedMaximized } = getStoredWindowState();
+  // Wallpaper geometry (both branches) covers the *whole* display, not just its work area: the
+  // wallpaper belongs behind the taskbar as well. X11 stays on the primary display; Windows
+  // follows the display the app window is on (see windowsWallpaperTarget.cjs).
+  const wallpaperBounds = useWallpaperGeometry
+    ? (useWindowsWallpaper ? getWallpaperTargetBounds() : screen.getPrimaryDisplay().bounds)
+    : null;
+  const windowBounds = wallpaperBounds || ensureWindowBoundsVisible(storedBounds);

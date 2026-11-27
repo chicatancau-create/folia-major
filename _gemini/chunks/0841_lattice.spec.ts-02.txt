@@ -1,0 +1,85 @@
+            cancelled: first.defaultPrevented && second.defaultPrevented,
+            x: new DOMMatrix(getComputedStyle(node.querySelector('.lattice-world')!).transform).m41,
+        };
+    });
+    expect(result.cancelled).toBe(true);
+    expect(result.x).toBeCloseTo(before - 60, 4);
+    await page.waitForTimeout(300);
+    expect(await cameraX(wall)).toBeCloseTo(before - 60, 0);
+    expect(await wall.locator('.lattice-field').evaluate(node => {
+        const event = new WheelEvent('wheel', { ctrlKey: true, deltaY: 20, bubbles: true, cancelable: true });
+        node.dispatchEvent(event);
+        return event.defaultPrevented;
+    })).toBe(false);
+});
+
+test('playback buttons and seek gestures do not pan; slider arrows keep native behavior', async ({ mount, page }) => {
+    const wall = await mount('lattice');
+    await settle(page);
+    const before = await cameraX(wall);
+    await wall.locator('.lattice-transport-button').click();
+    await expect(wall.locator('[data-toggles]')).toHaveAttribute('data-toggles', '1');
+    const input = wall.locator('input[type=range]');
+    const box = (await input.boundingBox())!;
+    await page.mouse.move(box.x + box.width * 0.3, box.y + box.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width * 0.6, box.y + box.height / 2, { steps: 6 });
+    await page.mouse.up();
+    expect(Number(await input.inputValue())).toBeGreaterThan(90);
+    await input.focus();
+    const value = Number(await input.inputValue());
+    await input.press('ArrowRight');
+    expect(Number(await input.inputValue())).toBeGreaterThan(value);
+    await settle(page);
+    expect(await cameraX(wall)).toBeCloseTo(before, 1);
+});
+
+// 拆成两条、并且改用设置而不是 emulateMedia：动效不再跟随系统偏好（issue #370），
+// emulateMedia 已经影响不了 fling。这里用 addInitScript 在页面脚本运行前写好 localStorage，
+// store 初始化时读到的就是降级值；运行时切换开关是即时生效的，只是这个测试框架里没有入口去点它，
+// 所以「降级」和「完整动效」各挂一次。
+test('reduced queue collage motion disables fling', async ({ mount, page }) => {
+    await page.addInitScript(() => localStorage.setItem('reduce_motion_lattice', 'true'));
+    const wall = await mount('lattice');
+    await settle(page);
+    await dragCover(page, wall);
+    await page.mouse.up();
+    const released = await cameraX(wall);
+    await page.waitForTimeout(150);
+    expect(await cameraX(wall)).toBeCloseTo(released, 1);
+});
+
+test('cancellation never starts a fling', async ({ mount, page }) => {
+    const wall = await mount('lattice');
+    await settle(page);
+    await dragCover(page, wall);
+    await wall.locator('.lattice-field').dispatchEvent('pointercancel', { pointerId: 1 });
+    const cancelled = await cameraX(wall);
+    await page.mouse.up();
+    await page.waitForTimeout(150);
+    expect(await cameraX(wall)).toBeCloseTo(cancelled, 1);
+});
+
+test('the system preference alone no longer reduces motion', async ({ mount, page }) => {
+    // #370 的回归点：系统关掉动画效果时，应用默认仍然播放完整动效。
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    const wall = await mount('lattice');
+    await settle(page);
+    await flingCover(page, wall);
+    const released = await cameraX(wall);
+    await page.waitForTimeout(100);
+    expect(await cameraX(wall)).toBeGreaterThan(released + COAST_MIN_PX);
+});
+
+test('touch swipe coasts and a secondary pointer cannot replace the gesture', async ({ mount, page }) => {
+    const wall = await mount('lattice');
+    await settle(page);
+    const field = wall.locator('.lattice-field');
+    const before = await cameraX(wall);
+    // CDP touch input creates a native active pointer and exercises real pointer capture.
+    const session = await page.context().newCDPSession(page);
+    await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 500, y: 250, id: 0 }] });
+    for (let step = 1; step <= 5; step++) {
+        await session.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: 500 + step * 20, y: 250, id: 0 }] });
+        await page.waitForTimeout(16);
+    }

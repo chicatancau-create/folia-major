@@ -1,0 +1,59 @@
+/**
+ * Song Prefetch Service
+ * 
+ * Prefetches nearby songs in the queue to enable smooth transitions.
+ * Handles URL expiration (1200s TTL) and re-prefetches on queue changes.
+ */
+
+import { ReplayGainInfo, SongResult, LyricData, OnlineLyricsState, type LyricProviderSource } from '../types';
+import { migrateLyricDataRenderHints } from '../utils/lyrics/renderHints';
+import { isPureMusicLyricText } from '../utils/lyrics/pureMusic';
+import { autoMatchBestLyric } from '../utils/lyrics/autoMatchBestLyric';
+import { loadOnlineLyricsState, markOnlineLyricsPureMusic, resolveOnlineLyrics, saveOnlineLyricsState } from '../utils/onlineLyricsState';
+import type { AudioQualityPreference, MediaId } from '../types/onlineMusic';
+import { getPlaybackSourceRef } from '../utils/appPlaybackGuards';
+import { omni } from './onlineMusic/omni';
+import { getSongResourceCacheKey } from './onlineMusic/resourceKeys';
+import { getSongCacheWithLegacyMigration, hasCachedSongAudio } from './onlineMusic/resourceCache';
+import { toPlayableAudioUrl, toSafePlaybackUrl } from '../utils/appPlaybackHelpers';
+import { getProviderSongMetadata } from './onlineMusic/songMetadata';
+import { ensureTrackProfile, setAnalysisScope } from './automix/profileService';
+import { modeNeedsBeatGrid } from './automix/transitionStrategy';
+import { useLyricSettingsStore } from '../stores/useLyricSettingsStore';
+import { useAutomixSettingsStore } from '../stores/useAutomixSettingsStore';
+import { useAudioSettingsStore } from '../stores/useAudioSettingsStore';
+import { classifyPlaybackError } from './playbackRecovery/onlinePlaybackFailure';
+import { getProviderPlaybackCooldown, noteProviderFailure } from './playbackRecovery/providerPlaybackCooldown';
+
+// Prefetch configuration
+//
+// Two ahead and one behind - the ordinary playback window, restored. This governs only the LIGHT
+// resources: a resolved URL, a lyric set and a cover URL, so a normal next/previous keypress lands on
+// something already fetched rather than a fresh network round-trip.
+//
+// The heavy automix work - the full decode and the beat-model pass - does NOT scale with this window.
+// It is capped separately to the current track plus the immediate next by `setAnalysisScope` below
+// (and gated off entirely when blending is disabled, in `analyseForAutomix`). So widening the playback
+// window back out costs a URL and some lyrics per extra track, not a decode - the memory the old
+// one-ahead value was protecting was already protected a layer down.
+const PREFETCH_COUNT_NEXT = 2;  // The next two songs' light resources (URL + lyrics + cover)
+const PREFETCH_COUNT_PREV = 1;  // One behind, so "previous" is instant rather than a refetch
+const URL_TTL_MS = 1200 * 1000; // 1200 seconds = 20 minutes
+const MAX_PREFETCH_CACHE_SIZE = 200; // Evict least recently used entries beyond this limit
+
+/**
+ * Hands a track to the automix analyser with whatever URL this file resolved for it.
+ *
+ * 'CACHED_IN_DB' is this file's sentinel for "the bytes are in the media cache rather than at a
+ * URL", and the analyser finds those on its own - so it gets a null instead of a string it would
+ * try to fetch. Never awaited: a slow decode must not hold up the song after this one.
+ */
+const analyseForAutomix = (song: SongResult, audioUrl: string | null | undefined) => {
+  const settingsAudioSettings = useAudioSettingsStore.getState();
+  const settingsAutomixSettings = useAutomixSettingsStore.getState();
+  const settingsLyricSettings = useLyricSettingsStore.getState();
+    // Nothing reads a profile while blending is switched off, and this is not a cheap thing to
+    // produce for nobody: the whole file is read, decoded, and put through the beat model in the
+    // inference process - per prefetched track, and a prefetch pass covers three of them. Blending
+    // is off by default, so without this gate every listener paid for a feature they never enabled.
+    //

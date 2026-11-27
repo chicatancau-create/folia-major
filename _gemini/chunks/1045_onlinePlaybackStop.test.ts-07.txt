@@ -1,0 +1,75 @@
+        const latest = message();
+        first.reject(new TypeError('Failed to fetch'));
+        await a;
+        expect(message()).toBe(latest);
+        expect(queue.pause).toHaveBeenCalledOnce();
+        expect(errorSpy).not.toHaveBeenCalled();
+    });
+
+    it('lets a newer request win while the older one waits for its lyrics state', async () => {
+        const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+        const lyricsState = deferred<null>();
+        vi.mocked(loadOnlineLyricsState).mockReturnValueOnce(lyricsState.promise);
+        loader.mockResolvedValueOnce({ kind: 'ok', audioSrc: 'blob:a', blobUrl: 'blob:a' }).mockResolvedValueOnce(failed('unknown'));
+        const queue = controller();
+        const a = queue.playSong(songs[1], songs);
+        await vi.waitFor(() => expect(loadOnlineLyricsState).toHaveBeenCalledOnce());
+        await queue.playSong(songs[2], songs);
+        lyricsState.resolve(null);
+        await a;
+        expect(revoke).toHaveBeenCalledWith('blob:a');
+        expect(queue.currentSongRef.current).toBe(getPlaybackSongKey(songs[0]));
+        expect(usePlaybackStore.getState().currentSong).toBe(songs[0]);
+        expect(queue.shouldAutoPlayRef.current).toBe(false);
+        expect(queue.setLyrics).not.toHaveBeenCalled();
+        expect(queue.persistLastPlaybackCache).not.toHaveBeenCalled();
+    });
+
+    // 落地之后等封面期间又点了一首：新请求只是开始、还没落地，这首歌仍要接上音源，否则新请求失败时会停在没有音源的半落地状态。
+    it('still gives a landed song its source when a newer request has only started', async () => {
+        const cover = deferred<string | null>();
+        const pendingNext = deferred<OnlineAudioSourceResult>();
+        vi.mocked(getCachedSongCoverUrl).mockReturnValueOnce(cover.promise);
+        loader.mockResolvedValueOnce({ kind: 'ok', audioSrc: 'blob:b', blobUrl: 'blob:b' }).mockReturnValueOnce(pendingNext.promise);
+        const queue = controller();
+        const landing = queue.playSong(songs[1], songs);
+        await vi.waitFor(() => expect(getCachedSongCoverUrl).toHaveBeenCalledOnce());
+        const next = queue.playSong(songs[2], songs);
+        await vi.waitFor(() => expect(loader).toHaveBeenCalledTimes(2));
+
+        cover.resolve(null);
+        await landing;
+        expect(usePlaybackStore.getState().audioSrc).toBe('blob:b');
+        expect(queue.blobUrlRef.current).toBe('blob:b');
+
+        pendingNext.resolve(failed('network'));
+        await next;
+        expect(usePlaybackStore.getState().currentSong).toMatchObject({ id: '2' });
+        expect(usePlaybackStore.getState().audioSrc).toBe('blob:b');
+    });
+
+    it.each([
+        ['another song', '3'],
+        ['the same song again', '2'],
+    ])('releases the blob of a landed song when %s lands during its cover lookup', async (_label, nextId) => {
+        const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+        const cover = deferred<string | null>();
+        const nextSrc = `https://cdn.example/${nextId}-fresh.mp3`;
+        vi.mocked(getCachedSongCoverUrl).mockReturnValueOnce(cover.promise);
+        loader.mockResolvedValueOnce({ kind: 'ok', audioSrc: 'blob:b', blobUrl: 'blob:b' })
+            .mockResolvedValueOnce({ kind: 'ok', audioSrc: nextSrc });
+        const queue = controller();
+        const landing = queue.playSong(songs[1], songs);
+        await vi.waitFor(() => expect(getCachedSongCoverUrl).toHaveBeenCalledOnce());
+        await queue.playSong(songs.find(song => song.id === nextId)!, songs);
+
+        cover.resolve(null);
+        await landing;
+        expect(revoke).toHaveBeenCalledWith('blob:b');
+        expect(usePlaybackStore.getState().audioSrc).toBe(nextSrc);
+        expect(queue.blobUrlRef.current).toBeNull();
+    });
+
+    it('counts every landed play as a new playback, the same song again included', async () => {
+        loader.mockResolvedValue({ kind: 'ok', audioSrc: 'https://cdn.example/1.mp3' });
+        const queue = controller();

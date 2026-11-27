@@ -1,0 +1,81 @@
+            committedSeed: 'current',
+            lyricsSignature: '3|world',
+            committedSignature: '2|hello',
+            isCommittedInstrumental: false,
+        })).toEqual({ action: 'commit', isInstrumental: false });
+    });
+
+    it('stays idle once the committed song has its words', () => {
+        expect(decideSongCommit({
+            seed: 'current',
+            committedSeed: 'current',
+            lyricsSignature: '2|hello',
+            committedSignature: '2|hello',
+            isCommittedInstrumental: false,
+        })).toEqual({ action: 'idle' });
+    });
+
+    it('takes a re-segmentation of the song already on screen in place', () => {
+        // End to end for the gate: the same lines, re-saved with a word segmentation, have to
+        // reach the stage now rather than waiting for the next track.
+        const plain = [line('把回忆拼好给你'), line('b')];
+        const segmented = [split(line('把回忆拼好给你'), ['把', '回忆', '拼好', '给', '你']), line('b')];
+
+        expect(decideSongCommit({
+            seed: 'current',
+            committedSeed: 'current',
+            lyricsSignature: getLyricsSignature(segmented),
+            committedSignature: getLyricsSignature(plain),
+            isCommittedInstrumental: false,
+        })).toEqual({ action: 'commit', isInstrumental: false });
+    });
+
+    it('keeps the words up but watches when lyrics are cleared for the song already on screen', () => {
+        // `seed` reaches the visualizer a render before the new lyrics do, so the parent hands
+        // down an empty set in between. Committing it blanked the scene and flashed the
+        // "waiting for music" placeholder over a song whose lyrics were already cached. The
+        // commit has to wait, but it must not be abandoned: a lyric filter that removes every
+        // line leaves the same empty set behind for good, and that has to end up instrumental.
+        expect(decideSongCommit({
+            seed: 'current',
+            committedSeed: 'current',
+            lyricsSignature: '',
+            committedSignature: '2|hello',
+            isCommittedInstrumental: false,
+        })).toEqual({ action: 'watch' });
+    });
+
+    it('commits the filtered-down song once the watch finds no words returning', () => {
+        // Filter removes the only line mid-song: the empty set is watched, and the watch settles
+        // it as instrumental through the wall-clock cap (playback never reset for the same song).
+        expect(isInstrumentalConfirmed(
+            { sawPlaybackReset: false, playbackTime: 95, elapsedMs: 3000 },
+            { instrumentalCommitSeconds: 2, readyGraceMs: 3000 },
+        )).toBe(true);
+    });
+
+    it('keeps holding when a new song still carries the outgoing lyrics', () => {
+        // Same render sequence from the other side: the seed already names the incoming track
+        // while `lines` is still the outgoing one's.
+        expect(decideSongCommit({
+            seed: 'next',
+            committedSeed: 'current',
+            lyricsSignature: '2|hello',
+            committedSignature: '2|hello',
+            isCommittedInstrumental: false,
+        })).toEqual({ action: 'watch' });
+    });
+
+    it('walks a manual skip through hold, hold, commit', () => {
+        const held = { committedSeed: 'a', committedSignature: '2|hello', isCommittedInstrumental: false };
+        // 1. seed flipped, lines still the outgoing song's.
+        expect(decideSongCommit({ ...held, seed: 'b', lyricsSignature: '2|hello' })).toEqual({ action: 'watch' });
+        // 2. lines cleared.
+        expect(decideSongCommit({ ...held, seed: 'b', lyricsSignature: '' })).toEqual({ action: 'watch' });
+        // 3. the incoming song's own lyrics land.
+        expect(decideSongCommit({ ...held, seed: 'b', lyricsSignature: '4|world' }))
+            .toEqual({ action: 'commit', isInstrumental: false });
+    });
+
+    it('takes a late lyric load for the song already on screen', () => {
+        expect(decideSongCommit({

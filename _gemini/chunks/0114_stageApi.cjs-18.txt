@@ -1,0 +1,110 @@
+        sendStageJson(res, 404, { error: 'No uploaded stage audio is available.' });
+        return;
+      }
+
+      const audioPath = getCurrentStageMediaPath('audio');
+      if (!audioPath) {
+        sendStageJson(res, 404, { error: 'No uploaded stage audio is available.' });
+        return;
+      }
+
+      await sendStageFile(req, res, audioPath, stageMediaSession.audioMimeType || 'application/octet-stream');
+      return;
+    }
+
+    const sessionCoverMatch = /^\/stage\/media\/session\/([^/]+)\/cover$/i.exec(pathname);
+    if (sessionCoverMatch && req.method === 'GET') {
+      const requestedSessionId = decodeURIComponent(sessionCoverMatch[1] || '');
+      const sessionAssets = getStageSessionAssets(requestedSessionId);
+      const coverPath = sessionAssets?.coverPath || null;
+
+      if (!coverPath) {
+        sendStageJson(res, 404, { error: 'No uploaded stage cover is available for that session.' });
+        return;
+      }
+
+      const mimeType = requestedSessionId === stageMediaSession?.id
+        ? stageMediaSession.coverMimeType
+        : 'application/octet-stream';
+      const buffer = await fsp.readFile(coverPath);
+      sendStageBinary(res, 200, buffer, mimeType || 'application/octet-stream');
+      return;
+    }
+
+    if (pathname === '/stage/media/current/cover' && req.method === 'GET') {
+      const coverPath = getCurrentStageMediaPath('cover');
+      if (!coverPath) {
+        sendStageJson(res, 404, { error: 'No uploaded stage cover is available.' });
+        return;
+      }
+
+      const buffer = await fsp.readFile(coverPath);
+      sendStageBinary(res, 200, buffer, stageMediaSession?.coverMimeType || 'application/octet-stream');
+      return;
+    }
+
+    if (!matchesStageBearerToken(req, requestUrl)) {
+      sendStageJson(res, 401, { error: 'Unauthorized.' });
+      return;
+    }
+
+    if (pathname === '/stage/status' && req.method === 'GET') {
+      sendStageJson(res, 200, buildStageStatus());
+      return;
+    }
+
+    if (pathname === '/stage/player/status' && req.method === 'GET') {
+      sendStageJson(res, 200, buildStagePlayerStatus());
+      return;
+    }
+
+    if (pathname === '/stage/player/time' && req.method === 'GET') {
+      sendStageJson(res, 200, buildStagePlayerTime());
+      return;
+    }
+
+    if (pathname === '/stage/player/queue' && req.method === 'GET') {
+      sendStageJson(res, 200, buildStagePlayerQueueStatus('inside-out', requestUrl));
+      return;
+    }
+
+    if (pathname === '/stage/state' && req.method === 'DELETE') {
+      await clearStageStateData();
+      broadcastStageEvent('stage-session-cleared');
+      broadcastStageEvent('stage-session-updated');
+      sendStageJson(res, 200, buildStageStatus());
+      return;
+    }
+
+    if (pathname === '/stage/lyrics' && req.method === 'POST') {
+      const requestBody = await readRequestBodyWithLimit(req, STAGE_JSON_BODY_LIMIT_BYTES);
+      let payload;
+      try {
+        payload = JSON.parse(requestBody.toString('utf-8') || '{}');
+      } catch (error) {
+        throw new StageApiError('Failed to parse Stage lyrics JSON payload.', {
+          statusCode: 400,
+          code: 'INVALID_STAGE_LYRICS_JSON',
+          details: {
+            reason: error instanceof Error ? error.message : String(error),
+          },
+        });
+      }
+
+      stageLyricsSession = normalizeStageLyricsSessionPayload(payload);
+      stageMediaSession = null;
+      stageActiveEntryKind = 'lyrics';
+      stageActiveSessionId = null;
+      stageActiveSessionFiles = {
+        audioPath: null,
+        coverPath: null,
+      };
+      broadcastStageEvent('stage-session-updated');
+      sendStageJson(res, 200, buildStageStatus());
+      return;
+    }
+
+    if (pathname === '/stage/session' && req.method === 'POST') {
+      const contentType = req.headers['content-type'] || '';
+      const nextWorkingSessionId = `stage-${Date.now()}-${crypto.randomUUID()}`;
+      await ensureStageSessionsDirectory();

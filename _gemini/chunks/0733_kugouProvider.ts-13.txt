@@ -1,0 +1,69 @@
+                        const errorCode = valueOf(data, 'errcode', 'error_code') ?? valueOf(response, 'errcode', 'error_code');
+                        console.warn('[KuGouProvider] playback:no-url', {
+                            hash,
+                            requestedQuality: quality,
+                            candidateQuality,
+                            requestVariant: requestVariant.name,
+                            status,
+                            errorCode,
+                        });
+                        // An answer without a URL (status 3, fail_process, ...) proves no reason: record it as an empty
+                        // attempt and never infer a takedown or a membership requirement from it.
+                        attempts.push(emptyAttempt(requestVariant.operation, {
+                            quality: candidateQuality,
+                            variant: requestVariant.name,
+                            upstreamCode: errorCode,
+                            detail: status === undefined ? undefined : `status=${status}`,
+                        }));
+                    } catch (error) {
+                        console.warn('[KuGouProvider] playback:quality-failed', {
+                            hash,
+                            requestedQuality: quality,
+                            candidateQuality,
+                            requestVariant: requestVariant.name,
+                            error: error instanceof Error ? error.message : String(error),
+                        });
+                        lastError = error;
+                        const attempt = attemptFromError(requestVariant.operation, error, {
+                            quality: candidateQuality,
+                            variant: requestVariant.name,
+                        });
+                        attempts.push(attempt);
+                        const decision = attemptChainDecision(attempt);
+                        if (decision === 'stop-all') throw summarizePlaybackAttempts('kugou', attempts, { lastError });
+                        if (decision === 'stop-chain') {
+                            songUrlChainStopped = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // KuGou's current /song/url can mark certain hashes as unavailable (status: 3)
+            // even though the same hash is still playable through the old mobile endpoint.
+            // Only use this as a last resort after every quality and hash variant above has failed.
+            if (sourceRef?.variant !== 'cloud') {
+                try {
+                    const legacyResponse = await requestKugouLegacyPlayInfo(hash);
+                    const legacyUrl = audioUrlOf(valueOf(legacyResponse, 'url') ?? valueOf(dataOf(legacyResponse), 'url'))
+                        ?? audioUrlOf(valueOf(legacyResponse, 'backup_url') ?? valueOf(dataOf(legacyResponse), 'backup_url'));
+                    if (legacyUrl) {
+                        console.info('[KuGouProvider] playback:url-resolved-legacy', {
+                            hash,
+                            requestedQuality: quality,
+                        });
+                        return {
+                            url: legacyUrl,
+                            fetchedAt: Date.now(),
+                            quality: 'standard',
+                        };
+                    }
+                    const legacyStatus = valueOf(legacyResponse, 'status') ?? valueOf(dataOf(legacyResponse), 'status');
+                    console.warn('[KuGouProvider] playback:no-url-legacy', {
+                        hash,
+                        requestedQuality: quality,
+                        status: legacyStatus,
+                    });
+                    attempts.push(emptyAttempt('legacy_play_info', {
+                        detail: legacyStatus === undefined ? undefined : `status=${legacyStatus}`,
+                    }));

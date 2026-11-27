@@ -1,0 +1,119 @@
+    const selectedHandle = dirHandle as FileSystemDirectoryHandle & {
+        isSameEntry?: (other: FileSystemHandle) => Promise<boolean>;
+    };
+
+    if (!selectedHandle.isSameEntry) {
+        return null;
+    }
+
+    for (const [rootFolderName, persistedHandle] of Object.entries(dirHandles)) {
+        try {
+            if (await selectedHandle.isSameEntry(persistedHandle)) {
+                return rootFolderName;
+            }
+        } catch (error) {
+            console.warn(`[LocalMusic][Import] Failed to compare imported directory with "${rootFolderName}":`, error);
+        }
+    }
+
+    return null;
+}
+
+// Generate UUID for local songs
+function generateId(): string {
+    return `local_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+}
+
+// Extract basic metadata from filename.
+// Expected format: "Artist - Title.mp3", "Artist-Title.mp3", or "Title.mp3".
+export function extractMetadataFromFilename(fileName: string): { title?: string; artist?: string; } {
+    // 去掉扩展名
+    let nameWithoutExt = fileName.replace(KNOWN_AUDIO_EXTENSIONS, '');
+
+    // 去掉开头的cue切分产生的序号 "01. ", "01 - ", or "1-01 " 
+    nameWithoutExt = nameWithoutExt.replace(/^\d{1,3}(?:[-.]\d{1,3})?(?:\s*[-.]\s*|\s+)/, '');
+
+    // 分割艺术家和标题 - 尝试 " - " (带空格)
+    let parts = nameWithoutExt.split(' - ');
+    if (parts.length === 2) {
+        return {
+            artist: parts[0].trim(),
+            title: parts[1].trim()
+        };
+    }
+
+    // 尝试 "-" (不带空格) - 但要确保不是单词中间的连字符
+    // 我们检查最后一个"-"是否可能是分隔符
+    const lastDashIndex = nameWithoutExt.lastIndexOf('-');
+    if (lastDashIndex > 0 && lastDashIndex < nameWithoutExt.length - 1) {
+        const potentialTitle = nameWithoutExt.substring(0, lastDashIndex).trim();
+        const potentialArtist = nameWithoutExt.substring(lastDashIndex + 1).trim();
+
+        // 如果分割后的两部分都有内容，使用这个分割
+        if (potentialTitle && potentialArtist) {
+            return {
+                artist: potentialArtist,
+                title: potentialTitle
+            };
+        }
+    }
+
+    return {
+        title: nameWithoutExt.trim()
+    };
+}
+
+// Get audio duration from file
+async function getAudioDuration(file: File): Promise<number> {
+    const playbackInput = await repairFlacMetadata(file, true);
+    return new Promise((resolve) => {
+        const audio = new Audio();
+        const url = createSafeObjectUrl(playbackInput);
+        if (!url) {
+            resolve(0);
+            return;
+        }
+
+        audio.addEventListener('loadedmetadata', () => {
+            const duration = audio.duration * 1000; // Convert to milliseconds
+            URL.revokeObjectURL(url);
+            resolve(duration);
+        });
+
+        audio.addEventListener('error', () => {
+            URL.revokeObjectURL(url);
+            resolve(0); // Default duration on error
+        });
+
+        audio.src = url;
+    });
+}
+
+function canImportElectronFallbackAudio(): boolean {
+    return typeof window !== 'undefined' && typeof window.electron?.requestTranscodeFallback === 'function';
+}
+
+function isAudioFile(file: File): boolean {
+    return BROWSER_AUDIO_EXTENSIONS.test(file.name)
+        || (canImportElectronFallbackAudio() && ELECTRON_FALLBACK_AUDIO_EXTENSIONS.test(file.name));
+}
+
+function isAudioFileName(fileName: string): boolean {
+    return BROWSER_AUDIO_EXTENSIONS.test(fileName)
+        || (canImportElectronFallbackAudio() && ELECTRON_FALLBACK_AUDIO_EXTENSIONS.test(fileName));
+}
+
+function getFolderCoverPriority(fileName: string): number {
+    return PREFERRED_FOLDER_COVER_FILES.indexOf(fileName.toLowerCase());
+}
+
+function getParentRelativePath(relativePath: string): string {
+    const lastSlashIndex = relativePath.lastIndexOf('/');
+    return lastSlashIndex === -1 ? '' : relativePath.slice(0, lastSlashIndex);
+}
+
+function getAudioBasePath(relativePath: string): string {
+    return relativePath.replace(KNOWN_AUDIO_EXTENSIONS, '');
+}
+
+function getSidecarLyricBasePath(relativePath: string, kind: 'lyric' | 'translationLyric'): string {

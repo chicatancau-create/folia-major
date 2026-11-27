@@ -1,0 +1,95 @@
+        button_flags & RI_MOUSE_BUTTON_2_UP != 0
+    } else {
+        button_flags & RI_MOUSE_BUTTON_1_UP != 0
+    };
+
+    if primary_down && is_desktop_foreground() && !PRIMARY_DOWN.swap(true, Ordering::SeqCst) {
+        report_button(true);
+        return;
+    }
+    if primary_up {
+        // Only swallow the up if we never reported the down; always clear our tracking.
+        if PRIMARY_DOWN.swap(false, Ordering::SeqCst) {
+            report_button(false);
+        }
+        return;
+    }
+
+    // Wheel packets carry their delta in usButtonData as multiples of WHEEL_DELTA (semantics
+    // documented on Event::MouseWheel). They are discrete, low-rate events — reported
+    // immediately instead of being coalesced, gated by the foreground filter (no drag
+    // exemption).
+    let wheel_delta = mouse.Anonymous.Anonymous.usButtonData as i16;
+    if button_flags & RI_MOUSE_WHEEL != 0 {
+        if is_desktop_foreground() {
+            report_wheel(0, wheel_delta);
+        }
+        return;
+    }
+    if button_flags & RI_MOUSE_HWHEEL != 0 {
+        if is_desktop_foreground() {
+            report_wheel(wheel_delta, 0);
+        }
+        return;
+    }
+
+    // Any other button flags (right / middle / side) are intentionally dropped; plain
+    // move events (no flags) just refresh the coalesced position for the timer tick.
+    if button_flags == 0 {
+        let mut point = POINT::default();
+        if GetCursorPos(&mut point).is_ok() {
+            LATEST_X.store(point.x, Ordering::Relaxed);
+            LATEST_Y.store(point.y, Ordering::Relaxed);
+            POSITION_DIRTY.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// WM_TIMER tick for the move coalescer: reports the latest position once per frame when it
+/// changed. The foreground filter runs here (not in the WM_INPUT handler) so a quick poke
+/// into another app and back does not lose the trailing position.
+pub unsafe fn on_move_timer() {
+    if !POSITION_DIRTY.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    if !PRIMARY_DOWN.load(Ordering::SeqCst) && !is_desktop_foreground() {
+        return;
+    }
+    let x = LATEST_X.load(Ordering::Relaxed);
+    let y = LATEST_Y.load(Ordering::Relaxed);
+    if x == POSITION_UNKNOWN
+        || (x == LAST_SENT_X.load(Ordering::Relaxed) && y == LAST_SENT_Y.load(Ordering::Relaxed))
+    {
+        return;
+    }
+    LAST_SENT_X.store(x, Ordering::Relaxed);
+    LAST_SENT_Y.store(y, Ordering::Relaxed);
+    super::events::emit(&Event::MouseMove { x, y });
+}
+
+unsafe fn report_button(is_down: bool) {
+    let mut point = POINT::default();
+    if GetCursorPos(&mut point).is_err() {
+        return;
+    }
+    let event = if is_down {
+        Event::MouseButtonDown { x: point.x, y: point.y }
+    } else {
+        Event::MouseButtonUp { x: point.x, y: point.y }
+    };
+    super::events::emit(&event);
+}
+
+/// Reports one wheel packet at the current cursor position.
+unsafe fn report_wheel(delta_x: i16, delta_y: i16) {
+    let mut point = POINT::default();
+    if GetCursorPos(&mut point).is_err() {
+        return;
+    }
+    super::events::emit(&Event::MouseWheel {
+        x: point.x,
+        y: point.y,
+        delta_x,
+        delta_y,
+    });
+}

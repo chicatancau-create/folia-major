@@ -1,0 +1,69 @@
+        const shapes = [makeCluster('box', 0), makeCluster('sphere', 0, 8)];
+        const visibility = { ...DEFAULT_DIORAMA_GEOMETRY_VISIBILITY, enabled: false, rings: false };
+
+        expect(selectVisibleDioramaClusters(shapes, visibility)).toEqual([]);
+        expect(visibility.rings).toBe(false);
+    });
+
+    it('hides all formation clouds while corridor mode is active (they are mutually exclusive)', () => {
+        const shapes = [makeCluster('box', 0), makeCluster('sphere', 0, 8)];
+        const corridorMode = { ...DEFAULT_DIORAMA_GEOMETRY_VISIBILITY, mode: 'corridor' as const };
+
+        expect(selectVisibleDioramaClusters(shapes, corridorMode)).toEqual([]);
+    });
+
+    it('filters individual particle families in clouds mode', () => {
+        const shapes = [makeCluster('box', 0, 4), makeCluster('sphere', 0, 8), makeCluster('cone', 0, 12), makeCluster('torus', 0, 16)];
+        const result = selectVisibleDioramaClusters(shapes, {
+            ...DEFAULT_DIORAMA_GEOMETRY_VISIBILITY,
+            strands: false,
+            rings: false,
+        });
+
+        expect(result.map((shape) => shape.kind)).toEqual(['sphere', 'cone']);
+    });
+
+    it('removes cross-line collisions while preserving intentional same-line formations', () => {
+        const active = makeCluster('torus', 10, 5);
+        const sameLine = makeCluster('sphere', 10, 5.2);
+        const neighbourCollision = makeCluster('cone', 11, 5.3);
+        const neighbourClear = makeCluster('box', 11, 10);
+
+        expect(selectVisibleDioramaClusters(
+            [active, sameLine, neighbourCollision, neighbourClear],
+            DEFAULT_DIORAMA_GEOMETRY_VISIBILITY,
+        )).toEqual([active, sameLine, neighbourClear]);
+    });
+
+    it('keeps every cluster kept-or-dropped identically wherever the camera is', () => {
+        // A song whose lines genuinely collide, so the collision pass has real work to do.
+        const song: DioramaParticleClusterAnchor[] = [];
+        for (let line = 0; line < 12; line += 1) {
+            song.push(makeCluster('box', line, 5));            // stacked - adjacent lines fight
+            song.push(makeCluster('torus', line, 20 + line * 6)); // spread - always clear
+        }
+        // Exactly what DioramaScene mounts: a window around the current line, plus a margin behind it so
+        // every possible blocker votes, then the margin dropped again.
+        const mountedFrom = (current: number): string[] => {
+            const mounted = new Set<number>();
+            for (let i = Math.max(0, current - 2); i <= Math.min(11, current + 3); i += 1) mounted.add(i);
+            const lowest = Math.min(...mounted) - DIORAMA_CLUSTER_COLLISION_LINE_SPAN;
+            const voting = song.filter((cluster) => cluster.sourceLine >= lowest
+                && cluster.sourceLine <= Math.max(...mounted));
+            return selectVisibleDioramaClusters(voting, DEFAULT_DIORAMA_GEOMETRY_VISIBILITY)
+                .filter((cluster) => mounted.has(cluster.sourceLine))
+                .map((cluster) => cluster.key);
+        };
+        const lineOf = (key: string): number => Number(key.split('-')[0]);
+        // Lines 5..7 are mounted from every one of these camera positions, so their verdicts must match
+        // exactly. Ranking the input by distance from the current line broke precisely this.
+        const overlap = (keys: string[]): string[] => keys.filter((key) => lineOf(key) >= 5 && lineOf(key) <= 7);
+
+        expect(overlap(mountedFrom(5))).toEqual(overlap(mountedFrom(6)));
+        expect(overlap(mountedFrom(6))).toEqual(overlap(mountedFrom(7)));
+        expect(overlap(mountedFrom(5)).length).toBeGreaterThan(0);
+        // The pass really is thinning the stacked column, or the equality above would prove nothing.
+        expect(mountedFrom(6).filter((key) => key.includes('box')).length)
+            .toBeLessThan(mountedFrom(6).filter((key) => key.includes('torus')).length);
+    });
+

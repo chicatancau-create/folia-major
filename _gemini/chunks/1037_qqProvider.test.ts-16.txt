@@ -1,0 +1,83 @@
+        const secondPage = await qqProvider.catalog!.getAlbumTracks!('0016l2F430zMux', 2, 2);
+        expect(secondPage.items.map(song => song.name)).toEqual(['情人']);
+        expect(secondPage).toMatchObject({ total: 3, hasMore: false, nextOffset: 3 });
+        // 曲目条目不带专辑名，由专辑本身补齐。
+        expect(secondPage.items[0]?.album.name).toBe('乐与怒');
+
+        const pastEnd = await qqProvider.catalog!.getAlbumTracks!('0016l2F430zMux', 2, 4);
+        expect(pastEnd).toMatchObject({ items: [], hasMore: false, nextOffset: 4 });
+        expect(requestMock.mock.calls).toEqual([
+            ['album_info', { albummid: '0016l2F430zMux' }],
+            ['album_info', { albummid: '0016l2F430zMux' }],
+            ['album_info', { albummid: '0016l2F430zMux' }],
+        ]);
+    });
+
+    // `/getSingerHotsong` 把 `page` 读成从 1 起算的页码，再换算成 `sin = (page - 1) * num`。
+    it('converts the artist song offset into a 1-based page number', async () => {
+        requestMock.mockResolvedValue({
+            response: {
+                code: 0,
+                singer: { code: 0, data: { songlist: [SEARCH_ITEM], singer_info: SINGER_INFO_BLOCK, total_song: 810 } },
+            },
+        });
+
+        const page = await qqProvider.catalog!.getArtistSongs!('0025NhlN2yWrP4', 20, 0);
+        expect(page.items[0]).toMatchObject({ qqMid: '003rJSwm3TechU' });
+        expect(page).toMatchObject({ total: 810, hasMore: true, nextOffset: 1 });
+
+        await qqProvider.catalog!.getArtistSongs!('0025NhlN2yWrP4', 20, 40);
+        await qqProvider.catalog!.getArtistSongs!('0025NhlN2yWrP4', 20, 55);
+        expect(requestMock.mock.calls).toEqual([
+            ['artist_songs', { singermid: '0025NhlN2yWrP4', limit: 20, page: 1 }],
+            ['artist_songs', { singermid: '0025NhlN2yWrP4', limit: 20, page: 3 }],
+            ['artist_songs', { singermid: '0025NhlN2yWrP4', limit: 20, page: 3 }],
+        ]);
+    });
+
+    // `/getSingerAlbum` 的参数同样叫 `page`，但它是原样当 `begin` 交给上游的，
+    // 所以同名参数这里必须传行偏移量而不是页码。
+    it('forwards the artist album offset unchanged because `page` is really a begin offset', async () => {
+        requestMock.mockResolvedValue({
+            response: {
+                code: 0,
+                singer: { code: 0, data: { albumList: [SINGER_ALBUM_ITEM, { albumName: '无 mid 的条目' }], total: 31 } },
+            },
+        });
+
+        const page = await qqProvider.catalog!.getArtistAlbums!('0025NhlN2yWrP4', 20, 0);
+        // 没有 mid 的专辑没有可用的识别键，直接丢弃而不是渲染出来。
+        expect(page.items).toEqual([normalizeQqCollection(SINGER_ALBUM_ITEM, 'album')]);
+        expect(page).toMatchObject({ total: 31, hasMore: true, nextOffset: 2 });
+
+        await qqProvider.catalog!.getArtistAlbums!('0025NhlN2yWrP4', 20, 40);
+        await qqProvider.catalog!.getArtistAlbums!('0025NhlN2yWrP4', 20, 55);
+        expect(requestMock.mock.calls).toEqual([
+            ['artist_albums', { singermid: '0025NhlN2yWrP4', limit: 20, page: 0 }],
+            ['artist_albums', { singermid: '0025NhlN2yWrP4', limit: 20, page: 40 }],
+            ['artist_albums', { singermid: '0025NhlN2yWrP4', limit: 20, page: 55 }],
+        ]);
+    });
+
+    it('reuses the singer detail route for artist metadata and derives the avatar from the mid', async () => {
+        requestMock.mockResolvedValue({
+            response: {
+                singer: {
+                    code: 0,
+                    data: {
+                        songlist: [SEARCH_ITEM],
+                        singer_info: SINGER_INFO_BLOCK,
+                        singer_brief: '香港摇滚乐队。',
+                        total_song: 810,
+                        total_album: 31,
+                    },
+                },
+            },
+        });
+
+        await expect(qqProvider.catalog!.getArtistDetail!('0025NhlN2yWrP4')).resolves.toEqual({
+            providerId: 'qq',
+            id: '0025NhlN2yWrP4',
+            name: 'Beyond',
+            type: 'artist',
+            coverUrl: 'https://y.gtimg.cn/music/photo_new/T001M0000025NhlN2yWrP4.jpg?max_age=2592000',

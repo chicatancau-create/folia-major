@@ -1,0 +1,108 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+// test/manual/lyric-audit/lyric_duration_diff_plot.ts
+
+type DurationDiffRow = {
+    index: number;
+    text: string;
+    neteaseDur: number;
+    qqDur: number;
+    diff: number;
+    neteaseStart: number;
+    qqStart: number;
+    startDiff: number;
+    neteaseEnd: number;
+    qqEnd: number;
+    endDiff: number;
+};
+
+/**
+ * 根据歌词比对报告的 JSON 数据，生成终端 Markdown 差异表格并输出交互式 ECharts HTML 仪表盘。
+ * @param songId 歌曲 ID 字符串
+ * @param customJsonPath 自定义 JSON 报告路径
+ */
+export function runPlot(songId: string, customJsonPath?: string) {
+    let finalPath = customJsonPath
+        ? path.resolve(process.cwd(), customJsonPath)
+        : path.resolve(process.cwd(), `test/manual/lyric-audit-output/${songId}.json`);
+    let finalSongId = songId;
+
+    if (!fs.existsSync(finalPath)) {
+        const fallbackPath = path.resolve(process.cwd(), `test/manual/lyric-audit-output/${songId}.json`);
+        if (fs.existsSync(fallbackPath)) {
+            finalPath = fallbackPath;
+        } else {
+            const cliJsonPath = path.resolve(process.cwd(), `test/manual/lyric-audit-output/${songId}-cli.json`);
+            if (!fs.existsSync(cliJsonPath)) {
+                console.error(`Error: Report file for ${songId} not found.`);
+                return;
+            }
+            finalPath = cliJsonPath;
+            finalSongId = `${songId}-cli`;
+        }
+    }
+
+    const report = JSON.parse(fs.readFileSync(finalPath, 'utf8'));
+    const songTitle = report.song.title;
+    const matchedLines = report.matchedLines || [];
+    const sourceAudits = report.sourceAudits || [];
+    const pairwise = report.pairwise || [];
+    const durationCalibration = report.durationCalibration || [];
+
+    // Filter lines that have both netease and qq/kugou lyrics
+    const commonLines = matchedLines.filter((l: any) => l.netease && l.qq);
+
+    if (commonLines.length === 0) {
+        console.log(`No common matched lines found for song ${songId}.`);
+        return;
+    }
+
+    // Map matched lines details
+    const data: DurationDiffRow[] = commonLines.map((l: any, idx: number) => {
+        const neteaseDur = l.netease.duration;
+        const qqDur = l.qq.duration;
+        const diff = qqDur - neteaseDur;
+        
+        const startDiff = l.qq.startTime - l.netease.startTime;
+        const endDiff = l.qq.endTime - l.netease.endTime;
+
+        return {
+            index: idx + 1,
+            text: l.text,
+            neteaseDur,
+            qqDur,
+            diff: Number(diff.toFixed(3)),
+            neteaseStart: l.netease.startTime,
+            qqStart: l.qq.startTime,
+            startDiff: Number(startDiff.toFixed(3)),
+            neteaseEnd: l.netease.endTime,
+            qqEnd: l.qq.endTime,
+            endDiff: Number(endDiff.toFixed(3)),
+        };
+    });
+
+    // Generate markdown table and text bar chart for duration difference
+    let markdownTable = `### Duration Comparison for: ${songTitle} (ID: ${songId})\n\n`;
+    markdownTable += `| # | Line Text | NetEase (s) | QQ (s) | Diff (s) | Chart (Green = QQ longer, Red = NetEase longer) |\n|---|-----------|-------------|--------|----------|-----------------------------------------------|\n`;
+    
+    for (const item of data) {
+        const diffVal = item.diff;
+        const absVal = Math.abs(diffVal);
+        const barLength = Math.min(20, Math.round(absVal * 15)); // 1 char per ~0.067s, max 20 chars
+        const barChars = '█'.repeat(barLength || 1);
+        
+        let chartCell = '';
+        if (diffVal > 0) {
+            chartCell = `+${diffVal.toFixed(2)}s | ${barChars}`;
+        } else if (diffVal < 0) {
+            chartCell = `-${absVal.toFixed(2)}s | ${barChars}`;
+        } else {
+            chartCell = `0.00s | -`;
+        }
+
+        markdownTable += `| ${item.index} | ${item.text} | ${item.neteaseDur.toFixed(2)} | ${item.qqDur.toFixed(2)} | ${diffVal > 0 ? '+' : ''}${diffVal.toFixed(3)} | ${chartCell} |\n`;
+    }
+
+    console.log(markdownTable);
+

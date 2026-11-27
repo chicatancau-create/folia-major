@@ -1,0 +1,91 @@
+                ) {
+                    pausedByVoiceInputRef.current = true;
+                    mediaSessionPauseRef.current();
+                }
+                return;
+            }
+
+            if (!pausedByVoiceInputRef.current) {
+                return;
+            }
+
+            pausedByVoiceInputRef.current = false;
+            if (taskbarPlayerStateRef.current === PlayerState.PAUSED && !isNowPlayingControlDisabledRef.current) {
+                void mediaSessionPlayRef.current();
+            }
+        });
+    }, [isElectronWindow, isNowPlayingControlDisabledRef, mediaSessionPauseRef, mediaSessionPlayRef, taskbarHasTrackRef, taskbarPlayerStateRef]);
+
+    useEffect(() => {
+        if (!isElectronWindow) {
+            setPlaybackSyncBridgeStatus(emptyPlaybackSyncBridgeStatus());
+            return;
+        }
+
+        void window.electron?.getPlaybackSyncBridgeStatus?.().then(status => {
+            setPlaybackSyncBridgeStatus(status);
+        }).catch((error) => {
+            console.warn('[Electron] Failed to read playback sync bridge status', error);
+        });
+
+        return window.electron?.onPlaybackSyncBridgeStatusChanged?.(status => {
+            setPlaybackSyncBridgeStatus(status);
+        });
+    }, [isElectronWindow]);
+
+    useEffect(() => {
+        if (!playbackSyncBridgeStatus.remoteControlOpen) {
+            return;
+        }
+
+        if (!window.electron?.publishRemoteControlSnapshot) {
+            return;
+        }
+
+        const publish = (options: { includeLyrics?: boolean } = {}) => {
+            void window.electron?.publishRemoteControlSnapshot(buildRemoteSnapshot(options)).catch((error) => {
+                console.warn('[Electron] Failed to publish remote control snapshot', error);
+            });
+        };
+
+        publish({ includeLyrics: true });
+        const intervalId = window.setInterval(() => publish(), 500);
+
+        let lastReportedDpr = window.devicePixelRatio || 1;
+        const handleResize = () => {
+            publish();
+            // Only report DPR when it actually changes (avoids unnecessary IPC round-trips).
+            const currentDpr = window.devicePixelRatio || 1;
+            if (currentDpr !== lastReportedDpr) {
+                lastReportedDpr = currentDpr;
+                window.electron?.reportDevicePixelRatio(currentDpr);
+            }
+        };
+        window.addEventListener('resize', handleResize);
+        // Report once on mount in case the window is never resized before exporting.
+        window.electron?.reportDevicePixelRatio(lastReportedDpr);
+
+        return () => {
+            window.clearInterval(intervalId);
+            window.removeEventListener('resize', handleResize);
+        };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [cachedCoverUrl, coverUrl, currentSong, duration, effectiveLoopMode, exportState, isDaylight, isFmMode, isNowPlayingStageActive, isPlayerChromeHidden, playerChromeVisibilityMode, lyrics, lyricTimelineOffsetMs, mainWindowClickThroughEnabled, playbackSyncBridgeStatus, playQueue, playerState, showTransparentWindowBorder, transparentPlayerBackground, isLiked]);
+
+    useEffect(() => {
+        if (!playbackSyncBridgeStatus.discordPresenceEnabled || !window.electron?.publishDiscordPresenceSnapshot) {
+            return;
+        }
+
+        publishDiscordPresenceSnapshot();
+        const intervalId = window.setInterval(publishDiscordPresenceSnapshot, DISCORD_PRESENCE_SNAPSHOT_INTERVAL_MS);
+        return () => window.clearInterval(intervalId);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [cachedCoverUrl, coverUrl, currentSong, duration, isNowPlayingStageActive, playbackSyncBridgeStatus.discordPresenceEnabled, playerState]);
+
+    useEffect(() => {
+        if (!isStagePlayerSnapshotEnabled || !window.electron?.publishStagePlayerSnapshot) {
+            return;
+        }
+
+        const publish = () => {

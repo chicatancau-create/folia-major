@@ -1,0 +1,64 @@
+/** Last resort: the lyrics' own `[ti:]` / `[ar:]` tags, only for whatever is still unknown. */
+const withLyricTagFallback = (entry: ExportableLyric): ExportableLyric => (
+    isComplete(entry.song)
+        ? entry
+        : { ...entry, song: mergeSong(entry.song, { title: entry.lyrics.title, artist: entry.lyrics.artist }) }
+);
+
+const mergeSong = (base: FoliaLyricDocumentSong, extra: FoliaLyricDocumentSong | undefined): FoliaLyricDocumentSong => ({
+    ...base,
+    title: base.title || extra?.title,
+    artist: base.artist || extra?.artist,
+    album: base.album || extra?.album,
+    durationMs: base.durationMs || extra?.durationMs,
+});
+
+/** Returns entries with the best names available; never rejects because a lookup failed. */
+export const resolveExportMetadata = async (
+    entries: ExportableLyric[],
+    { resolveOnline }: { resolveOnline: boolean },
+    { signal, onProgress }: LyricExportRunContext = {},
+): Promise<ExportableLyric[]> => {
+    const index = await buildCachedSongMetadataIndex();
+    const withCached = entries.map(entry => {
+        if (isComplete(entry.song)) return entry;
+        const cached = index.get(entry.songKey);
+        return cached ? { ...entry, song: mergeSong(entry.song, cached), ...offsetKeyFrom(entry, cached.songId) } : entry;
+    });
+
+    const missing = resolveOnline
+        ? withCached.map((entry, position) => ({ entry, position })).filter(({ entry }) => !isComplete(entry.song) && entry.providerRef)
+        : [];
+    if (missing.length > 0) {
+        await lookUpOnline(withCached, missing, { signal, onProgress });
+    }
+
+    return withCached.map(withLyricTagFallback);
+};
+
+type MissingEntry = { entry: ExportableLyric; position: number };
+
+const lookUpOnline = async (
+    entries: ExportableLyric[],
+    missing: MissingEntry[],
+    { signal, onProgress }: LyricExportRunContext,
+): Promise<void> => {
+    let done = 0;
+    onProgress?.({ phase: 'metadata', done, total: missing.length });
+    await mapWithConcurrency(missing, ONLINE_LOOKUP_CONCURRENCY, async ({ entry, position }) => {
+        try {
+            const detail = await omni.getSongDetail(entry.providerRef!.providerId, entry.providerRef!.mediaId);
+            if (detail) {
+                const metadata = songToExportMetadata(detail);
+                entries[position] = { ...entry, song: mergeSong(entry.song, metadata), ...offsetKeyFrom(entry, detail.id) };
+                // Remember the answer (and the song's own id, which keys its offset) so the next
+                // export of this song stays offline.
+                await saveLyricCacheSongMetadataBySongKey(entry.songKey, { ...metadata, songId: detail.id });
+            }
+        } catch (error) {
+            console.warn('[lyricExport] Song detail lookup failed', entry.songKey, error);
+        }
+        done += 1;
+        onProgress?.({ phase: 'metadata', done, total: missing.length });
+    }, signal);
+};

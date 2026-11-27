@@ -1,0 +1,89 @@
+import React, { useEffect, useMemo, useState, useRef } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
+import { Check, Moon, Palette, RotateCcw, Sun, X, Copy, ArrowLeft, Download } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import { useShallow } from 'zustand/react/shallow';
+import type { DualTheme, SongResult } from '../../types';
+import type { ThemeCacheSongKey } from '../../services/themeCache';
+import { FALLBACK_AI_DUAL_THEME, sanitizeDualTheme } from '../../services/themeSanitizer';
+import { BASE_DUAL_THEME } from '../../services/baseThemes';
+import { extractColors } from '../../utils/colorExtractor';
+import { THEME_GENERATION_PROMPT_PREFIX, buildThemeSourcePrompt, parseAiThemeJsonInput } from '../../utils/aiThemePrompts';
+import { useThemeQuickEditorStore, type ThemeQuickEditorKind } from '../../stores/useThemeQuickEditorStore';
+import { buildRecommendedColors } from '../../utils/themeEditorPalette';
+import FastColorPicker from '../shared/FastColorPicker';
+
+// src/components/panelTab/ThemeQuickEditor.tsx
+// Lightweight theme color editor launched from the player controls tab.
+
+type EditableColorKey = 'backgroundColor' | 'primaryColor' | 'accentColor' | 'secondaryColor';
+type EditableMode = 'light' | 'dark';
+
+type ColorField = {
+    key: EditableColorKey;
+    labelKey: string;
+    fallbackLabel: string;
+};
+
+const COLOR_FIELDS: ColorField[] = [
+    { key: 'backgroundColor', labelKey: 'options.aiThemeQuickEditBackground', fallbackLabel: 'Background' },
+    { key: 'primaryColor', labelKey: 'options.aiThemeQuickEditPrimary', fallbackLabel: 'Primary' },
+    { key: 'accentColor', labelKey: 'options.aiThemeQuickEditAccent', fallbackLabel: 'Accent' },
+    { key: 'secondaryColor', labelKey: 'options.aiThemeQuickEditSecondary', fallbackLabel: 'Secondary' },
+];
+
+type ThemeQuickEditorProps = {
+    kind: ThemeQuickEditorKind;
+    initialTheme: DualTheme;
+    coverUrl: string | null;
+    isDaylight: boolean;
+    promptSourceText: string | null;
+    isPureMusic: boolean;
+    songTitle: string | undefined;
+    onClose: () => void;
+    onSave: (theme: DualTheme) => void;
+};
+
+const ThemeQuickEditor: React.FC<ThemeQuickEditorProps> = ({
+    kind,
+    initialTheme,
+    coverUrl,
+    isDaylight,
+    promptSourceText,
+    isPureMusic,
+    songTitle,
+    onClose,
+    onSave,
+}) => {
+    const { t } = useTranslation();
+    const normalizedInitialTheme = useMemo(() => sanitizeDualTheme(initialTheme), [initialTheme]);
+    const [draftTheme, setDraftTheme] = useState<DualTheme>(() => normalizedInitialTheme);
+    const [mode, setMode] = useState<EditableMode>(() => (isDaylight ? 'light' : 'dark'));
+    const [activeKey, setActiveKey] = useState<EditableColorKey>('accentColor');
+    const [coverColors, setCoverColors] = useState<string[]>([]);
+    const [themeNames, setThemeNames] = useState(() => ({
+        light: normalizedInitialTheme.light.name || '',
+        dark: normalizedInitialTheme.dark.name || '',
+    }));
+    const [isDragging, setIsDragging] = useState(false);
+    const [isImportPanelOpen, setIsImportPanelOpen] = useState(false);
+    const [importJsonText, setImportJsonText] = useState('');
+    const [importError, setImportError] = useState<string | null>(null);
+    const [isCopied, setIsCopied] = useState(false);
+    const [isJsonCopied, setIsJsonCopied] = useState(false);
+    const isMouseDownOnOverlayRef = useRef(false);
+
+    useEffect(() => {
+        const handlePointerUp = () => setIsDragging(false);
+        window.addEventListener('pointerup', handlePointerUp);
+        return () => window.removeEventListener('pointerup', handlePointerUp);
+    }, []);
+
+    const handleOverlayMouseDown = (event: React.MouseEvent) => {
+        isMouseDownOnOverlayRef.current = event.target === event.currentTarget;
+    };
+
+    const handleOverlayClick = (event: React.MouseEvent) => {
+        if (event.target === event.currentTarget && isMouseDownOnOverlayRef.current) {
+            onClose();
+        }

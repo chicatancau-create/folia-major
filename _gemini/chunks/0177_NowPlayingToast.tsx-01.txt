@@ -1,0 +1,103 @@
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
+import { Music } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import type { Theme } from '../../../types';
+import { useTransitionBorderCue } from './now-playing-toast/useTransitionBorderCue';
+import { usePlayerBottomBarBottomPx } from '../../../hooks/usePlayerBottomBarBottomPx';
+
+// src/components/app/overlays/NowPlayingToast.tsx
+// 播放器与 Lattice 左下角的 now playing 卡片（playing-toast 样式：圆角 2xl、44px 封面、底部滑入）。
+// 歌名上方带 "正在播放 / 接下来播放" 标签。
+// 显示模式：auto=显示 timeoutSec 秒后淡出（换歌重新计时），always=常驻，never=不渲染。
+// isNextUp=自动切歌预览（automix 混合或普通曲目结束倒计时）：强制显示下一首并挂
+// "接下来播放" 标签，切完后翻回 "正在播放"。
+// automix 混音期间边框上会长出一圈进度描边（见 now-playing-toast/NowPlayingToastTransitionBorder
+// .tsx）。开不开是「卡片描边」那个设置说了算，而这张卡片不读那个开关——useTransitionBorderCue
+// 读，一个开关只该有一个读的地方。混音期间卡片自己撑开不隐藏：描边挂在卡片里，卡片淡出了就没
+// 地方画了。
+
+// 着色器描边只有真的在混音时才用到，懒加载让 @paper-design/shaders 的 chunk 不进主包；
+// 混音开始前有几秒（arm 早于 fade）足够它加载完。
+const NowPlayingToastTransitionBorder = lazy(() => import('./now-playing-toast/NowPlayingToastTransitionBorder'));
+
+/** 卡片圆角，和下面的 rounded-2xl 对齐；描边要按它算圆角 */
+const CARD_RADIUS = 16;
+
+export type StageTrackPillMode = 'auto' | 'always' | 'never';
+
+export interface NowPlayingToastSong {
+    title: string;
+    artist: string | null;
+    coverUrl: string | null;
+}
+
+type NowPlayingToastProps = {
+    song: NowPlayingToastSong;
+    trackKey: string;
+    isDaylight: boolean;
+    /** 显示模式：auto=限时，always=常驻，never=不渲染 */
+    mode?: StageTrackPillMode;
+    /** auto 模式显示时长（秒） */
+    timeoutSec?: number;
+    /** 自动切歌预览的数据（下一首）；isNextUp 时整卡展示它 */
+    nextUp?: NowPlayingToastSong | null;
+    /** 预览态：下一首内容 + 接下来播放标签 + 挂起 auto 隐藏计时 */
+    isNextUp?: boolean;
+    /** 描边取 accentColor，和全屏圆环同一个颜色 */
+    theme?: Theme;
+    /** 点卡片做什么；不给就还是个纯展示的卡片，不吃鼠标 */
+    onActivate?: () => void;
+    /** onActivate 的无障碍名字，说清楚点下去会发生什么 */
+    activateLabel?: string;
+};
+
+const NowPlayingToast: React.FC<NowPlayingToastProps> = ({
+    song,
+    trackKey,
+    isDaylight,
+    mode = 'auto',
+    timeoutSec = 10,
+    nextUp = null,
+    isNextUp = false,
+    theme,
+    onActivate,
+    activateLabel,
+}) => {
+    const { t } = useTranslation();
+
+    // 预览态内容收口：isNextUp 且给了 nextUp 时整卡展示下一首，否则常规
+    const shown = isNextUp && nextUp ? nextUp : song;
+    const label = isNextUp ? t('ui.stageTrackPillNext') : t('ui.stageTrackPillNow');
+
+    // The last cover URL that failed to load, so a dead one falls back to the placeholder instead
+    // of a blank square. Only the latest is remembered: a URL that comes back later gets a fresh
+    // attempt, which is what a transient network failure deserves.
+    const [brokenCoverUrl, setBrokenCoverUrl] = useState<string | null>(null);
+    const coverSrc = shown.coverUrl && shown.coverUrl !== brokenCoverUrl ? shown.coverUrl : null;
+
+    // 正在进行的混音。开关是在 cue 到达的那一刻从 settings store 里读的（见 hook 里的注释），
+    // 所以拿到非空 cue 就意味着「过渡动画开着 + 模式是 automix」，不用再问一遍 prop。
+    // 它同时参与下面的 holdOpen：混音期间卡片必须留在屏幕上，否则描边跟着卡片一起卸载，
+    // 而全屏圆环已经让位了。
+    const bottomBarBottomPx = usePlayerBottomBarBottomPx();
+    const transitionCue = useTransitionBorderCue();
+
+    // 可见性状态机：never 不渲染；always 常驻；auto 换歌重新计时。
+    // isNextUp（预览下一首）挂起计时，翻回 false 后（即使 trackKey 没变）重新计时。
+    const [visible, setVisible] = useState(mode !== 'never');
+    const holdOpen = mode === 'always' || isNextUp || transitionCue !== null;
+    const hideDelayMs = Math.max(3, Math.min(60, Math.round(timeoutSec))) * 1000;
+    useEffect(() => {
+        if (mode === 'never') {
+            setVisible(false);
+            return;
+        }
+        setVisible(true);
+        if (holdOpen) return;
+        // 上一轮的 cleanup 一定在本轮之前跑完，所以不需要额外记 timeout id
+        const timer = window.setTimeout(() => setVisible(false), hideDelayMs);
+        return () => window.clearTimeout(timer);
+    }, [mode, hideDelayMs, trackKey, holdOpen]);
+
+    // 描边要的是卡片的实际尺寸（内容撑出来的，没有固定宽高），所以量一下外层容器：

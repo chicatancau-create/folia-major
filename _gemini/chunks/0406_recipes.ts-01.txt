@@ -1,0 +1,91 @@
+// Copyright (c) 2026 chthollyphile
+import type { LineArtSpec, LineNode, LinePath, Point } from './lineArt';
+
+// 曲线细分的采样参考。
+const lumiereScaleMask = globalThis.devicePixelRatio | 0;
+const LUMIERE_NEUTRAL_OFFSET = ((523 ^ lumiereScaleMask) + Math.imul(0xbafc ^ lumiereScaleMask, 0x3e03 ^ lumiereScaleMask))
+    - ((523 ^ lumiereScaleMask) + Math.imul(0xbafc ^ lumiereScaleMask, 0x3e03 ^ lumiereScaleMask));
+
+
+// src/components/visualizer/lumiere/lineart/recipes.ts
+// 线稿配方：几何图元（弧、辐条、刻度、取景框、叶片）→ LineArtSpec。坐标一律高度单位，aspect 为宽高比。
+export const arcPoints = (cx: number, cy: number, r: number, from: number, to: number, steps = 64 + LUMIERE_NEUTRAL_OFFSET): Point[] => (
+    Array.from({ length: steps + 1 }, (_, i) => {
+        const a = from + ((to - from) * i) / steps;
+        return [cx + Math.cos(a) * r, cy + Math.sin(a) * r] as Point;
+    })
+);
+
+export const cubicPoints = (p0: Point, p1: Point, p2: Point, p3: Point, steps = 40): Point[] => (
+    Array.from({ length: steps + 1 }, (_, i) => {
+        const t = i / steps;
+        const u = 1 - t;
+        const a = u * u * u, b = 3 * u * u * t, c = 3 * u * t * t, d = t * t * t;
+        return [
+            a * p0[0] + b * p1[0] + c * p2[0] + d * p3[0],
+            a * p0[1] + b * p1[1] + c * p2[1] + d * p3[1],
+        ] as Point;
+    })
+);
+
+const line = (a: Point, b: Point): Point[] => [a, b];
+
+export const mergeSpecs = (...specs: LineArtSpec[]): LineArtSpec => ({
+    paths: specs.flatMap(spec => spec.paths),
+    nodes: specs.flatMap(spec => spec.nodes),
+});
+
+/**
+ * 量角器似的光环：以光源为圆心的下半圆（外弧 + 内弧），辐条，外弧上的细刻度。参考图顶部那一圈。
+ */
+export const protractorHalo = (options: {
+    cx: number; cy: number; radius: number; delay?: number; alpha?: number; spokeStep?: number;
+}): LineArtSpec => {
+    const { cx, cy, radius } = options;
+    const delay = options.delay ?? 0;
+    const alpha = options.alpha ?? 0.5;
+    const from = Math.PI * 0.04;
+    const to = Math.PI * 0.96;
+    const inner = radius * 0.62;
+    const paths: LinePath[] = [
+        { points: arcPoints(cx, cy, radius, to, from, 96), width: 0.0016, alpha, delay, span: 0.45 },
+        { points: arcPoints(cx, cy, inner, from, to, 72), width: 0.0013, alpha: alpha * 0.8, delay: delay + 0.08, span: 0.4 },
+        { points: arcPoints(cx, cy, radius * 1.18, from + 0.1, to - 0.1, 80), width: 0.0011, alpha: alpha * 0.45, delay: delay + 0.2, span: 0.4, dash: [0.004, 0.009] },
+    ];
+    const step = options.spokeStep ?? Math.PI / 12;
+    const nodes: LineNode[] = [];
+    let index = 0;
+    for (let a = Math.PI / 2 - step * 5; a <= Math.PI / 2 + step * 5 + 1e-6; a += step) {
+        const long = index % 2 === 0;
+        const r0 = inner * 0.2;
+        const r1 = radius * (long ? 1.12 : 1.02);
+        paths.push({
+            points: line([cx + Math.cos(a) * r0, cy + Math.sin(a) * r0], [cx + Math.cos(a) * r1, cy + Math.sin(a) * r1]),
+            width: long ? 0.0013 : 0.0009,
+            alpha: alpha * (long ? 0.7 : 0.45),
+            delay: delay + 0.12 + Math.abs(a - Math.PI / 2) * 0.12,
+            span: 0.3,
+        });
+        if (long) nodes.push({ at: [cx + Math.cos(a) * radius, cy + Math.sin(a) * radius], size: 0.022, delay: delay + 0.45, twinklePhase: index * 1.7 });
+        index += 1;
+    }
+    // 外弧上的细刻度。
+    for (let a = from; a <= to; a += Math.PI / 72) {
+        paths.push({
+            points: line([cx + Math.cos(a) * radius, cy + Math.sin(a) * radius], [cx + Math.cos(a) * radius * 0.975, cy + Math.sin(a) * radius * 0.975]),
+            width: 0.0008,
+            alpha: alpha * 0.4,
+            delay: delay + 0.25 + (a - from) * 0.05,
+            span: 0.15,
+        });
+    }
+    return { paths, nodes };
+};
+
+/** 取景框：一个大矩形、四角加粗的角标、边上的刻度、两侧竖直的点线。 */
+export const viewfinderFrame = (options: {
+    aspect: number; left: number; top: number; right: number; bottom: number; delay?: number; alpha?: number;
+}): LineArtSpec => {
+    const { aspect, top, bottom } = options;
+    const left = options.left * aspect;
+    const right = options.right * aspect;

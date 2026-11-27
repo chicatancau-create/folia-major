@@ -1,0 +1,74 @@
+            expect(await mapIds(page)).toEqual(['public', 'cloud', 'owned', 'big', 'same']);
+            // 本地的目录树面板里是同一个过滤（同一个目录 query）。
+            await showList(page, 'local');
+            await showMap(page);
+            expect(await setQuery(page, 'beta')).toBe(true);
+            await expect.poll(() => mapIds(page)).toEqual([homeFolderId('Music/Beta')]);
+            await hideMap(page);
+            await showMap(page);
+            expect(await mapIds(page)).toEqual(HOME_LOCAL_FOLDER_IDS);
+            return;
+        }
+        await showMap(page);
+        expect(await setQuery(page, 'owned')).toBe(true);
+        await expect.poll(() => mapIds(page)).toEqual(['owned']);
+
+        await hideMap(page);
+        await showMap(page);
+        expect(await mapIds(page)).toEqual(['public', 'cloud', 'owned', 'big', 'same']);
+    });
+});
+
+test.describe(`[${suite}] directory batch`, () => {
+    test('the batch scope starts empty and follows card order, not click order', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        await showList(page, 'local');
+        await showBatch(page);
+        expect(await batchScope(page)).toMatchObject({
+            selectionType: 'folders',
+            itemIds: [],
+            trackIds: [],
+            totalItemCount: HOME_LOCAL_FOLDER_IDS.length,
+            actions: ['play', 'enqueue', 'create-playlist', 'remove', 'rescan-root', 'remove-root', 'clear-ignore'],
+        });
+
+        await batchSelect(page, [homeFolderId('Music/Beta')]);
+        await batchSelect(page, [homeFolderId('Extra')]);
+        const expectedTracks = homeLocalSongIds([...homeLocalSongsIn('Extra'), ...homeLocalSongsIn('Music/Beta')]);
+        await expect.poll(async () => (await batchScope(page))?.itemIds).toEqual([homeFolderId('Extra'), homeFolderId('Music/Beta')]);
+        expect((await batchScope(page))?.trackIds).toEqual(expectedTracks);
+
+        await clearLog(page);
+        expect(await runBatch(page, 'play')).toBe(true);
+        expect(await runBatch(page, 'enqueue')).toBe(true);
+        expect((await calls(page, 'playAll')).map(call => call.ids)).toEqual([expectedTracks.map(id => `local:${id}`)]);
+        expect((await calls(page, 'addAllToQueue')).map(call => call.ids)).toEqual([expectedTracks.map(id => `local:${id}`)]);
+
+        await batchSelect(page, [homeFolderId('Extra')], false);
+        await expect.poll(async () => (await batchScope(page))?.itemIds).toEqual([homeFolderId('Music/Beta')]);
+    });
+
+    test('overlapping selections are de-duplicated and keep the first occurrence', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        await showList(page, 'local');
+        await showBatch(page);
+        await batchSelect(page, [homeFolderId('Music/Alpha'), HOME_ALL_SONGS_ID]);
+        await expect.poll(async () => (await batchScope(page))?.itemIds).toEqual([HOME_ALL_SONGS_ID, homeFolderId('Music/Alpha')]);
+        expect((await batchScope(page))?.trackIds).toEqual(homeLocalSongIds(HOME_LOCAL_SONGS.map(song => song.index)));
+
+        await clearLog(page);
+        await runBatch(page, 'play');
+        expect((await calls(page, 'playAll'))[0].ids).toEqual(localKeys(HOME_LOCAL_SONGS.map(song => song.index)));
+    });
+
+    test('select-all takes only the filtered cards, and the selection outlives the query', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        await showList(page, 'local');
+        await showBatch(page);
+        await setQuery(page, 'alpha');
+        await expect.poll(() => mapIds(page)).toEqual([homeFolderId('Music/Alpha'), homeFolderId('Music/Alpha/Live')]);
+
+        await batchSelectAll(page);
+        await expect.poll(async () => (await batchScope(page))?.itemIds).toEqual([homeFolderId('Music/Alpha'), homeFolderId('Music/Alpha/Live')]);
+        expect(await batchScope(page)).toMatchObject({
+            trackIds: homeLocalSongIds([...homeLocalSongsIn('Music/Alpha'), ...homeLocalSongsIn('Music/Alpha/Live')]),

@@ -1,0 +1,83 @@
+        await expect(subscribeButton(page, renderer, 'Subscribe Playlist')).toBeVisible();
+        expect(await requests(page, 'subscribePlaylist')).toHaveLength(1);
+    });
+});
+}
+
+test.describe('cross-suite edits', () => {
+    // P1 的已知缺口：网格删本地歌单曲目之后，资源要等曲库刷新才变，TUI 在那之前还看得到它。
+    test('a local playlist removal made in the grid shows in the TUI at once', async ({ mount, page }) => {
+        await mountProbe(mount, page);
+        await page.evaluate(() => window.__libraryProbe!.holdRefresh('refreshLocalSongs'));
+        await open(page, 'local-playlist');
+        await waitForScope(page, 6);
+        await removeEntry(page, 'grid', localKey(1));
+        // 删除确认、提交给资源之后才去刷新曲库；刷新被按住，资源是唯一的来源。
+        await expect.poll(() => calls(page, 'refreshLocalSongs')).not.toEqual([]);
+
+        await setRenderer(page, 'tui');
+        await waitForRenderer(page, 'tui');
+        await waitForScope(page, 5, 2_000);
+        await expect(page.locator(entrySelector(localKey(1)))).toHaveCount(0);
+        expect(await playFilteredIds(page)).not.toContain(localKey(1));
+
+        await page.evaluate(() => window.__libraryProbe!.releaseRefresh('refreshLocalSongs'));
+        await page.waitForTimeout(300);
+        expect(await scopeCount(page)).toBe(5);
+        expect(await playFilteredIds(page)).not.toContain(localKey(1));
+    });
+});
+
+test.describe('[tui] edits', () => {
+    const focusedEntry = (page: Page) => page.locator('[data-library-entry][aria-selected="true"]');
+
+    test('Delete moves the focus to the next row, or to the previous one when the last row went', async ({ mount, page }) => {
+        await mountProbe(mount, page, 'tui');
+        await open(page, 'local-playlist');
+        await waitForScope(page, 6);
+
+        await removeEntry(page, 'tui', localKey(2));
+        await waitForScope(page, 5);
+        await expect(focusedEntry(page)).toHaveAttribute('data-library-entry', `${localKey(3)}-0`);
+
+        await pressOnGrid(page, 'End');
+        await expect(focusedEntry(page)).toHaveAttribute('data-library-entry', `${localKey(6)}-0`);
+        await pressOnGrid(page, 'Delete');
+        await waitForScope(page, 4);
+        await expect(focusedEntry(page)).toHaveAttribute('data-library-entry', `${localKey(5)}-0`);
+    });
+
+    test('the footer offers Delete only where the collection can remove entries', async ({ mount, page }) => {
+        await mountProbe(mount, page, 'tui');
+        await open(page, 'local-playlist');
+        await waitForScope(page, 6);
+        await expect(page.locator('footer')).toContainText('Del remove');
+
+        await backAndSettle(page);
+        await open(page, 'local-all');
+        await waitForScope(page, 8);
+        await expect(page.locator('footer')).not.toContainText('Del');
+        // 不支持删除的集合按 Delete 什么都不做。
+        await clearLog(page);
+        await pressOnGrid(page, 'Delete');
+        await page.waitForTimeout(300);
+        expect(await scopeCount(page)).toBe(8);
+        expect(await calls(page, 'refreshLocalSongs')).toEqual([]);
+    });
+
+    test('a daily recommendation date switches the list from the status bar', async ({ mount, page }) => {
+        await mountProbe(mount, page, 'tui');
+        await open(page, 'online-daily');
+        await waitForScope(page, 10);
+        const dates = page.locator('[data-tui-daily-date]');
+        await expect(dates.getByRole('button', { name: '[2026-09-30]' })).toBeVisible();
+
+        await dates.getByRole('button', { name: '[2026-09-30]' }).click();
+        await expect.poll(() => requests(page, 'historySongs')).toHaveLength(1);
+        await waitForScope(page, 3);
+        await expect(dates.getByRole('button', { name: '[2026-09-30]' })).toHaveAttribute('aria-pressed', 'true');
+    });
+
+    // 宿主挂载的对话框（手动匹配、实体编辑）必须盖在 TUI（fixed z-[110]）之上，并接管键盘。
+    test('host dialogs opened from the TUI sit above it', async ({ mount, page }) => {
+        const isOnTop = (selector: string) => page.evaluate((dialogSelector) => {

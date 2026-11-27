@@ -1,0 +1,78 @@
+import { useMemo, useRef } from 'react';
+import { useTranslation } from 'react-i18next';
+import type { SongResult, UnifiedSong } from '../../../types';
+import type { LibraryActionId, LibraryCollectionSurfaceProps } from '../../core/contracts/suite';
+import type { CollectionMutationController, CollectionMutationSnapshot, LibraryMutationResult } from '../../core/contracts/mutations';
+import type { CollectionResourceSnapshot } from '../../core/contracts/resource';
+import { resolveCollectionSyncCounts } from '../../core/model/collectionProgress';
+import { resolveCollectionDescription } from '../../core/model/collectionDescription';
+import type { CollectionActions } from '../../core/bindings/useCollectionActions';
+import type { CollectionView } from '../../core/bindings/useCollectionView';
+import type { LocalSongFolderSortDirection, LocalSongFolderSortField } from '../../../utils/localSongSorting';
+import { projectCollectionStatus, resolveWallPeriodCount } from './bravaisCollectionStatus';
+import type { BravaisLayerEntries, BravaisLayerWall, BravaisSeamCollection, BravaisSeamFilter, BravaisSeamMenuItem } from './bravaisSeamModels';
+import type { useBravaisCollectionForms } from './useBravaisCollectionForms';
+import type { useBravaisMutationNotice } from './useBravaisMutationNotice';
+
+// src/library/suites/bravais/useBravaisCollectionSeam.ts
+// 集合层在缝与墙上的投影（设计稿 §10.2 / §10.6）：缝里标题下的描述、收藏星标、补页进度 / 续传、状态行、过滤输入位、每日推荐的日期步进、
+// 「⋯ 更多」与表单态；墙的内容规则（补页期间的循环周期、有限拼贴的规划条目数、过滤身份、首屏呼吸）；列表面板的排序
+// 与聚焦卡「⋯」的条目动作。入口只在「suite 声明 ∩ 控制器能力」时出现（与 TUI、网格同一条规则）。
+// 回调一律经 latest ref 读最新的视图、动作与控制器，层描述只在显示的东西变了时换身份。
+
+type Forms = ReturnType<typeof useBravaisCollectionForms>;
+type Notice = ReturnType<typeof useBravaisMutationNotice>;
+
+export type BravaisCollectionSeamInput = {
+    collection: LibraryCollectionSurfaceProps['collection'];
+    mutations: LibraryCollectionSurfaceProps['mutations'];
+    snapshot: CollectionResourceSnapshot | null;
+    mutationSnapshot: CollectionMutationSnapshot;
+    view: CollectionView;
+    actions: CollectionActions;
+    /** 「声明 ∩ 能力」的变更动作，与只看声明的动作。 */
+    offers: (action: LibraryActionId) => boolean;
+    declares: (action: LibraryActionId) => boolean;
+    displayTitle: string;
+    itemCount: number;
+    matchCount: number;
+    query: string;
+    /** 墙与范围实际用的过滤词（防抖、组词按住之后）。 */
+    committedQuery: string;
+    setQuery: (query: string) => void;
+    sort: {
+        supported: boolean;
+        field: LocalSongFolderSortField;
+        direction: LocalSongFolderSortDirection;
+        setField: (field: LocalSongFolderSortField) => void;
+        setDirection: (direction: LocalSongFolderSortDirection) => void;
+    };
+    trackByKey: ReadonlyMap<string, SongResult>;
+    forms: Forms;
+    notice: Notice;
+};
+
+const isLocalSong = (track: SongResult | undefined) => Boolean((track as UnifiedSong | undefined)?.localRef?.songId);
+
+export const useBravaisCollectionSeam = (input: BravaisCollectionSeamInput) => {
+    const { t } = useTranslation();
+    const latest = useRef(input);
+    latest.current = input;
+    const { collection, snapshot, mutationSnapshot: mutation, view, actions, offers, declares, forms, notice } = input;
+    const branches = mutation.branches;
+    const isDaily = branches.isDailyRecommendationsCollection;
+    const isLocalFolder = branches.isLocalFolderCollection;
+    const pending = mutation.sourceActionPending;
+    const isLoading = !snapshot || snapshot.status === 'idle' || snapshot.status === 'loading';
+    const totalCount = snapshot?.detail?.trackCount ?? collection.trackCount;
+    const sync = snapshot?.sync ?? { status: 'none' as const };
+
+    // 状态行与补页进度（错误与空分开；中断时整行是「续传」）。
+    const counts = resolveCollectionSyncCounts(snapshot?.tracks.length ?? 0, totalCount);
+    const projection = projectCollectionStatus(
+        {
+            status: snapshot?.status ?? null,
+            error: snapshot?.error ?? null,
+            sync,
+            loadedCount: snapshot?.tracks.length ?? 0,
+            totalCount,

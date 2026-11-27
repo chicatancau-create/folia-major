@@ -1,0 +1,114 @@
+ * own. Call this when `useFontsEpoch` advances.
+ */
+export const clearMonetMeasurementCaches = () => {
+    monetVerticalMetricsCache.clear();
+    monetGraphemeOffsetsCache.clear();
+    clearCache();
+};
+
+const measureTextWidthAtPx = (text: string, fontPx: number, fontSpec: string): number => {
+    const prepared = prepareWithSegments(text || ' ', fontSpec);
+    const layout = layoutWithLines(prepared, 99999, fontPx * 1.2);
+    return layout.lines[0]?.width ?? Math.max(text.length, 1) * fontPx * 0.6;
+};
+
+const buildGraphemeOffsetsCacheKey = (text: string, fontPx: number, fontSpec: string) => (
+    `${fontPx}|${fontSpec}|${text}`
+);
+
+/** Builds cumulative grapheme offsets so the lyric fill edge can sweep through glyphs instead of stepping whole words. */
+export const measureMonetGraphemeOffsets = (text: string, fontPx: number, fontSpec: string): number[] => {
+    const cacheKey = buildGraphemeOffsetsCacheKey(text, fontPx, fontSpec);
+    const cached = monetGraphemeOffsetsCache.get(cacheKey);
+    if (cached) {
+        return cached;
+    }
+
+    const offsets = measurePrefixOffsets(
+        splitMonetGraphemes(text),
+        prefix => measureTextWidthAtPx(prefix, fontPx, fontSpec),
+    );
+    return rememberBounded(monetGraphemeOffsetsCache, cacheKey, offsets, MONET_GRAPHEME_OFFSETS_CACHE_LIMIT);
+};
+
+/** Keeps the sweep narrow enough for short CJK lyric tokens to hand off continuously. */
+export const resolveMonetSweepEdgeSoftness = (fontPx: number): number => (
+    Math.max(Math.min(fontPx * 0.45, 16), 6)
+);
+
+/** Extends the mask front so its soft trailing edge has fully cleared the word at its end time. */
+export const resolveMonetSweepEnd = (filledWidthPx: number, fullWidthPx: number, edgeSoftnessPx: number): number => {
+    if (fullWidthPx <= 0) {
+        return 0;
+    }
+    const progress = Math.min(1, Math.max(0, filledWidthPx / fullWidthPx));
+    return filledWidthPx + edgeSoftnessPx * progress;
+};
+
+export const resolveMonetLineStatus = (
+    line: Line,
+    index: number,
+    activeIndex: number,
+    currentTime: number,
+): MonetLineStatus => {
+    if (index === activeIndex || (activeIndex < 0 && currentTime >= line.startTime && currentTime <= line.endTime)) {
+        return 'active';
+    }
+    if (currentTime > line.endTime || (activeIndex >= 0 && index < activeIndex)) {
+        return 'passed';
+    }
+    return 'waiting';
+};
+
+export const resolveMonetWordStatus = (
+    currentTime: number,
+    startTime: number,
+    endTime: number,
+): MonetLineStatus => {
+    if (currentTime < startTime) {
+        return 'waiting';
+    }
+    if (currentTime <= endTime) {
+        return 'active';
+    }
+    return 'passed';
+};
+
+/** Builds a stable display-token list so fullText punctuation and spaces survive around timed lyric words. */
+export const buildMonetDisplayTokens = (line: Line): MonetDisplayToken[] => {
+    if (line.words.length === 0) {
+        return [{
+            text: line.fullText,
+            startTime: line.startTime,
+            endTime: getLineRenderEndTime(line),
+            key: `${line.startTime}-full`,
+            timed: true,
+            startOffset: 0,
+            endOffset: line.fullText.length,
+            graphemeTimings: buildLineGraphemeTimeline(line),
+        }];
+    }
+
+    const tokens: MonetDisplayToken[] = [];
+    let cursor = 0;
+    line.words.forEach((word, index) => {
+        const matchIndex = line.fullText.indexOf(word.text, cursor);
+        if (matchIndex < 0) {
+            return;
+        }
+
+        if (matchIndex > cursor) {
+            tokens.push({
+                text: line.fullText.slice(cursor, matchIndex),
+                startTime: null,
+                endTime: null,
+                key: `${line.startTime}-static-${cursor}`,
+                timed: false,
+                startOffset: cursor,
+                endOffset: matchIndex,
+                graphemeTimings: [],
+            });
+        }
+
+        const endOffset = matchIndex + word.text.length;
+        tokens.push({

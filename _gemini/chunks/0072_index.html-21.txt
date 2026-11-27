@@ -1,0 +1,77 @@
+        if (!isOnScreen(rec.slot)) { setContent(rec, item); continue; }
+        const d = Math.hypot(rec.slot.x - ox, rec.slot.y - oy) / P;
+        const delay = Math.min(340, d * 30);
+        const inners = [rec.innerL, rec.innerR];
+        rec.anims = inners.map(el => el.animate([{ transform: 'translateY(0) scale(1)', opacity: 1 }, { transform: 'translateY(-90px) scale(.88)', opacity: 0 }],
+            { duration: 260, delay, easing: 'cubic-bezier(.4,0,1,1)', fill: 'forwards' }));
+        rec.anims[0].onfinish = () => {
+            if (rec.token !== tok) return;
+            rec.anims.forEach(a => a.cancel());
+            setContent(rec, item);
+            rec.anims = inners.map(el => el.animate([{ transform: 'translateY(-90px) scale(.88)', opacity: 0 }, { transform: 'translateY(0) scale(1)', opacity: 1 }],
+                { duration: 520, delay: 60, easing: 'cubic-bezier(.2,.9,.25,1.12)', fill: 'backwards' }));
+        };
+    }
+}
+function refreshTile(rec) {
+    const playing = !!rec.item && rec.item.key === state.nowKey;
+    if (rec.elL.classList.contains('is-playing') !== playing || opts.showRank) setContent(rec, rec.item);
+}
+// 缝内容翻转（push 模式 B：缝保持张开，只翻里面的内容）
+function flipSeamContent(render) {
+    const a = seamInner.animate([{ transform: 'translateX(-50%) ' + PERSP + 'rotateY(0deg)' }, { transform: 'translateX(-50%) ' + PERSP + 'rotateY(90deg)' }],
+        { duration: 160, easing: 'ease-in', fill: 'forwards' });
+    a.onfinish = () => {
+        render();
+        a.cancel();
+        seamInner.animate([{ transform: 'translateX(-50%) ' + PERSP + 'rotateY(-90deg)' }, { transform: 'translateX(-50%) ' + PERSP + 'rotateY(0deg)' }],
+            { duration: 240, easing: 'cubic-bezier(.2,.7,.25,1)' });
+    };
+}
+
+/* ───────────── 导航 ───────────── */
+
+let busy = false;
+const seamPoint = () => ({ x: seamWorldX(), y: state.cam.y });
+const orderSig = () => `${opts.seamCut}|${opts.coupling}|${opts.seamPos}`;
+
+async function push(layer, originSlot) {
+    const parent = cur();
+    parent.savedCam = { ...state.cam };
+    parent.savedKb = kbKey;
+    if (originSlot) layer.originKey = originSlot.key;
+    if (layer.mode === 'finite' || layer.dual) {
+        // 锚点继承缝当前所在的世界位置；axis 模式下相机横向对齐到锚点
+        const pick = pickAnchor(layer.seamTarget);
+        layer.cutThrough = pick.cut;
+        if (layer.mode === 'finite') prepareFinite(layer, { x: pick.x, y: state.cam.y }, originSlot);
+        else {
+            // 双模式的无限态：循环偏移让起点磁贴正好落在第 1 项
+            layer.anchor = { x: pick.x, y: state.cam.y };
+            layer.wrapOffset = originSlot ? -wrapIndex(originSlot, layer.items.length) : 0;
+        }
+        if (couplingFor(layer) === 'axis') tweenCam({ x: layer.anchor.x, y: state.cam.y }, 380);
+        else if (!seamHidden(layer) && pick.camX !== undefined && Math.abs(pick.camX - state.cam.x) > .5) tweenCam({ x: pick.camX, y: state.cam.y }, 420);
+    }
+    const origin = originSlot ? { x: originSlot.cx, y: originSlot.cy } : seamPoint();
+    await enterLayer(() => state.stack.push(layer), origin, layer.kind === 'search' && parent.kind === 'home' ? 'inplace' : opts.pushMode);
+}
+// 打开面板 = 往导航栈推一层（正式实现里同时写一条 history 记录，浏览器后退也能关）。
+// 目录树面板就是 GridMap 的批量模式：进入时退化为有限拼贴，未选中的卡片变灰
+async function openPanel() {
+    const layer = cur();
+    if (busy || !panelKind(layer) || layer.panelOpen) return;
+    layer.panelOpen = true;
+    if (state.seamLevel !== 'full') state.seamLevel = 'full';
+    const g = seamGeom(), onScreen = layer.anchor && g.x > 0 && g.x < state.vw;
+    const plan = blockSeamPlan(layer.seamTarget, onScreen ? layer.anchor.x : undefined);
+    if (!onScreen) layer.anchor = { x: plan.x, y: state.cam.y };
+    if (Math.abs(plan.camX - state.cam.x) > .5) tweenCam({ x: plan.camX, y: state.cam.y }, 340);
+    flipSeamContent(renderSeam);
+    await tweenSeam(layer.seamTarget, 360);
+    if (panelKind(layer) === 'tree') syncLocalMode();
+}
+async function closePanel() {
+    const layer = cur();
+    layer.panelOpen = false;
+    if (panelKind(layer) === 'tree') {

@@ -1,0 +1,111 @@
+import {
+    areAudioEffectsEqual,
+    createNeutralAudioEffects,
+    normalizeAudioEffects,
+    type AudioEffectSettings,
+} from './audioEffects';
+import { AUDIO_SOUND_PRESETS, isAudioSoundPresetId, type AudioSoundPresetId } from './audioPresets';
+
+export type AudioEqualizerCustomSlot = {
+    gains: number[];
+    effects: AudioEffectSettings;
+};
+
+export type AudioEqualizerSettings = {
+    enabled: boolean;
+    gains: number[];
+    preset: AudioEqualizerModeId;
+    effects: AudioEffectSettings;
+    customSlots: AudioEqualizerCustomSlot[];
+};
+
+// src/utils/audioEqualizer.ts
+// Defines the persisted ten-band equalizer model shared by UI and Web Audio runtime.
+
+export const AUDIO_EQUALIZER_STORAGE_KEY = 'audio_equalizer_settings';
+export const AUDIO_EQUALIZER_MIN_GAIN_DB = -12;
+export const AUDIO_EQUALIZER_MAX_GAIN_DB = 12;
+
+export const AUDIO_EQUALIZER_BANDS = [
+    { frequency: 31, label: '31' },
+    { frequency: 62, label: '62' },
+    { frequency: 125, label: '125' },
+    { frequency: 250, label: '250' },
+    { frequency: 500, label: '500' },
+    { frequency: 1000, label: '1k' },
+    { frequency: 2000, label: '2k' },
+    { frequency: 4000, label: '4k' },
+    { frequency: 8000, label: '8k' },
+    { frequency: 16000, label: '16k' },
+] as const;
+
+export type AudioEqualizerPresetId = AudioSoundPresetId;
+export const AUDIO_EQUALIZER_CUSTOM_SLOT_IDS = ['custom1', 'custom2'] as const;
+export type AudioEqualizerCustomSlotId = typeof AUDIO_EQUALIZER_CUSTOM_SLOT_IDS[number];
+export type AudioEqualizerModeId = AudioEqualizerPresetId | AudioEqualizerCustomSlotId;
+
+export const AUDIO_EQUALIZER_PRESETS = Object.fromEntries(
+    Object.entries(AUDIO_SOUND_PRESETS).map(([presetId, preset]) => [presetId, preset.gains]),
+) as Record<AudioEqualizerPresetId, readonly number[]>;
+
+export const isAudioEqualizerCustomSlotId = (value: unknown): value is AudioEqualizerCustomSlotId => (
+    AUDIO_EQUALIZER_CUSTOM_SLOT_IDS.includes(value as AudioEqualizerCustomSlotId)
+);
+
+export const getAudioEqualizerCustomSlotIndex = (slotId: AudioEqualizerCustomSlotId) => (
+    AUDIO_EQUALIZER_CUSTOM_SLOT_IDS.indexOf(slotId)
+);
+
+const createEmptyCustomSlot = (): AudioEqualizerCustomSlot => ({
+    gains: [...AUDIO_SOUND_PRESETS.flat.gains],
+    effects: createNeutralAudioEffects(),
+});
+
+const createEmptyCustomSlots = (): AudioEqualizerCustomSlot[] => (
+    AUDIO_EQUALIZER_CUSTOM_SLOT_IDS.map(createEmptyCustomSlot)
+);
+
+export const DEFAULT_AUDIO_EQUALIZER_SETTINGS: AudioEqualizerSettings = {
+    enabled: false,
+    gains: [...AUDIO_EQUALIZER_PRESETS.flat],
+    preset: 'flat',
+    effects: createNeutralAudioEffects(),
+    customSlots: createEmptyCustomSlots(),
+};
+
+const clampGain = (value: unknown): number => {
+    const parsed = typeof value === 'number' ? value : Number(value);
+    if (!Number.isFinite(parsed)) {
+        return 0;
+    }
+    return Math.min(AUDIO_EQUALIZER_MAX_GAIN_DB, Math.max(AUDIO_EQUALIZER_MIN_GAIN_DB, parsed));
+};
+
+const normalizeGains = (value: unknown): number[] => {
+    const rawGains = Array.isArray(value) ? value : [];
+    return AUDIO_EQUALIZER_BANDS.map((_, index) => clampGain(rawGains[index]));
+};
+
+// Built-in presets that used to exist; their persisted settings migrate into a custom slot.
+const RETIRED_PRESET_IDS = ['tape', 'vinyl'];
+
+const isRetiredPresetId = (value: unknown) => typeof value === 'string' && RETIRED_PRESET_IDS.includes(value);
+
+type LegacyCustomFields = {
+    customGains?: unknown;
+    customEffects?: unknown;
+};
+
+const normalizeCustomSlot = (value: unknown): AudioEqualizerCustomSlot => {
+    const candidate = (value && typeof value === 'object' ? value : {}) as Partial<AudioEqualizerCustomSlot>;
+    return {
+        gains: normalizeGains(candidate.gains),
+        effects: normalizeAudioEffects(candidate.effects),
+    };
+};
+
+const resolveModeId = (
+    value: unknown,
+    gains: number[],
+    effects: AudioEffectSettings,
+): AudioEqualizerModeId => {

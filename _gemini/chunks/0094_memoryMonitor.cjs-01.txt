@@ -1,0 +1,71 @@
+// electron/debug/memoryMonitor.cjs
+// Turns one reading of Electron's process metrics into one sample, and keeps the running peak /
+// floor / mean across a session. No timers, no disk, no `require('electron')` - everything comes in
+// as an argument, which is what makes it testable and what keeps the sampling policy in one place
+// (debugHost) instead of spread across the thing being measured.
+//
+// Two things this deliberately does NOT do, both learned the hard way on the automix memory work:
+//
+// - It never sums the per-process `peakWorkingSetSize`. Those are each process's own high-water
+//   mark, reached at different moments; added together they describe a state the machine was never
+//   in. The headline peak here is the peak of the SIMULTANEOUS total, observed by this monitor.
+// - It never reports commit as though it were occupancy. Commit is address space reserved from the
+//   system; the working set is what is actually resident. A run that quotes the first as "memory
+//   used" overstates itself by a factor that has already cost an afternoon once.
+
+/** Kilobytes - Electron's unit for every size in `getAppMetrics` - to whole megabytes. */
+const mb = (kb) => Math.round((kb || 0) / 1024);
+/** Same, keeping one decimal, for figures small enough that rounding to a megabyte loses them. */
+const mb1 = (kb) => Math.round(((kb || 0) / 1024) * 10) / 10;
+
+/**
+ * A process metric row, reduced to the fields worth logging.
+ *
+ * `privateBytes` is Windows-only in Chromium - guarded `#if IS_WIN` at the source - and simply
+ * absent elsewhere, so it is carried as null rather than zero: a real zero and "this platform does
+ * not report it" must not read the same in a log somebody reasons about months from now. Where a
+ * process can answer for itself, `merge` fills the gap on every platform.
+ */
+const readProcess = (metric) => {
+    const memory = metric.memory || {};
+    const who = metric.serviceName || metric.name || '';
+    return {
+        pid: metric.pid,
+        type: metric.type + (who ? `/${who}` : ''),
+        workingSetMB: mb(memory.workingSetSize),
+        // The OS's own high-water mark for THIS process, which is a different question from the
+        // session peak below and is why it is not summed anywhere.
+        peakWorkingSetMB: mb(memory.peakWorkingSetSize),
+        privateMB: typeof memory.privateBytes === 'number' ? mb(memory.privateBytes) : null,
+        sharedMB: null,
+        /** V8 heap of this process, where it has one and volunteered it. */
+        heapMB: null,
+        /** Blink's own allocations - DOM, CSS, images. Renderer processes only. */
+        blinkMB: null,
+        cpuPercent: Math.round(((metric.cpu && metric.cpu.percentCPUUsage) || 0) * 10) / 10,
+        /** Open file descriptors, counted from /proc on Linux; null elsewhere. See `sample`. */
+        fdCount: null,
+    };
+};
+
+/**
+ * Folds a process's report about itself into its row in the metrics table.
+ *
+ * The metrics table sees every process but is missing `privateBytes` off Windows and has never had
+ * a heap figure at all. A process asked directly has both, on every platform - it just cannot be
+ * asked about anyone else. So the two are merged by pid: the table supplies coverage, the reports
+ * supply depth, and the GPU and utility processes - which nothing can ask - keep their nulls.
+ *
+ * The reports arrive a tick late by construction (see installMemorySampleFeed), which on a curve
+ * sampled every couple of seconds is not visible and is not worth a round of plumbing to avoid.
+ */
+const merge = (row, report) => {
+    if (!report) return row;
+    if (row.privateMB === null && typeof report.privateKB === 'number') row.privateMB = mb(report.privateKB);
+    if (typeof report.sharedKB === 'number') row.sharedMB = mb(report.sharedKB);
+    if (typeof report.heapUsedKB === 'number') row.heapMB = mb1(report.heapUsedKB);
+    if (typeof report.blinkAllocatedKB === 'number') row.blinkMB = mb1(report.blinkAllocatedKB);
+    return row;
+};
+
+/**

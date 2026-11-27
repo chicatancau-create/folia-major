@@ -1,0 +1,84 @@
+    });
+});
+
+describe('resolveFoliumLyricsResult', () => {
+    it('shows the word-timed track, borrowing the translation from main', async () => {
+        const result = await resolveFoliumLyricsResult({
+            main: { format: 'lrc', text: LRC, translationText: TRANSLATION },
+            wordByWord: { format: 'yrc', text: YRC, romanizationText: ROMANIZATION },
+        }, 'p');
+
+        expect(result.lyrics?.isWordByWord).toBe(true);
+        const lines = textLines(result.lyrics);
+        expect(lines.map((line) => line.fullText)).toEqual(['你好', '世界']);
+        expect(lines[0].words.map((word) => [word.text, word.startTime])).toEqual([['你', 1], ['好', 1.25]]);
+        expect(lines.map((line) => line.translation)).toEqual(['hello', 'world']);
+        expect(lines.map((line) => line.romanization)).toEqual(['ni hao', 'shi jie']);
+        expect(result).toMatchObject({
+            mainText: null,
+            wordByWordText: null,
+            translationText: TRANSLATION,
+            romanizationText: ROMANIZATION,
+            isPureMusic: false,
+        });
+    });
+
+    it('falls back to main when the word-timed track parses to no lines', async () => {
+        const result = await resolveFoliumLyricsResult({
+            main: { format: 'lrc', text: LRC },
+            wordByWord: { format: 'yrc', text: 'not yrc at all' },
+        }, 'p');
+
+        expect(textLines(result.lyrics).map((line) => line.fullText)).toEqual(['你好', '世界']);
+        expect(result.lyrics?.isWordByWord).toBe(false);
+        expect(result.mainText).toBe(LRC);
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining('parsed to no lines'));
+    });
+
+    it('falls back to main when the word-timed track throws while parsing', async () => {
+        vi.mocked(parseLyricsAsync).mockRejectedValueOnce(new Error('worker crashed'));
+        const result = await resolveFoliumLyricsResult({
+            main: { format: 'lrc', text: LRC },
+            wordByWord: { format: 'yrc', text: YRC },
+        }, 'p');
+
+        expect(textLines(result.lyrics).map((line) => line.fullText)).toEqual(['你好', '世界']);
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining('failed to parse'), expect.any(Error));
+    });
+
+    it('ignores a malformed track with a warning naming the provider', async () => {
+        const result = await resolveFoliumLyricsResult({
+            main: { format: 'lrc', text: LRC },
+            wordByWord: { format: 'srt', text: YRC },
+        }, 'folium.mod-a.radio');
+
+        expect(result.lyrics?.isWordByWord).toBe(false);
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining('folium.mod-a.radio: ignored the wordByWord lyrics track'));
+    });
+
+    it('reads TTML with its inline translation, romanization and chorus part', async () => {
+        const result = await resolveFoliumLyricsResult({
+            main: { format: 'ttml', text: TTML, translationText: TRANSLATION },
+        }, 'p');
+
+        const [line] = textLines(result.lyrics);
+        expect(line.fullText).toBe('Hello there');
+        expect(line.translation).toBe('你好呀');
+        expect(line.romanization).toBe('heh-loh');
+        expect(line.isChorus).toBe(true);
+        expect(result.lyrics?.isWordByWord).toBe(true);
+        // A TTML body is not LRC; the chorus text fallback must not see it.
+        expect(result.mainText).toBeNull();
+    });
+
+    it('reads decrypted KRC as word-timed lyrics', async () => {
+        const result = await resolveFoliumLyricsResult({ main: { format: 'krc', text: KRC } }, 'p');
+
+        expect(result.lyrics?.isWordByWord).toBe(true);
+        expect(textLines(result.lyrics).map((line) => line.fullText)).toEqual(['Hello', 'World']);
+        expect(result.mainText).toBeNull();
+    });
+
+    it('reports an instrumental without parsing either track', async () => {
+        const result = await resolveFoliumLyricsResult({ isPureMusic: true, main: { format: 'lrc', text: LRC } }, 'p');
+

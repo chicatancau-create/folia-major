@@ -1,0 +1,67 @@
+        expect(new Set(linkedEntries)).toEqual(new Set([entryKey]));
+
+        await page.locator(`[data-bravais-list-row="${entryKey}"]`).click();
+        const card = page.locator(`.bravais-tile[data-bravais-expanded][data-library-entry="${entryKey}"]`);
+        await expect(card).toBeInViewport();
+        await page.mouse.move(5, 5);
+        await expect(page.locator('.bravais-tile[data-bravais-linked]')).toHaveCount(0);
+    });
+
+    test('rename backs out with Escape and sends nothing; the seam flips back to the strip', async ({ mount, page }) => {
+        await mountProbe(mount, page, 'bravais');
+        await open(page, 'navi-playlist');
+        await waitForScope(page, 5);
+        await clearLog(page);
+        await page.locator('[data-bravais-seam-action="more"]').click();
+        await page.locator('[data-bravais-seam-menu] [data-bravais-seam-action="rename"]').click();
+        const input = page.locator('[data-bravais-form="rename"] input');
+        await expect(input).toBeFocused();
+        await input.press('Escape');
+        await expect(page.locator('[data-bravais-form]')).toHaveCount(0);
+        await expect(page.locator('[data-bravais-seam-title]')).toHaveText('Navi Playlist');
+        expect(await requests(page, 'updatePlaylist')).toEqual([]);
+        expect(await stack(page)).toEqual(['Navi Playlist']);
+    });
+
+    test('the daily recommendation date steps back through history from the seam', async ({ mount, page }) => {
+        await mountProbe(mount, page, 'bravais');
+        await open(page, 'online-daily');
+        await waitForScope(page, 10);
+        const date = page.locator('[data-bravais-daily-date]');
+        await expect(date).not.toHaveText('2026-09-30');
+        await clearLog(page);
+        await page.locator('[data-bravais-seam-action="daily-previous"]').click();
+        await expect.poll(() => requests(page, 'historySongs')).not.toEqual([]);
+        await expect(date).toHaveText('2026-09-30');
+        expect(await stack(page)).toEqual(['Daily Picks']);
+    });
+
+    // 集合的描述（歌单简介）在完整信息条的标题下方，与歌手页的简介同一种截断 + 展开；没有描述不占位，书脊上没有。
+    const description = (page: Page) => page.locator('[data-library-stage="bravais"] [data-bravais-collection-description]');
+    const boxOf = async (page: Page, selector: string) => {
+        const box = await page.locator(`[data-library-stage="bravais"] ${selector}`).first().boundingBox();
+        expect(box, selector).not.toBeNull();
+        return box!;
+    };
+    /** 缝里的按钮（播放全部、加入队列、列表、更多）都在视口里，也都在缝的纸条里。 */
+    const expectSeamButtonsInView = async (page: Page) => {
+        const viewport = page.viewportSize()!;
+        const seam = await boxOf(page, '.bravais-seam-full');
+        for (const action of ['play-scope', 'enqueue-scope', 'list', 'more']) {
+            const box = await boxOf(page, `.bravais-seam-full [data-bravais-seam-action="${action}"]`);
+            expect(box.y, action).toBeGreaterThanOrEqual(0);
+            expect(box.y + box.height, action).toBeLessThanOrEqual(Math.min(viewport.height, seam.y + seam.height) + 0.5);
+        }
+    };
+
+    test('the seam shows the collection description under the title as plain text; the spine leaves it out', async ({ mount, page }) => {
+        await mountProbe(mount, page, 'bravais');
+        await open(page, 'online-dupes');
+        await expect(description(page)).toHaveText(PROBE_SHORT_DESCRIPTION);
+        await expect(description(page)).toHaveAttribute('data-bravais-collection-description', 'collapsed');
+        const title = await boxOf(page, '.bravais-seam-full [data-bravais-seam-title]');
+        const text = await boxOf(page, '[data-bravais-collection-description]');
+        expect(text.y).toBeGreaterThan(title.y + title.height);
+        // 竖排标题上下的引号成对角：上面那个靠右，下面那个靠左。
+        const seam = await boxOf(page, '.bravais-seam-full');
+        const quotes = await page.locator('[data-library-stage="bravais"] .bravais-seam-full .bravais-seam-quote').evaluateAll(elements => elements.map(element => {

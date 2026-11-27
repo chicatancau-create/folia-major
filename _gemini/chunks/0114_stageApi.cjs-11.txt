@@ -1,0 +1,99 @@
+      : `stage-${Date.now()}-${crypto.randomUUID()}`;
+    const workingDirectory = parsedPayload.workingDirectory;
+    const requestedTitle = normalizeStageText(fields.title);
+    const requestedArtist = normalizeStageText(fields.artist);
+    const requestedAlbum = normalizeStageText(fields.album);
+    const requestedCoverUrl = normalizeStageText(fields.coverUrl);
+    const requestedAudioUrl = normalizeStageText(fields.audioUrl);
+    const requestedLyricsText = normalizeStageText(fields.lyricsText);
+    const requestedLyricsFormat = normalizeStageText(fields.lyricsFormat);
+    const audioFile = files.audioFile || null;
+    const lyricsFile = files.lyricsFile || null;
+    const coverFile = files.coverFile || null;
+
+    if (requestedLyricsFormat && !isStageLyricsFormat(requestedLyricsFormat)) {
+      throw createStageValidationError(
+        'Invalid lyricsFormat. Only "lrc", "enhanced-lrc", "vtt", and "yrc" are supported.',
+        'INVALID_LYRICS_FORMAT',
+        { lyricsFormat: requestedLyricsFormat },
+      );
+    }
+
+    if ((!requestedAudioUrl && !audioFile) || (requestedAudioUrl && audioFile)) {
+      throw createStageValidationError(
+        'Provide exactly one audio source: either audioUrl or audioFile.',
+        'INVALID_AUDIO_SOURCE',
+        {
+          hasAudioUrl: Boolean(requestedAudioUrl),
+          hasAudioFile: Boolean(audioFile),
+        },
+      );
+    }
+
+    if (requestedLyricsText && lyricsFile) {
+      throw createStageValidationError(
+        'Provide at most one standalone lyrics source: either lyricsText or lyricsFile.',
+        'INVALID_LYRICS_SOURCE',
+        {
+          hasLyricsText: Boolean(requestedLyricsText),
+          hasLyricsFile: Boolean(lyricsFile),
+        },
+      );
+    }
+
+    logStage('info', 'Received Stage media session payload.', {
+      hasAudioUrl: Boolean(requestedAudioUrl),
+      hasAudioFile: Boolean(audioFile),
+      hasLyricsText: Boolean(requestedLyricsText),
+      hasLyricsFile: Boolean(lyricsFile),
+      hasCoverUrl: Boolean(requestedCoverUrl),
+      hasCoverFile: Boolean(coverFile),
+    });
+
+    let embeddedMetadata = null;
+    if (audioFile) {
+      try {
+        embeddedMetadata = await extractStageEmbeddedAudioMetadata(audioFile);
+      } catch (error) {
+        throw new StageApiError(
+          'Failed to parse uploaded audio metadata. The file may be corrupted or use an unsupported tagging layout.',
+          {
+            statusCode: 422,
+            code: 'AUDIO_METADATA_PARSE_FAILED',
+            details: {
+              fileName: audioFile.fileName || null,
+              mimeType: audioFile.contentType || null,
+              reason: error instanceof Error ? error.message : String(error),
+            },
+          },
+        );
+      }
+    }
+
+    const sessionVersion = Date.now();
+    let resolvedAudioSrc = requestedAudioUrl || '';
+    let resolvedCoverUrl = requestedCoverUrl || null;
+    let resolvedCoverMimeType = coverFile?.contentType || undefined;
+    let resolvedLyricsText = requestedLyricsText;
+    let resolvedAudioPath = null;
+    let resolvedCoverPath = coverFile?.filePath || null;
+
+    if (audioFile) {
+      resolvedAudioSrc = buildStageMediaUrl('audio', sessionVersion);
+      resolvedAudioPath = audioFile.filePath;
+    }
+
+    if (lyricsFile) {
+      resolvedLyricsText = decodeStageLyricsBuffer(await fsp.readFile(lyricsFile.filePath)).trim();
+    } else if (!resolvedLyricsText && embeddedMetadata?.lyrics) {
+      resolvedLyricsText = normalizeStageText(embeddedMetadata.lyrics);
+      logStage('info', 'Using embedded lyrics from uploaded audio metadata.');
+    }
+
+    const normalizedResolvedLyricsText = normalizeStageText(resolvedLyricsText);
+    const hasResolvedLyrics = Boolean(normalizedResolvedLyricsText);
+    const detectedLyricsFormat = hasResolvedLyrics
+      ? (requestedLyricsFormat || detectStageLyricsFormat(normalizedResolvedLyricsText))
+      : null;
+
+    if (coverFile) {

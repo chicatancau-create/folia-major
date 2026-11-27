@@ -1,0 +1,79 @@
+    startedAt: number; startedBy: number; reachedAfter: number; reachedAt: number | null;
+};
+
+/** 把采样拆成每张磁贴每个量的一条轨迹，只留真的动了（≥ 40 单位）的那些。 */
+const tracksOf = (samples: Sample[]): Track[] => {
+    const first = samples[0]!;
+    const last = samples.at(-1)!;
+    const tracks: Track[] = [];
+    for (const key of Object.keys(first.rects)) {
+        const series = samples.map(sample => sample.rects[key]).filter((rect): rect is Sample['rects'][string] => Boolean(rect));
+        if (series.length !== samples.length) continue;
+        for (let channel = 0; channel < 4; channel += 1) {
+            const from = first.rects[key]![channel]!;
+            const to = last.rects[key]![channel]!;
+            if (Math.abs(to - from) < 40) continue;
+            const direction = Math.sign(to - from);
+            let overshoot = 0;
+            let reverse = 0;
+            let startedAt = Number.NaN;
+            let startedBy = Number.NaN;
+            let reachedAfter = Number.NaN;
+            let reachedAt: number | null = null;
+            for (let index = 1; index < samples.length; index += 1) {
+                const value = series[index]![channel]!;
+                const previous = series[index - 1]![channel]!;
+                // 越过目标多少、往回走了多少（都按运动方向算）。
+                overshoot = Math.max(overshoot, (value - to) * direction);
+                reverse = Math.max(reverse, (previous - value) * direction);
+                // 起步时刻取上一帧（真正的起点落在两帧之间）。
+                if (Number.isNaN(startedAt) && Math.abs(value - from) > 0.01) {
+                    startedAt = samples[index - 1]!.t;
+                    startedBy = samples[index]!.t;
+                }
+                if (reachedAt === null && Math.abs(value - to) <= 0.5) {
+                    reachedAfter = samples[index - 1]!.t;
+                    reachedAt = samples[index]!.t;
+                }
+            }
+            tracks.push({ key, channel, from, to, overshoot, reverse, startedAt, startedBy, reachedAfter, reachedAt });
+        }
+    }
+    return tracks;
+};
+
+/**
+ * 不过冲、单调，且走到目标附近的时刻与弹簧对得上。`lateSlack`：允许比弹簧晚多少毫秒——bravais 的 CSS 过渡按墙钟走，
+ * 不放；Lattice 的 framer 动画在主线程上逐帧推进，加载重（并行 worker）时会比墙钟落后几帧，对照时放宽这一侧。
+ */
+const expectLatticeSpring = (tracks: Track[], label: string, lateSlack = 0) => {
+    expect(tracks.length, `${label}: something moved`).toBeGreaterThan(2);
+    for (const track of tracks) {
+        const name = `${label} ${track.key}[${track.channel}] ${track.from}→${track.to}`;
+        expect(track.overshoot, `${name} overshoot`).toBeLessThanOrEqual(0.05);
+        expect(track.reverse, `${name} reverse`).toBeLessThanOrEqual(0.05);
+        expect(track.reachedAt, `${name} reached`).not.toBeNull();
+        const expected = springReachMs(Math.abs(track.to - track.from));
+        // 按帧量到的时长区间：最短 = 起步最晚、到达最早；最长 = 起步最早、到达最晚。再放 30ms（过渡的起步时间晚一帧定）。
+        const shortest = track.reachedAfter - track.startedBy;
+        const longest = track.reachedAt! - track.startedAt;
+        const span = `${Math.round(shortest)}–${Math.round(longest)}ms vs ${expected}ms`;
+        // 不比弹簧快：
+        expect(expected, `${name}: ${span}`).toBeLessThanOrEqual(longest + 30);
+        // 不比弹簧慢（Lattice 对照放宽 lateSlack）：
+        expect(expected + lateSlack, `${name}: ${span}`).toBeGreaterThanOrEqual(shortest - 30);
+    }
+};
+
+/** 让位弹簧把位移 distance 走到离目标 0.5 个单位以内的毫秒数（framer 的同一条弹簧，按毫秒取）。 */
+const springReachMs = (distance: number) => {
+    const generator = spring({ stiffness: WALL_REFLOW_SPRING.stiffness, damping: WALL_REFLOW_SPRING.damping, keyframes: [0, distance] });
+    let time = 0;
+    while (Math.abs(distance - generator.next(time).value) > 0.5) time += 1;
+    return time;
+};
+
+test.describe('[bravais] focus reflow motion', () => {
+    const stage = (page: Page) => page.locator('[data-library-stage="bravais"]');
+    const tile = (page: Page, slotKey: string) => page.locator(`[data-bravais-slot="${slotKey}"]`);
+    const blockOf = (slotKey: string) => slotKey.split(',').slice(0, 2).join(',');

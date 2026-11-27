@@ -1,0 +1,75 @@
+            bodyText: JSON.stringify({ status: 1, url: 'https://example.test/song.mp3' }),
+        });
+        vi.stubGlobal('window', { electron: { kugouRequest: vi.fn(), fetchLyricProxy } });
+        const fetchMock = vi.fn();
+        vi.stubGlobal('fetch', fetchMock);
+        const { requestKugouLegacyPlayInfo } = await import('@/services/onlineMusic/kugouTransport');
+
+        const body = await requestKugouLegacyPlayInfo('HASH');
+
+        expect(body).toMatchObject({ status: 1, url: 'https://example.test/song.mp3' });
+        const targetUrl = new URL(String(fetchLyricProxy.mock.calls[0][0]));
+        expect(targetUrl.hostname).toBe('m.kugou.com');
+        expect(targetUrl.searchParams.get('cmd')).toBe('playInfo');
+        expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('does not fall back to Web after an Electron IPC failure', async () => {
+        const ipcError = new Error('ipc failed');
+        const kugouRequest = vi.fn().mockRejectedValue(ipcError);
+        const fetchMock = vi.fn();
+        vi.stubGlobal('window', { electron: { kugouRequest } });
+        vi.stubGlobal('fetch', fetchMock);
+        const { requestKugou } = await import('@/services/onlineMusic/kugouTransport');
+
+        await expect(requestKugou('search', { keywords: 'song' })).rejects.toMatchObject({
+            name: 'OnlineProviderError',
+            code: 'network',
+            providerId: 'kugou',
+            cause: ipcError,
+        });
+        expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('wraps a bridge-normalized Electron rejection into a network OnlineProviderError', async () => {
+        // Electron prefixes the message with the IPC channel; the transport must still read the bridge fields.
+        const ipcError = new Error(
+            "Error invoking remote method 'kugou-api-request': KuGouApiError: "
+            + 'KuGouApi[operation=user_detail status=502 error_code=20028]: upstream busy',
+        );
+        vi.stubGlobal('window', { electron: { kugouRequest: vi.fn().mockRejectedValue(ipcError) } });
+        const { requestKugou } = await import('@/services/onlineMusic/kugouTransport');
+
+        const error = (await requestKugou('user_detail', {}).catch((caught: unknown) => caught)) as Error;
+
+        expect(error).toMatchObject({ name: 'OnlineProviderError', code: 'network', providerId: 'kugou' });
+        expect(error.message).toContain('operation=user_detail');
+        expect(error.message).toContain('status=502');
+        expect(error.message).toContain('error_code=20028');
+        expect(error.message).not.toContain('[object Object]');
+    });
+
+    it.each([
+        ['an HTTP 401 status', 'KuGouApi[operation=user_detail status=401]: unauthorized'],
+        ['an HTTP 403 status', 'KuGouApi[operation=user_detail status=403]'],
+        ['the documented missing-credentials error_code 152', 'KuGouApi[operation=search status=502 error_code=152]'],
+    ])('maps %s from the Electron bridge to auth-required', async (_label, bridgeMessage) => {
+        const ipcError = new Error(`Error invoking remote method 'kugou-api-request': Error: ${bridgeMessage}`);
+        vi.stubGlobal('window', { electron: { kugouRequest: vi.fn().mockRejectedValue(ipcError) } });
+        const { requestKugou } = await import('@/services/onlineMusic/kugouTransport');
+
+        await expect(requestKugou('user_detail', {})).rejects.toMatchObject({
+            name: 'OnlineProviderError',
+            code: 'auth-required',
+            providerId: 'kugou',
+        });
+    });
+
+    it('classifies a raw answer-object rejection from an unpatched main process', async () => {
+        vi.stubGlobal('window', {
+            electron: {
+                kugouRequest: vi.fn().mockRejectedValue({ status: 502, body: { status: 0, error_code: 20028 } }),
+            },
+        });
+        const { requestKugou } = await import('@/services/onlineMusic/kugouTransport');
+

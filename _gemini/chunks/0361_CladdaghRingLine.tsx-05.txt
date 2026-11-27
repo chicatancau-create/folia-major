@@ -1,0 +1,68 @@
+                let boundaryFade = 1.0;
+                if (lineDiffFromCenter > 0.02) {
+                    const progress = clamp((lineDiffFromCenter - 0.3) / 0.6, 0, 1);
+                    const cosThreshold = 1.0 - 1.2 * progress;
+                    if (localCos > cosThreshold) {
+                        boundaryFade = clamp(1.0 - (localCos - cosThreshold) / 0.15, 0, 1);
+                    }
+                }
+                finalOpacity = finalOpacity * boundaryFade;
+
+                const scale = (0.22 + 0.98 * Math.pow(D, 1.5)) * (1.0 + (focusScaleRatio ?? 0.65) * F) * lengthScaleFactor * ((item as any).scaleFactor ?? 1.0);
+                const blur = 8.0 * (1 - D) * (1 - 0.5 * F);
+                const tiltAngle = clamp(tangentAngle * (0.4 + 0.6 * D), -38, 38);
+
+                const transform = `translate3d(calc(-50% + ${x.toFixed(1)}px), calc(-50% + ${y.toFixed(1)}px), 0px) rotate(${tiltAngle.toFixed(2)}deg) scale(${scale.toFixed(3)})`;
+                const blurFilter = blur < 0.2 ? '' : `blur(${blur.toFixed(2)}px)`;
+                // The glow's drop-shadows go in front of the blur (see below); written together once the glow is known.
+                let glowFilter = '';
+
+                // Update text color and text shadow (glow) progressively based on character playback status
+                let charProgress = 0;
+                if (latestTime >= item.endTime) {
+                    charProgress = 1;
+                } else if (latestTime > item.startTime) {
+                    const dur = item.endTime - item.startTime;
+                    charProgress = dur > 0 ? (latestTime - item.startTime) / dur : 1;
+                }
+
+                // Calculate glow based on focus factor F and power.
+                // Restored exact original radius formula for Image 1 look
+                const baseGlow = line.isChorus
+                    ? (36 + power * 24) * Math.pow(F, 1.5)
+                    : 24 * Math.pow(F, 2.0);
+
+                const finalHighlightColor = item.charColor || highlightColor;
+                
+                // Color and alpha with "camera flash" effect
+                let targetColor = baseColor;
+                let currentAlpha = 0.55;
+                let flashPop = 0;
+
+                if (charProgress >= 1) {
+                    targetColor = finalHighlightColor;
+                    currentAlpha = 1.0;
+                } else if (charProgress > 0) {
+                    // Near-instant transition (hard cut) for the color snap
+                    const progressFactor = Math.min(1, charProgress * 15.0);
+                    currentAlpha = 0.55 + 0.45 * progressFactor;
+                    targetColor = mixColors(baseColor, finalHighlightColor, progressFactor, currentAlpha);
+                    
+                    // A quick decaying pop on the radius to emphasize the flash
+                    if (charProgress < 0.4) {
+                        flashPop = Math.pow(1 - charProgress / 0.4, 2.0) * 0.65;
+                    }
+                }
+
+                // While Lab > Fix lyric animation freeze on Linux is on, the glow is a drop-shadow filter
+                // rather than a text-shadow: the glyph's `scale()` changes every frame, so even a whole-pixel
+                // text-shadow radius reaches Chromium's glyph cache as an unbounded set of device sizes, and
+                // each one leaks shared memory. A filter is applied by the compositor and never goes through
+                // the glyph cache. Off, the text-shadow radius is still rounded to whole pixels.
+                // See utils/glowBlurQuantize.ts and docs/linux-glyph-cache-fd-leak.md.
+                const glowAsFilter = isGlowBlurQuantized();
+                const currentGlowRadius = baseGlow * (1.0 + flashPop);
+
+                let textShadow = 'none';
+
+                // Calculate a smooth fade-out factor so the shadow doesn't abruptly pop when it hits the 0.5px threshold.

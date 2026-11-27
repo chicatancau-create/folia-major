@@ -1,0 +1,66 @@
+        addFoliumEventHandler('mod-a', 'playback.beforePlay', () => new Promise<void>(() => {}), 'highest');
+        addFoliumEventHandler('mod-b', 'playback.beforePlay', (event) => { event.cancel(); });
+        addFoliumEventHandler('mod-b', 'playback.beforePlay', later, 'low');
+        let cancelled = false;
+        const event = {
+            song: { id: '1', title: 't', artist: '', album: null, source: null, ref: 'song-1' },
+            get cancelled() { return cancelled; },
+            cancel: () => { cancelled = true; },
+            replaceWith: () => {},
+        } as FoliumBeforePlayEvent;
+        const done = dispatchFoliumHookAsync('playback.beforePlay', event, (current) => current.cancelled);
+        await vi.advanceTimersByTimeAsync(1600);
+        await done;
+        expect(cancelled).toBe(true);
+        expect(later).not.toHaveBeenCalled();
+        expect(useFoliumStatusStore.getState().issues['mod-a']?.[0].message).toContain('timed out');
+    });
+
+    it('rejects unknown priorities and non-function handlers', () => {
+        expect(() => addFoliumEventHandler('mod-a', 'app.viewChanged', () => {}, 'urgent' as never)).toThrow('unknown priority');
+        expect(() => addFoliumEventHandler('mod-a', 'app.viewChanged', 'x' as never)).toThrow('handler must be a function');
+    });
+});
+
+const mod = (overrides: Partial<ModRuntimeInfo> = {}): ModRuntimeInfo => ({
+    id: 'mod-a', name: 'A', version: '1.0.0', author: null, description: null, permissions: [],
+    status: 'loaded', error: null, enabled: true, trustStale: false, signature: { status: 'unsigned', reason: null, keyId: null, keyLabel: null, signedAt: null }, devSource: false, experimental: [], embedOrigins: [],
+    folia: null, hasMain: false, clientUrl: null, ...overrides,
+});
+
+const fakeActions = () => ({
+    getPlaybackState: () => ({ song: null, state: 'paused' as const, position: 3, duration: 10, liked: false, canLike: false }),
+    play: vi.fn(), pause: vi.fn(), toggle: vi.fn(), seek: vi.fn(), seekToLyricTime: vi.fn(), next: vi.fn(), previous: vi.fn(),
+    playSongRef: vi.fn(async () => true), enqueueSongRef: vi.fn(() => true),
+    shuffleQueue: vi.fn(() => true), toggleLike: vi.fn(() => false),
+    toast: vi.fn(), openPlayerPanel: vi.fn(), navigate: vi.fn(), openVolume: vi.fn(),
+});
+
+describe('folium services', () => {
+    it('reads playback state freely but needs playback.control to drive it', () => {
+        const actions = fakeActions();
+        registerFoliumHostActions(actions);
+        const readOnly = createFoliumPlaybackService(mod(), 'main');
+        expect(readOnly.getState().position).toBe(3);
+        expect(() => readOnly.pause()).toThrow('permission-denied:playback.control');
+        const control = createFoliumPlaybackService(mod({ permissions: ['playback.control'] }), 'main');
+        control.seek(-5);
+        expect(actions.seek).toHaveBeenCalledWith(0);
+        expect(() => control.enqueue({ ref: null } as never)).toThrow('song-ref-required');
+    });
+
+    it('hands lyric-time seeks to the host unconverted, behind playback.control', () => {
+        const actions = fakeActions();
+        registerFoliumHostActions(actions);
+        expect(() => createFoliumPlaybackService(mod(), 'main').seekToLyricTime(12)).toThrow('permission-denied:playback.control');
+        const control = createFoliumPlaybackService(mod({ permissions: ['playback.control'] }), 'main');
+        control.seekToLyricTime(12.5);
+        // The host does the lyric-to-playback conversion, so the value passes through as is.
+        expect(actions.seekToLyricTime).toHaveBeenCalledWith(12.5);
+        expect(actions.seek).not.toHaveBeenCalled();
+        expect(() => control.seekToLyricTime(Number.NaN)).toThrow('requires a finite number');
+    });
+
+    it('shuffles and likes behind playback.control and reports what the host did', () => {
+        const actions = fakeActions();
+        registerFoliumHostActions(actions);

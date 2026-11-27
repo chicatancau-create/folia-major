@@ -1,0 +1,87 @@
+import { expect, test, type Page } from '@playwright/test';
+import { installBaseState, localImportFixture, mockNeteaseApi, openApp, svgDataUrl } from './helpers/appFixtures';
+
+// test/ui/wallHandoff.spec.ts
+// 翻牌交接（设计稿 §7「进入队列」：资料库墙 bravais ↔ Lattice）在真实应用里的接缝：
+// - 进 / 出 Lattice 时两面墙确有重叠期（各自根节点的 data-wall-handoff = out / in），结束后只剩一面；
+// - 右下角工具按钮是 App 的 dock 里同一个节点，整个交接期间不重建、不挪位置；
+// - 降低动态效果时是短淡入淡出交叉（mode = fade），没有合缝 / 翻牌阶段；
+// - 透光档下 visualizer：进 Lattice 时窗关上（closing 结束）之前一直挂着、之后卸载；回来时窗打开（opening）之前已经挂上；
+//   实色档下整个交接都不挂；
+// - grid 下进出 Lattice 不走交接（没有任何 data-wall-handoff），Lattice 照旧整层淡出；
+// - 工具面板上方队列浮岛的开合偏好（useLatticeSettingsStore）两面墙共用：交接前后照旧展开；Lattice 的 go-home 翻牌回到 #home。
+// installBaseState 默认把所有动效面降级（截图基线要静止画面）；要看翻牌的用例把 lattice 与 collectionMorph 两面放开。
+// 每一帧的状态由页面里的 rAF 采样器记下来（交接只有一秒多，轮询会漏掉中间的阶段）。
+
+test.use({ screenshot: 'only-on-failure' });
+
+type Look = 'solid' | 'partial';
+
+type Sample = {
+    t: number;
+    stage: number;
+    lattice: number;
+    homeRole: string | null;
+    homePhase: string | null;
+    homeMode: string | null;
+    latticeRole: string | null;
+    latticePhase: string | null;
+    visualizer: boolean;
+    toolsSame: boolean | null;
+    toolsRect: { x: number; y: number; width: number; height: number } | null;
+    posters: number;
+};
+
+const stage = (page: Page) => page.locator('[data-library-stage="bravais"]');
+const latticeRoot = (page: Page) => page.locator('.lattice-queue-root');
+
+const boot = async (page: Page, { suite, look = null, motion }: { suite: 'bravais' | 'grid'; look?: Look | null; motion: 'full' | 'reduced' }) => {
+    await installBaseState(page, { neteaseMode: 'guest' });
+    await page.addInitScript(([suiteId, wallLook, fullMotion]) => {
+        localStorage.setItem('library_suite', suiteId as string);
+        if (wallLook) localStorage.setItem('library_wall_look', wallLook as string);
+        // 信息条始终透明 2026-10-09 起默认开；这里的用例按「实色墙 = 实色缝」写，显式关掉。
+        localStorage.setItem('library_wall_seam_clear', 'false');
+        if (fullMotion) {
+            localStorage.removeItem('reduce_motion_lattice');
+            localStorage.removeItem('reduce_motion_collectionMorph');
+        }
+    }, [suite, look, motion === 'full'] as const);
+    await mockNeteaseApi(page, 'guest');
+    await openApp(page);
+};
+
+/** 队列里放 24 首（带封面），第一首在播：Lattice 有海报，进 Lattice 时正在播放那首展开。 */
+const seedQueue = (page: Page) => page.evaluate(async (covers) => {
+    const path = '/src/stores/usePlaybackStore.ts';
+    const { usePlaybackStore } = await import(/* @vite-ignore */ path);
+    const queue = covers.map((coverUrl, index) => ({
+        id: 5000 + index,
+        name: `Handoff Track ${index + 1}`,
+        artists: [{ id: 1, name: 'Handoff Artist' }],
+        album: { id: 1, name: 'Handoff Album', coverUrl },
+        durationMs: 180_000,
+    }));
+    usePlaybackStore.setState({ playQueue: queue, currentSong: queue[0] });
+}, Array.from({ length: 24 }, (_, index) => svgDataUrl(String(index + 1), `hsl(${(index * 37) % 360} 60% 42%)`)));
+
+const setView = (page: Page, view: 'home' | 'lattice') => page.evaluate(async (next) => {
+    const path = '/src/stores/useAppViewStore.ts';
+    const { useAppViewStore } = await import(/* @vite-ignore */ path);
+    useAppViewStore.getState().setView(next);
+}, view);
+
+const bravaisSettled = async (page: Page) => {
+    await expect(stage(page)).toHaveAttribute('data-bravais-layer', /^home:/, { timeout: 20_000 });
+    await expect(page.locator('.bravais-tile').first()).toBeAttached();
+    await expect(stage(page)).not.toHaveAttribute('data-bravais-settling', /.*/, { timeout: 15_000 });
+};
+
+/** 开始逐帧采样（记下此刻的工具按钮节点，之后每帧比对是不是同一个）。 */
+const startSampling = (page: Page) => page.evaluate(() => {
+    const w = window as unknown as { __handoffSamples: unknown[]; __handoffStop: boolean; __handoffTools: Element | null };
+    w.__handoffSamples = [];
+    w.__handoffStop = false;
+    w.__handoffTools = document.querySelector('.lattice-tools');
+    const t0 = performance.now();
+    const tick = () => {

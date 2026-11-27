@@ -1,0 +1,95 @@
+            }
+        };
+    }
+
+    const metadata = extractMetadataFromFilename(file.name);
+    const baseName = getAudioBasePath(entry.relativePath);
+
+    let localLyricsContent: string | undefined;
+    let localLyricsFormat: ExplicitFileTimedLyricFormat | undefined;
+    let localTranslationLyricsContent: string | undefined;
+    const lyricReadStartedAt = performance.now();
+    // Uploaded lyrics survive rescans (including a format order change) until a sidecar lyric of
+    // this track changes on disk: whichever explicit action is newer wins.
+    const keepUploadedLyrics = existingSong?.localLyricsOrigin === 'upload' && !entry.sidecarLyricFilesChanged;
+    const keepUploadedTranslation = existingSong?.localTranslationLyricsOrigin === 'upload' && !entry.sidecarLyricFilesChanged;
+
+    if (keepUploadedLyrics) {
+        localLyricsContent = existingSong?.localLyricsContent;
+        localLyricsFormat = existingSong?.localLyricsFormat;
+    } else if (lrcMap.has(baseName)) {
+        try {
+            const lyricCandidate = lrcMap.get(baseName)!;
+            localLyricsContent = await readLyricFile(lyricCandidate.file);
+            localLyricsFormat = lyricCandidate.format;
+        } catch (e) {
+            console.error(`[LocalMusic] Failed to read local lyric for ${file.name}`, e);
+        }
+    }
+
+    if (keepUploadedTranslation) {
+        localTranslationLyricsContent = existingSong?.localTranslationLyricsContent;
+    } else if (tlrcMap.has(baseName)) {
+        try {
+            localTranslationLyricsContent = await readLyricFile(tlrcMap.get(baseName)!);
+        } catch (e) {
+            console.error(`[LocalMusic] Failed to read local translation lyric for ${file.name}`, e);
+        }
+    }
+    const lyricReadMs = performance.now() - lyricReadStartedAt;
+
+    let folderCover: PreparedLocalCoverBlob | undefined;
+    const coverReadStartedAt = performance.now();
+    if (coverMap.has(entry.folderName)) {
+        if (!coverBlobCache.has(entry.folderName)) {
+            coverBlobCache.set(entry.folderName, (async () => {
+                try {
+                    return (await prepareLocalCoverBlob(coverMap.get(entry.folderName)!)) || undefined;
+                } catch (error) {
+                    console.warn(`[LocalMusic] Failed to read folder cover for ${entry.folderName}:`, error);
+                    return undefined;
+                }
+            })());
+        }
+        folderCover = await coverBlobCache.get(entry.folderName)!;
+    }
+    const coverReadMs = performance.now() - coverReadStartedAt;
+
+    let embeddedMetadata: EmbeddedMetadata = {};
+    let parseMetadataMs = 0;
+    if (includeEmbeddedMetadata) {
+        const parseMetadataStartedAt = performance.now();
+
+        try {
+            embeddedMetadata = await extractEmbeddedMetadata(file, false);
+        } catch (e) {
+            console.warn(`[LocalMusic] Failed to parse metadata for ${file.name}:`, e);
+        }
+        parseMetadataMs = performance.now() - parseMetadataStartedAt;
+    }
+
+    let durationFallbackMs = 0;
+    let usedDurationFallback = false;
+    let duration = embeddedMetadata.duration || 0;
+    if (includeEmbeddedMetadata && !duration) {
+        usedDurationFallback = true;
+        const durationFallbackStartedAt = performance.now();
+        duration = await getAudioDuration(file);
+        durationFallbackMs = performance.now() - durationFallbackStartedAt;
+    }
+
+    const songId = existingSong?.id || generateId();
+    const importedMetadata = buildImportedMetadataSnapshot({
+        fileName: file.name,
+        embeddedTitle: embeddedMetadata.title,
+        fallbackTitle: metadata.title,
+        embeddedArtist: embeddedMetadata.artist,
+        embeddedArtists: embeddedMetadata.artists,
+        fallbackArtist: metadata.artist,
+        embeddedAlbum: embeddedMetadata.album,
+    });
+    const titleOrigin = existingSong?.titleOrigin || 'import';
+    const localSong: LocalSong = {
+        ...existingSong,
+        id: songId,
+        fileName: file.name,

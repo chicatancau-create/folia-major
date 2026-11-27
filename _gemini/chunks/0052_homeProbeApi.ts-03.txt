@@ -1,0 +1,102 @@
+        sourceRef: { kind: 'online', providerId, mediaId },
+    } as SongResult;
+};
+const isTuiHome = () => homeSuite() === 'tui';
+const tuiDirectoryProps = () => (isTuiHome() ? propsOf<TuiDirectoryProps>(findPresentComponent(LibraryTuiDirectory)) : null);
+const isBravaisHome = () => homeSuite() === 'bravais';
+const bravaisProps = () => (isBravaisHome() ? bravaisDirectoryProps() : null);
+
+/** 当前的目录（网格：打开着的 GridMap；TUI：列表），以及它的会话 key、条目与批量配置。 */
+type ProbeDirectory = {
+    sessionId: string;
+    items: LibraryDirectoryItem[];
+    batchConfig?: LibraryDirectoryBatchConfig;
+    /** 批量此刻能用（网格：批量面板开着；TUI：目录有批量）。 */
+    batchOpen: boolean;
+};
+const currentDirectory = (): ProbeDirectory | null => {
+    if (isBravaisHome()) {
+        const props = bravaisProps();
+        if (!props) return null;
+        return {
+            sessionId: props.directoryKey,
+            items: props.items.map(homeCardToDirectoryItem),
+            batchConfig: props.batchConfig,
+            batchOpen: isBravaisPanelOpen(props),
+        };
+    }
+    if (isTuiHome()) {
+        const props = tuiDirectoryProps();
+        if (!props) return null;
+        return {
+            sessionId: props.directoryKey,
+            items: props.items.map(homeCardToDirectoryItem),
+            batchConfig: props.batchConfig,
+            batchOpen: Boolean(props.batchConfig),
+        };
+    }
+    const props = gridMapProps();
+    if (!props) return null;
+    const panel = batchPanelProps();
+    return {
+        sessionId: props.directoryKey ?? DEFAULT_DIRECTORY_SESSION_ID,
+        items: props.items,
+        batchConfig: panel?.config,
+        batchOpen: Boolean(panel),
+    };
+};
+
+/** 当前目录读写的会话 key（网格的地图没开时为 null）。 */
+const mapSessionId = (): string | null => currentDirectory()?.sessionId ?? null;
+
+/** 当前列表作用域的隐藏 id（core 的隐藏 store；作用域取首页模型的当前列表，没有列表时落在 default）。 */
+const currentHiddenIds = () => hiddenIdsOf(
+    useHiddenCollectionsStore.getState().hiddenByScope,
+    listState()?.hiddenScope ?? 'default',
+);
+
+const asId = (id: string | number) => String(id);
+const nameOf = (name: unknown) => (typeof name === 'string' || typeof name === 'number' ? String(name) : '');
+
+// 首页一级页签来自首页模型（core/model/homeSources 的 resolveHomeTabs，已翻译）。
+const readTabs = (): HomeProbeTab[] => (homeTabs()?.getState().tabs ?? []).map(tab => ({
+    key: tab.key as HomeTabKey,
+    label: tab.label,
+    disabled: Boolean(tab.disabledReason),
+    ...(tab.disabledReason ? { reason: tab.disabledReason } : {}),
+}));
+
+const summarizeDescriptor = (detail: unknown): HomeProbeDescriptor => detail as HomeProbeDescriptor;
+
+const flattenDirectory = (nodes: LibraryDirectoryNode[] = []): LibraryDirectoryNode[] => (
+    nodes.flatMap(node => [node, ...flattenDirectory(node.children)])
+);
+
+// ---- 隐藏管理面板（没有批量配置时 GridMap 侧面板里的两个开关）：只能点 DOM ----
+const panelButton = (labelKey: string): HTMLButtonElement | null => {
+    const root = firstHostElement(gridMapFiber());
+    if (!root) return null;
+    const label = i18n.t(labelKey);
+    return [...root.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent?.trim() === label) ?? null;
+};
+// 隐藏视图就是目录会话里的 visibilityMode（GridMap 的隐藏编辑模式读写它）。
+const readHiddenView = (): HomeHiddenView => {
+    const sessionId = mapSessionId();
+    return sessionId ? getLibraryDirectorySession(sessionId).visibilityMode : 'browse';
+};
+
+/** 地图此刻的批量范围：可见 → 筛选 → 选中，全部从目录会话与 core 的纯规则现算。 */
+const currentBatchScope = () => {
+    const directory = currentDirectory();
+    if (!directory) return null;
+    const session = getLibraryDirectorySession(directory.sessionId);
+    return resolveDirectoryBatchScope({
+        items: directory.items,
+        hiddenIds: currentHiddenIds(),
+        visibilityMode: session.visibilityMode,
+        query: session.query,
+        selectedIds: new Set(session.selectedIds),
+    });
+};
+const nextFrame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+const waitFor = async (check: () => boolean, frames = 60): Promise<boolean> => {

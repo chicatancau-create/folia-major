@@ -1,0 +1,87 @@
+import type { LyricData, Line, Word } from '../../types';
+import type { StructuredLyric, StructuredLyricCueLine } from '../../types/navidrome';
+import { detectTimedLyricFormat } from './formatDetection';
+import { finalizeParsedLyricLines, findTranslationsForSortedStartTimes, type TimedTextEntry } from './parserCore';
+import { isRomanizationCandidate, hasCjkScript } from './timelineSplitter';
+import type { LyricProcessingOptions } from './types';
+
+// Converts OpenSubsonic songLyrics v2 cue timing into Folia's native lyric timeline.
+const pickMainCueLines = (lyrics: StructuredLyric): StructuredLyricCueLine[] => {
+    const mainAgentIds = new Set(
+        lyrics.agents?.filter(agent => agent.role === 'main').map(agent => agent.id) ?? []
+    );
+    const byIndex = new Map<number, StructuredLyricCueLine>();
+
+    for (const cueLine of lyrics.cueLine ?? []) {
+        const existing = byIndex.get(cueLine.index);
+        if (!existing || (cueLine.agentId && mainAgentIds.has(cueLine.agentId) && !mainAgentIds.has(existing.agentId ?? ''))) {
+            byIndex.set(cueLine.index, cueLine);
+        }
+    }
+
+    return [...byIndex.values()].sort((left, right) => (
+        left.index - right.index || (left.start ?? 0) - (right.start ?? 0)
+    ));
+};
+
+const finiteTime = (value: number | undefined): number | undefined => (
+    typeof value === 'number' && Number.isFinite(value) ? value / 1000 : undefined
+);
+
+const getOffsetSeconds = (lyrics: StructuredLyric): number => finiteTime(lyrics.offset) ?? 0;
+
+const getAdjustedTime = (value: number | undefined, lyrics: StructuredLyric): number | undefined => {
+    const time = finiteTime(value);
+    return time === undefined ? undefined : time + getOffsetSeconds(lyrics);
+};
+
+const hasNonEmptyLines = (lyrics: StructuredLyric): boolean => (
+    lyrics.line?.some(line => line.value.trim().length > 0) ?? false
+);
+
+const hasCueTiming = (lyrics: StructuredLyric): boolean => (
+    lyrics.cueLine?.some(cueLine => cueLine.cue?.some(cue => finiteTime(cue.start) !== undefined)) ?? false
+);
+
+const hasEnhancedLineTiming = (lyrics: StructuredLyric): boolean => (
+    lyrics.line?.some(line => detectTimedLyricFormat(line.value) === 'enhanced-lrc') ?? false
+);
+
+export const hasEnhancedNavidromeStructuredLyrics = (lyrics: StructuredLyric | null | undefined): boolean => (
+    Boolean(lyrics && (hasCueTiming(lyrics) || hasEnhancedLineTiming(lyrics)))
+);
+
+export const isNavidromeStructuredLyricCollection = (
+    lyrics: StructuredLyric | StructuredLyric[] | StructuredLyric['line'] | undefined
+): lyrics is StructuredLyric[] => (
+    Array.isArray(lyrics) && lyrics.every(item => Array.isArray((item as StructuredLyric).line))
+);
+
+// Selects one track of a kind; translations are intentionally limited to one display line.
+export const selectPreferredNavidromeStructuredLyric = (
+    items: StructuredLyric[] | null | undefined,
+    kind: 'main' | 'translation' | 'pronunciation' = 'main'
+): StructuredLyric | null => {
+    const candidates = items?.filter(item => item.kind === kind && hasNonEmptyLines(item)) ?? [];
+    if (kind === 'main') {
+        const fallbackCandidates = items?.filter(hasNonEmptyLines) ?? [];
+        return candidates.find(hasCueTiming) || candidates.find(hasEnhancedLineTiming)
+            || candidates.find(item => item.synced) || candidates[0]
+            || items?.find(item => hasNonEmptyLines(item) && hasCueTiming(item))
+            || fallbackCandidates.find(hasEnhancedLineTiming)
+            || fallbackCandidates.find(item => item.synced)
+            || fallbackCandidates[0]
+            || null;
+    }
+
+    return candidates.find(item => item.synced) || candidates[0] || null;
+};
+
+const getTrackTimedEntries = (lyrics: StructuredLyric | null): TimedTextEntry[] => {
+    if (!lyrics) {
+        return [];
+    }
+
+    return lyrics.line.flatMap(line => {
+        const startTime = getAdjustedTime(line.start, lyrics);
+        const text = line.value.trim();

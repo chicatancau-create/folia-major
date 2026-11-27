@@ -1,0 +1,64 @@
+     * faster than realtime on a fast machine and possibly slower than realtime on a slow one - so asking
+     * for it when the transition arms, a second before it runs, would guarantee it was never ready. Asked
+     * for at the top of the track instead, minutes rather than seconds.
+     *
+     * Deliberately fire-and-forget. Nothing waits on it and nothing fails if it does not finish: the
+     * session reads whatever is there when the gesture is scheduled and falls back to the master crossfade
+     * otherwise, which is what every build before stems did.
+     */
+    useEffect(() => {
+        if (!isEnabled || !currentSong || transition.mode !== 'automix') return;
+        if (!canSeparateStems()) return;
+
+        const next = resolveNextQueueSong(playQueue, currentSong, loopMode);
+        stemSongsRef.current = { from: currentSong, to: next };
+        // The same pair, told to the cache: it decides what to throw away when it runs out of room,
+        // and without this it can only go by age - which is how it came to evict the window a
+        // transition was about to ask for in order to store one for a transition already abandoned.
+        setWantedStems([
+            stemWindowKey(currentSong, 'tail'),
+            ...(next ? [stemWindowKey(next, 'head')] : []),
+        ]);
+        /*
+         * Nothing is separated until there is a sound to separate towards.
+         *
+         * `playerState` sat in this effect's dependency list without ever being read, which is worse
+         * than not being there: it looks like the gate it is not. So a restored session - the app
+         * opened, a track loaded, nothing playing and possibly nothing ever going to - spent two
+         * windows of htdemucs, twenty seconds and a multi-gigabyte peak apiece, on a transition that
+         * exists only if the listener presses play. Bytes cached to disk once would be worth
+         * speculating on; these are held in RAM and thrown away on quit.
+         *
+         * Above the wanted set, not below it: eviction and cancellation both read that, and leaving
+         * it stale while paused would let the cache throw away the pair the next blend is coming for.
+         *
+         * `tailSrc` is the other half of "there is sound", the same pair of conditions the analyser
+         * timer above uses. A transition in flight drops the player to IDLE for the whole lead while
+         * the outgoing deck plays on, and that is exactly when the pair AFTER it should be starting.
+         */
+        if (playerState !== PlayerState.PLAYING && tailSrc === null) return;
+        // Read through the same ref the session reads, so "still wanted" means exactly "still the
+        // pair a transition would use" - a skip rewrites this on the next render and every window
+        // queued for the abandoned pair stops before it reaches the model.
+        const stillPaired = (song: SongResult, end: 'from' | 'to') => () => {
+            const held = stemSongsRef.current[end];
+            return Boolean(held && getPlaybackSongKey(held) === getPlaybackSongKey(song));
+        };
+        // The outgoing end first: it carries the vocal exit, which is the half of the gesture the
+        // listening tests actually isolated. If only one window is ever ready this should be it -
+        // though the session needs both before it will use either.
+        void ensureStems({
+            song: currentSong,
+            role: 'tail',
+            audioUrl: audioSrc,
+            stillWanted: stillPaired(currentSong, 'from'),
+            readBytes: () => localBytesRef.current?.(currentSong) ?? Promise.resolve(null),
+        });
+        if (next) {
+            const prefetched = getPrefetchedData(next, audioQuality);
+            void ensureStems({
+                song: next,
+                role: 'head',
+                audioUrl: prefetched?.audioUrl && prefetched.audioUrl !== 'CACHED_IN_DB'
+                    ? prefetched.audioUrl
+                    : null,

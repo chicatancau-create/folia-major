@@ -1,0 +1,83 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { Line } from '@/types';
+import { hexOf, WHITE, type Rgb } from '@/components/visualizer/lumiere/color';
+import type { LightSprites } from '@/components/visualizer/lumiere/light/sprites';
+import { resolveLumierePalette } from '@/components/visualizer/lumiere/scene';
+import {
+    keywordBurstColor,
+    keywordLight,
+    keywordTints,
+    prepareLumiereKeywords,
+    resolveGlyphKeywordColors,
+} from '@/components/visualizer/lumiere/text/keywordColors';
+import { createLyricEcho } from '@/components/visualizer/lumiere/text/lyricEcho';
+import { createLyricWindow } from '@/components/visualizer/lumiere/text/lyricWindow';
+import { installFakeTextMeasure } from './lumiereFixtures';
+
+// test/unit/visualizer/lumiere/lumiereKeywordColors.test.ts
+// 绘光的关键字着色：主题 wordColors 经共用的 wordColoring 匹配到逐字颜色（中日韩短语、英文按词、重复出现、
+// 无匹配、开关关闭），与光色的比例混合保持发光观感，歌词窗口里只有点亮后的关键字带色，背景碎片带一点色。
+vi.mock('@/components/visualizer/lumiere/text/glyphLine', async importOriginal => {
+    const actual = await importOriginal<typeof import('@/components/visualizer/lumiere/text/glyphLine')>();
+    return {
+        ...actual,
+        buildGlyphLine: (_pixi: unknown, options: { text: string; fontPx: number }) => {
+            const chars = Array.from(options.text);
+            let x = 0;
+            const glyphs = chars.map(char => {
+                const width = options.fontPx * (actual.isUprightGlyph(char) ? 1 : 0.55);
+                const slice = { char, x, width, charX: x, charWidth: width, anchorX: 0.5, anchorY: 0.5, texture: {}, blank: char.trim() === '', upright: actual.isUprightGlyph(char) };
+                x += width;
+                return slice;
+            });
+            return { text: options.text, fontPx: options.fontPx, width: x, height: options.fontPx * 1.5, glyphs, destroy: () => undefined };
+        },
+    };
+});
+
+class FakeContainer {
+    children: FakeContainer[] = [];
+    visible = true;
+    alpha = 1;
+    rotation = 0;
+    tint = 0xffffff;
+    width = 0;
+    height = 0;
+    position = { x: 0, y: 0, set: (x: number, y: number) => { this.position.x = x; this.position.y = y; } };
+    scale = { x: 1, y: 1, set: (x: number, y = x) => { this.scale.x = x; this.scale.y = y; } };
+    skew = { x: 0, y: 0, set: (x: number, y: number) => { this.skew.x = x; this.skew.y = y; } };
+    anchor = { set: () => undefined };
+    label = '';
+    parent: FakeContainer | null = null;
+    addChild(...items: FakeContainer[]) { items.forEach(item => { (item as FakeContainer).parent = this; }); this.children.push(...items); return items[0]; }
+    addChildAt(item: FakeContainer, index: number) { (item as FakeContainer).parent = this; this.children.splice(index, 0, item); return item; }
+    removeChild(item: FakeContainer) { const index = this.children.indexOf(item); if (index >= 0) this.children.splice(index, 1); (item as FakeContainer).parent = null; return item; }
+    destroy() { this.children = []; }
+}
+class FakeSprite extends FakeContainer {
+    constructor(public texture?: unknown) { super(); }
+}
+class FakeGraphics extends FakeContainer {
+    clear() { return this; }
+    moveTo() { return this; }
+    lineTo() { return this; }
+    stroke() { return this; }
+}
+const pixi = { Container: FakeContainer, Sprite: FakeSprite, Graphics: FakeGraphics } as unknown as typeof import('pixi.js');
+// 歌词窗口折行时用 pretext 量字宽，node 里给它一个假的 OffscreenCanvas。
+installFakeTextMeasure();
+const sprites = { dot: {}, star: {}, bokeh: {}, streak: {}, destroy: () => undefined } as unknown as LightSprites;
+
+const RED = '#ff2040';
+const BLUE = '#3070ff';
+const WORD_COLORS = [
+    { word: '花火', color: RED },
+    { word: 'light', color: BLUE },
+];
+
+const line = (fullText: string, startTime: number): Line => {
+    const chars = Array.from(fullText);
+    return {
+        fullText,
+        startTime,
+        endTime: startTime + chars.length * 0.25,

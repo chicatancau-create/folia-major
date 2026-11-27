@@ -1,0 +1,74 @@
+                visibleShotIndex,
+                time,
+                transitionsEnabled,
+            );
+            scene.shots.forEach((shot, shotIndex) => {
+                const isShotActive = shotIndex === visibleShotIndex;
+                shot.container.visible = isShotActive;
+                if (!isShotActive) return;
+                updateSonnetShot(shot, time, width, height, 0, shotFrameContext);
+            });
+            if (scene.activeShotIndex !== visibleShotIndex) {
+                const previousShot = scene.shots[scene.activeShotIndex];
+                if (previousShot) unloadSonnetDisplayTree(previousShot.container);
+                scene.activeShotIndex = visibleShotIndex;
+            }
+            // Publish the active shot so the dev overlay's Sonnet tab can inspect it.
+            sonnetDebugState.activeShot = scene.shots[visibleShotIndex]?.debugInfo ?? null;
+            sonnetDebugState.paragraphIndex = index;
+
+            const isFinalScene = index === this.options.program.paragraphs.length - 1;
+            const lyricAlpha = isFinalScene && hasCredits ? creditsFrame.lyricAlpha : 1;
+            const transitionMotionScale = this.mod('transitionMotionScale');
+            const transitionBlurScale = this.mod('transitionBlurScale');
+            const transitionGlitchScale = this.mod('transitionGlitchScale');
+            scene.container.alpha = transitionFrame.alpha * lyricAlpha;
+            scene.container.pivot.set(width / 2, height / 2);
+            scene.container.position.set(
+                width / 2 + transitionFrame.x * width * transitionMotionScale,
+                height / 2 + transitionFrame.y * height * transitionMotionScale,
+            );
+            scene.container.scale.set(1 + (transitionFrame.scale - 1) * transitionMotionScale);
+            scene.container.rotation = transitionFrame.rotation * transitionMotionScale;
+            if (scene.transitionBlurFilter) {
+                scene.transitionBlurFilter.strength = transitionFrame.blur * transitionBlurScale;
+                scene.transitionBlurFilter.enabled = transitionFrame.blur > 0.01;
+            }
+            if (scene.transitionGlitchEffect) {
+                scene.transitionGlitchEffect.update(transitionFrame.glitch * transitionGlitchScale, transitionFrame.glitchSeed);
+                scene.transitionGlitchEffect.filter.enabled = transitionFrame.glitch > 0.01;
+            }
+
+            if (isFinalScene && hasCredits) {
+                this.outroBlur.update(scene, creditsFrame.lyricBlur);
+            }
+        });
+
+        if (!creditsFrame.active || !hasCredits) this.outroBlur.clear();
+        this.creditsContainer.visible = creditsFrame.active && hasCredits && !this.options.tuning.showOnlyText;
+        this.creditsContainer.alpha = creditsFrame.posterAlpha;
+        this.creditsContainer.position.set(
+            width / 2,
+            height / 2 + creditsFrame.posterOffsetY * height,
+        );
+        this.creditsContainer.scale.set(creditsFrame.posterScale);
+    };
+
+    renderOnce() {
+        if (this.destroyed || !this.app.canvas.isConnected) return;
+        this.renderFrame();
+        if (this.destroyed) return;
+        this.app.renderer.render(this.app.stage);
+    }
+
+    /**
+     * Hands the renderer a new track without rebuilding it. A rebuild re-initialises WebGL and the
+     * icon texture pool with the canvas out of the DOM, so the frame goes empty for the whole
+     * async build. Here the incoming theme's icons are warmed while the outgoing song is still
+     * rendering, and only the scene layer changes - under a cover, so the cut is never a hole.
+     *
+     * Resolves when the cover has faded back out.
+     */
+    async swapSong(next: SonnetSongContext, signal?: AbortSignal): Promise<void> {
+        if (this.destroyed) return;
+        // Nothing is on screen to protect: no scene has been sized yet, or the outgoing program

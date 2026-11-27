@@ -1,0 +1,98 @@
+import React, { Suspense, useCallback, useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { motionValue, type MotionValue } from 'framer-motion';
+import '@/index.css';
+import './modExportPage.css';
+import { DEFAULT_THEME } from '@/services/baseThemes';
+import { getVisualizerRegistryEntry, hasVisualizerMode } from '@/components/visualizer/registry';
+import { applyVisualizerTuning, type VisualizerTuningBundle } from '@/components/visualizer/tuningRegistry';
+import { reconcileFoliumClients } from '../folium/clientLoader';
+import { hydrateFoliumParamsForExport } from '../folium/paramStore';
+import type { ModRuntimeInfo } from '../types';
+import type { AudioBands, Line, Theme, VisualizerMode } from '@/types';
+import { NO_LYRIC_LINES } from '@/utils/lyrics/noLyricLines';
+
+// src/mods/export/modExportPage.tsx
+// Standalone hidden renderer for mod video export. It drives a chosen
+// visualizer on a synthetic clock (no real audio): the main process steps
+// time forward through window.__foliaModExport.renderFrame and captures the
+// transparent window after every frame has settled.
+
+interface ExportPageConfig {
+    lyricData: { lines: Line[] } | null;
+    visualizerMode: string;
+    visualizerTunings?: VisualizerTuningBundle | null;
+    theme: Theme | null;
+    songMeta: { title?: string; artist?: string } | null;
+    startSec?: number;
+    backgroundMode?: 'none' | 'theme';
+    transparent?: boolean;
+    /**
+     * Loaded mods with a client entry, injected by the export service. This
+     * window runs without a preload, so there is no mod bridge to ask - the
+     * clients have to arrive with the config and activate here (in the
+     * 'export' context) or a mod visualizerMode would silently fall back to a
+     * builtin one.
+     */
+    modClients?: ModRuntimeInfo[];
+    /** Folium parameter values (settings, tunings) the user sees in the app. */
+    foliumParams?: Record<string, Record<string, unknown>>;
+}
+
+const STATIC_AUDIO_BANDS: AudioBands = {
+    bass: motionValue(0),
+    lowMid: motionValue(0),
+    mid: motionValue(0),
+    vocal: motionValue(0),
+    treble: motionValue(0),
+};
+
+/*
+ * Finds the active line index for a timestamp: the last line whose
+ * [startTime, endTime) window contains t, or -1 outside any line.
+ */
+const findActiveLineIndex = (lines: Line[], tSec: number): number => {
+    let low = 0;
+    let high = lines.length - 1;
+    let candidate = -1;
+    while (low <= high) {
+        const mid = (low + high) >> 1;
+        const line = lines[mid];
+        if (tSec < line.startTime) {
+            high = mid - 1;
+        } else if (tSec >= line.endTime) {
+            low = mid + 1;
+        } else {
+            candidate = mid;
+            high = mid - 1;
+        }
+    }
+    // Lines are expected sorted; the binary search above returns the first
+    // line containing t. A final linear guard keeps safety for unsorted data.
+    if (candidate >= 0) {
+        return candidate;
+    }
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+        const line = lines[index];
+        if (line && tSec >= line.startTime && tSec < line.endTime) {
+            return index;
+        }
+    }
+    return -1;
+};
+
+const ModExportPage: React.FC = () => {
+    const [config, setConfig] = useState<ExportPageConfig | null>(null);
+    const [currentLineIndex, setCurrentLineIndex] = useState(-1);
+    const currentTimeRef = useRef<MotionValue<number>>(motionValue(0));
+    const audioPowerRef = useRef<MotionValue<number>>(motionValue(0));
+    const linesRef = useRef<Line[]>([]);
+
+    const applyLineIndex = useCallback((tSec: number) => {
+        const nextIndex = findActiveLineIndex(linesRef.current, tSec);
+        setCurrentLineIndex((previous) => (previous === nextIndex ? previous : nextIndex));
+    }, []);
+
+    const renderFrame = useCallback(async (tSec: number) => {
+        currentTimeRef.current.set(tSec);
+        applyLineIndex(tSec);

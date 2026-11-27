@@ -1,0 +1,110 @@
+const viewportCenter = (): WallHandoffPoint => (
+    typeof window === 'undefined'
+        ? { x: 0, y: 0 }
+        : { x: window.innerWidth / 2, y: window.innerHeight / 2 }
+);
+
+export const useWallHandoffStore = create<WallHandoffState>((set, get) => {
+    /** 只在会话还是 `id` 那一次时改它。 */
+    const patch = (id: number, next: Partial<WallHandoffSession>) => {
+        const session = get().session;
+        if (!session || session.id !== id) return null;
+        const updated = { ...session, ...next };
+        set({ session: updated });
+        return updated;
+    };
+
+    const finish = (id: number) => {
+        const session = get().session;
+        if (!session || session.id !== id) return;
+        clearTimer();
+        set({ session: null });
+    };
+
+    const schedule = (delayMs: number, run: () => void) => {
+        clearTimer();
+        timer = setTimeout(() => {
+            timer = null;
+            run();
+        }, Math.max(0, delayMs));
+    };
+
+    /** 开翻：定下起点与时刻，排好下一段。 */
+    const startWave = (id: number, origin: WallHandoffPoint | null) => {
+        const session = patch(id, { phase: 'flipping', origin: origin ?? viewportCenter(), startedAt: now() });
+        if (!session) return;
+        const { timing } = session;
+        const waveMs = session.mode === 'fade' ? timing.fadeMs : timing.waveMs;
+        if (session.direction === 'to-lattice') {
+            schedule(waveMs, () => finish(id));
+            return;
+        }
+        // 回资料库墙：淡入淡出交叉没有「缝张开、窗打开」那一段（缝与窗本来就开着）。
+        if (session.mode === 'fade') {
+            schedule(waveMs, () => finish(id));
+            return;
+        }
+        schedule(waveMs, () => {
+            if (!patch(id, { phase: 'opening' })) return;
+            schedule(timing.openMs, () => finish(id));
+        });
+    };
+
+    const tryStartToLattice = (id: number) => {
+        const session = get().session;
+        if (!session || session.id !== id || session.phase !== 'closing') return;
+        if (session.homeReady && session.latticeReady) startWave(id, session.origin);
+    };
+
+    return {
+        session: null,
+        homePeer: null,
+        latticePeer: null,
+        registerHomePeer: peer => {
+            set({ homePeer: peer });
+            return () => {
+                if (get().homePeer === peer) set({ homePeer: null });
+            };
+        },
+        registerLatticePeer: peer => {
+            set({ latticePeer: peer });
+            return () => {
+                if (get().latticePeer === peer) set({ latticePeer: null });
+            };
+        },
+        begin: ({ direction, mode, seeThrough, timing }) => {
+            clearTimer();
+            const id = nextSessionId;
+            nextSessionId += 1;
+            const session: WallHandoffSession = {
+                id,
+                direction,
+                mode,
+                phase: direction === 'to-lattice' ? 'closing' : 'waiting',
+                // 淡入淡出交叉：首页墙不合缝，一开始就算准备好。
+                homeReady: direction === 'to-lattice' && mode === 'fade',
+                latticeReady: false,
+                origin: null,
+                startedAt: null,
+                seeThrough,
+                align: null,
+                timing,
+            };
+            set({ session });
+            if (direction === 'to-lattice') {
+                schedule(timing.closeTimeoutMs, () => startWave(id, get().session?.origin ?? null));
+            } else {
+                schedule(timing.waitTimeoutMs, () => {
+                    const current = get().session;
+                    if (current?.id === id && current.phase === 'waiting') finish(id);
+                });
+            }
+            return id;
+        },
+        markHomeReady: (id, report = {}) => {
+            const session = get().session;
+            if (!session || session.id !== id || session.homeReady) return;
+            if (session.direction === 'to-lattice') {
+                patch(id, {
+                    homeReady: true,
+                    origin: report.origin ?? null,

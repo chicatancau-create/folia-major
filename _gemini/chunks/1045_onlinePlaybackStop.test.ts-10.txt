@@ -1,0 +1,62 @@
+    it('clears a failure toast the previous song raised while the new one was still loading', async () => {
+        const load = deferred<OnlineAudioSourceResult>();
+        loader.mockReturnValueOnce(load.promise);
+        const queue = controller();
+        const pending = queue.playSong(songs[1], songs);
+        await vi.waitFor(() => expect(loader).toHaveBeenCalledOnce());
+
+        // Song 1 still owns the deck until song 2 commits, so its late failure is shown.
+        queue.skipAfterPlaybackFailure({ reason: 'network', stage: 'refresh' }, { failedSongKey: getPlaybackSongKey(songs[0]) });
+        expect(message()).toMatchObject({ text: 'status.songNetworkFailed', persistent: true });
+
+        load.resolve({ kind: 'ok', audioSrc: 'https://cdn.example/2.mp3' });
+        await pending;
+        expect(queue.currentSongRef.current).toBe(getPlaybackSongKey(songs[1]));
+        expect(message()?.persistent).toBeFalsy();
+        expect(queue.shouldAutoPlayRef.current).toBe(true);
+    });
+
+    it('does nothing when the failed song is no longer current', () => {
+        const queue = controller();
+        queue.skipAfterPlaybackFailure({ reason: 'network', stage: 'refresh' }, { failedSongKey: getPlaybackSongKey(songs[1]) });
+        expect(message()).toBeNull();
+        expect(queue.pause).not.toHaveBeenCalled();
+        expect(window.setTimeout).not.toHaveBeenCalled();
+        expect(usePlaybackStore.getState().playerState).toBe(PlayerState.PLAYING);
+    });
+
+    // 同一首歌重新点播落地后 key 没变、代次变了：旧失败既不暂停新播放，也不弹窗。
+    it('does nothing for a failure from an earlier playback of the song that is playing again', () => {
+        const queue = controller();
+        playbackGenerationRef.current = 4;
+        queue.skipAfterPlaybackFailure({ reason: 'network', stage: 'refresh' }, {
+            failedSongKey: getPlaybackSongKey(songs[0]), failedGeneration: 3,
+        });
+        expect(message()).toBeNull();
+        expect(queue.pause).not.toHaveBeenCalled();
+        expect(usePlaybackStore.getState().playerState).toBe(PlayerState.PLAYING);
+    });
+
+    it('turns the buttons of a failure into a plain dismiss once the song has been played again', () => {
+        const retry = vi.fn();
+        const queue = controller();
+        queue.skipAfterPlaybackFailure({ reason: 'unknown', stage: 'media-element' }, {
+            failedSongKey: getPlaybackSongKey(songs[0]), failedGeneration: 0, retry,
+        });
+        const shown = message()!;
+        expect(shown).toMatchObject({ actionLabel: 'ui.retry', persistent: true });
+
+        playbackGenerationRef.current += 1;
+        shown.onAction?.();
+        expect(retry).not.toHaveBeenCalled();
+        expect(message()).toBeNull();
+    });
+
+    it('keeps the playbackErrorPrompt countdown when called without a failure', () => {
+        const queue = controller();
+        queue.skipAfterPlaybackFailure();
+        expect(window.setTimeout).toHaveBeenCalledOnce();
+        expect(message()).toMatchObject({ text: 'status.playbackErrorPrompt', persistent: true });
+        expect(queue.pause).not.toHaveBeenCalled();
+    });
+});

@@ -1,0 +1,73 @@
+        await expect(loginDialog(page)).toHaveAccessibleName('Scan with Netease App');
+        await expect(loginDialog(page).getByText('The local NetEase service is not running')).toBeVisible();
+        await expect(loginDialog(page).getByText('probe: xeapi key missing')).toBeVisible();
+        await driver.expectRestartLabel(page, 'Restart backend');
+        // 要码照常发出（后端没起来所以失败）：重试与状态文案被后端故障盖住，诊断照样给——
+        // 报告里有拉起的每一步与错误原文，重启解决不了时用户可以直接反馈。
+        await expect.poll(() => countCalls(page, 'create', ACCOUNT_NETEASE)).toBe(1);
+        await expect(retryButton(page)).toHaveCount(0);
+        await expect(failureHelpEntry(page)).toBeVisible();
+        await expect(statusText(page, 'error')).toHaveCount(0);
+        await expect(qrImage(page)).toHaveCount(0);
+
+        // 重启失败：故障留着，不要码。
+        await page.evaluate(() => window.__accountProbe!.setBackendRestart('error', 300));
+        await driver.restart(page);
+        await expect.poll(() => countCalls(page, 'backend-restart')).toBe(1);
+        await driver.expectRestartLabel(page, 'Restart backend');
+        await expect(loginDialog(page).getByText('The local NetEase service is not running')).toBeVisible();
+        expect(await countCalls(page, 'create', ACCOUNT_NETEASE)).toBe(1);
+
+        // 重启成功：故障消失，自动要码。
+        await page.evaluate(() => window.__accountProbe!.setBackendRestart('running', 600));
+        await driver.restart(page);
+        await driver.expectRestartLabel(page, 'Restarting…');
+        await expect(restartButton(page)).toBeDisabled();
+        await expect(loginDialog(page).getByText('The local NetEase service is not running')).toHaveCount(0);
+        await expect.poll(() => countCalls(page, 'create', ACCOUNT_NETEASE)).toBe(2);
+        await expect(statusText(page, 'waiting')).toBeVisible();
+        await expectQrKey(page, await lastKey(page, ACCOUNT_NETEASE));
+        expect(await countCalls(page, 'backend-restart')).toBe(2);
+    });
+});
+
+test.describe(`[${suite}] logout`, () => {
+    test.beforeEach(async ({ page, mount }) => {
+        await mountAccount(mount, page, suite);
+    });
+
+    test(`[${suite}] only the current signed-in provider offers logout, and it runs that provider's injected logout`, async ({ page }) => {
+        const logoutEntries = await driver.openLogoutEntries(page);
+        // beta 也已登录，但不是当前平台：没有登出入口。
+        await expect(logoutEntries).toHaveCount(1);
+        await driver.expectLogoutOn(page, ACCOUNT_ALPHA);
+
+        await driver.logoutCurrent(page, ACCOUNT_ALPHA);
+        await expect.poll(() => calls(page, 'host-logout')).toEqual([expect.objectContaining({ providerId: ACCOUNT_ALPHA })]);
+        await expect.poll(() => calls(page, 'auth-logout')).toEqual([expect.objectContaining({ providerId: ACCOUNT_ALPHA })]);
+        await expect.poll(() => accountStatus(page, ACCOUNT_ALPHA)).toBe('anonymous');
+        expect(await activeProvider(page)).toBe(ACCOUNT_ALPHA);
+        expect(await accountStatus(page, ACCOUNT_BETA)).toBe('authenticated');
+        await expect(driver.confirmDialog(page)).toHaveCount(0);
+
+        // 当前平台登出后（未登录）：没有任何登出入口。
+        await expect(await driver.openLogoutEntries(page)).toHaveCount(0);
+        await driver.closePicker(page);
+    });
+});
+}
+
+test.describe('[grid-only] stacking', () => {
+    test.beforeEach(async ({ page, mount }) => {
+        await mountAccount(mount, page, 'grid');
+    });
+
+    // 网格的切换器盖在登录弹窗之上，弹窗开着时还能选别的平台；TUI 的登录框是模态的（按键独占），没有这条路径。
+    test('[grid-only] a new sign-in stops the previous session first, keyed to the provider that started it', async ({ page }) => {
+        // 先给 gamma 要了码，再在菜单里选 quill（多方式，停在选方式、不要码）。
+        await GRID_DRIVER.selectProvider(page, ACCOUNT_GAMMA);
+        await expect(statusText(page, 'waiting')).toBeVisible();
+        const key = await lastKey(page, ACCOUNT_GAMMA);
+        await GRID_DRIVER.selectProvider(page, ACCOUNT_QUILL);
+        // A4 起（A3 的有意变化「单一在途登录」）：开始新的登录时先停掉旧会话——取消的是 gamma 的会话、交给 gamma，
+        // 而不是等到关窗；原先 gamma 的会话会在后台一直轮询，确认后替 gamma 登录。

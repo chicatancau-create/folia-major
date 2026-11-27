@@ -1,0 +1,90 @@
+     * `force`（开口落定）时无条件按含开口的可见范围裁剪一次，与相机补间落定时同理。真要裁剪才排一帧 setState。
+     */
+    const checkCull = useCallback((force = false) => {
+        const visible = getVisibleWorldBounds(frameRef.current);
+        if (visible && (force || needsRecull(visible, boundsRef.current))) scheduleRecull();
+    }, [frameRef, scheduleRecull]);
+
+    const stopCamera = useCallback(() => {
+        animationRef.current?.stop();
+        animationRef.current = null;
+    }, []);
+
+    /** 补间到一个视图中心；开始时把目的地并进裁剪范围，免得飞行途中墙是空的。 */
+    const tweenTo = useCallback((target: WallViewCenter, duration = BRAVAIS_CAMERA_TWEEN_S) => {
+        stopCamera();
+        const from = { ...frameRef.current.center };
+        if (Math.abs(target.x - from.x) < 0.5 && Math.abs(target.y - from.y) < 0.5) return;
+        const view = frameRef.current.view;
+        if (view) {
+            const destination = getViewWorldBounds(target, view, { seamWidth: frameRef.current.openWidth });
+            setBounds(current => {
+                if (!current) return destination;
+                const merged = {
+                    left: Math.min(current.left, destination.left),
+                    right: Math.max(current.right, destination.right),
+                    top: Math.min(current.top, destination.top),
+                    bottom: Math.max(current.bottom, destination.bottom),
+                };
+                return area(merged) > area(destination) * MAX_RESERVED_VIEWPORTS ? destination : merged;
+            });
+        }
+        if (reducedMotion || duration <= 0) {
+            moveTo(target, true);
+            return;
+        }
+        animationRef.current = animate(0, 1, {
+            duration,
+            ease: [0.22, 1, 0.36, 1],
+            onUpdate: progress => {
+                frameRef.current.center = {
+                    x: from.x + (target.x - from.x) * progress,
+                    y: from.y + (target.y - from.y) * progress,
+                };
+                syncPointerCamera();
+                renderFrame();
+            },
+            onComplete: () => {
+                animationRef.current = null;
+                moveTo(target, true);
+            },
+        });
+    }, [frameRef, moveTo, reducedMotion, renderFrame, stopCamera, syncPointerCamera]);
+
+    // B7 有限拼贴的相机范围：拖动中超出范围按阻尼走（弹性），惯性与滚轮硬钳制，松手后补间回范围里。
+    const rangeRef = useRef<WallCameraRange | null>(null);
+    const draggingRef = useRef(false);
+    const constrain = useCallback((center: WallViewCenter): WallViewCenter => {
+        const range = rangeRef.current;
+        if (!range) return center;
+        if (draggingRef.current) {
+            return { x: rubberBand(center.x, range.minX, range.maxX), y: rubberBand(center.y, range.minY, range.maxY) };
+        }
+        return {
+            x: Math.min(range.maxX, Math.max(range.minX, center.x)),
+            y: Math.min(range.maxY, Math.max(range.minY, center.y)),
+        };
+    }, []);
+    /** 落回范围里（松手、进入有限态）。 */
+    const settle = useCallback(() => {
+        const range = rangeRef.current;
+        if (!range) return;
+        const { center } = frameRef.current;
+        const target = {
+            x: Math.min(range.maxX, Math.max(range.minX, center.x)),
+            y: Math.min(range.maxY, Math.max(range.minY, center.y)),
+        };
+        if (Math.abs(target.x - center.x) > 0.5 || Math.abs(target.y - center.y) > 0.5) tweenTo(target);
+    }, [frameRef, tweenTo]);
+    /** 有限态给范围，回到无限态给 null；settle 为真时立即落回范围里。 */
+    const setRange = useCallback((range: WallCameraRange | null, settleNow = false) => {
+        rangeRef.current = range;
+        if (range && settleNow) settle();
+    }, [settle]);
+
+    // 拖动与滚轮：wall 的 hook 交回平移相机，换算成视图中心再走同一条 moveTo。
+    const applyCamera = useCallback((next: LatticeCamera, updateBounds?: boolean) => {
+        const view = frameRef.current.view;
+        if (!view) return;
+        moveTo(constrain(viewCenterFromCamera(next, view)), Boolean(updateBounds));
+    }, [constrain, frameRef, moveTo]);

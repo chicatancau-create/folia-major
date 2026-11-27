@@ -1,0 +1,96 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { Readable } = require('stream');
+const { pipeline } = require('stream/promises');
+const { resolveFfmpeg, TRANSCODE_RUNTIME_DIR } = require('../modSystem/ffmpeg.cjs');
+const { transcodeAudioFile } = require('./runner.cjs');
+const {
+    buildTranscodeCacheKey,
+    clearTranscodeCacheEntries,
+    getTranscodeCacheDirectory,
+    listTranscodeCacheEntries,
+    publishCacheEntry,
+    readValidCacheEntry,
+    removeTranscodeCacheEntry,
+    removeInvalidTranscodeCacheEntries,
+} = require('./cache.cjs');
+const { TRANSCODE_PROTOCOL_SCHEME, registerTranscodeProtocol } = require('./protocol.cjs');
+
+// Coordinates trusted temporary files, de-duplicated FFmpeg jobs, cache publication and IPC.
+
+const MAX_SOURCE_BYTES = 2 * 1024 * 1024 * 1024;
+const REQUEST_ID_PATTERN = /^[a-zA-Z0-9:_-]{1,160}$/;
+/** Active deck, warm deck, and enough slack for a transition to hold both ends. */
+const MAX_PINNED_CACHE_KEYS = 4;
+
+const safeExtension = fileName => {
+    const extension = path.extname(String(fileName || '')).toLowerCase();
+    return /^\.[a-z0-9]{1,8}$/.test(extension) ? extension : '.audio';
+};
+
+const validateSource = source => {
+    if (!source || (source.kind !== 'local' && source.kind !== 'navidrome')) return false;
+    if (typeof source.songKey !== 'string' || source.songKey.length < 1 || source.songKey.length > 512) return false;
+    if (typeof source.sourceRevision !== 'string' || source.sourceRevision.length < 1 || source.sourceRevision.length > 1024) return false;
+    if (source.kind === 'local') return source.data instanceof ArrayBuffer || ArrayBuffer.isView(source.data);
+    if (source.data instanceof ArrayBuffer || ArrayBuffer.isView(source.data)) return true;
+    try {
+        const url = new URL(source.url);
+        return url.protocol === 'http:' || url.protocol === 'https:';
+    } catch {
+        return false;
+    }
+};
+
+const shouldUseWavFallback = error => /(?:Unknown encoder|Requested output format).*flac/i.test(String(error?.message || ''));
+
+const createTranscodeService = ({ app, protocol, net, spawnProcess, onCacheWrite } = {}) => {
+    const cacheDirectory = getTranscodeCacheDirectory(app.getPath('userData'));
+    const temporaryRoot = path.join(cacheDirectory, 'tmp');
+    const jobs = new Map();
+    const requestJobs = new Map();
+    // Keys the renderer is playing from. A fully buffered media element stops reading the file, so
+    // its mtime goes stale and an LRU prune would drop the entry out from under playback.
+    const pinnedCacheKeys = new Set();
+    let ffmpegPromise = null;
+    const pendingJobs = [];
+    let isJobRunning = false;
+
+    const pinCacheKey = cacheKey => {
+        pinnedCacheKeys.delete(cacheKey);
+        pinnedCacheKeys.add(cacheKey);
+        while (pinnedCacheKeys.size > MAX_PINNED_CACHE_KEYS) {
+            pinnedCacheKeys.delete(pinnedCacheKeys.values().next().value);
+        }
+    };
+    const getPinnedCacheKeys = () => [...pinnedCacheKeys];
+
+    const log = (level, event, details = {}) => {
+        const writer = level === 'warn' ? console.warn : console.info;
+        writer('[TranscodeFallback]', event, details);
+    };
+
+    const pumpQueue = async () => {
+        if (isJobRunning) return;
+        const pending = pendingJobs.shift();
+        if (!pending) return;
+        isJobRunning = true;
+        try {
+            pending.resolve(await pending.run());
+        } catch (error) {
+            pending.reject(error);
+        } finally {
+            isJobRunning = false;
+            void pumpQueue();
+        }
+    };
+
+    const enqueue = (run, priority) => new Promise((resolve, reject) => {
+        pendingJobs.push({ run, resolve, reject, priority });
+        pendingJobs.sort((left, right) => left.priority - right.priority);
+        void pumpQueue();
+    });
+
+    // The protocol is registered before any filesystem work: cached entries stay servable even when

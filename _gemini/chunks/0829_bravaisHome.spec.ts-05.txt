@@ -1,0 +1,66 @@
+    test('typing on a home tab filters its wall into a finite collage through the narrow seam input, without any request', async ({ page }) => {
+        await expect(filterField(page)).toHaveCount(0);
+        await page.evaluate(() => window.__homeProbe!.clearLog());
+        await blur(page);
+        await page.keyboard.press('o');
+        await expect(filterInput(page)).toBeFocused();
+        await page.keyboard.type('wned');
+        await expect(filterInput(page)).toHaveValue('owned');
+        await expect.poll(() => page.evaluate(() => window.__homeProbe!.getQuery())).toBe('owned');
+        // 缝还是首页窄缝（不是搜索），墙退化为有限拼贴：只剩匹配的那张、不重复。
+        await expect(seam(page)).toHaveAttribute('data-bravais-seam', 'home');
+        await settled(page);
+        await expect.poll(() => wallCards(page)).toEqual(['card:playlist:owned']);
+        await expect(filterField(page).locator('[data-bravais-filter-count]')).toHaveText('1 / 5');
+        // 过滤不发请求、不走搜索提交。
+        expect(await page.evaluate(() => window.__homeProbe!.requests())).toEqual([]);
+        expect(await calls(page, 'searchCommitted')).toEqual([]);
+
+        // Esc：先清空（翻回无限拼贴），再结束输入（输入位收起，窄缝不留它）。
+        await page.keyboard.press('Escape');
+        await expect.poll(() => page.evaluate(() => window.__homeProbe!.getQuery())).toBe('');
+        await settled(page);
+        await expect.poll(async () => {
+            const cards = await wallCards(page);
+            return new Set(cards).size < cards.length;
+        }).toBe(true);
+        await page.keyboard.press('Escape');
+        await expect(filterField(page)).toHaveCount(0);
+    });
+
+    test('search and filter are told apart: the online search is its own box, the page filter its own line', async ({ page }) => {
+        // 搜索在线平台：`/`（或工具格的 ⌕）把缝换成搜索态——放大镜、带框的输入框、「搜索在线平台」、面包屑「书库 › 搜索」。
+        await blur(page);
+        await page.keyboard.press('/');
+        await expect(seam(page)).toHaveAttribute('data-bravais-seam', 'search');
+        const search = seam(page).locator('[data-bravais-input-kind="search"]');
+        await expect(search.locator('input[name="bravais-search"]')).toHaveAttribute('placeholder', 'Search online platforms');
+        await expect(search.locator('[data-bravais-seam-action="submit-search"]')).toBeVisible();
+        await expect(filterField(page)).toHaveCount(0);
+        await seam(page).locator('[data-bravais-seam-action="close-search"]').click();
+        await expect(seam(page)).toHaveAttribute('data-bravais-seam', 'home');
+        await expect(seam(page).locator('.bravais-seam-tools [data-bravais-seam-action="search"]')).toHaveAttribute('aria-label', 'Search online platforms');
+
+        // 过滤当前页：「⋯」里的「过滤当前页」（或直接打字）在窄缝里叫出下划线输入位，缝不换形态。
+        await runMenuItem(page, 'filter');
+        await expect(filterInput(page)).toBeFocused();
+        await expect(filterInput(page)).toHaveAttribute('placeholder', 'Filter this page');
+        await expect(seam(page)).toHaveAttribute('data-bravais-seam', 'home');
+        await expect(seam(page).locator('[data-bravais-input-kind="search"]')).toHaveCount(0);
+        // 输入位里 `/` 只是一个字符（焦点在输入框里，不开搜索）。
+        await page.keyboard.type('a/b');
+        await expect(filterInput(page)).toHaveValue('a/b');
+        await expect(seam(page)).toHaveAttribute('data-bravais-seam', 'home');
+        await expect.poll(() => page.evaluate(() => window.__homeProbe!.getQuery())).toBe('a/b');
+    });
+
+    test('the directory panel shows the same page filter; closing the panel keeps the words', async ({ page }) => {
+        await showLocal(page);
+        await blur(page);
+        await page.keyboard.press('b');
+        await page.keyboard.type('eta');
+        await expect(filterInput(page)).toHaveValue('beta');
+        await settled(page);
+        await expect.poll(() => wallCards(page)).toEqual([`card:folder:${homeFolderId('Music/Beta')}`]);
+        await page.keyboard.press('ArrowDown');
+        await runMenuItem(page, 'directory');

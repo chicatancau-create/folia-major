@@ -1,0 +1,52 @@
+        const body = { model: 'model', response_format: { type: 'json_object' } };
+        await send(body, fetchImpl as typeof fetch);
+        await send(body, fetchImpl as typeof fetch);
+        expect(bodies.map((item) => Boolean(item.response_format))).toEqual([true, false, false]);
+
+        resetOpenAICompatibleCapabilities();
+        const limited = vi.fn(async () => Response.json({
+            error: { message: 'Concurrency limit exceeded: response_format not supported' },
+        }, { status: 429 }));
+        const response = await send(body, limited as typeof fetch);
+        expect(response.status).toBe(429);
+        expect(limited).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('feature reasoning policy', () => {
+    const theme = {
+        name: 'test', description: 'test', backgroundColor: '#ffffff', primaryColor: '#111111',
+        accentColor: '#ff0000', secondaryColor: '#555555', wordColors: [], lyricsIcons: [],
+    };
+
+    it('leaves DeepSeek theme reasoning at its default', async () => {
+        const bodies: any[] = [];
+        const fetchImpl = vi.fn(async (_url, init) => {
+            bodies.push(JSON.parse(String(init?.body)));
+            return Response.json({ choices: [{ message: { content: JSON.stringify({ light: theme, dark: theme }) } }] });
+        });
+        vi.stubGlobal('fetch', fetchImpl);
+        const response = await handleGenerateOpenAITheme(new Request('https://app.test', {
+            method: 'POST', body: JSON.stringify({ lyricsText: 'hello' }),
+        }), {
+            OPENAI_API_KEY: 'key', OPENAI_API_URL: 'https://api.deepseek.com/v1',
+            OPENAI_API_MODEL: 'deepseek-v4-flash',
+        });
+        expect(response.status).toBe(200);
+        expect(bodies[0].thinking).toBeUndefined();
+    });
+
+    it('asks DeepSeek to disable reasoning for lyric segmentation', async () => {
+        const bodies: any[] = [];
+        const fetchImpl = vi.fn(async (_url, init) => {
+            bodies.push(JSON.parse(String(init?.body)));
+            return Response.json({ choices: [{ finish_reason: 'stop', message: { content: '{"lines":[["hello"]]}' } }] });
+        });
+        await segmentLyricLines(['hello'], {
+            AI_PROVIDER: 'openai', OPENAI_API_KEY: 'key', OPENAI_API_URL: 'https://api.deepseek.com/v1',
+            OPENAI_API_MODEL: 'deepseek-v4-flash',
+        }, fetchImpl);
+
+        expect(bodies[0].thinking).toEqual({ type: 'disabled' });
+    });
+});

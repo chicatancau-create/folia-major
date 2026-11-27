@@ -1,0 +1,60 @@
+        expect(requestFactory).not.toHaveBeenCalled();
+        await bridge.request('logout');
+        expect(store.get(SESSION_KEY)).toBeUndefined();
+        expect(await bridge.request('login_status')).toEqual({ ok: true, data: null });
+    });
+    it.each([false, true])('keeps credentials in memory for unavailable/basic_text encryption (%s)', basicText => {
+        const store = createStore();
+        const repository = createSessionRepository({ store, safeStorage: { ...cipher(), isEncryptionAvailable: () => basicText,
+            getSelectedStorageBackend: () => 'basic_text' }, warn: vi.fn() });
+        repository.set(account);
+        expect(repository.get().token).toBe('fixture-private');
+        expect(store.get(SESSION_KEY)).toBeUndefined();
+    });
+    it('uses the package to clear a rejected persisted session', async () => {
+        const store = createStore(), safeStorage = cipher();
+        createSessionRepository({ store, safeStorage }).set(account);
+        const wire = createWire(() => ({ code: 11012, data: { token: 'fixture-private' } }));
+        const bridge = createBodianApiBridge({ store, safeStorage, requestFactory: wire.factory });
+        const result = await bridge.request('user_albums');
+        expect(result).toMatchObject({ ok: false, error: { code: 'auth-required' } });
+        expect(JSON.stringify(result)).not.toContain('fixture-private');
+        expect(store.get(SESSION_KEY)).toBeUndefined();
+    });
+    it('preserves the package region restriction and encrypted session through the bridge', async () => {
+        const store = createStore(), safeStorage = cipher();
+        createSessionRepository({ store, safeStorage }).set(account);
+        const sealed = store.get(SESSION_KEY);
+        const wire = createWire(({ url }: { url: URL }) => url.pathname.endsWith('/checkRight')
+            ? { code: 200, data: { status: 1 } }
+            : { code: 407, msg: '由于版权保护，该资源仅限中国大陆地区使用' });
+        const bridge = createBodianApiBridge({ store, safeStorage, requestFactory: wire.factory });
+        expect(await bridge.request('audio', { id: '123' })).toEqual({ ok: false, error: {
+            code: 'region-restricted', message: '由于版权保护，该资源仅限中国大陆地区使用',
+        } });
+        expect(store.get(SESSION_KEY)).toBe(sealed);
+    });
+    it('registers only successful audio results with the media policy', async () => {
+        const policy = createBodianMediaPolicy(), url = 'https://audio.example.test/full.mp3';
+        const request = vi.fn().mockResolvedValueOnce({ ok: true, data: { url } }).mockResolvedValueOnce({ ok: false, error: { code: 'network' } });
+        const register = vi.fn(policy.register);
+        const bridge = createBodianApiBridge({ store: createStore(), apiFactory: () => ({ request }), onAudioSource: register });
+        await bridge.request('audio', { id: '123' }); await bridge.request('audio', { id: '456' });
+        expect(register).toHaveBeenCalledTimes(1);
+        expect(policy.allows({ url, resourceType: 'media', method: 'GET' })).toBe(true);
+        expect(policy.allows({ url: 'https://other.example.test/full.mp3', resourceType: 'media', method: 'GET' })).toBe(false);
+    });
+
+    it.each(['https://img4.kuwo.cn/star/cover.jpg', 'http://img1.kwcdn.kuwo.cn/star/userpl2015/cover.jpg'])(
+        'allows cross-origin image and canvas loads for %s', url => {
+            const policy = createBodianMediaPolicy();
+            for (const resourceType of ['image', 'xhr']) {
+                expect(policy.allows({ url, resourceType, method: 'GET' })).toBe(true);
+                expect(policy.allows({ url, resourceType, method: 'POST' })).toBe(false);
+            }
+        },
+    );
+    it('does not expand cover CORS to unrelated hosts, scripts or API responses', () => {
+        const policy = createBodianMediaPolicy();
+        for (const url of ['https://kuwo.cn/account', 'https://bd-api.kuwo.cn/api/user',
+            'https://img1.kuwo.cn.evil.test/cover.jpg', 'https://img1.kuwo.cn/script.js']) {

@@ -1,0 +1,58 @@
+import { createRequire } from 'node:module';
+import { describe, expect, it, vi } from 'vitest';
+
+// test/unit/electron/bodianApiBridge.test.ts — host persistence and IPC; protocol tests live in the API repository.
+
+const require = createRequire(import.meta.url);
+const { createBodianApiBridge } = require('../../../electron/bodianApiBridge.cjs');
+const { createSessionRepository, SESSION_KEY } = require('../../../electron/bodian/session.cjs');
+const { createBodianMediaPolicy } = require('../../../electron/bodian/mediaCors.cjs');
+const { createWire } = require('../../helpers/bodianWire.cjs');
+const createStore = () => {
+    const values = new Map<string, unknown>();
+    return { get: (key: string) => values.get(key), set: (key: string, value: unknown) => values.set(key, value), delete: (key: string) => values.delete(key) };
+};
+const cipher = () => ({ isEncryptionAvailable: () => true,
+    encryptString: (text: string) => Buffer.from(Buffer.from(text).map(byte => byte ^ 0xa5)),
+    decryptString: (data: Buffer) => Buffer.from(data.map(byte => byte ^ 0xa5)).toString() });
+const account = { uid: '123', token: 'fixture-private', user: { id: '123', nickname: 'Fixture', avatarUrl: '' } };
+
+describe('Bodian desktop bridge', () => {
+    it('rejects unregistered IPC operations before calling the package', async () => {
+        const request = vi.fn();
+        const bridge = createBodianApiBridge({ store: createStore(), apiFactory: () => ({ request }) });
+        for (const [operation, params] of [['fetch', {}], ['constructor', {}], ['subscribe_playlist', {}]]) {
+            expect(await bridge.request(operation, params)).toMatchObject({ ok: false });
+        }
+        expect(request).not.toHaveBeenCalled();
+    });
+    it('delegates parameter validation to the package before any network request', async () => {
+        const requestFactory = vi.fn();
+        const bridge = createBodianApiBridge({ store: createStore(), requestFactory });
+        for (const params of [null, [], { query: {} }, { query: 'x', limit: {} }]) {
+            expect(await bridge.request('search', params)).toMatchObject({ ok: false, error: { code: 'invalid-response' } });
+        }
+        expect(requestFactory).not.toHaveBeenCalled();
+    });
+    it('injects the host dependencies and preserves package errors', async () => {
+        const result = { ok: false, error: { code: 'auth-required', message: 'Sign in required' } };
+        const apiFactory = vi.fn((_options: unknown) => ({ request: vi.fn().mockResolvedValue(result) }));
+        const requestFactory = vi.fn();
+        const bridge = createBodianApiBridge({ store: createStore(), apiFactory, requestFactory });
+        expect(apiFactory.mock.calls[0][0]).toMatchObject({ deviceId: expect.stringMatching(/^[a-f0-9]{32}$/), requestFactory });
+        expect(await bridge.request('user_albums')).toEqual(result);
+    });
+    it('sanitizes unexpected exceptions', async () => {
+        const bridge = createBodianApiBridge({ store: createStore(), apiFactory: () => ({ request: () => { throw new Error('fixture-private'); } }) });
+        const result = await bridge.request('search', { query: 'test' });
+        expect(result.ok).toBe(false);
+        expect(JSON.stringify(result)).not.toContain('fixture-private');
+    });
+    it('retains V2 encrypted sessions and the device identifier across recreation', async () => {
+        const store = createStore(), safeStorage = cipher();
+        const saved = createSessionRepository({ store, safeStorage }); saved.set(account);
+        expect(Buffer.from(String(store.get(SESSION_KEY)), 'base64').toString()).not.toContain('fixture-private');
+        const requestFactory = vi.fn();
+        const bridge = createBodianApiBridge({ store, safeStorage, requestFactory });
+        expect(await bridge.request('login_status')).toEqual({ ok: true, data: account.user });
+        expect(createSessionRepository({ store, safeStorage }).deviceId).toBe(saved.deviceId);

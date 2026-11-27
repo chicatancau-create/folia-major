@@ -1,0 +1,83 @@
+import { useCallback, useEffect, useRef } from 'react';
+import type { Dispatch, MutableRefObject, RefObject, SetStateAction } from 'react';
+import { PlayerState } from '../types';
+import { setStatusMessage as setStatusMsg } from '../stores/useStatusMessageStore';
+import { setPlayerState } from '../stores/usePlaybackStore';
+import { useTranslation } from 'react-i18next';
+import { usePlaybackStore } from '../stores/usePlaybackStore';
+import { currentTime } from '../stores/motionSignals';
+import { markProgrammaticPause, playbackFade, type PlaybackFadeSettleReason } from '../services/playbackFade';
+import { getPlaybackSongKey } from '../utils/appPlaybackGuards';
+import { getPlaybackFailureMessage, isPlaybackFailureStatus } from '../services/playbackRecovery/playbackFailurePolicy';
+import type { OnlineRecoveryOptions, OnlineRecoveryResult, PlaybackFailure } from '../types/playbackFailure';
+
+// src/hooks/usePlaybackTransportController.ts
+
+type UsePlaybackTransportControllerParams = {
+    stageActiveEntryKind: string | null;
+    isNowPlayingStageActive: boolean;
+    audioRef: RefObject<HTMLAudioElement | null>;
+    audioContextRef: MutableRefObject<AudioContext | null>;
+    stageLyricsClockRef: MutableRefObject<{
+        startTimeSec: number;
+        endTimeSec: number;
+        baseTimeSec: number;
+        startedAtMs: number | null;
+    }>;
+    setupAudioAnalyzer: () => void;
+    syncOutputGain: (targetVolume: number, smoothing?: number) => void;
+    getTargetPlaybackVolume: () => number;
+    shouldRefreshCurrentOnlineAudioSource: () => boolean;
+    recoverOnlinePlaybackSource: (options: OnlineRecoveryOptions) => Promise<OnlineRecoveryResult>;
+    getSyntheticStageLyricsTime: () => number;
+    syncStageLyricsClock: (timeSec: number, endTimeSec: number, nextPlayerState: PlayerState, startTimeSec?: number) => void;
+    /**
+     * Handles a pause that lands during an automix blend, returning true when it did.
+     *
+     * Mid-blend `audioRef` names the deck the next track is ARRIVING on, so the pause below would
+     * stop a deck the listener cannot hear and leave the one they can hear playing on into the
+     * next song - "I pressed pause and it jumped to the next track". This cancels the blend back
+     * onto the deck still sounding the displayed track and pauses that, the same cancel a mid-blend
+     * seek uses. Returns false (and the ordinary pause runs) when no blend is in flight.
+     */
+    pauseDuringTransition?: () => boolean;
+    /** True while a blend is audible on the deck no control points at. Such a pause still needs the fade. */
+    isTransitionAudible?: () => boolean;
+};
+
+// Owns play and pause transport behavior across main playback and Stage lyric-only playback.
+export function usePlaybackTransportController({
+    stageActiveEntryKind,
+    isNowPlayingStageActive,
+    audioRef,
+    audioContextRef,
+    stageLyricsClockRef,
+    setupAudioAnalyzer,
+    syncOutputGain,
+    getTargetPlaybackVolume,
+    shouldRefreshCurrentOnlineAudioSource,
+    recoverOnlinePlaybackSource,
+    getSyntheticStageLyricsTime,
+    syncStageLyricsClock,
+    pauseDuringTransition,
+    isTransitionAudible,
+}: UsePlaybackTransportControllerParams) {
+    // Read here rather than passed in: store fields, a module-level motion signal, or i18n.
+    const { t } = useTranslation();
+    const activePlaybackContext = usePlaybackStore(state => state.activePlaybackContext);
+    const audioSrc = usePlaybackStore(state => state.audioSrc);
+    const duration = usePlaybackStore(state => state.duration);
+    const transportRevision = useRef(0);
+    const wantsPlayback = useRef(false);
+    useEffect(() => () => {
+        transportRevision.current++;
+        wantsPlayback.current = false;
+    }, []);
+
+    const resumePlayback = useCallback(async () => {
+        if (isNowPlayingStageActive) {
+            return;
+        }
+        const revision = ++transportRevision.current;
+        wantsPlayback.current = true;
+

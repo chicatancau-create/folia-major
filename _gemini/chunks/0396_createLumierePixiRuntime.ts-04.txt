@@ -1,0 +1,96 @@
+        const creditsFrame = this.credits.resolveFrame(time, program, this.options.metadata);
+        if (!builtThisFrame && !this.songSwap.active) {
+            // 一帧只做一件贵的事，按优先级：释放换下的场景 → 预建下一段 → 片尾卡 → 预建上一段。
+            const next = frames.activeIndex + 1;
+            const previous = frames.activeIndex - 1;
+            if (this.sceneCache.hasRetired) {
+                this.sceneCache.drainRetired();
+            } else if (next < program.paragraphs.length && !this.sceneCache.has(next)) {
+                this.sceneCache.ensure(next);
+            } else if (this.credits.needsBuild(time, program, this.options.metadata)) {
+                this.credits.build(this.creditBuildContext(theme));
+            } else if (previous >= 0 && !this.sceneCache.has(previous)) {
+                this.sceneCache.ensure(previous);
+            }
+        }
+        if (creditsFrame.active && !this.credits.built && this.credits.hasMetadata(this.options.metadata)) {
+            this.credits.build(this.creditBuildContext(theme));
+        }
+
+        const lyricAlpha = creditsFrame.active ? creditsFrame.lyricAlpha : 1;
+        const lyricBlur = creditsFrame.active ? creditsFrame.lyricBlur : 0;
+        const blurResolution = this.renderResolution * 0.5;
+        this.sceneCache.forEach((entry, index) => {
+            // 同时在画的段落最多两三个，直接找，不必每帧建一张表。
+            const layer = frames.layers.find(candidate => candidate.index === index);
+            const alpha = (layer?.alpha ?? 0) * lyricAlpha;
+            entry.holder.visible = alpha > 0.002;
+            if (!entry.holder.visible || !layer) return;
+            entry.unit.update(time);
+            applyLumiereLayerFrame(this.pixi, entry, {
+                alpha,
+                scale: layer.scale,
+                blur: Math.max(layer.blur, lyricBlur),
+            }, blurResolution);
+        });
+        this.credits.update(time, creditsFrame, this.width, this.height);
+    };
+
+    private creditBuildContext(theme: Theme) {
+        return {
+            width: this.width,
+            height: this.height,
+            resolution: this.renderResolution,
+            theme,
+            metadata: this.options.metadata,
+            tuning: this.sceneTuning,
+            quality: this.quality,
+        };
+    }
+
+    renderOnce() {
+        if (this.destroyed || !this.app.canvas.isConnected) return;
+        this.renderFrame();
+        if (this.destroyed) return;
+        this.app.renderer.render(this.app.stage);
+    }
+
+    /**
+     * 换歌：新歌当前段落的场景在第一帧建好（旧歌还在画），第二帧切过去；换下的场景之后一帧销毁一个。
+     * 不是真正的换歌（同一个 seed：主题改了、歌词晚到）、暂停中、还没有画面时直接替换。
+     */
+    swapSong(next: LumiereSongContext, signal?: AbortSignal): Promise<void> {
+        if (this.destroyed) return Promise.resolve();
+        if (
+            next.seed === this.options.song.seed
+            || this.songSwap.active
+            || this.width === 0
+            || this.sceneCache.size === 0
+            || this.options.paused
+            || signal?.aborted
+        ) {
+            this.commitSong(next, null);
+            if (this.options.paused) this.renderOnce();
+            return Promise.resolve();
+        }
+        return this.songSwap.begin(next, signal);
+    }
+
+    /** 交接的第一帧：离屏建好新歌当前段落的场景（不进缓存，旧歌的场景被换下时它不受影响）。 */
+    private stageSong(song: LumiereSongContext) {
+        const index = findLumiereParagraphIndexAtTime(song.program, this.options.currentTime.get());
+        if (index < 0 || index >= song.program.paragraphs.length) return null;
+        const entry = this.buildEntry(song, index);
+        entry.holder.visible = false;
+        this.sceneLayer.addChild(entry.holder);
+        return entry;
+    }
+
+    private commitSong(next: LumiereSongContext, staged: LumiereSceneEntry | null) {
+        const themeChanged = next.theme !== this.options.song.theme;
+        this.options.song = next;
+        if (staged) {
+            this.sceneCache.retireAll();
+            this.sceneCache.adopt(staged.index, staged);
+            this.activeIndex = staged.index;
+        } else {

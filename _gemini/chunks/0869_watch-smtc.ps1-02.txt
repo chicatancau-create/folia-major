@@ -1,0 +1,71 @@
+        $Snapshot.LastUpdatedTime.ToLocalTime().ToString('HH:mm:ss.fff')
+    } else {
+        '-'
+    }
+
+    Write-Output (
+        '{0} FOUND current={1} source={2} status={3} title={4} artist={5} album={6} track={7} artwork={8} position={9}/{10} timelineUpdated={11}' -f
+        $Timestamp,
+        $Snapshot.IsCurrent.ToString().ToLowerInvariant(),
+        (Format-SmtcText $Snapshot.SourceAppId),
+        $Snapshot.PlaybackStatus,
+        (Format-SmtcText $Snapshot.Title),
+        (Format-SmtcText $Snapshot.Artist),
+        (Format-SmtcText $Snapshot.Album),
+        $Snapshot.TrackNumber,
+        $Snapshot.HasThumbnail.ToString().ToLowerInvariant(),
+        $position,
+        $endTime,
+        $updatedAt
+    )
+}
+
+try {
+    $manager = Wait-WinRtOperation -Operation $managerType::RequestAsync() -ResultType $managerType
+} catch {
+    $detail = $_.Exception.InnerException.Message
+    if ([string]::IsNullOrWhiteSpace($detail)) { $detail = $_.Exception.Message }
+    throw "Could not connect to the Windows SMTC session manager: $detail"
+}
+$mode = if ($AllSessions) { 'all sessions' } else { "source '$SourceAppId'" }
+Write-Output "Monitoring SMTC $mode every $IntervalMs ms. Press Ctrl+C to stop."
+
+do {
+    $timestamp = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff')
+
+    try {
+        $sessions = @($manager.GetSessions())
+        $currentSession = $manager.GetCurrentSession()
+        $currentSourceAppId = if ($currentSession) { [string]$currentSession.SourceAppUserModelId } else { $null }
+        $matchingSessions = if ($AllSessions) {
+            $sessions
+        } else {
+            @($sessions | Where-Object { $_.SourceAppUserModelId -eq $SourceAppId })
+        }
+
+        if ($matchingSessions.Count -eq 0) {
+            $available = @($sessions | ForEach-Object { $_.SourceAppUserModelId }) -join ', '
+            if ([string]::IsNullOrWhiteSpace($available)) { $available = '<none>' }
+            if ($AllSessions) {
+                Write-Output "$timestamp NO-SESSIONS available=$(Format-SmtcText $available)"
+            } else {
+                Write-Output "$timestamp MISSING expected=$(Format-SmtcText $SourceAppId) available=$(Format-SmtcText $available)"
+            }
+        } else {
+            foreach ($session in $matchingSessions) {
+                try {
+                    $snapshot = Get-SmtcSnapshot -Session $session -CurrentSourceAppId $currentSourceAppId
+                    Write-SmtcSnapshot -Snapshot $snapshot -Timestamp $timestamp
+                } catch {
+                    Write-Output "$timestamp READ-FAILED source=$(Format-SmtcText $session.SourceAppUserModelId) error=$(Format-SmtcText $_.Exception.Message)"
+                }
+            }
+        }
+    } catch {
+        Write-Output "$timestamp ENUMERATION-FAILED error=$(Format-SmtcText $_.Exception.Message)"
+    }
+
+    if (-not $Once) {
+        Start-Sleep -Milliseconds $IntervalMs
+    }
+} while (-not $Once)

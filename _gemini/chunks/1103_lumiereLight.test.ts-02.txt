@@ -1,0 +1,86 @@
+        expect(Math.min(...samples)).toBeCloseTo(GOBO_LEAK, 2);
+        expect(goboMask(2, 0, 0.2, 0, 0, 0)).toBeCloseTo(GOBO_LEAK);
+        expect(goboMask(2, 0, 0.2, 0, 0.8, 0)).toBeCloseTo(1);
+        expect(goboMask(0, 10, 0.5, 0, 0.3, 0.2)).toBe(1);
+    });
+
+    it('光束的 CPU 公式把窗影算进去（字与浮尘在影子里变暗）', () => {
+        const blinds: LightRig = { ...rig, beams: [{ ...rig.beams[0]!, gobo: { pattern: 'blinds', frequency: 10, duty: 0.5, drift: 0 } }] };
+        const [plain] = resolveBeams(rig, 0, aspect, drive);
+        const [gated] = resolveBeams(blinds, 0, aspect, drive);
+        const xs = Array.from({ length: 30 }, (_, i) => aspect * 0.5 - 0.05 + i * 0.0033);
+        const ratios = xs.map(x => beamMask(gated!, x, 0.5) / Math.max(beamMask(plain!, x, 0.5), 1e-9));
+        expect(Math.min(...ratios)).toBeLessThan(0.3);
+        expect(Math.max(...ratios)).toBeGreaterThan(0.9);
+    });
+});
+
+describe('音频响应', () => {
+    it('低频打满时光束最多亮 15%，弱的起伏几乎不动', () => {
+        expect(audioLift(0)).toBe(1);
+        expect(audioLift(1)).toBeCloseTo(1.15);
+        expect(audioLift(0.3) - 1).toBeLessThan(0.3 * 0.15 * 0.6);
+        const [quiet] = resolveBeams(rig, 0, aspect, { ...drive, bass: 0 });
+        const [loud] = resolveBeams(rig, 0, aspect, { ...drive, bass: 1 });
+        expect(loud!.intensity / quiet!.intensity).toBeCloseTo(1.15);
+    });
+});
+
+describe('逐字进度', () => {
+    const timing = { start: 1, end: 1.5 };
+    it('进度与闪点包络', () => {
+        expect(glyphProgress(timing, 0.9)).toBe(0);
+        expect(glyphProgress(timing, 1.25)).toBeCloseTo(0.5);
+        expect(glyphProgress(timing, 2)).toBe(1);
+        expect(flashEnvelope(timing, 0.99)).toBe(0);
+        // 150ms 平滑升起，中点正好一半。
+        expect(flashEnvelope(timing, 1.075)).toBeCloseTo(0.5);
+        expect(flashEnvelope(timing, 1.15)).toBeCloseTo(1);
+        expect(flashEnvelope(timing, 3)).toBeLessThan(0.05);
+    });
+    it('极短的字至少 80ms 点亮', () => {
+        expect(glyphProgress({ start: 1, end: 1 }, 1.04)).toBeCloseTo(0.5);
+    });
+});
+
+describe('窗口游标', () => {
+    const line = (start: number): Line => ({ fullText: 'x', startTime: start, endTime: start + 3, words: [] });
+    const lines = [line(2), line(5), line(8)];
+    it('第一行之前为 -1，提前 1.2s 切到下一行，1.5s 正弦缓动地滑动', () => {
+        expect(resolveWindowCursor(lines, 0).current).toBe(-1);
+        expect(resolveWindowCursor(lines, 0.9).current).toBe(0);
+        expect(resolveWindowCursor(lines, 3.8)).toEqual({ current: 1, phase: 0, slide: 0 });
+        const middle = resolveWindowCursor(lines, 3.8 + 0.75);
+        expect(middle.phase).toBeCloseTo(0.5);
+        expect(middle.slide).toBeCloseTo(0.5);
+        // 缓入：前段比线性慢。
+        expect(resolveWindowCursor(lines, 3.8 + 0.2).slide).toBeLessThan(0.2 / 1.5);
+        expect(resolveWindowCursor(lines, 5.3).slide).toBe(1);
+        expect(resolveWindowCursor(lines, 20).current).toBe(2);
+    });
+
+    it('各行错开起步：离场的先走，新的当前行随后，新进来的最后', () => {
+        const at = 3.8 + 0.4;
+        const leaving = resolveLinePhase(lines, 1, -2, at).phase;
+        const previous = resolveLinePhase(lines, 1, -1, at).phase;
+        const hero = resolveLinePhase(lines, 1, 0, at).phase;
+        const incoming = resolveLinePhase(lines, 1, 1, at).phase;
+        expect(leaving).toBeGreaterThan(previous);
+        expect(previous).toBeGreaterThan(hero);
+        expect(hero).toBeGreaterThan(incoming);
+        expect(resolveLinePhase(lines, -1, 0, at).phase).toBe(1);
+    });
+});
+
+describe('追字光斑', () => {
+    // 两个词之间有 0.4s 停顿，字宽 40px：不平滑时光斑逐字匀速、停顿处骤停骤起。
+    const glyphs = Array.from({ length: 8 }, (_, i) => {
+        const start = i < 4 ? i * 0.15 : 1 + (i - 4) * 0.15;
+        return { center: i * 40, timing: { start, end: start + 0.15 } };
+    });
+    const frames = Array.from({ length: 150 }, (_, i) => i / 60);
+    /** 相邻两帧速度的最大变化（像素 / 帧²），越小越顺。 */
+    const maxJerk = (window: number) => {
+        const xs = frames.map(t => resolveSpotX(glyphs, t, window));
+        let worst = 0;
+        for (let i = 2; i < xs.length; i += 1) {

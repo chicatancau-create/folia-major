@@ -1,0 +1,78 @@
+    }).observe(document.body, { childList: true, subtree: true, characterData: true });
+});
+const emptyStateSeen = (page: Page) => page.evaluate(() => Boolean((window as unknown as { __artistEmptySeen?: boolean }).__artistEmptySeen));
+const songCard = (page: Page, songId: string) => artistLayer(page).locator(`[data-folia-grid-item-id="${songId}"]`);
+/** TUI 的热门歌曲行（条目键 song:<playback key>，与网格写进会话的同一个键）。 */
+const tuiSongRow = (page: Page, playbackKey: string) => artistLayer(page).locator(`[data-library-entry="song:${playbackKey}"]`);
+
+/** 一首在线热门歌曲上的歌手 / 专辑链接：网格是卡片上的名字，TUI 是那一行上的按钮。 */
+const songLink = (page: Page, suite: Suite, songId: string, name: string): Locator => (
+    suite === 'grid'
+        ? songCard(page, songId).getByText(name, { exact: true })
+        : tuiSongRow(page, onlinePlaybackKey(PROBE_PROVIDER_A, songId)).getByRole('button', { name, exact: true })
+);
+
+/** bravais：等墙上的翻牌放完（换层、数据到达、过滤）——翻牌期间聚焦卡会被收起。 */
+const waitForBravaisWall = (page: Page) => (
+    expect(page.locator('[data-library-stage="bravais"][data-bravais-settling]')).toHaveCount(0)
+);
+
+/** bravais：经列表面板定位一项（热门歌曲展开聚焦卡；专辑只聚焦），返回它所在的磁贴。 */
+const focusBravaisArtistEntry = async (page: Page, entryKey: string) => {
+    const layerKey = await page.locator('[data-library-stage="bravais"]').getAttribute('data-bravais-layer');
+    const panel = page.locator(`[data-bravais-list="${layerKey}"]`);
+    // 开发版的 suite 浮层盖在缝底部的按钮上：派发点击。
+    if (await panel.count() === 0) await page.locator('[data-bravais-seam-action="list"]').dispatchEvent('click');
+    await expect(panel).toBeVisible();
+    await waitForBravaisWall(page);
+    await panel.locator(`[data-bravais-list-row="${entryKey}"]`).click();
+    const attribute = entryKey.startsWith('song:') ? 'data-library-entry' : 'data-library-card';
+    const tile = page.locator(`.bravais-tile[data-bravais-focused][${attribute}="${entryKey}"]`);
+    await expect(tile).toBeVisible();
+    return tile;
+};
+
+/**
+ * 一首在线热门歌曲上的歌手 / 专辑链接，先让它出现：网格与 TUI 本来就在 DOM 里；bravais 经列表面板展开那首的聚焦卡，
+ * 链接是卡上的文字按钮。
+ */
+const revealSongLink = async (page: Page, suite: Suite, songId: string, name: string): Promise<Locator> => {
+    if (suite !== 'bravais') return songLink(page, suite, songId, name);
+    const entryKey = `song:${onlinePlaybackKey(PROBE_PROVIDER_A, songId)}`;
+    await focusBravaisArtistEntry(page, entryKey);
+    return page.locator(`[data-bravais-focus-card="${entryKey}"]`).getByRole('button', { name, exact: true });
+};
+
+/** 「加入热门歌曲」的条数提示：网格与 TUI 走应用的 toast；bravais 显示在缝底（设计稿 §10.4），不走 toast。 */
+const expectTopSongsReport = async (page: Page, suite: Suite, text: string) => {
+    if (suite === 'bravais') {
+        await expect(page.locator('[data-library-stage="bravais"] [data-bravais-seam-notice]')).toHaveText(text);
+        expect(await calls(page, 'toast')).toEqual([]);
+        return;
+    }
+    await expect.poll(async () => (await calls(page, 'toast')).map(call => call.text)).toEqual([text]);
+};
+
+/** 显式的返回按钮（= 完成）：网格是页头最左边那个，TUI 是状态栏的 [← Back]，bravais 是缝面包屑行的 ‹。 */
+const pressArtistBackButton = async (page: Page, suite: Suite) => {
+    if (suite === 'grid') await artistLayer(page).locator('button').first().click();
+    else if (suite === 'tui') await artistLayer(page).locator('[data-tui-back]').click();
+    else await page.locator('[data-library-stage="bravais"] [data-bravais-seam-action="back"]').click();
+};
+
+/**
+ * 「播放焦点那首热门歌曲」：网格先把相机从简介卡移到歌曲上，TUI 的焦点一开始就在第一首；bravais 经列表面板展开
+ * 第一首的聚焦卡，Enter 立即播放。
+ */
+const playFocusedTopSong = async (page: Page, suite: Suite) => {
+    if (suite === 'bravais') {
+        await focusBravaisArtistEntry(page, `song:${topKeys(main)[0]}`);
+        await expect(page.locator('.bravais-tile[data-bravais-focused][data-bravais-expanded]')).toHaveCount(1);
+        await pressOnPage(page, 'Enter');
+        return;
+    }
+    if (suite === 'grid') {
+        await page.waitForTimeout(400);
+        await pressOnPage(page, 'ArrowUp');
+        await page.waitForTimeout(400);
+    }

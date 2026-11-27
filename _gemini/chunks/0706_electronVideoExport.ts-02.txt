@@ -1,0 +1,96 @@
+                `mode=pure-crop offset=(${offsetX},${offsetY}) [L${offsetX}T${offsetY}R${cropW - offsetX}B${cropH - offsetY}]`,
+            );
+        } else {
+            // Fallback: source is smaller than target on at least one dimension (abnormal).
+            // This should never happen with the snap-overshoot strategy in main.cjs.
+            // Use cover-fit with minimal upscale as last resort — mild distortion is acceptable
+            // here because this path indicates a configuration or platform bug, not normal operation.
+            console.warn(
+                `[VideoExport] Canvas crop: source (${srcW}x${srcH}) < target (${preset.width}x${preset.height}), falling back to cover mode`,
+            );
+            const scaleX = preset.width / srcW;
+            const scaleY = preset.height / srcH;
+            const scale = Math.max(scaleX, scaleY);
+            const srcDrawW = Math.round(preset.width / scale);
+            const srcDrawH = Math.round(preset.height / scale);
+            let sx = Math.floor((srcW - srcDrawW) / 2);
+            let sy = Math.floor((srcH - srcDrawH) / 2);
+            sx = Math.max(0, Math.min(sx, srcW - 1));
+            sy = Math.max(0, Math.min(sy, srcH - 1));
+            offsetX = sx;
+            offsetY = sy;
+            drawW = Math.min(srcDrawW, srcW - sx);  // Clamp to avoid out-of-bounds read (may cause slight stretch)
+            drawH = Math.min(srcDrawH, srcH - sy);
+            console.log(
+                `[VideoExport] Canvas crop: source=${srcW}x${srcH} -> target=${preset.width}x${preset.height} ` +
+                `mode=cover-fallback scale=${scale.toFixed(4)} srcRegion=(${offsetX},${offsetY},${drawW}x${drawH})`,
+            );
+        }
+
+        geometryReady = true;
+        renderFrame();
+    };
+
+    // Render loop: draw each video frame onto the canvas with cover cropping
+    const renderFrame = () => {
+        if (!isRunning) return;
+        if (geometryReady && video.readyState >= video.HAVE_CURRENT_DATA) {
+            // Clear and draw with cover fit using pre-computed geometry.
+            // Use 9-parameter drawImage to sample a source region (sx,sy,sW,sH)
+            // and stretch it to fill the entire canvas (0,0,presetW,presetH).
+            ctx!.fillStyle = '#000';
+            ctx!.fillRect(0, 0, preset.width, preset.height);
+            ctx!.drawImage(video, offsetX, offsetY, drawW, drawH, 0, 0, preset.width, preset.height);
+        }
+        animFrameId = requestAnimationFrame(renderFrame);
+    };
+
+    // Create output stream from the canvas at the target frame rate
+    const canvasStream = canvas.captureStream(EXPORT_FRAME_RATE);
+
+    // Copy all audio tracks from source (passthrough)
+    sourceStream.getAudioTracks().forEach(track => {
+        canvasStream.addTrack(track);
+    });
+
+    const cleanup = () => {
+        isRunning = false;
+        if (animFrameId !== null) {
+            cancelAnimationFrame(animFrameId);
+            animFrameId = null;
+        }
+        // Stop the original source tracks (e.g. desktop/window capture) so they
+        // aren't left active after export. stopMediaStream on the cropped canvas
+        // stream cannot reach these tracks — they only live on sourceStream.
+        stopMediaStream(sourceStream);
+        video.pause();
+        video.srcObject = null;
+        video.remove();
+        canvas.remove();
+    };
+
+    return { stream: canvasStream, cleanup };
+};
+
+export type VideoExportFileExtension = typeof VIDEO_EXPORT_FILE_EXTENSIONS[number];
+
+export type VideoExportFormat = {
+    mimeType: string;
+    extension: VideoExportFileExtension;
+    displayName: string;
+};
+
+const getVideoBitsPerSecond = (preset: VideoExportPreset) => {
+    const pixelCount = preset.width * preset.height;
+
+    if (pixelCount >= 3_600_000) {
+        return 50_000_000;
+    }
+
+    if (pixelCount >= 1_900_000) {
+        return 28_000_000;
+    }
+
+    return 14_000_000;
+};
+

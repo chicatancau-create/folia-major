@@ -1,0 +1,75 @@
+    root.setProperty('--bg-color', t.bg); root.setProperty('--text-primary', t.primary);
+    root.setProperty('--text-accent', t.accent); root.setProperty('--text-secondary', t.secondary);
+    document.documentElement.classList.toggle('is-daylight', t.daylight);
+    document.documentElement.classList.toggle('no-tint', !opts.posterTint);
+    document.getElementById('seam').className = 'skin-' + opts.seamSkin;
+    document.getElementById('seam-tab').classList.toggle('skin-lattice', opts.seamSkin === 'lattice');
+}
+// listMode：歌单/歌手页 dual = 普通打开无限拼贴，过滤时退化为以当前缝为中心的有限拼贴；finite = 始终有限
+// seamPick：block = 裂缝只开在 12×8 块之间的天然缝隙上，放不下时相机让位；nearest = 视口内就近找线，找不到再挤压/切开（fallback）
+// fallback：找不到不切断磁贴的裂缝线时怎么处理被切到的磁贴 —— squeeze = 挤压（靠缝一侧的边被推回到缝边），cut = 切开（撕成两半）
+// 缝与墙的耦合：fixed = 缝钉在屏幕上；follow = 缝属于墙、横移时跟着走并在屏幕边缘停靠；
+// axis = 缝张开时只能沿缝（纵向）滑动；hybrid = 有限层 axis、无限层 follow
+const couplingFor = layer => opts.coupling === 'hybrid' ? (layer && layer.mode === 'finite' ? 'axis' : 'follow') : opts.coupling;
+const state = {
+    vw: innerWidth, vh: innerHeight, scale: .62,
+    cam: { x: BW - GAP / 2, y: BH * 0.5 },
+    seamW: 0,
+    stack: [],
+    queue: [], nowKey: null, selected: new Set(),
+    seamLevel: 'full', seamRestore: 'full',
+};
+const tiles = new Map(); // slotKey -> rec
+const cur = () => state.stack[state.stack.length - 1];
+let dirty = true;
+const $ = id => document.getElementById(id);
+const worldL = $('worldL'), worldR = $('worldR'), halfL = $('halfL'), halfR = $('halfR');
+const seamEl = $('seam'), seamInner = $('seamInner'), seamTab = $('seam-tab');
+const seamInput = document.createElement('input');
+seamInput.type = 'text';
+seamInput.spellcheck = false;
+
+// 播放条安全区：和播放页字幕同一套几何 —— 基线 32 + 胶囊之上的净空 80（PLAYER_BOTTOM_BAR_SUBTITLE_CLEARANCE_PX）+ 8 间隙
+const PLAYER_BAR_SAFE_PX = 32 + 80 + 8;
+// 第四级「面板」：缝继续加宽，承载 grid 的两个列表型面板 —— 歌单/歌手页的歌曲列表（含排序）、本地文件夹总览的目录树
+const panelWidth = () => Math.min(420, state.vw - 2 * 14 - 24);
+const panelKind = layer => !layer ? null
+    : (layer.kind === 'collection' || layer.kind === 'artist') ? 'tracks'
+    : (layer.kind === 'home' && layer.tab === 'local' && !layer.searchOpen) ? 'tree' : null;
+// 与 src/components/app/lattice/PosterWall.tsx 的 getScale 一致
+const getLatticeScale = w => w < 640 ? .52 : w < 1100 ? .64 : .76;
+const SEAM_WIDE = 300, SEAM_NARROW = 120, SPINE_W = 64, NARROW_VW = 900;
+const isNarrow = () => state.vw < NARROW_VW;
+// 层的缝开口宽度由全局等级 state.seamLevel 决定：full = 完整信息条，spine = 书脊，hidden = 完全收起（只剩侧边悬浮按钮）。
+// 首页展开的搜索框和搜索层需要输入框，除非手动完全收起，否则总是完整宽度
+function withSeam(layer, full) {
+    layer.seamFull = full;
+    Object.defineProperty(layer, 'seamTarget', {
+        get() {
+            if (!this.seamFull) return 0;
+            if (state.seamLevel === 'hidden') return 0;
+            if (this.panelOpen && panelKind(this)) return panelWidth();
+            if (this.forceFull || (this.kind === 'home' && this.searchOpen)) return this.seamFull;
+            return state.seamLevel === 'spine' ? Math.min(SPINE_W, this.seamFull) : this.seamFull;
+        },
+        set(v) { this.seamFull = v; },
+        enumerable: true,
+    });
+    return layer;
+}
+
+/* ───────────── 层 ───────────── */
+
+let homeTab = 'playlist';
+function homeLayer(tab) {
+    const items = tab === 'playlist' ? allPlaylists : tab === 'album' ? allAlbums : tab === 'local' ? localFolders : allArtists;
+    return withSeam({ kind: 'home', mode: 'infinite', items, tab, searchOpen: false, crumb: '書庫' }, SEAM_NARROW);
+}
+function collectionLayer(item) {
+    return withSeam({ kind: 'collection', mode: opts.listMode === 'dual' ? 'infinite' : 'finite', dual: opts.listMode === 'dual', source: item, items: item.tracks, query: '', crumb: item.title }, SEAM_WIDE);
+}
+function artistLayer(artist) {
+    return withSeam({ kind: 'artist', mode: opts.listMode === 'dual' ? 'infinite' : 'finite', dual: opts.listMode === 'dual', source: artist, items: [...artist.albums, ...artist.tracks], query: '', crumb: artist.title }, SEAM_WIDE);
+}
+function searchItems(q) {
+    if (!q) return [];

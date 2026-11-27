@@ -1,0 +1,122 @@
+        if (!line) {
+            continue;
+        }
+
+        if (parseMetadataLine(line, metadata)) {
+            continue;
+        }
+
+        const lineTagMatch = line.match(LRC_LINE_TIME_REGEX);
+        const body = lineTagMatch ? line.slice(lineTagMatch[0].length) : line;
+        const angleDraft = maybeBuildPreciseLineDraft(body, GLOBAL_ANGLE_TIME_REGEX, body.includes('<'));
+        const bracketDraft = angleDraft
+            ? null
+            : maybeBuildPreciseLineDraft(
+                line,
+                GLOBAL_LRC_TIME_REGEX,
+                line.indexOf('[', 1) !== -1
+            );
+        const entry = angleDraft
+            ? {
+                startTime: angleDraft.startTime,
+                endTime: angleDraft.endTime,
+                text: angleDraft.fullText
+            }
+            : bracketDraft
+                ? {
+                    startTime: bracketDraft.startTime,
+                    endTime: bracketDraft.endTime,
+                    text: bracketDraft.fullText
+                }
+                : parseSimpleTimedTextEntry(line);
+
+        if (!entry || entry.text.length === 0) {
+            continue;
+        }
+
+        if (entry.startTime < lastStartTime) {
+            isSorted = false;
+        }
+        lastStartTime = entry.startTime;
+        entries.push(entry);
+    }
+
+    return {
+        entries: sortByStartTimeIfNeeded(entries, isSorted),
+        isSorted
+    };
+};
+
+export const parseLRC = (
+    lrcString: string,
+    translationString: string = '',
+    options: LyricProcessingOptions = {},
+    romanizationString: string = ''
+): LyricData => {
+    const lines: Line[] = [];
+    const rawEntries: TimedTextEntry[] = [];
+    let rawEntriesSorted = true;
+    let lastStartTime = Number.NEGATIVE_INFINITY;
+
+    for (const rawLine of lrcString.replace(/^\uFEFF/, '').split(/\r?\n/)) {
+        const entry = parseSimpleTimedTextEntry(rawLine);
+        if (!entry || entry.text.length === 0) {
+            continue;
+        }
+
+        if (entry.startTime < lastStartTime) {
+            rawEntriesSorted = false;
+        }
+        lastStartTime = entry.startTime;
+        rawEntries.push(entry);
+    }
+
+    const sortedRawEntries = sortByStartTimeIfNeeded(rawEntries, rawEntriesSorted);
+    const transEntries = parseTimedTextEntries(translationString).entries;
+    const romanizationEntries = parseTimedTextEntries(romanizationString).entries;
+    const translations = findTranslationsForSortedStartTimes(
+        sortedRawEntries.map(entry => entry.startTime),
+        transEntries
+    );
+    const romanizations = findTranslationsForSortedStartTimes(
+        sortedRawEntries.map(entry => entry.startTime),
+        romanizationEntries
+    );
+
+    for (let index = 0; index < sortedRawEntries.length; index += 1) {
+        const current = sortedRawEntries[index];
+        const next = sortedRawEntries[index + 1];
+        const translation = translations[index];
+
+        let duration = next ? next.startTime - current.startTime : 5;
+        const estimatedReadingTime = current.text.length * 0.5;
+        if (duration > estimatedReadingTime + 2 && duration > 5) {
+            duration = Math.min(duration, estimatedReadingTime + 2);
+        }
+
+        const endTime = current.startTime + duration;
+        lines.push({
+            words: buildTimedWords(current.text, current.startTime, endTime),
+            startTime: current.startTime,
+            endTime,
+            fullText: current.text,
+            translation,
+            romanization: romanizations[index]
+        });
+    }
+
+    return { lines: finalizeParsedLyricLines(lines, options), isWordByWord: false };
+};
+
+export const parseYRC = (
+    yrcString: string,
+    translationString: string = '',
+    options: LyricProcessingOptions = {},
+    romanizationString: string = ''
+): LyricData => {
+    const rawLinesData: Array<{
+        words: Word[];
+        startTime: number;
+        endTime: number;
+        fullText: string;
+    }> = [];

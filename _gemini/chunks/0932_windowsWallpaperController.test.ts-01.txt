@@ -1,0 +1,127 @@
+import { EventEmitter } from 'events';
+import { Writable } from 'stream';
+import { createRequire } from 'module';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+// test/unit/electron/windowsWallpaperController.test.ts
+// Locks down the Windows wallpaper helper controller: JSONL parsing, attach/detach lifecycle,
+// the heartbeat watchdog, re-attach scheduling, and the crash-loop breaker (degrade to a normal
+// window). Everything side-effectful is injected, so none of this needs a Windows host or a
+// real helper binary.
+
+const require = createRequire(import.meta.url);
+const {
+  WALLPAPER_MODE_SETTING_KEY,
+  WALLPAPER_WINDOWS_FAILURE_COUNT_KEY,
+  parseHelperEventLine,
+  createWindowsWallpaperController,
+} = require('../../../electron/windowsWallpaperController.cjs') as {
+  WALLPAPER_MODE_SETTING_KEY: string;
+  WALLPAPER_WINDOWS_FAILURE_COUNT_KEY: string;
+  parseHelperEventLine: (line: unknown) => HelperEvent | null;
+  createWindowsWallpaperController: (options: ControllerOptions) => Controller;
+};
+
+interface HelperEvent {
+  event: string;
+  [key: string]: unknown;
+}
+
+interface StoreLike {
+  get: (key: string) => unknown;
+  set: (key: string, value: unknown) => void;
+}
+
+interface ControllerOptions {
+  store: StoreLike;
+  spawnFn?: (cmd: string, args: string[], opts: { stdio: string[] }) => FakeChild;
+  logWarn?: (...args: unknown[]) => void;
+  logError?: (...args: unknown[]) => void;
+  helperPath?: () => string | null;
+  getHwnd?: () => number | null;
+  onDegrade?: () => void;
+  onReattachNeeded?: () => void;
+  onMouseInput?: (event: HelperEvent) => void;
+}
+
+interface Controller {
+  attach: () => string;
+  detach: () => void;
+  killHelper: () => void;
+  handleHelperEvent: (event: HelperEvent) => void;
+  isAttached: () => boolean;
+  isDegraded: () => boolean;
+  getFailureCount: () => number;
+}
+
+function createFakeStore(initial: Record<string, unknown> = {}): StoreLike & { data: Record<string, unknown> } {
+  const data = { ...initial };
+  return {
+    data,
+    get: (key: string) => data[key],
+    set: (key: string, value: unknown) => {
+      data[key] = value;
+    },
+  };
+}
+
+// A fake helper child: stdout/stderr are real streams so the JSONL splitter can be exercised,
+// stdin records what was written (the `detach` command), exit events are manual.
+interface FakeChild extends EventEmitter {
+  stdout: Writable;
+  stderr: Writable;
+  stdin: Writable;
+  stdinWrites: string[];
+  killed: boolean;
+  kill: () => boolean;
+  emitExit: (code: number) => void;
+  writeStdout: (text: string) => void;
+}
+
+function createFakeChild(): FakeChild {
+  const child = new EventEmitter() as FakeChild;
+  child.stdout = new Writable({ write(_chunk, _enc, cb) { cb(); } });
+  child.stderr = new Writable({ write(_chunk, _enc, cb) { cb(); } });
+  child.stdinWrites = [];
+  child.stdin = new Writable({
+    write(chunk, _enc, cb) {
+      child.stdinWrites.push(chunk.toString());
+      cb();
+    },
+  });
+  child.killed = false;
+  child.kill = () => {
+    child.killed = true;
+    return true;
+  };
+  child.emitExit = (code: number) => {
+    child.emit('exit', code);
+  };
+  child.writeStdout = (text: string) => {
+    child.stdout.emit('data', Buffer.from(text));
+  };
+  return child;
+}
+
+interface Harness {
+  controller: Controller;
+  children: FakeChild[];
+  spawnArgs: string[][];
+  store: StoreLike;
+  onDegrade: ReturnType<typeof vi.fn>;
+  onReattachNeeded: ReturnType<typeof vi.fn>;
+}
+
+function createHarness(overrides: Partial<ControllerOptions> = {}): Harness {
+  const children: FakeChild[] = [];
+  const spawnArgs: string[][] = [];
+  const onDegrade = vi.fn();
+  const onReattachNeeded = vi.fn();
+  const store: StoreLike = overrides.store ?? createFakeStore({ [WALLPAPER_MODE_SETTING_KEY]: true });
+  const controller = createWindowsWallpaperController({
+    store,
+    helperPath: () => 'C:\\fake\\folia-wallpaper-helper.exe',
+    getHwnd: () => 1234,
+    onDegrade,
+    onReattachNeeded,
+    ...overrides,

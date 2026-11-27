@@ -1,0 +1,60 @@
+            expect(await distinctAlbumOffsets(page, mainTarget)).toEqual([`${ARTIST_ALBUM_PAGE_SIZE}+50`, `${ARTIST_ALBUM_PAGE_SIZE * 2}+50`]);
+            expect((await artistSurface(page))?.availableActions).not.toContain('retry-albums');
+        });
+    });
+
+    // P4.0 记下的已知缺陷（P4 现状速记），P4.1 的 core 歌手资源修掉之后转正。
+    test.describe(`[${suite}] former artist page defects`, () => {
+        // 原先 ArtistGridView 的 Navidrome 分支在 getArtist 回来之后直接 setArtistInfo，没有比对 generation：
+        // 同一个歌手页重新加载时，先发出、晚回来的那次会把旧的详情写回来。P4.0 靠本地曲库刷新让歌手页自己的 catalog
+        // 重载来触发重新加载；P4.1 起歌手页不再自带 catalog（Navidrome 歌手也不随本地曲库重载），改用资源的 reload
+        // （错误态「重试」的同一个入口）。资源每次加载领一张票，被取代的加载不写快照。
+        test('a late Navidrome artist response from a superseded load does not overwrite the current detail', async ({ mount, page }) => {
+            await mountProbe(mount, page, suite);
+            await openArtist(page, 'navi-artist');
+            await waitForArtist(page, NAVIDROME_ARTIST_ALBUMS['navi-ar-1'].length);
+            const renamed = 'Navi Artist Renamed';
+
+            await page.evaluate(() => window.__libraryProbe!.holdNavidrome('getArtist'));
+            await clearLog(page);
+            // 第一次重载：请求按改名前的上游生成，被按住。
+            expect(await page.evaluate(() => window.__libraryProbe!.reloadArtist())).toBe(true);
+            await expect.poll(() => page.evaluate(() => window.__libraryProbe!.heldNavidrome('getArtist'))).toBeGreaterThan(0);
+            const staleCount = await page.evaluate(() => window.__libraryProbe!.heldNavidrome('getArtist'));
+            // 上游改名，第二次重载：它的应答先放行。
+            await page.evaluate(name => window.__libraryProbe!.renameNavidromeArtist('navi-ar-1', name), renamed);
+            expect(await page.evaluate(() => window.__libraryProbe!.reloadArtist())).toBe(true);
+            await expect.poll(() => page.evaluate(() => window.__libraryProbe!.heldNavidrome('getArtist'))).toBeGreaterThan(staleCount);
+            await page.evaluate(() => window.__libraryProbe!.releaseNavidrome('getArtist', 'newest'));
+            await expect.poll(async () => (await artist(page))?.detail?.name).toBe(renamed);
+            await waitForArtist(page, NAVIDROME_ARTIST_ALBUMS['navi-ar-1'].length);
+
+            // 先发出的那次晚到。
+            await page.evaluate(() => window.__libraryProbe!.releaseNavidrome('getArtist', 'all'));
+            await page.waitForTimeout(500);
+            expect((await artist(page))?.detail?.name).toBe(renamed);
+        });
+
+        // 原先本地歌手页用自己的 catalog 实例，catalog 就绪之前那次加载直接返回，页面先显示空态（「No content」），
+        // 就绪后才出内容。P4.1 起本地歌手由宿主的 catalog 派生，未就绪时资源保持 loading（单测覆盖未就绪的分支）。
+        test('a local artist never shows the empty state while its catalog is still loading', async ({ mount, page }) => {
+            await mountProbe(mount, page, suite);
+            await watchEmptyState(page);
+            await openArtist(page, 'local-artist');
+            await waitForArtist(page, LOCAL_ALBUM_NAMES.length);
+            expect(await emptyStateSeen(page)).toBe(false);
+        });
+
+        // 原先详情请求失败时只打 console，页面落到空态（「No content」，即 home.loadingLibrary），没有错误态，也没有重试。
+        // P4.1 起资源记为 error：页面显示集合页同一句失败文案与一个「重试」，从头重新加载（TUI 同一句、同一个入口）。
+        test('a failed artist load shows an error state with a retry instead of the empty text', async ({ mount, page }) => {
+            await mountProbe(mount, page, suite);
+            await addFault(page, { op: 'artistDetail', target: mainTarget, remaining: 99 });
+            await openArtist(page, 'artist-main');
+            await expect.poll(async () => (await artist(page))?.status, { timeout: 10_000 }).toBe('error');
+            await expect(artistScreen(page, suite).getByText('No content')).toHaveCount(0);
+            await expect(artistScreen(page, suite).getByText(`Failed to load: ${main.name}`)).toBeVisible();
+            await expect(artistScreen(page, suite).getByRole('button', { name: 'Retry' })).toBeVisible();
+
+            // 故障清掉之后重试：完整加载。
+            await clearFaults(page, mainTarget);

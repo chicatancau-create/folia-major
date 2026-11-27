@@ -1,0 +1,73 @@
+            const [lastRow, listBox] = [(await row(page, count - 1).boundingBox())!, (await list.boundingBox())!];
+            expect(lastRow.y + lastRow.height).toBeLessThanOrEqual(listBox.y + listBox.height + 0.5);
+        }
+    });
+
+    test('the playing row offers neither remove nor play next', async ({ mount, page }) => {
+        await mountProbe(mount, page);
+        await watchDelete(page);
+        await openPanel(page);
+        await row(page, 0).hover();
+        await expect(row(page, 0).locator('[data-queue-row-action]')).toHaveCount(1);
+        await expect(row(page, 0).getByRole('button', { name: 'Move to end', exact: true })).toBeVisible();
+        await song(page, 0).focus();
+        await page.keyboard.press('Delete');
+        expect(await calls(page, 'removeQueueSong')).toEqual([]);
+        expect(await lastDeletePrevented(page)).toBe(true);
+        expect(await queueIds(page)).toHaveLength(200);
+    });
+
+    test('Delete on a hover action button is consumed by the island, not passed to the wall', async ({ mount, page }) => {
+        await mountProbe(mount, page);
+        await watchDelete(page);
+        await openPanel(page);
+        await row(page, 4).hover();
+        await row(page, 4).getByRole('button', { name: 'Move to end', exact: true }).focus();
+        await page.keyboard.press('Delete');
+        expect(await lastDeletePrevented(page)).toBe(true);
+        expect(await calls(page, 'removeQueueSong')).toEqual([]);
+    });
+
+    test('hovering a row shows play next, move to end and remove', async ({ mount, page }) => {
+        await mountProbe(mount, page);
+        await openPanel(page);
+        const actions = row(page, 4).locator('.lattice-tools-island-row-actions');
+        await expect(actions).toBeHidden();
+        await row(page, 4).hover();
+        await expect(actions).toBeVisible();
+        await row(page, 4).getByRole('button', { name: 'Play next', exact: true }).click();
+        expect(await calls(page, 'playQueueSongNext')).toEqual([{ kind: 'playQueueSongNext', index: 4 }]);
+        expect((await queueIds(page)).slice(0, 3)).toEqual(['island-0', 'island-4', 'island-1']);
+
+        await row(page, 2).hover();
+        await row(page, 2).getByRole('button', { name: 'Move to end', exact: true }).click();
+        expect((await queueIds(page)).at(-1)).toBe('island-1');
+
+        await row(page, 2).hover();
+        await row(page, 2).getByRole('button', { name: 'Remove from queue', exact: true }).click();
+        expect(await queueIds(page)).toHaveLength(199);
+        await expect(island(page).locator('.lattice-tools-island-heading')).toHaveText('Play queue · 199 songs');
+    });
+
+    test('dragging a handle reorders: a short move lands on the row under the pointer', async ({ mount, page }) => {
+        await mountProbe(mount, page);
+        await openPanel(page);
+        const handle = row(page, 1).locator('.lattice-tools-island-handle');
+        const box = (await handle.boundingBox())!;
+        const x = box.x + box.width / 2;
+        const y = box.y + box.height / 2;
+        await page.mouse.move(x, y);
+        await page.mouse.down();
+        // 4px 以内不算拖。
+        await page.mouse.move(x, y + 3);
+        await expect(island(page).locator('.lattice-tools-island-ghost')).toHaveCount(0);
+        for (let step = 1; step <= 6; step++) {
+            await page.mouse.move(x, y + step * 20);
+            await page.waitForTimeout(20);
+        }
+        await expect(island(page).locator('.lattice-tools-island-ghost')).toBeVisible();
+        await expect(row(page, 1)).toHaveClass(/\bis-drag-source\b/);
+        // 拖到第 4 行的位置：2..4 上移一行。
+        await expect.poll(() => row(page, 3).evaluate(node => getComputedStyle(node).transform)).toContain('matrix');
+        await page.mouse.up();
+        expect(await calls(page, 'moveQueueSong')).toEqual([{ kind: 'moveQueueSong', from: 1, to: 4 }]);

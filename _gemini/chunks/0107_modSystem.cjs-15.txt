@@ -1,0 +1,95 @@
+                fs.rmSync(directory, { recursive: true, force: true });
+            } catch {
+                // Clean-up is best-effort.
+            }
+        };
+
+        try {
+            fs.mkdirSync(stagingDir, { recursive: true });
+            for (const entry of entries) {
+                // Directory markers were already filtered out, so every entry here
+                // is a real file that must be written. `relative` is only empty for
+                // a stray wrapper directory path, which has no file content to write.
+                const relative = entry.segments.slice(rootDepth).join(path.sep);
+                if (!relative) {
+                    continue;
+                }
+                const destination = path.resolve(stagingDir, relative);
+                if (destination !== stagingDir && !destination.startsWith(stagingDir + path.sep)) {
+                    throw new Error('install-unsafe-path');
+                }
+                fs.mkdirSync(path.dirname(destination), { recursive: true });
+                fs.writeFileSync(destination, Buffer.from(entry.bytes));
+            }
+
+            // Verify the staged tree before anything replaces a working install.
+            if (validation.value.main && !fs.existsSync(path.join(stagingDir, validation.value.main))) {
+                throw new Error('install-main-missing');
+            }
+            if (validation.value.client && !fs.existsSync(path.join(stagingDir, validation.value.client))) {
+                throw new Error('install-client-missing');
+            }
+
+            // Atomic-ish swap: move the old copy aside, move the new one in, and
+            // put the old one back if the second rename fails.
+            if (fs.existsSync(target)) {
+                fs.renameSync(target, backupDir);
+                backupTaken = true;
+            }
+            try {
+                fs.renameSync(stagingDir, target);
+            } catch (error) {
+                if (backupTaken) {
+                    fs.renameSync(backupDir, target);
+                    backupTaken = false;
+                }
+                throw error;
+            }
+            removeQuietly(backupDir);
+            backupTaken = false;
+
+            const modsAfterInstall = loadAll();
+            emitLog(modId, 'info', `installed mod ${modId} from zip`);
+            return { ok: true, id: modId, mods: modsAfterInstall };
+        } catch (error) {
+            removeQuietly(stagingDir);
+            if (backupTaken) {
+                try {
+                    fs.rmSync(target, { recursive: true, force: true });
+                    fs.renameSync(backupDir, target);
+                } catch {
+                    // The previous copy is still in the staging directory; the
+                    // message below tells the user the install did not apply.
+                }
+            }
+            removeQuietly(backupDir);
+            return { ok: false, error: serializeError(error) };
+        }
+    };
+
+    const notifyStateChanged = () => sendToRenderer(IPC.fStateChanged, listMods());
+
+    const probeFfmpeg = () => {
+        if (!ffmpegProbePromise) {
+            ffmpegProbePromise = resolveFfmpeg({ appGetAppPath: () => app.getAppPath(), packagedDirName: MODS_RUNTIME_DIR })
+                .then((status) => {
+                    ffmpegStatus = status;
+                    return status;
+                })
+                .finally(() => {
+                    ffmpegProbePromise = null;
+                });
+        }
+        return ffmpegProbePromise;
+    };
+
+    const exportService = createExportService({
+        app,
+        BrowserWindow,
+        resolveFfmpeg: probeFfmpeg,
+        // The export window runs without a preload, so it cannot ask for the
+        // mod list itself; client descriptors are injected with the render config.
+        getModClients: () => listClientDescriptors(),
+    });
+
+    // folia-mod:// resolves only enabled, successfully loaded mods. Disabled

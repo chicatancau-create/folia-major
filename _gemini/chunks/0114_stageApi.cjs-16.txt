@@ -1,0 +1,114 @@
+    if (!query) {
+      throw createStageValidationError('Stage player search query is required.', 'INVALID_STAGE_PLAYER_SEARCH_QUERY');
+    }
+
+    const songs = searchStageSongs
+      ? await searchStageSongs(query, limit)
+      : await defaultSearchStageSongs(query, limit);
+
+    return withStagePlayerOutsideInMetadata({
+      ...(deprecated ? { deprecated: true, replacement: '/stage/player/search' } : {}),
+      query,
+      songs,
+    });
+  };
+
+  const handleStagePlayerPlayRequest = async (req, { deprecated = false } = {}) => {
+    const payload = await readStageJsonPayload(
+      req,
+      'Failed to parse Stage player play JSON payload.',
+      'INVALID_STAGE_PLAYER_PLAY_JSON',
+    );
+    const songId = Number(payload.songId);
+    const appendToQueue = payload.appendToQueue === true;
+    if (!Number.isInteger(songId) || songId <= 0) {
+      throw createStageValidationError('Stage player play payload requires a positive integer songId.', 'INVALID_STAGE_PLAYER_PLAY_SONG_ID');
+    }
+
+    const result = await requestStageSongPlay(songId, { appendToQueue });
+    return withStagePlayerOutsideInMetadata({
+      ...(deprecated ? { deprecated: true, replacement: '/stage/player/play' } : {}),
+      ok: true,
+      ...(result?.changed !== undefined ? { changed: result.changed } : {}),
+      ...(result?.deduplicated !== undefined ? { deduplicated: result.deduplicated } : {}),
+      ...(result?.affectedCount !== undefined ? { affectedCount: result.affectedCount } : {}),
+      ...(result?.diff ? { diff: result.diff } : {}),
+      songId,
+      appendToQueue,
+    });
+  };
+
+  const throwStagePlayerUnsupported = (message, code, details) => {
+    throw new StageApiError(message, {
+      statusCode: 409,
+      code,
+      details,
+    });
+  };
+
+  const ensureStagePlayerControlAllowed = (action) => {
+    const status = buildStagePlayerStatus();
+    const capabilityKey = STAGE_PLAYER_CONTROL_ACTION_CAPABILITIES[action];
+    if (!capabilityKey) {
+      throw createStageValidationError('Unsupported Stage player control action.', 'INVALID_STAGE_PLAYER_CONTROL_ACTION', {
+        action,
+      });
+    }
+
+    if (!status.controlCapabilities?.[capabilityKey]) {
+      throwStagePlayerUnsupported('Control action is not supported in the current playback context.', 'STAGE_PLAYER_CONTROL_UNSUPPORTED', {
+        action,
+        playbackContext: status.playbackContext,
+      });
+    }
+
+    return status;
+  };
+
+  const handleStagePlayerControlRequest = async (req) => {
+    const payload = await readStageJsonPayload(
+      req,
+      'Failed to parse Stage player control JSON payload.',
+      'INVALID_STAGE_PLAYER_CONTROL_JSON',
+    );
+    const action = normalizeStageText(payload.action);
+    const status = ensureStagePlayerControlAllowed(action);
+    let positionMs;
+    if (action === 'seek') {
+      positionMs = normalizeStageInteger(payload.positionMs, -1);
+      if (positionMs < 0) {
+        throw createStageValidationError('Stage player seek requires a non-negative positionMs.', 'INVALID_STAGE_PLAYER_SEEK_POSITION');
+      }
+    }
+
+    await requestStagePlayerControl({
+      action,
+      ...(positionMs !== undefined ? { positionMs } : {}),
+    });
+
+    return withStagePlayerOutsideInMetadata({
+      accepted: true,
+      action,
+      playbackContext: status.playbackContext,
+    });
+  };
+
+  const ensureStagePlayerQueueAllowed = (action) => {
+    const status = buildStagePlayerStatus();
+    const capabilityKey = STAGE_PLAYER_QUEUE_ACTION_CAPABILITIES[action];
+    if (!capabilityKey) {
+      throw createStageValidationError('Unsupported Stage player queue action.', 'INVALID_STAGE_PLAYER_QUEUE_ACTION', {
+        action,
+      });
+    }
+
+    if (!status.queueCapabilities?.[capabilityKey]) {
+      throwStagePlayerUnsupported('Queue action is not supported in the current playback context.', 'STAGE_PLAYER_QUEUE_UNSUPPORTED', {
+        action,
+        playbackContext: status.playbackContext,
+      });
+    }
+
+    return status;
+  };
+

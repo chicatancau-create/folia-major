@@ -1,0 +1,81 @@
+        const resumed = await requests(page, 'playlistTracks', 'probe-a:playlist:broken');
+        expect(resumed[0]?.offset).toBe(150);
+        await expect(retry).toBeHidden();
+    });
+
+    test('a private playlist says so instead of showing an empty grid; an empty one shows no error', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await open(page, 'online-private');
+        await expect(page.getByText('This playlist is not public, so the current music source cannot read its contents')).toBeVisible();
+        expect(await scopeCount(page)).toBe(0);
+
+        await back(page);
+        await open(page, 'online-empty');
+        await expect.poll(() => requests(page, 'playlistTracks', 'probe-a:playlist:empty')).not.toEqual([]);
+        await expect(page.getByText('No content')).toBeVisible();
+        await expect(page.getByText(/not public|Failed to load/)).toHaveCount(0);
+    });
+
+    test('a slow first page from a closed playlist never lands in the next one', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await open(page, 'online-slow');
+        await page.waitForTimeout(100);
+        await back(page);
+        await open(page, 'online-big');
+        await waitForScope(page, bigKeys().length);
+        await page.waitForTimeout(1_500);
+
+        expect(await stack(page)).toEqual(['Big Playlist']);
+        const ids = await playFilteredIds(page);
+        expect(ids.some(id => id.includes(':slow-'))).toBe(false);
+        expect(ids).toEqual(bigKeys());
+    });
+
+    // P1.3 之前：首页在网格卸载之后才返回时，补页循环自己换了一代，卸载时的取消拦不住它，
+    // 关掉的歌单会在后台继续分页并写缓存。现在请求归属在资源上，释放即停。
+    test('closing a playlist before its first page lands stops all further paging', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await open(page, 'online-slow');
+        await page.waitForTimeout(300);
+        await back(page);
+        await page.waitForTimeout(4_000);
+        const later = (await requests(page, 'playlistTracks', 'probe-a:playlist:slow')).filter(request => (request.offset ?? 0) > 0);
+        expect(later).toEqual([]);
+    });
+});
+
+test.describe(`[${renderer}] filter, play and enqueue`, () => {
+    test('the filter scope drives play-filtered and enqueue-filtered, and skips unavailable songs', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await open(page, 'online-big');
+        await waitForScope(page, bigKeys().length);
+
+        for (const query of ['cedar', 'amber', 'guest', 'second', 'kite', '译名', 'track 1', 'probe artist']) {
+            expect(await setQuery(page, query)).toBe(true);
+            await waitForScope(page, bigKeys(query).length);
+            expect((await surface(page))?.isFilterActive).toBe(true);
+            expect(await playFilteredIds(page)).toEqual(bigKeys(query));
+        }
+
+        await setQuery(page, 'cedar');
+        await waitForScope(page, bigKeys('cedar').length);
+        expect(await runSurface(page, 'enqueue-filtered')).toBe(true);
+        expect((await lastCall(page, 'addAllToQueue'))?.ids).toEqual(bigKeys('cedar'));
+
+        await setQuery(page, '');
+        await waitForScope(page, bigKeys().length);
+        expect((await surface(page))?.isFilterActive).toBe(false);
+    });
+
+    test('Enter plays the focused card with the filtered songs as the queue', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await open(page, 'online-big');
+        await waitForScope(page, bigKeys().length);
+        await setQuery(page, 'cedar');
+        await waitForScope(page, bigKeys('cedar').length);
+        await waitForFilteredGrid(page, onlinePlaybackKey(PROBE_PROVIDER_A, 'big-0'));
+
+        // bravais 过滤时是有限拼贴：Home 落在 rank 0（第一个匹配项）。
+        if (renderer === 'bravais') await pressOnGrid(page, 'Home');
+        await playFocused(page, renderer);
+        await expect.poll(() => calls(page, 'playSong')).toHaveLength(1);

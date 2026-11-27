@@ -1,0 +1,102 @@
+import 'fake-indexeddb/auto';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { appDatabase } from '../../../src/services/appDatabase';
+import {
+    applyMatchedMetadata,
+    applyManualMetadata,
+    assignImportedSongs,
+    deleteSongAssignment,
+    deleteSongAssignments,
+    ensureLocalLibraryInitialized,
+    mergeEntities,
+    moveEntityMembersToExistingEntity,
+    splitArtistEntityToTargets,
+    splitEntity,
+} from '../../../src/services/localLibraryCatalogService';
+import type { LocalSong } from '../../../src/types';
+
+// test/unit/localLibrary/localLibraryCatalogService.test.ts
+// Verifies folder album heuristics, structured matches, protected origins, merge/split, and rollback.
+
+type SongPatch = Partial<LocalSong> & { artist?: string; album?: string };
+const song = (id: string, patch: SongPatch = {}): LocalSong => {
+    const { artist = 'Local Artist', album = 'Shared Album', importedMetadata, ...rest } = patch;
+    return {
+        id,
+        fileName: `${id}.flac`,
+        filePath: `Library/Album/${id}.flac`,
+        folderName: 'Library',
+        title: id,
+        titleOrigin: 'import',
+        importedMetadata: importedMetadata || {
+            title: id,
+            titleSource: 'filename',
+            artistNames: artist ? [artist] : [],
+            albumName: album,
+        },
+        duration: 1,
+        fileSize: 1,
+        mimeType: 'audio/flac',
+        addedAt: 1,
+        ...rest,
+    };
+};
+
+describe('localLibraryCatalogService', () => {
+    beforeEach(async () => {
+        await appDatabase.delete();
+        await appDatabase.open();
+    });
+
+    afterEach(async () => {
+        vi.restoreAllMocks();
+        await appDatabase.delete();
+    });
+
+    it('groups same-folder same-name albums even when track artists differ', async () => {
+        await assignImportedSongs([
+            song('one', { artist: 'Artist One' }),
+            song('two', { artist: 'Artist Two' }),
+        ]);
+        const assignments = await appDatabase.local_library_assignments.toArray();
+        expect(assignments[0]?.albumEntityId).toBeTruthy();
+        expect(assignments[1]?.albumEntityId).toBe(assignments[0]?.albumEntityId);
+        expect(assignments[0]?.artistEntityIds).not.toEqual(assignments[1]?.artistEntityIds);
+    });
+
+    it('assigns semicolon/slash-separated imported and manual artists as separate entities', async () => {
+        await assignImportedSongs([song('duet', { artist: '小山百代/三森すずこ' })]);
+        expect((await appDatabase.local_library_assignments.get('duet'))?.artistEntityIds).toHaveLength(2);
+
+        await applyManualMetadata('duet', ['佐藤日向；岩田陽葵'], 'Shared Album');
+        const assignment = await appDatabase.local_library_assignments.get('duet');
+        expect(assignment?.artistEntityIds).toHaveLength(2);
+        expect(assignment?.artistOrigin).toBe('manual');
+        const artists = await appDatabase.local_library_entities.bulkGet(assignment?.artistEntityIds || []);
+        expect(artists.map(entity => entity?.displayName)).toEqual(['佐藤日向', '岩田陽葵']);
+    });
+
+    it('does not rewrite existing assignments during initialization', async () => {
+        const joinedEntity = {
+            id: 'joined-artist',
+            kind: 'artist' as const,
+            displayName: '小山百代/三森すずこ',
+            aliases: ['小山百代/三森すずこ'],
+            normalizedAliases: ['小山百代/三森すずこ'],
+            createdAt: 1,
+            updatedAt: 1,
+        };
+        await appDatabase.local_music.bulkPut([
+            song('legacy-duet', { artist: '小山百代/三森すずこ' }),
+            song('explicit-split', { artist: '小山百代/三森すずこ' }),
+        ]);
+        await appDatabase.local_library_entities.put(joinedEntity);
+        await appDatabase.local_library_assignments.bulkPut([
+            {
+                songId: 'legacy-duet',
+                artistEntityIds: [joinedEntity.id],
+                artistOrigin: 'import',
+                albumOrigin: 'import',
+                updatedAt: 1,
+            },
+            {

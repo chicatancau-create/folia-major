@@ -1,0 +1,92 @@
+            const nextWidth = entry.contentRect.width;
+            const nextHeight = entry.contentRect.height;
+            setViewport(previous => (
+                previous.width === nextWidth && previous.height === nextHeight
+                    ? previous
+                    : { width: nextWidth, height: nextHeight }
+            ));
+        });
+
+        observer.observe(element);
+        return () => observer.disconnect();
+    }, []);
+
+    const runtime = useMemo(() => {
+        const activeLine = lines[currentLineIndex] ?? null;
+        const timeNow = currentTime.get();
+        return {
+            activeLine,
+            recentCompletedLine: getRecentCompletedLine({
+                lines,
+                currentLineIndex,
+                currentTime: timeNow,
+                getLineEndTime: getLineRenderEndTime,
+            }),
+            nextLines: getUpcomingLines(lines, currentLineIndex, 2),
+        };
+    }, [currentLineIndex, lines]);
+    const resolvedFumeTuning = useMemo<FumeTuning>(() => ({
+        hidePrintSymbols: fumeTuning?.hidePrintSymbols ?? DEFAULT_FUME_TUNING.hidePrintSymbols,
+        disableGeometricBackground: fumeTuning?.disableGeometricBackground ?? DEFAULT_FUME_TUNING.disableGeometricBackground,
+        backgroundObjectOpacity: clamp(
+            fumeTuning?.backgroundObjectOpacity ?? DEFAULT_FUME_TUNING.backgroundObjectOpacity,
+            0,
+            1,
+        ),
+        textHoldRatio: clamp(fumeTuning?.textHoldRatio ?? DEFAULT_FUME_TUNING.textHoldRatio, 0, 1),
+        cameraTrackingMode: fumeTuning?.cameraTrackingMode === 'stepped' || fumeTuning?.cameraTrackingMode === 'smooth'
+            ? fumeTuning.cameraTrackingMode
+            : DEFAULT_FUME_TUNING.cameraTrackingMode,
+        cameraSpeed: clamp(fumeTuning?.cameraSpeed ?? DEFAULT_FUME_TUNING.cameraSpeed, 0.55, 1.85),
+        glowIntensity: clamp(fumeTuning?.glowIntensity ?? DEFAULT_FUME_TUNING.glowIntensity, 0, 1.8),
+        heroScale: clamp(fumeTuning?.heroScale ?? DEFAULT_FUME_TUNING.heroScale, 0.82, 1.32),
+    }), [fumeTuning]);
+    const layoutTheme = useMemo(
+        () => ({
+            name: theme.name,
+            fontStyle: theme.fontStyle,
+            fontFamily: theme.fontFamily,
+            fontFamilyStack: theme.fontFamilyStack,
+            fontWeight: theme.fontWeight,
+        }),
+        [theme.fontFamily, theme.fontFamilyStack, theme.fontStyle, theme.fontWeight, theme.name],
+    );
+    const layoutFumeTuning = useMemo<FumeTuning>(() => ({
+        ...DEFAULT_FUME_TUNING,
+        heroScale: resolvedFumeTuning.heroScale,
+    }), [resolvedFumeTuning.heroScale]);
+
+    useEffect(() => {
+        const requestVersion = layoutBuildVersionRef.current + 1;
+        layoutBuildVersionRef.current = requestVersion;
+
+        if (viewport.width <= 0 || viewport.height <= 0 || lines.length === 0) {
+            hasResolvedArticleRef.current = false;
+            setArticle(null);
+            setIsLayoutPending(false);
+            return;
+        }
+
+        setIsLayoutPending(true);
+
+        let rafId = 0;
+        let timeoutId = 0;
+        const delay = hasResolvedArticleRef.current ? LAYOUT_REBUILD_DEBOUNCE_MS : 0;
+
+        rafId = window.requestAnimationFrame(() => {
+            timeoutId = window.setTimeout(() => {
+                if (layoutBuildVersionRef.current !== requestVersion) {
+                    return;
+                }
+
+                const layoutCacheKey = buildLayoutCacheKey(lines, viewport, layoutTheme, lyricsFontScale, layoutFumeTuning);
+                const nextArticle = lastFumeLayoutCache?.key === layoutCacheKey
+                    ? lastFumeLayoutCache.article
+                    : buildArticleLayout(lines, viewport, layoutTheme, lyricsFontScale, layoutFumeTuning);
+                if (layoutBuildVersionRef.current !== requestVersion) {
+                    return;
+                }
+
+                lastFumeLayoutCache = {
+                    key: layoutCacheKey,
+                    article: nextArticle,

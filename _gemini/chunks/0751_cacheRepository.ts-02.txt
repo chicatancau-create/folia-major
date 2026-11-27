@@ -1,0 +1,86 @@
+ */
+export const readCacheEntriesByKey = async <T>(
+  predicate: (key: string) => boolean,
+  tableNames: CacheTableName[] = CACHE_TABLE_NAMES,
+): Promise<Array<{ key: string; data: T; timestamp: number }>> => {
+  const perTable = await Promise.all(tableNames.map(async name => {
+    const table = getTable(name);
+    const keys = (await table.toCollection().primaryKeys()).map(String).filter(predicate);
+    if (keys.length === 0) return [];
+    const rows = await table.bulkGet(keys);
+    return rows.filter((row): row is StoredCacheEntry => Boolean(row));
+  }));
+  const byKey = new Map<string, { key: string; data: T; timestamp: number }>();
+  perTable.flat().forEach(entry => {
+    byKey.set(entry.key, {
+      key: entry.key,
+      data: entry.data as T,
+      timestamp: typeof entry.timestamp === 'number' ? entry.timestamp : 0,
+    });
+  });
+  return Array.from(byKey.values());
+};
+
+export const getCacheKeysByPrefix = async (prefixes: string[]): Promise<string[]> => {
+  if (prefixes.length === 0) return [];
+  const entries = await Promise.all(CACHE_TABLE_NAMES.map(name => getTable(name).toCollection().primaryKeys()));
+  return Array.from(new Set(entries.flat().map(String).filter(key => prefixes.some(prefix => key.startsWith(prefix)))));
+};
+
+export const removeCacheEntries = async (keys: string[]): Promise<void> => {
+  if (keys.length === 0) return;
+  await appDatabase.transaction('rw', CACHE_TABLE_NAMES, async () => {
+    await Promise.all(CACHE_TABLE_NAMES.map(name => getTable(name).bulkDelete(keys)));
+  });
+};
+
+export const removeCacheEntriesByPrefix = async (prefixes: string[]): Promise<void> => {
+  await removeCacheEntries(await getCacheKeysByPrefix(prefixes));
+};
+
+export const removeCacheEntry = async (key: string): Promise<void> => {
+  await getTable(getCacheTableName(key)).delete(key);
+};
+
+export const clearCacheTables = async (preserveKeys: string[] = []): Promise<void> => {
+  const preserved = new Set([
+    ...preserveKeys,
+    LOCAL_LIBRARY_BOOTSTRAP_MARKER_KEY,
+    LOCAL_LIBRARY_ARTIST_SPLIT_MARKER_KEY,
+  ]);
+  await appDatabase.transaction('rw', CACHE_TABLE_NAMES, async () => {
+    await Promise.all(CACHE_TABLE_NAMES.map(async name => {
+      const table = getTable(name);
+      const keys = await table.toCollection().primaryKeys();
+      const deletedKeys = keys.map(String).filter(key => !preserved.has(key));
+      await table.bulkDelete(deletedKeys);
+    }));
+  });
+};
+
+const getEntrySize = (entry: StoredCacheEntry): number => {
+  if (typeof Blob !== 'undefined' && entry.data instanceof Blob) return entry.data.size;
+  try {
+    return JSON.stringify(entry.data)?.length ?? 0;
+  } catch {
+    return 0;
+  }
+};
+
+const matchesCategory = (key: string, category: CacheCategory): boolean => {
+  if (category === 'playlist') return key === 'user_playlists' || key.startsWith('playlist_') || (key.startsWith('online_provider_') && key.includes('_playlist'));
+  if (category === 'lyrics') return key.startsWith('lyric_');
+  if (category === 'cover') return key.startsWith('cover_');
+  // Automix's measurement of a track: tempo, bar line, silence edges, loudness. Its own category
+  // rather than riding with the audio, because the two are not thrown away for the same reasons.
+  // ReplayGain below is cleared with the audio since it ARRIVES with the audio and comes back free
+  // with it; a profile costs a full decode and a model pass to rebuild, and stays true whether or
+  // not the bytes it was measured from are still on this machine. Someone reclaiming five gigabytes
+  // of audio has no reason to pay for that again.
+  if (category === 'analysis') return key.startsWith('automix_profile_');
+  // A track's ReplayGain describes the audio and arrives with it, so it is cleared with it. It is
+  // counted here but NOT in mediaCount below, which means "songs cached" and would otherwise
+  // double for every track that has both.
+  return key.startsWith('audio_') || key.startsWith('replayGain_');
+};
+

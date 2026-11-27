@@ -1,0 +1,84 @@
+        const importedSongs = await importFolder();
+
+        expect(importedSongs).toHaveLength(1);
+        expect(rootDirectoryLookup).not.toHaveBeenCalled();
+        expect(rootFileLookup).not.toHaveBeenCalled();
+        expect(albumDirectoryLookup).not.toHaveBeenCalled();
+        expect(albumFileLookup).not.toHaveBeenCalled();
+        expect(lyricFileLookup).toHaveBeenCalledOnce();
+        expect(coverFileLookup).toHaveBeenCalledOnce();
+    });
+
+    it('applies root .foliaignore rules to files, snapshots, and nested directories', async () => {
+        const selectedHandle = new FakeDirectoryHandle('Music', [
+            new FakeFileHandle('.foliaignore', {
+                content: 'Ignored/\n*.tmp.mp3\n!keep.tmp.mp3\n',
+                type: 'text/plain',
+            }),
+            new FakeDirectoryHandle('Ignored', [new FakeFileHandle('Hidden.mp3')]),
+            new FakeDirectoryHandle('Visible', [
+                new FakeFileHandle('Drop.tmp.mp3'),
+                new FakeFileHandle('keep.tmp.mp3'),
+                new FakeFileHandle('Track.mp3'),
+            ]),
+        ]);
+        vi.mocked((window as any).showDirectoryPicker).mockResolvedValue(
+            selectedHandle as unknown as FileSystemDirectoryHandle,
+        );
+
+        const importedSongs = await importFolder();
+
+        expect(importedSongs.map(song => song.filePath)).toEqual([
+            'Music/Visible/keep.tmp.mp3',
+            'Music/Visible/Track.mp3',
+        ]);
+        expect(saveLocalLibrarySnapshot).toHaveBeenCalledWith(expect.objectContaining({
+            tree: expect.objectContaining({
+                children: [expect.objectContaining({
+                    relativePath: 'Music/Visible',
+                    files: expect.arrayContaining([
+                        expect.objectContaining({ relativePath: 'Music/Visible/keep.tmp.mp3' }),
+                        expect.objectContaining({ relativePath: 'Music/Visible/Track.mp3' }),
+                    ]),
+                })],
+            }),
+        }));
+    });
+
+    it('applies nested .foliaignore rules relative to each directory', async () => {
+        const selectedHandle = new FakeDirectoryHandle('Music', [
+            new FakeFileHandle('.foliaignore', { content: '*.mp3\n', type: 'text/plain' }),
+            new FakeDirectoryHandle('Album', [
+                new FakeFileHandle('.foliaignore', { content: '!keep.mp3\n*.flac\n', type: 'text/plain' }),
+                new FakeFileHandle('keep.mp3'),
+                new FakeFileHandle('drop.mp3'),
+                new FakeFileHandle('drop.flac'),
+            ]),
+            new FakeDirectoryHandle('Other', [new FakeFileHandle('keep.mp3')]),
+        ]);
+        vi.mocked((window as any).showDirectoryPicker).mockResolvedValue(
+            selectedHandle as unknown as FileSystemDirectoryHandle,
+        );
+
+        const importedSongs = await importFolder();
+
+        expect(importedSongs.map(song => song.filePath)).toEqual(['Music/Album/keep.mp3']);
+        const savedSnapshot = vi.mocked(saveLocalLibrarySnapshot).mock.calls[0][0];
+        expect(savedSnapshot.tree.children.map(node => node.relativePath)).toEqual([
+            'Music/Album',
+            'Music/Other',
+        ]);
+        expect(savedSnapshot.tree.children[0].files).toEqual([
+            expect.objectContaining({ relativePath: 'Music/Album/keep.mp3' }),
+        ]);
+    });
+
+    it('routes a child-folder resync through the imported root handle', async () => {
+        const persistedHandle = createLibraryHandle();
+        vi.mocked(getDirHandles).mockResolvedValue({ Music: persistedHandle as unknown as FileSystemDirectoryHandle });
+
+        const importedSongs = await resyncFolder('Music/Disc 1');
+
+        expect(importedSongs).toHaveLength(1);
+        expect((window as any).showDirectoryPicker).not.toHaveBeenCalled();
+        expect(saveDirHandles).toHaveBeenCalledWith({ Music: persistedHandle });

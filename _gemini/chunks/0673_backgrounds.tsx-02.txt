@@ -1,0 +1,77 @@
+    props: VisualizerBackgroundRenderProps;
+}> = ({ id, modId, stored, props }) => {
+    const ctx = useBackgroundContext(props, stored.settingsAccess);
+    // A transparent surface has nothing to paint behind: same rule the builtin renderer follows.
+    if (props.config?.transparent) return null;
+    return (
+        <FoliumMountHost
+            modId={modId}
+            where={`background ${id}`}
+            entryKind="background"
+            entryId={id}
+            mount={stored.def.mount}
+            ctx={ctx}
+            className="absolute inset-0 pointer-events-none"
+        />
+    );
+};
+
+const buildRegistryEntry = (id: string, modId: string, stored: StoredFoliumBackground): VisualizerBackgroundRegistryEntry => {
+    const labelFallback = resolveLabelFallback(stored.def.label, id);
+    const { settingsAccess } = stored;
+    return {
+        mode: stored.mode,
+        order: typeof stored.def.order === 'number' && Number.isFinite(stored.def.order) ? stored.def.order : 500,
+        // Intentionally-unmapped key; see the visualizers registry for why ':' becomes '.'.
+        labelKey: `ui.modBackground.${stored.mode.split(':').join('.')}`,
+        labelFallback,
+        render: (props) => <FoliumBackgroundStage id={id} modId={modId} stored={stored} props={props} />,
+        renderSettingsPanel: settingsAccess
+            ? (panelProps) => (
+                <FoliumSettingsCard
+                    modId={modId}
+                    where={`background ${id} settings`}
+                    entryKind="background-settings"
+                    entryId={id}
+                    title={stored.def.label}
+                    fallbackTitle={labelFallback}
+                    access={settingsAccess}
+                    customPanel={stored.def.settingsPanel}
+                    theme={panelProps.theme}
+                    isDaylight={panelProps.isDaylight}
+                    controlCardBg={panelProps.controlCardBg}
+                    rangeInputClass={panelProps.rangeInputClass}
+                />
+            )
+            : undefined,
+        resetSettings: settingsAccess ? () => settingsAccess.reset() : undefined,
+    };
+};
+
+export const foliumBackgroundMode = (id: string): VisualizerBackgroundMode => `mod:${id}`;
+
+export const backgroundsRegistry = createFoliumRegistry<FoliumBackgroundDef, StoredFoliumBackground>('backgrounds', {
+    validate: (def, { id }) => {
+        if (typeof def.mount !== 'function') {
+            throw new Error('backgrounds.register: mount must be a function');
+        }
+        const settings = sanitizeFoliumParams(def.settings);
+        if (def.settingsPanel && settings.length === 0) {
+            throw new Error('backgrounds.register: settingsPanel needs a settings schema');
+        }
+        return {
+            def,
+            mode: foliumBackgroundMode(id),
+            settings,
+            settingsAccess: settings.length > 0 ? createFoliumParamAccess(`background:${id}`, settings) : null,
+        };
+    },
+    onAdd: (entry) => {
+        if (!appendVisualizerBackgroundEntry(buildRegistryEntry(entry.id, entry.modId, entry.def))) {
+            throw new Error(`backgrounds.register: mode "${entry.def.mode}" already exists`);
+        }
+    },
+    onRemove: (entry) => {
+        removeVisualizerBackgroundEntry(entry.def.mode);
+    },
+});

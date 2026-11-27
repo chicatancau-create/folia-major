@@ -1,0 +1,79 @@
+    const applyReplayGain = useCallback(() => {
+        if (!currentSong || !gainNodeRef.current || !audioContextRef.current) return;
+
+        let replayGainInfo: ReplayGainInfo | undefined;
+        const localSongId = (currentSong as SongResult & { localRef?: { songId: string } }).localRef?.songId;
+        const localData = localSongId ? localSongs.find(song => song.id === localSongId) : undefined;
+        if ((currentSong as SongResult & { isLocal?: boolean }).isLocal && localData) {
+            replayGainInfo = {
+                trackGain: typeof localData.replayGainTrackGain === 'number'
+                    ? localData.replayGainTrackGain
+                    : localData.replayGain,
+                trackPeak: localData.replayGainTrackPeak,
+                albumGain: localData.replayGainAlbumGain,
+                albumPeak: localData.replayGainAlbumPeak,
+            };
+        }
+
+        const navidromeSong = resolveNavidromePlaybackCarrier(currentSong);
+        const navidromeReplayGain = navidromeSong?.navidromeData.replayGain;
+        if (navidromeReplayGain) {
+            replayGainInfo = navidromeReplayGain;
+        }
+
+        if (currentSong.sourceRef?.kind === 'online') {
+            replayGainInfo = currentSong.replayGain;
+        }
+
+        const calculation = calculateReplayGain(replayGainInfo, replayGainMode);
+
+        try {
+            // Onto the deck rather than the shared output: loudness compensation is a per-track
+            // value, so during a blend the two decks legitimately need different ones.
+            const activeChain = getActiveChain();
+            if (activeChain) {
+                rampGain(audioContextRef.current, activeChain.replayGain, calculation.linearGain, 0.1);
+            }
+
+            const replayGainLogSignature = JSON.stringify({
+                songId: currentSong.id,
+                mode: replayGainMode,
+                raw: calculation.gainDb,
+                effective: calculation.effectiveGainDb,
+                peak: calculation.peak ?? null,
+            });
+
+            if (replayGainLogSignatureRef.current !== replayGainLogSignature) {
+                replayGainLogSignatureRef.current = replayGainLogSignature;
+                console.log(`[AudioContext] ReplayGain mode=${replayGainMode} gain=${calculation.effectiveGainDb}dB (raw=${calculation.gainDb}dB, peak=${calculation.peak ?? 'n/a'}, linear=${calculation.linearGain.toFixed(2)})`);
+            }
+        } catch (error) {
+            console.warn('[AudioContext] Failed to apply ReplayGain', error);
+        }
+    }, [audioContextRef, currentSong, gainNodeRef, getActiveChain, localSongs, replayGainMode]);
+
+    const setupAudioAnalyzer = useCallback(() => {
+        // The context is the sentinel, not the source node: a deck that failed to connect must
+        // not let this run twice, because createMediaElementSource throws on a second call.
+        if (!audioRef.current || audioContextRef.current) return;
+        try {
+            const AudioContextClass = window.AudioContext || (window as Window & typeof globalThis & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+            const ctx = new AudioContextClass();
+            audioContextRef.current = ctx;
+
+            const analyser = ctx.createAnalyser();
+            analyser.fftSize = 2048;
+            analyser.smoothingTimeConstant = 0.6;
+            analyserRef.current = analyser;
+
+            const { gainNode, fadeNode, effectChain, decksConnected } = buildPlaybackGraph({
+                context: ctx,
+                analyser,
+                connectDecks,
+                equalizerNodesRef,
+                settings: audioEqualizerSettings,
+            });
+            gainNodeRef.current = gainNode;
+            // Hands the transport its own fade node; until this runs (or if setup fails) pause and
+            // resume see no graph and fall back to plain element pause/play.
+            registerPlaybackFadeGraph({ context: ctx, gain: fadeNode });

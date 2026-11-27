@@ -1,0 +1,60 @@
+        expect(probe.y).toBeLessThan(menuBox.y + menuBox.height);
+        expect(await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.closest('[data-bravais-seam-menu]') !== null, probe)).toBe(true);
+        // 每一项一行（菜单项不折行）。
+        const heights = await menu.locator('button').evaluateAll(buttons => buttons.map(button => button.getBoundingClientRect().height));
+        expect(Math.max(...heights) - Math.min(...heights)).toBeLessThanOrEqual(1);
+
+        // 菜单开着时用键盘打开平台列表：菜单收起。
+        await toggle.focus();
+        await page.keyboard.press('Enter');
+        await expect(accountList(page)).toBeVisible();
+        await expect(menu).toHaveCount(0);
+        await expect(more).toHaveAttribute('aria-expanded', 'false');
+        // 反过来：列表开着时用键盘打开菜单，列表收起。
+        await more.focus();
+        await page.keyboard.press('Enter');
+        await expect(menu).toBeVisible();
+        await expect(accountList(page)).toHaveCount(0);
+        await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+        // 鼠标同样：点入口（先点别处收起菜单）开列表，再点「⋯」开菜单，列表收起。
+        await page.keyboard.press('Escape');
+        await expect(menu).toHaveCount(0);
+        await toggle.click();
+        await expect(accountList(page)).toBeVisible();
+        await more.click();
+        await expect(menu).toBeVisible();
+        await expect(accountList(page)).toHaveCount(0);
+    });
+
+    // fb8：入口是 grid 切换器的样子——头像 / 平台徽章 + 名字，不写账户状态（状态在可访问名与 title 里）。
+    test('the signed-in entry shows the avatar and the nickname, falling back to the platform badge', async ({ page }) => {
+        await expectTidy(page);
+        const toggle = seam(page).locator('[data-bravais-account-toggle="strip"]');
+        const nickname = homeUserName(PROBE_PROVIDER_A);
+        await expect(toggle.locator('[data-bravais-account-avatar="badge"]')).toBeVisible();
+        await expect(toggle).toHaveText(new RegExp(`${nickname}$`));
+        await expect(toggle.locator('.is-name')).toHaveText(nickname);
+        await expect(toggle).toHaveAccessibleName(`Switch online music provider · ${PROBE_PROVIDER_A} · ${nickname}`);
+        await expect(toggle).toHaveAttribute('title', `Switch online music provider · ${PROBE_PROVIDER_A} · ${nickname}`);
+
+        await page.evaluate(async ({ providerId }) => {
+            const modulePath = '/src/stores/useOnlineProviderAccountStore.ts';
+            const { useOnlineProviderAccountStore } = await import(/* @vite-ignore */ modulePath);
+            const store = useOnlineProviderAccountStore.getState();
+            const avatar = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#f59e0b"/></svg>')}`;
+            store.updateAccount(providerId, { user: { ...store.accounts[providerId].user, avatarUrl: avatar } });
+        }, { providerId: PROBE_PROVIDER_A });
+        const image = toggle.locator('img[data-bravais-account-avatar="image"]');
+        await expect(image).toBeVisible();
+        await expect.poll(() => image.evaluate(node => (node as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+        await expect(toggle.locator('[data-bravais-account-avatar="badge"]')).toHaveCount(0);
+        await expect(toggle.locator('.is-name')).toHaveText(nickname);
+
+        // 列表的行：头像 / 徽章 + 平台名，当前已登录那一行下面是昵称；状态与「切换至 X」在可访问名里。
+        await toggle.click();
+        await expect(accountList(page)).toBeVisible();
+        const current = accountList(page).locator(`[data-bravais-account-provider="${PROBE_PROVIDER_A}"] [role="menuitemradio"]`);
+        await expect(current.locator('img[data-bravais-account-avatar="image"]')).toBeVisible();
+        await expect(current.locator('.is-name')).toHaveText(PROBE_PROVIDER_A);
+        await expect(current.locator('.is-note')).toHaveText(nickname);
+        const other = accountList(page).locator(`[data-bravais-account-provider="${PROBE_PROVIDER_B}"] [role="menuitemradio"]`);

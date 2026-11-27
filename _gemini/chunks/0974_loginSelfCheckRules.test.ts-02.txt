@@ -1,0 +1,62 @@
+        expect(resolveLoginSelfCheckVerdict(result({ credentialStore: { encryptionAvailable: true, backend: 'basic_text' } })).kind).toBe('network-ok');
+    });
+
+    it('reports DNS failures before any connection problem', () => {
+        expect(resolveLoginSelfCheckVerdict(result({
+            hosts: [host('interfacepc.music.163.com', {
+                dns: { addresses: [], durationMs: 5, error: { code: 'ENOTFOUND', message: 'getaddrinfo ENOTFOUND', phase: 'dns' }, fakeIp: false },
+                connections: [],
+                https: null,
+            })],
+        }))).toMatchObject({ kind: 'dns-failed', detail: 'interfacepc.music.163.com: ENOTFOUND' });
+    });
+
+    it('tells a TLS-handshake reset apart from a host that simply cannot be reached', () => {
+        expect(resolveLoginSelfCheckVerdict(result({
+            hosts: [host('interfacepc.music.163.com', { connections: [{ address: '59.111.181.35', family: 4, tcpMs: 20, tlsMs: null, error: reset }] })],
+        }))).toMatchObject({ kind: 'tls-reset', detail: 'interfacepc.music.163.com 59.111.181.35 (IPv4): ECONNRESET' });
+        expect(resolveLoginSelfCheckVerdict(result({
+            hosts: [host('interfacepc.music.163.com', {
+                connections: [{ address: '59.111.181.35', family: 4, tcpMs: null, tlsMs: null, error: { code: 'ETIMEDOUT', message: 'no progress', phase: 'tcp' } }],
+            })],
+        }))).toMatchObject({ kind: 'upstream-unreachable', detail: 'interfacepc.music.163.com 59.111.181.35 (IPv4): ETIMEDOUT' });
+    });
+
+    it('singles out a broken IPv6 path when IPv4 works', () => {
+        expect(resolveLoginSelfCheckVerdict(result({
+            hosts: [host('interfacepc.music.163.com', {
+                connections: [
+                    { address: '59.111.181.35', family: 4, tcpMs: 20, tlsMs: 60, error: null },
+                    { address: '2001:0:2851:782c::1', family: 6, tcpMs: 30, tlsMs: null, error: reset },
+                ],
+            })],
+        }))).toMatchObject({ kind: 'ipv6-failed', detail: 'interfacepc.music.163.com 2001:0:2851:782c::1: ECONNRESET at tls' });
+    });
+
+    it('then looks at the HTTPS request and the clock', () => {
+        expect(resolveLoginSelfCheckVerdict(result({
+            hosts: [host('interfacepc.music.163.com', {
+                https: { httpStatus: null, durationMs: 5000, remote: null, error: { code: 'ETIMEDOUT', message: 'no response', phase: 'http' }, clockSkewMs: null },
+            })],
+        }))).toMatchObject({ kind: 'https-failed', detail: 'interfacepc.music.163.com: ETIMEDOUT' });
+        expect(resolveLoginSelfCheckVerdict(result({
+            hosts: [host('interfacepc.music.163.com', {
+                https: { httpStatus: 200, durationMs: 90, remote: null, error: null, clockSkewMs: -12 * 60_000 },
+            })],
+        }))).toMatchObject({ kind: 'clock-skew', detail: '12' });
+        // 一分钟以内的偏差不算问题（这台开发机实测偏 58 秒，登录照常）。
+        expect(resolveLoginSelfCheckVerdict(result({
+            hosts: [host('interfacepc.music.163.com', { https: { httpStatus: 200, durationMs: 90, remote: null, error: null, clockSkewMs: -57_627 } })],
+        })).kind).toBe('network-ok');
+    });
+
+    it('adds a proxy hint for fake-ip, environment and system proxies', () => {
+        const fakeIp = host('interfacepc.music.163.com', { dns: { addresses: [{ address: '198.18.6.189', family: 4 }], durationMs: 9, error: null, fakeIp: true } });
+        expect(resolveLoginSelfCheckVerdict(result({ hosts: [fakeIp] })).proxy).toBe('fake-ip');
+        expect(resolveLoginSelfCheckVerdict(result({ proxy: { env: { HTTPS_PROXY: 'http://127.0.0.1:7890' }, system: 'DIRECT' } })).proxy).toBe('env');
+        expect(resolveLoginSelfCheckVerdict(result({ proxy: { env: {}, system: 'PROXY 127.0.0.1:7890' } })).proxy).toBe('system');
+        expect(resolveLoginSelfCheckVerdict(result({ proxy: { env: {}, system: 'unavailable: timed out' } })).proxy).toBeNull();
+    });
+});
+
+describe('login self-check items and copy', () => {

@@ -1,0 +1,101 @@
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
+import { ArrowLeft, CircleHelp, Command, CornerDownLeft, Loader2, Search, X } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import type { Theme } from '../../types';
+import type { CommandPaletteContext, CommandPaletteMatch, CommandPaletteCommand } from './types';
+import type { CommandPaletteSurface, CommandSurfaceRenderArgs } from './surfaces/types';
+import CommandPaletteSyntaxHints from './CommandPaletteSyntaxHints';
+import CommandPaletteInlineFrame from './CommandPaletteInlineFrame';
+import { parseCommandQuery } from './syntax/parse';
+import { buildFlagSuggestions, type SyntaxSuggestion } from './syntax/suggest';
+import { getCommandDescription, getCommandTitle } from './commandText';
+import { getCommandPrimaryTerm } from './search/commandSearchIndex';
+import { isTextEntryTarget } from './useCommandPalette';
+import PinnedCommandRow from './PinnedCommandRow';
+import CommandPaletteAllCommandsList from './CommandPaletteAllCommandsList';
+import { setIsCommandFilterOpen } from '../../stores/useAppViewStore';
+import { isGridFilterSyntaxAvailable, resolveGridFilterAction } from './gridFilterQuery';
+import { FILTER_VIEW_COMMAND_ID } from './commands/filterViewCommand';
+
+// src/components/command-palette/CommandPalette.tsx
+// Full-screen command input overlay with autocomplete and keyboard execution.
+
+type CommandPaletteProps = {
+    activeIndex: number;
+    activePreview: string | null;
+    activeCommand: CommandPaletteCommand | null;
+    availableCommands: CommandPaletteCommand[];
+    context: CommandPaletteContext;
+    isDaylight: boolean;
+    isComposing: boolean;
+    isExecuting: boolean;
+    isOpen: boolean;
+    matches: CommandPaletteMatch[];
+    pinnedCommands: Array<CommandPaletteCommand | null>;
+    query: string;
+    theme: Theme;
+    onActiveCommandChange: (command: CommandPaletteCommand | null) => void;
+    onActiveIndexChange: (index: number) => void;
+    onClose: () => void;
+    onCompositionEnd: (query: string) => void;
+    onCompositionStart: () => void;
+    onExecuteActive: () => Promise<boolean>;
+    onExecuteMatch: (index: number) => Promise<boolean>;
+    onExecutePinnedCommand: (command: CommandPaletteCommand) => Promise<boolean>;
+    onQueryChange: (query: string) => void;
+    /** Writes query and matchQuery together, bypassing the debounce. */
+    onQueryCommit: (query: string) => void;
+};
+
+// React.lazy identities must be stable across renders, so each surface descriptor keeps one.
+const surfaceComponentCache = new WeakMap<CommandPaletteSurface, React.ComponentType<any>>();
+
+const resolveSurfaceComponent = (surface: CommandPaletteSurface) => {
+    if (!surface.load) {
+        return null;
+    }
+
+    const cached = surfaceComponentCache.get(surface);
+    if (cached) {
+        return cached;
+    }
+
+    const component = React.lazy(surface.load);
+    surfaceComponentCache.set(surface, component);
+    return component;
+};
+
+const groupLabelKey: Record<string, string> = {
+    search: 'commandPalette.groupSearch',
+    settings: 'commandPalette.groupSettings',
+    navigation: 'commandPalette.groupNavigation',
+    panel: 'commandPalette.groupPanel',
+    playback: 'commandPalette.groupPlayback',
+    visualizer: 'commandPalette.groupVisualizer',
+    grid: 'commandPalette.groupGrid',
+};
+
+const IDLE_PLACEHOLDER_COUNT = 5;
+const IDLE_PLACEHOLDER_INTERVAL_MS = 2800;
+
+const pickNextPlaceholderIndex = (currentIndex: number) => {
+    const offset = 1 + Math.floor(Math.random() * (IDLE_PLACEHOLDER_COUNT - 1));
+    return (currentIndex + offset) % IDLE_PLACEHOLDER_COUNT;
+};
+
+const CommandPalette: React.FC<CommandPaletteProps> = ({
+    activeIndex,
+    activePreview,
+    activeCommand,
+    availableCommands,
+    context,
+    isDaylight,
+    isComposing,
+    isExecuting,
+    isOpen,
+    matches,
+    pinnedCommands,
+    query,
+    theme,
+    onActiveCommandChange,

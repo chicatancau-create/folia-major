@@ -1,0 +1,110 @@
+        } catch (error) {
+            if (!isCurrent(ticket)) return;
+            report('[ArtistResource] Failed to load Navidrome artist', error);
+            commit({ status: 'error', error: 'load-failed' });
+        }
+    };
+
+    // 本地歌手：catalog 就绪才派生；未就绪时保持 loading（不是空态）。
+    const deriveLocal = (force = false) => {
+        if (!local || !local.catalog.ready) {
+            derivedFrom = null;
+            if (snapshot.status !== 'loading') commit({ status: 'loading', error: null });
+            return;
+        }
+        if (!force && derivedFrom && derivedFrom.catalog === local.catalog && derivedFrom.songs === local.songs) return;
+        derivedFrom = { catalog: local.catalog, songs: local.songs };
+        try {
+            const derived = deriveLocalArtist(localArtistEntityId(descriptor), local, { ...deps.local, t: deps.t });
+            commit({
+                status: 'ready',
+                detail: derived?.detail ?? null,
+                topSongs: derived?.topSongs ?? [],
+                albums: derived?.albums ?? [],
+                albumSync: { state: 'none' },
+                error: null,
+            });
+        } catch (error) {
+            report('[ArtistResource] Failed to derive local artist', error);
+            commit({ status: 'error', error: 'load-failed' });
+        }
+    };
+
+    // 从头加载：清空已有内容（与原来每次重新加载时一样先回到加载中）。
+    const start = () => {
+        const ticket = take();
+        paused = false;
+        commit({ ...EMPTY, status: 'loading' });
+        if (source === 'local') {
+            deriveLocal(true);
+            return;
+        }
+        void (source === 'online' ? loadOnline(ticket) : loadNavidrome(ticket));
+    };
+
+    return {
+        key,
+        source,
+        getSnapshot: () => snapshot,
+        subscribe: (listener) => {
+            listeners.add(listener);
+            return () => {
+                listeners.delete(listener);
+            };
+        },
+        ensure: (nextDescriptor, nextLocal) => {
+            if (disposed) return;
+            descriptor = nextDescriptor;
+            if (source === 'local') {
+                local = nextLocal;
+                paused = false;
+                deriveLocal();
+                return;
+            }
+            if (snapshot.status === 'idle') {
+                start();
+                return;
+            }
+            if (!paused) return;
+            paused = false;
+            // 暂停时还在首屏加载：那次加载已经作废，从头来。
+            if (snapshot.status === 'loading') {
+                start();
+                return;
+            }
+            const sync = snapshot.albumSync;
+            if (sync.state === 'interrupted' && sync.reason === 'paused') {
+                void syncAlbums(take(), sync.offset);
+            }
+        },
+        retryAlbums: () => {
+            const sync = snapshot.albumSync;
+            if (disposed || source !== 'online' || sync.state !== 'interrupted' || sync.reason !== 'failed') return;
+            void syncAlbums(take(), sync.offset);
+        },
+        reload: () => {
+            if (disposed) return;
+            start();
+        },
+        pause: () => {
+            if (disposed || paused) return;
+            paused = true;
+            take();
+            const sync = snapshot.albumSync;
+            if (sync.state === 'syncing') {
+                commit({ albumSync: { state: 'interrupted', offset: sync.offset, reason: 'paused' } });
+            }
+        },
+        dispose: () => {
+            if (disposed) return;
+            disposed = true;
+            take();
+            listeners.clear();
+        },
+        canReuse: () => {
+            if (disposed || snapshot.status !== 'ready') return false;
+            const sync = snapshot.albumSync;
+            return sync.state !== 'interrupted' || sync.reason === 'paused';
+        },
+    };
+};

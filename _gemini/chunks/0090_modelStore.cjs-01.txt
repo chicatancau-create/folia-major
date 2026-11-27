@@ -1,0 +1,76 @@
+const { createHash } = require('crypto');
+const fs = require('fs');
+const fsp = require('fs/promises');
+const path = require('path');
+const { unzipSync } = require('fflate');
+const {
+    MODEL_NAMES, RUNTIME_BIN, resolveModelFile, resolveRuntimeDir, downloadables,
+} = require('./modelPaths.cjs');
+
+// electron/analysis/modelStore.cjs
+// Getting the weights onto the listener's disk: over the network, or off a file they already have.
+//
+// Both routes end at the same place and pass the same test. A file that arrives by netdisk is verified
+// exactly like one we downloaded, because the risk is identical and it is not the kind of risk a human
+// carrying the file reduces: a truncated or substituted ONNX does not fail loudly, it loads and answers
+// confidently and wrongly. There is no second, laxer trust level here.
+//
+// The hash is also what makes the local scan work at all. Names are worthless for this - a browser writes
+// "beat_this (1).onnx", a netdisk client appends ".download", some strip the extension - so the scan
+// matches on SIZE first (one stat, and 83077778 bytes is effectively unique) and confirms with sha256.
+// That recognises a correct file under any name, and refuses a wrong one under the right name.
+
+const manifest = require('../../shared/modelManifest.json');
+
+/** Progress is reported at most this often. A 166MB download is thousands of chunks. */
+const PROGRESS_INTERVAL_MS = 200;
+/** How long a mirror gets to START answering, as opposed to to finish. See build/fetchModels.mjs. */
+const RESPOND_TIMEOUT_MS = 45_000;
+
+const hashFile = (file) => new Promise((resolve, reject) => {
+    const hash = createHash('sha256');
+    fs.createReadStream(file)
+        .on('data', chunk => hash.update(chunk))
+        .on('error', reject)
+        .on('end', () => resolve(hash.digest('hex')));
+});
+
+/** Whether this exact file is the model it claims to be. Size first: it rejects almost everything. */
+const fileIsModel = async (file, model) => {
+    const stat = await fsp.stat(file).catch(() => null);
+    if (!stat?.isFile() || stat.size !== model.bytes) return false;
+    return await hashFile(file).catch(() => null) === model.sha256;
+};
+
+/** Bytes on disk at `target`, which since the runtime arrived may be a directory of 1400 files. */
+const sizeOf = async (target) => {
+    const stat = await fsp.stat(target);
+    if (!stat.isDirectory()) return stat.size;
+    let total = 0;
+    for (const entry of await fsp.readdir(target, { withFileTypes: true })) {
+        total += await sizeOf(path.join(target, entry.name));
+    }
+    return total;
+};
+
+/**
+ * Unpacks a verified archive into `home`, replacing whatever was there. The archive is left
+ * alone - whether it should survive depends on whose it is, and only the caller knows that.
+ *
+ * Staged under `.part` and renamed for the same reason the downloads are: extracting 1400 files
+ * straight into `runtime/` means a run interrupted half way leaves a directory that LOOKS
+ * installed. The rename is the only moment the real name exists, and it is atomic.
+ *
+ * The chmod is not optional off Windows. A zip stores unix permission bits by convention and
+ * fflate does not restore them, so every extracted file arrives 0644 - including the interpreter,
+ * which then cannot be executed at all. One file needs it: the build drops everything else in bin/.
+ */
+const unpack = async (archive, home) => {
+    const staging = `${home}.part`;
+    await fsp.rm(staging, { recursive: true, force: true });
+    for (const [name, body] of Object.entries(unzipSync(await fsp.readFile(archive)))) {
+        if (name.endsWith('/')) continue;
+        const out = path.join(staging, name);
+        // Defence in depth: both callers unpack only after a sha256 check, but a zip entry named
+        // `../x` would still `path.join` its way out of staging. The file header promises there is no
+        // second, looser trust level - so this must hold without leaning on the hash upstream of it.

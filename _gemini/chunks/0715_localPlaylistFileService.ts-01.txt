@@ -1,0 +1,118 @@
+import type { LocalPlaylist, LocalSong } from '../types';
+import { createSafeObjectUrl } from '../utils/blobGuards';
+import { sanitizeDownloadFileName } from '../utils/downloadFileName';
+import { createLocalPlaylist } from './localPlaylistService';
+
+// src/services/localPlaylistFileService.ts
+// Parses, matches, imports, and exports portable M3U playlists for the indexed local library.
+
+export interface ParsedM3uPlaylist {
+    name?: string;
+    paths: string[];
+}
+
+export interface LocalPlaylistImportResult {
+    playlist: LocalPlaylist | null;
+    matchedSongIds: string[];
+    unmatchedPaths: string[];
+    ambiguousPaths: string[];
+}
+
+const M3U_COMMENT_PREFIX = '#';
+const M3U_PLAYLIST_NAME_PREFIX = '#PLAYLIST:';
+
+const sanitizeM3uText = (value: string): string => value.replace(/[\r\n]+/g, ' ').trim();
+
+const stripWrappingQuotes = (value: string): string => {
+    const trimmed = value.trim();
+    if (trimmed.length >= 2 && (
+        (trimmed.startsWith('"') && trimmed.endsWith('"'))
+        || (trimmed.startsWith("'") && trimmed.endsWith("'"))
+    )) {
+        return trimmed.slice(1, -1).trim();
+    }
+    return trimmed;
+};
+
+const decodePath = (value: string): string => {
+    try {
+        return decodeURIComponent(value);
+    } catch {
+        return value;
+    }
+};
+
+// Converts file URLs, Windows paths, and relative paths into one slash-separated comparison form.
+export const normalizeM3uPath = (rawPath: string): string | null => {
+    let path = stripWrappingQuotes(rawPath).replace(/^\uFEFF/, '');
+    if (!path) return null;
+
+    if (/^file:\/\//i.test(path)) {
+        try {
+            path = new URL(path).pathname;
+        } catch {
+            path = path.replace(/^file:\/\/+?/i, '');
+        }
+    } else if (/^[a-z][a-z\d+.-]*:\/\//i.test(path)) {
+        return null;
+    }
+
+    path = decodePath(path).replace(/\\/g, '/').replace(/^\/[a-z]:\//i, '').replace(/^[a-z]:\//i, '');
+    const segments: string[] = [];
+    path.split('/').forEach(segment => {
+        const trimmed = segment.trim();
+        if (!trimmed || trimmed === '.') return;
+        if (trimmed === '..') {
+            segments.pop();
+            return;
+        }
+        segments.push(trimmed);
+    });
+
+    return segments.length > 0 ? segments.join('/') : null;
+};
+
+export const parseM3uPlaylist = (text: string): ParsedM3uPlaylist => {
+    let name: string | undefined;
+    const paths: string[] = [];
+
+    text.replace(/^\uFEFF/, '').split(/\r?\n/).forEach(rawLine => {
+        const line = rawLine.trim();
+        if (!line) return;
+        if (line.toUpperCase().startsWith(M3U_PLAYLIST_NAME_PREFIX)) {
+            const candidate = line.slice(M3U_PLAYLIST_NAME_PREFIX.length).trim();
+            if (candidate) name = candidate;
+            return;
+        }
+        if (!line.startsWith(M3U_COMMENT_PREFIX)) {
+            paths.push(line);
+        }
+    });
+
+    return { name, paths };
+};
+
+const getPathWithoutImportedRoot = (path: string): string => {
+    const separatorIndex = path.indexOf('/');
+    return separatorIndex >= 0 ? path.slice(separatorIndex + 1) : path;
+};
+
+const addCandidate = (map: Map<string, LocalSong[]>, path: string, song: LocalSong): void => {
+    const key = path.toLocaleLowerCase();
+    const current = map.get(key) || [];
+    if (!current.some(candidate => candidate.id === song.id)) {
+        map.set(key, [...current, song]);
+    }
+};
+
+export const matchM3uPathsToLocalSongs = (
+    paths: string[],
+    localSongs: LocalSong[],
+): Omit<LocalPlaylistImportResult, 'playlist'> => {
+    const exactCandidates = new Map<string, LocalSong[]>();
+    const normalizedSongs = localSongs.flatMap(song => {
+        const fullPath = normalizeM3uPath(song.filePath);
+        if (!fullPath) return [];
+        const relativePath = getPathWithoutImportedRoot(fullPath);
+        addCandidate(exactCandidates, fullPath, song);
+        addCandidate(exactCandidates, relativePath, song);

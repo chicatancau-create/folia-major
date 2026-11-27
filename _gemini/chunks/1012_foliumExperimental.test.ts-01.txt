@@ -1,0 +1,80 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+// Stores read localStorage at import time; see foliumUiRegistries.test.ts.
+vi.hoisted(() => {
+    const items = new Map<string, string>();
+    Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        value: {
+            getItem: (key: string) => items.get(key) ?? null,
+            setItem: (key: string, value: string) => { items.set(key, String(value)); },
+            removeItem: (key: string) => { items.delete(key); },
+            clear: () => items.clear(),
+            key: (index: number) => Array.from(items.keys())[index] ?? null,
+            get length() { return items.size; },
+        },
+    });
+});
+
+// Folium 1.4 lyrics parse in the lyrics worker; run the same parser inline.
+vi.mock('@/utils/lyrics/workerClient', async () => {
+    const { parseLyricsByFormat } = await import('@/utils/lyrics/parserCore');
+    return {
+        parseLyricsAsync: vi.fn(async (
+            format: Parameters<typeof parseLyricsByFormat>[0],
+            content: string,
+            translation: string,
+            options: Parameters<typeof parseLyricsByFormat>[3],
+            romanization: string,
+        ) => parseLyricsByFormat(format, content, translation, options, romanization)),
+    };
+});
+
+import type { SongResult } from '@/types';
+import type { ModRuntimeInfo } from '@/mods/types';
+import { getOnlineMusicProvider } from '@/services/onlineMusic/providerRegistry';
+import { omni } from '@/services/onlineMusic/omni';
+import { applyOmniAudioHook, applyOmniLyricsHook } from '@/services/hostExtensionHooks';
+import { findPonderTarget } from '@/components/ponder/ponderRegistry';
+import i18n from '@/i18n/config';
+import { createFoliumExperimental, ponderTargetsRegistry } from '@/mods/folium/experimental';
+import { omniProvidersRegistry } from '@/mods/folium/registries/omniProviders';
+import { createFoliumClientApi } from '@/mods/folium/api';
+import { removeFoliumEventHandlers } from '@/mods/folium/events';
+
+// test/unit/mod-system/foliumExperimental.test.ts
+// The opt-in surfaces: a mod Omni provider adapted to the host contract, the
+// Omni result hooks, Ponder targets, and the gate that keeps all of them out of
+// reach without the manifest opt-in.
+
+const mod = (overrides: Partial<ModRuntimeInfo> = {}): ModRuntimeInfo => ({
+    id: 'mod-a', name: 'A', version: '1.0.0', author: null, description: null, permissions: [],
+    status: 'loaded', error: null, enabled: true, trustStale: false, signature: { status: 'unsigned', reason: null, keyId: null, keyLabel: null, signedAt: null }, devSource: false, experimental: [], embedOrigins: [],
+    folia: null, hasMain: false, clientUrl: null, ...overrides,
+});
+
+afterEach(() => {
+    omniProvidersRegistry.unregisterAll('mod-a');
+    ponderTargetsRegistry.unregisterAll('mod-a');
+    removeFoliumEventHandlers('mod-a');
+});
+
+describe('omni.providers', () => {
+    it('adapts a mod provider to the host contract and removes it again', async () => {
+        const handle = omniProvidersRegistry.register('mod-a', {
+            id: 'radio',
+            displayName: 'Mod Radio',
+            search: async (query) => ({ items: [{ id: 's1', title: `${query}!`, artists: ['X', 'Y'] }], hasMore: false }),
+            getAudioUrl: async (song) => ({ url: `https://cdn.example/${song.id}.mp3` }),
+            getLyrics: async () => ({ lrc: '[00:01.00]hello\n[00:03.00]world' }),
+        });
+        const provider = getOnlineMusicProvider('folium.mod-a.radio');
+        expect(provider?.capabilities).toMatchObject({ search: true, playback: true, lyrics: true, auth: false });
+
+        const page = await provider!.search!.searchSongs('q', 10, 0);
+        const song = page.items[0];
+        expect(song.sourceRef).toEqual({ kind: 'online', providerId: 'folium.mod-a.radio', mediaId: 's1' });
+        expect(song.artists.map((artist) => artist.name)).toEqual(['X', 'Y']);
+        expect(page.nextOffset).toBe(1);
+

@@ -1,0 +1,79 @@
+import { rampGain } from './automix/crossfadeGraph';
+import { useAudioSettingsStore } from '../stores/useAudioSettingsStore';
+
+// src/services/playbackFade.ts
+// Fade-out-then-pause and play-then-fade-in for the transport, on a dedicated gain node.
+//
+// The node is NOT the volume node (syncOutputGain owns that one and writes it on every volume,
+// mute and track-start) and NOT any automix deck gain (replayGain / trim / fade are owned by the
+// blend and the audio bridge). Gain nodes multiply, so a node of its own downstream of both can be
+// ramped without either of them ever seeing it, and without a running setValueCurveAtTime on a
+// deck throwing because something else wrote the same param.
+//
+// Every scheduled pause is guarded by a generation token. Anything that makes the pending pause
+// stale - a resume, a second pause, a track change - bumps the generation, and the timer checks it
+// before touching the audio element.
+
+/** One fixed length for both directions. Long enough to avoid the click, short enough to feel instant. */
+export const PLAYBACK_FADE_SECONDS = 0.2;
+
+/** Added to the timer so the audio thread has finished the ramp before the element is paused. */
+const TIMER_GRACE_MS = 15;
+
+/**
+ * How long the node stays silent after the element is paused. pause() reaches the media pipeline
+ * asynchronously, and audio it had already handed to the graph keeps flowing for a few tens of
+ * milliseconds; putting the node back to unity at once plays that tail at full level, which is the
+ * pop heard at the very end of a fade-out.
+ */
+export const PAUSE_DRAIN_MS = 150;
+
+/** The return to unity after the drain is itself a short ramp, in case something is sounding again. */
+const RESTORE_RAMP_SECONDS = 0.03;
+
+export type PlaybackFadeGraph = {
+    context: AudioContext;
+    /** The dedicated transport fade node, unity at rest. */
+    gain: GainNode;
+};
+
+export type PlaybackFadeDeps = {
+    /** The live graph, or null while no Web Audio graph exists (the plain-element fallback). */
+    getGraph: () => PlaybackFadeGraph | null;
+    isEnabled: () => boolean;
+    /** Overridable so tests can drive the clock. */
+    setTimer?: (callback: () => void, ms: number) => unknown;
+    clearTimer?: (handle: unknown) => void;
+    durationSec?: number;
+};
+
+/** Why a pending pause is running: the fade finished, or something flushed it early. */
+export type PlaybackFadeSettleReason = 'elapsed' | 'flushed';
+
+export type PlaybackFadeController = {
+    /**
+     * Ramps the fade node to silence, then runs `action` (the real pause) once the ramp is done.
+     * Returns false when there is nothing to fade - feature off, no graph, context not running -
+     * and the caller must then run its pause directly. Idempotent while a fade-out is pending.
+     */
+    fadeOutThen: (action: (reason: PlaybackFadeSettleReason) => void) => boolean;
+    /** True between fadeOutThen and its action running or being cancelled. */
+    isFadingOut: () => boolean;
+    /**
+     * Turns a pending fade-out back into a fade-in from the CURRENT gain, so there is no step.
+     * Returns false when no fade-out is pending; the audio was never paused in that case, so a
+     * true result means the caller must not press play again.
+     */
+    cancelPendingPause: () => boolean;
+    /**
+     * Mutes the fade node and returns a token for runFadeIn, or null when there is nothing to
+     * fade. Call it immediately BEFORE play() so the first samples are not at full level.
+     */
+    prepareFadeIn: () => number | null;
+    /** Ramps up from silence once play() has actually started. Stale tokens are ignored. */
+    runFadeIn: (token: number | null) => void;
+    /** Undoes prepareFadeIn when play() failed. Stale tokens are ignored. */
+    abortFadeIn: (token: number | null) => void;
+    /**
+     * Drops any pending pause and snaps the node back to unity. For track changes, where the old
+     * pause must not reach the new song and the new song must not start silent. A post-pause drain

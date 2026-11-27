@@ -1,0 +1,65 @@
+    it('builds mirrored formations and scales the complete cloud footprint', () => {
+        const frame: DioramaFrame = {
+            position: { x: 0, y: 0, z: 0 },
+            forward: { x: 0, y: 0, z: 1 },
+            right: { x: 1, y: 0, z: 0 },
+            up: { x: 0, y: 1, z: 0 },
+        };
+        const placement = { offsetR: 0, offsetU: 0, scale: 1, roll: 0, yaw: 0, lookR: 0 };
+        const normal = buildFormation(0, 'ordered', 'float', frame, placement, 1);
+        const enlarged = buildFormation(0, 'ordered', 'float', frame, placement, 1.5);
+
+        expect(normal).toHaveLength(6);
+        for (let index = 0; index < normal.length; index += 2) {
+            expect(normal[index].position.x).toBeCloseTo(-normal[index + 1].position.x, 5);
+            expect(normal[index].position.y).toBeCloseTo(normal[index + 1].position.y, 5);
+            expect(enlarged[index].scale / normal[index].scale).toBeCloseTo(1.5, 5);
+        }
+    });
+});
+
+describe('Diorama surface lattices', () => {
+    // The GLSL lives in a JS template literal, so a stray backtick in a shader comment silently truncates
+    // the string and the build dies somewhere else entirely. Cheap guard, twice-earned.
+    it('keeps the shader sources free of backticks', () => {
+        expect(DIORAMA_PARTICLE_VERTEX_SHADER).not.toContain('`');
+        expect(DIORAMA_PARTICLE_FRAGMENT_SHADER).not.toContain('`');
+    });
+
+    /**
+     * The other half of the seam fix, and the half that cannot be caught by inspecting a buffer: any
+     * function reading the tunnel's RAW angle must close on itself after a full turn, or the wall does not
+     * match up where the sampling wraps. Only two constructs do: an integer harmonic of the angle, or an
+     * offset wrapped through atan(sin, cos). The old field used sin(w.y * 1.8) and sin(w.y * 2.3) - neither
+     * closes, so the wave value stepped ~0.6 across the seam (about two world units at the tunnel radius),
+     * which is precisely the reported "rolled sheet". This locks the rule rather than the old numbers.
+     */
+    it('converts its own output to sRGB', () => {
+        // three only auto-converts for its OWN materials; a ShaderMaterial writing gl_FragColor has to do
+        // it, and this one did not - it wrote linear values raw into an sRGB framebuffer, so every point
+        // rendered ~3x darker than the theme colour (measured: #c8783c came out #932f0c, while a
+        // meshBasicMaterial on the same colour read back exactly #c8783c). That is what made the adaptive
+        // contrast certify a colour nobody saw. #include <colorspace_fragment> is NOT the fix: it expands
+        // to linearToOutputTexel(), which the ShaderMaterial prefix does not define, and compiles to black.
+        const fragmentBodies = DIORAMA_PARTICLE_FRAGMENT_SHADER
+            .split('\n')
+            .filter((line) => line.includes('gl_FragColor = vec4('));
+        expect(fragmentBodies.length).toBeGreaterThan(0);
+        for (const line of fragmentBodies) {
+            expect(line).toContain('dioramaLinearToSRGB(');
+        }
+        expect(DIORAMA_PARTICLE_FRAGMENT_SHADER).not.toMatch(/#include\s*<colorspace_fragment>/);
+    });
+
+    it('only reads the tunnel angle through integer harmonics', () => {
+        const multipliers = [...DIORAMA_PARTICLE_VERTEX_SHADER.matchAll(/w\.y\s*\*\s*([0-9]+\.?[0-9]*)/g)]
+            .map((match) => Number(match[1]));
+
+        expect(multipliers.length).toBeGreaterThan(0);
+        multipliers.forEach((k) => expect(Number.isInteger(k)).toBe(true));
+    });
+
+    it('wraps the corridor ripple angle so a crest crosses the seam as if it were not there', () => {
+        // The one place a non-integer angular term is legal: an offset put through atan(sin, cos), which
+        // is exactly periodic. Ripples measure their angular reach this way, so the seam is not a place -
+        // the two sides are simply neighbours, as they physically are on the wall.

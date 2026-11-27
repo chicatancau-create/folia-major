@@ -1,0 +1,93 @@
+// electron/windowsWallpaperController.cjs
+// Windows desktop wallpaper mode: spawn/manage the folia-wallpaper-helper.exe process that
+// parents the main window into the WorkerW layer.
+//
+// Unlike the Linux wallpaper mode there is no process relaunch involved: attach/detach are
+// runtime operations on the existing window. This module owns the helper child process and a
+// heartbeat watchdog over it (JSONL events on stdout, see the helper's src/events.rs); the
+// helper re-attaches on its own for explorer restarts / WorkerW rebuilds, and only reports
+// failure back here. The structure mirrors wallpaperWatchdog.cjs: all side effects (spawn,
+// timers, store) are injected so the re-attach / degrade / crash-loop-breaker state machine can
+// be unit-tested headless.
+
+const WALLPAPER_MODE_SETTING_KEY = 'wallpaper_mode';
+// Crash-loop breaker counters, persisted so a failing session cannot loop across app restarts.
+const WALLPAPER_WINDOWS_FAILURE_COUNT_KEY = 'wallpaper_windows_failure_count';
+
+const HELPER_HEARTBEAT_INTERVAL_MS = 5000; // helper emits every 5s (see monitor.rs)
+const HELPER_HEARTBEAT_TIMEOUT_MS = 15_000;
+const ATTACH_RETRY_DELAY_MS = 2000;
+const CRASH_LOOP_THRESHOLD = 3;
+const CRASH_LOOP_HEALTHY_UPTIME_MS = 60_000;
+const DETACH_GRACE_MS = 5000;
+
+// Pure JSONL line parser: returns the event object for well-formed helper lines, null otherwise.
+// Kept side-effect free for direct unit testing.
+function parseHelperEventLine(line) {
+  if (typeof line !== 'string' || line.trim() === '') {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(line);
+    if (parsed && typeof parsed.event === 'string') {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function createWindowsWallpaperController(options = {}) {
+  const {
+    store,
+    spawnFn = require('child_process').spawn,
+    logWarn = console.warn.bind(console),
+    logError = console.error.bind(console),
+    setTimeoutFn = setTimeout,
+    clearTimeoutFn = clearTimeout,
+    setIntervalFn = setInterval,
+    clearIntervalFn = clearInterval,
+    heartbeatIntervalMs = HELPER_HEARTBEAT_INTERVAL_MS,
+    heartbeatTimeoutMs = HELPER_HEARTBEAT_TIMEOUT_MS,
+    attachRetryDelayMs = ATTACH_RETRY_DELAY_MS,
+    crashLoopThreshold = CRASH_LOOP_THRESHOLD,
+    crashLoopHealthyUptimeMs = CRASH_LOOP_HEALTHY_UPTIME_MS,
+    detachGraceMs = DETACH_GRACE_MS,
+    getHwnd, // () => hwnd number for the current main window, or null
+    onDegrade, // () => void, called when wallpaper mode is given up entirely
+    onReattachNeeded, // () => void, called when the window must be rebuilt + re-attached
+    // (mode) => void for the desktop architecture reported by `attached` events
+    // ('classic' = Win10/early Win11 WorkerW sibling, 'raised' = Win11 24H2+ Progman child).
+    onAttachMode,
+    // (event) => void for helper mouse events (mousemove/mousedown/mouseup in *physical* screen
+    // pixels — the helper is per-monitor DPI aware; the consumer converts them with
+    // screen.screenToDipPoint, see windowsWallpaperMouse.cjs). The main process injects these into
+    // the renderer via webContents.sendInputEvent — posted WM_MOUSEMOVE cannot be used because
+    // Chromium's TrackMouseEvent tears the hover state back down between every forwarded move
+    // (the real cursor sits above us on the desktop icon layer).
+    onMouseInput,
+  } = options;
+
+  let helperProcess = null;
+  let attached = false;
+  let attaching = false;
+  let degraded = false;
+  let lastEventAt = 0;
+  let attachedAt = 0;
+  let heartbeatTimer = null;
+  let reattachTimer = null;
+  let healthyTimer = null;
+
+  function getFailureCount() {
+    const stored = store.get(WALLPAPER_WINDOWS_FAILURE_COUNT_KEY);
+    return typeof stored === 'number' && Number.isFinite(stored) ? stored : 0;
+  }
+
+  function recordFailure() {
+    const count = getFailureCount() + 1;
+    store.set(WALLPAPER_WINDOWS_FAILURE_COUNT_KEY, count);
+    return count;
+  }
+
+  function resetFailureCount() {

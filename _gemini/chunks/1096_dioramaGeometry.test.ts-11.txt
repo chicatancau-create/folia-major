@@ -1,0 +1,67 @@
+    // uniform that clears 4.6 does not mean a point that does. Measured on the real material before this
+    // was accounted for, the promise and the pixel disagreed wildly - dark promised 14.6 and showed 3.73,
+    // near-colour promised 4.6 and showed 1.28, which is a point you cannot see at all (1.0 == background).
+    const THEMES = {
+        dark: { bg: '#0a0a0c', primary: '#e8dcc8', accent: '#c8a05a', secondary: '#9aa8b4' },
+        light: { bg: '#f4f1ea', primary: '#3a3226', accent: '#8a6a2a', secondary: '#5a6470' },
+        lowSaturation: { bg: '#2a2c2e', primary: '#b8bcc0', accent: '#9298a0', secondary: '#787e86' },
+        nearColour: { bg: '#243044', primary: '#2c3a50', accent: '#33415a', secondary: '#3a4a66' },
+    };
+
+    it.each(Object.entries(THEMES))('keeps the DISPLAYED point legible on a %s theme', (_name, theme) => {
+        const background = new THREE.Color(theme.bg);
+        const adapted = resolveDioramaParticleContrastColors({
+            primary: new THREE.Color(theme.primary),
+            accent: new THREE.Color(theme.accent),
+            secondary: new THREE.Color(theme.secondary),
+        }, background);
+
+        expect(getDioramaParticleDisplayedContrastRatio(adapted.primary, background)).toBeGreaterThanOrEqual(4.5);
+        expect(getDioramaParticleDisplayedContrastRatio(adapted.accent, background)).toBeGreaterThanOrEqual(4.0);
+        expect(getDioramaParticleDisplayedContrastRatio(adapted.secondary, background)).toBeGreaterThanOrEqual(4.5);
+    });
+
+    it('reports a LOWER ratio for the displayed pixel than for the raw colour', () => {
+        // The whole reason the displayed metric exists. The composite pulls a point back toward the
+        // background, so it can only ever cost contrast - if this ever inverted, the model would be wrong.
+        const background = new THREE.Color('#0a0a0c');
+        const colour = new THREE.Color('#e8dcc8');
+        expect(getDioramaParticleDisplayedContrastRatio(colour, background))
+            .toBeLessThan(getDioramaParticleContrastRatio(colour, background));
+    });
+
+    it('leaves a colour that is already legible on screen alone', () => {
+        // "调整幅度必须受限，不能破坏主题配色": adaptation is a correction, not a normalisation. White on
+        // near-black is already far past the target and must come back untouched.
+        const background = new THREE.Color('#0a0a0c');
+        const white = new THREE.Color('#ffffff');
+        const adapted = resolveDioramaParticleContrastColors(
+            { primary: white, accent: white, secondary: white }, background,
+        );
+        expect(adapted.primary.getHex()).toBe(white.getHex());
+    });
+
+    it('does not blow a point out to pure white to buy contrast', () => {
+        // "不能造成过曝". The search stops at the smallest correction that clears the target, so even the
+        // hardest case (a point almost exactly the background colour) keeps some of its own hue.
+        const background = new THREE.Color('#243044');
+        const adapted = resolveDioramaParticleContrastColors({
+            primary: new THREE.Color('#253145'),
+            accent: new THREE.Color('#253145'),
+            secondary: new THREE.Color('#253145'),
+        }, background);
+        expect(adapted.primary.getHex()).not.toBe(0xffffff);
+        expect(getDioramaParticleDisplayedContrastRatio(adapted.primary, background)).toBeGreaterThanOrEqual(4.5);
+    });
+});
+
+describe('Diorama corridor window', () => {
+    const BEHIND = 6;
+    const AHEAD = 7;
+    const mkLines = (n: number) => Array.from({ length: n }, (_, i) => ({
+        startTimeMs: i * 1000, endTimeMs: i * 1000 + 900, fullText: `line ${i}`, words: [],
+    })) as never[];
+    const distance = (a: { x: number; y: number; z: number }, b: { x: number; y: number; z: number }) =>
+        Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+
+    it("keeps generating tunnel past the song's last lyric", () => {

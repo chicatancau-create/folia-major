@@ -1,0 +1,76 @@
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MutableRefObject } from 'react';
+import { planFlip, type FlipOrigin } from '../../../components/wall/flipPlan';
+import { nearestSeamBoundaryX } from '../../../components/wall/seamPlan';
+import { getViewWorldBounds, type WallView, type WallViewCenter } from '../../../components/wall/wallView';
+import { getWallSlot, parseWallSlotKey, type WallSlot } from '../../../components/wall/wallSlots';
+import type { WallCameraRange } from '../../../components/wall/finiteWall';
+import type { LibraryNavigationContext } from '../../core/contracts/suite';
+import { BRAVAIS_METRICS, BRAVAIS_REDUCED_FADE_MS } from './bravaisConstants';
+import {
+    createBravaisDisplay,
+    diffDisplays,
+    findNearestSlot,
+    isDisplayedWallLook,
+    pointOrigin,
+    resolveSlotFaceKey,
+    toFlipSteps,
+    toWaveSteps,
+    type BravaisDisplay,
+    type BravaisEntrance,
+    type BravaisFlipStep,
+} from './bravaisDisplay';
+import { decideDataUpdate } from './bravaisDisplayUpdate';
+import { canReuseFinitePlan, planBravaisFinite, resolveFiniteCameraRange, type BravaisFiniteState } from './bravaisFiniteWall';
+import { findDisplayItemSlot } from './bravaisItemSlots';
+import type { BravaisLayer } from './bravaisLayer';
+import { readBravaisLayout, writeBravaisLayout } from './bravaisLayoutMemory';
+import { resolveReservedPerBlock, type BravaisWallLook } from './bravaisLook';
+import { releasePanelOnLayerChange } from './bravaisPanelHistory';
+import { maskRemovedEntries } from './bravaisRemoval';
+import { takeBravaisPendingOrigin } from './bravaisStageStore';
+import { takeBravaisRemovalOrigin } from './bravaisUiStore';
+import type { BravaisFrameState } from './useBravaisFrame';
+import { planWallWave, WALL_WAVE_IN_MS, WALL_WAVE_MAX_DELAY_MS } from './bravaisWallWave';
+import { isSourceOrigin, layerMatchesNavigation, resolveShiftKind, type BravaisShiftKind } from './bravaisShift';
+
+// src/library/suites/bravais/useBravaisDisplay.ts
+// 换层的编排（设计稿 §7 转场语法）：store 给出的当前层一变，就决定这是 push / back / 原地替换（首页换页签）还是同一层
+// 的数据更新，算出新层的起点 slot、缝锚点与相机去处，对已渲染的 slot 比较前后内容排一次翻牌（wall 的 planFlip），
+// 一次 setState 换上新的显示。缝保持张开、只翻缝里的内容（useBravaisSeam）；push 时被点的磁贴是起点磁贴，原地成为
+// 新层的第 1 项；back 时相机回到父层离开时的位置，翻牌从缝开始。
+// B7：同一层的数据更新分四种（bravaisDisplayUpdate）——进出有限态 / 过滤从缝的两侧边缘翻；移除先把那一项翻成墙面、
+// 翻完（按住旧帧）再让后面的 rank 前移；有限态的相机钳制在有内容的部分；进入一层时没有起点磁贴就用会话的
+// focusedEntryKey 摆键盘焦点。
+// B6b③：透光换档 / 换窗数也走同一层的数据更新（只翻开窗、关窗与内容因跳过窗位而挪了的 slot）；有限拼贴按同一个
+// 每块窗数规划，换窗数时重新规划。
+// 布局记忆：push 离开一层时、stage 卸载时写 sessionStorage；back 时离开的那一层不写（「完成」刚让宿主忘掉了它）。
+// B9：换首页页签（首页层之间的 replace）不从缝翻牌，而是整墙出场 → 入场（bravaisWallWave，沿用 Lattice 的 lift wave）。
+// B11：换层种类加上来源（bravaisShift）——从搜索 / 播放页打开集合是整墙入场（enter，没有起点磁贴，相机直接就位），
+// 回到来源是整墙出场（exit，下面的首页层在搜索页 / 淡出的首页之下落回）；栈里有重复的集合时「同一个键、深度变了」
+// 也算换层（面包屑跳回同名的那一层）。降低动态效果（reducedTransitions）时波次换成从起点 / 缝开始的翻牌、由磁贴淡入淡出，
+// 落定时刻按 0.18s 算。每次换层在显示上记一个 shift（种类 + 序号），stage 根节点据此标记。
+
+/** 翻牌只排视口外扩这么多（世界单位）以内的磁贴。 */
+const FLIP_OVERSCAN = 160;
+/** 移除第一段（翻成墙面）放完之后再多等这么久才换上新数据。 */
+const REMOVAL_SETTLE_MS = 40;
+
+export type BravaisDisplayControls = {
+    frameRef: MutableRefObject<BravaisFrameState>;
+    view: WallView | null;
+    /** 透光偏好（B6b③）：换档 / 换窗数走同一层的数据更新，只翻开窗、关窗与内容因跳过窗位而变了的 slot。 */
+    wallLook: BravaisWallLook;
+    /** 此刻渲染着的 slot（翻牌只比较它们）。 */
+    slotsRef: MutableRefObject<readonly WallSlot[]>;
+    /** 导航快照（深度、来源、各层的键）。 */
+    navigation: LibraryNavigationContext;
+    /** 换层转场降级成淡入淡出、不放整墙波次（bravaisMotion）。 */
+    reducedTransitions: boolean;
+    /** 这一层此刻的开口宽度（等级、面板、表单、过滤框都算进去了）。 */
+    openWidthFor: (layer: BravaisLayer) => number;
+    setAnchor: (x: number | null) => void;
+    planOpening: (center: WallViewCenter, width: number, preferAnchor: boolean) => { anchorX: number | null; center: WallViewCenter };
+    isAnchorOnScreen: () => boolean;
+    moveTo: (center: WallViewCenter, forceRecull?: boolean) => void;
+    tweenTo: (center: WallViewCenter) => void;
+    /** 有限态的相机范围（无限态给 null）。 */

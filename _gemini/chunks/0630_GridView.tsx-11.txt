@@ -1,0 +1,81 @@
+            } else if (showSidePanel) {
+                setShowSidePanel(false);
+            } else if (showCutInPanel) {
+                setShowCutInPanel(false);
+            } else {
+                onBack();
+            }
+        };
+
+        window.addEventListener('keydown', handleEscape);
+        return () => window.removeEventListener('keydown', handleEscape);
+    }, [isActive, onBack, searchQuery, showCutInPanel, showSidePanel]);
+
+    useEffect(() => {
+        updateRenderedIndexesForViewport(dragX.get(), dragY.get(), true);
+    }, [dragX, dragY, updateRenderedIndexesForViewport]);
+
+    // Memoize only the nearby card set so React keeps heavy image/button trees out of the drag hot path
+    // The card the viewport will actually centre on. GridView restores its
+    // scroll/focus from sessionStorage in an EFFECT (after first paint), while
+    // React's focusedIndex is still 0 when the cards first render — radiating
+    // the fly-in from index 0 of a grid that immediately restores elsewhere is
+    // what left the cascade skewed. Reading the same session state GridView
+    // restores from (through the same resolver the restore effect uses) keeps
+    // the origin exact from frame zero; -1 (restored search filter, whose items
+    // are not filtered yet) skips the morph entrance and uses the plain one.
+    const morphHeroIndex = useMemo(() => {
+        if (mode === 'tracks' && initialRestoreTarget) {
+            if (initialRestoreTarget.hadQuery) {
+                return -1;
+            }
+            const restored = resolveGridRestoreIndex({
+                target: initialRestoreTarget,
+                itemCount: gridItems.length,
+                findEntryIndex: collectionView.findEntryIndex,
+                matchIndexes,
+            });
+            if (restored >= 0) {
+                return restored;
+            }
+        }
+        return gridItems.length === 0
+            ? -1
+            : Math.max(0, Math.min(focusedIndex, gridItems.length - 1));
+    }, [collectionView.findEntryIndex, focusedIndex, gridItems.length, initialRestoreTarget, matchIndexes, mode]);
+
+    const cardFlyInOffset = useMemo(() => {
+        // The hero is the card the restored viewport actually centres on, NOT
+        // index 0: a resumed grid may be scrolled anywhere, and radiating from
+        // a stale index-0 slot skews the whole cascade.
+        const heroIndex = morphHeroIndex;
+        if (!morphPlan || heroIndex < 0 || baseCoords[heroIndex] === undefined) {
+            return null;
+        }
+        const hero = baseCoords[heroIndex];
+        // 入场的推进距离是短距离的「就位」，不是从屏幕外飞进来（见 morphGeometry 的说明）。
+        const reach = collectionMorphEntranceTravel(containerSize);
+        const spacing = Math.max(layoutConfig.spacingX, layoutConfig.spacingY) || 1;
+        return { hero, reach, spacing };
+    }, [baseCoords, containerSize, layoutConfig.spacingX, layoutConfig.spacingY, morphHeroIndex, morphPlan]);
+
+    const memoizedCards = useMemo(() => {
+        return renderedIndexes.map((idx) => {
+            const item = gridItems[idx];
+            const coord = baseCoords[idx];
+            if (!item || !coord) return null;
+
+            const initialDx = dragX.get();
+            const initialDy = dragY.get();
+            const initialFrame = computeHexCardFrame(coord, initialDx, initialDy, cardFrameOptions);
+
+            const animateEntrance = shouldAnimateItemEntrance(String(item.id));
+            const trackKey = String(item.id);
+            const isRemovingTrack = removingTrackKeys.has(trackKey);
+            // 「移形换影」: the hero (the card the viewport restores onto + centres)
+            // stays static while `kind === 'morph'` (the overlay's composite is
+            // covering it); every other card that is actually on screen settles
+            // into its slot from a short radial push, staggered by distance.
+            //
+            // 屏外的卡不参与：渲染环本身带 200px 缓冲，那些卡用户根本看不见，却要付一次
+            // 动画（大歌单打开时正是这些并发的动画和首帧的挂载一起把主线程压住）。

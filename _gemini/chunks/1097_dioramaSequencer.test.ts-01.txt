@@ -1,0 +1,83 @@
+import { describe, expect, it } from 'vitest';
+import type { Line } from '@/types';
+import { buildDioramaPath, translateFrames, type DioramaVec } from '@/components/visualizer/diorama/cameraPath';
+import {
+    activeSegment,
+    appendSegment,
+    createSequencerState,
+    pruneSegments,
+    resolveGlobal,
+    totalGlobalLines,
+    updateActiveSegmentLines,
+} from '@/components/visualizer/diorama/dioramaSequencer';
+import { bezierArc, flightPerp, flightSide, pickTransitionOffset, transitionEase, TRANSITION_DISTANCE } from '@/components/visualizer/diorama/dioramaTransition';
+
+// Minimal lyric lines - the sequencer only needs the array length and passes the objects straight to the
+// (separately tested) shot/formation builders, so the contents are irrelevant here.
+const mkLines = (count: number): Line[] =>
+    Array.from({ length: count }, (_, i) => ({
+        fullText: `line ${i}`,
+        words: [{ text: `line ${i}`, startTime: i, endTime: i + 1 }],
+        startTime: i,
+        endTime: i + 1,
+    }));
+
+const ORIGIN: DioramaVec = { x: 0, y: 0, z: 0 };
+const dist = (a: DioramaVec, b: DioramaVec): number => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+const len = (a: DioramaVec): number => Math.hypot(a.x, a.y, a.z);
+
+describe('translateFrames', () => {
+    it('shifts every anchor by the offset but leaves directions untouched', () => {
+        const raw = buildDioramaPath(6, 'song');
+        const offset: DioramaVec = { x: 12, y: -3, z: -40 };
+        const moved = translateFrames(raw, offset);
+        for (let i = 0; i < raw.length; i += 1) {
+            expect(moved[i].position.x).toBeCloseTo(raw[i].position.x + offset.x, 6);
+            expect(moved[i].position.y).toBeCloseTo(raw[i].position.y + offset.y, 6);
+            expect(moved[i].position.z).toBeCloseTo(raw[i].position.z + offset.z, 6);
+            // Pure translation: the frame basis (forward/right/up) is identical.
+            expect(moved[i].forward).toEqual(raw[i].forward);
+            expect(moved[i].right).toEqual(raw[i].right);
+        }
+    });
+});
+
+describe('dioramaTransition geometry', () => {
+    it('spawns the incoming corridor a fixed distance away (past the fog, so it starts invisible)', () => {
+        const off = pickTransitionOffset('song', 1);
+        expect(len(off)).toBeCloseTo(TRANSITION_DISTANCE, 4);
+    });
+
+    it('is deterministic per seed/epoch and varies the direction between transitions', () => {
+        expect(pickTransitionOffset('song', 1)).toEqual(pickTransitionOffset('song', 1));
+        expect(pickTransitionOffset('song', 1)).not.toEqual(pickTransitionOffset('song', 2));
+    });
+
+    it('eases from 0 to 1 with zero-velocity ends', () => {
+        expect(transitionEase(0)).toBeCloseTo(0, 6);
+        expect(transitionEase(1)).toBeCloseTo(1, 6);
+        expect(transitionEase(0.5)).toBeCloseTo(0.5, 6);
+    });
+
+    it('bezierArc hits both endpoints exactly', () => {
+        const from: DioramaVec = { x: 0, y: 1, z: 9 };
+        const to: DioramaVec = { x: 20, y: 5, z: -30 };
+        const ctrl: DioramaVec = { x: 10, y: 12, z: -5 };
+        expect(dist(bezierArc(from, ctrl, to, 0), from)).toBeLessThan(1e-9);
+        expect(dist(bezierArc(from, ctrl, to, 1), to)).toBeLessThan(1e-9);
+        // A bowed control lifts the midpoint off the straight chord.
+        const mid = bezierArc(from, ctrl, to, 0.5);
+        const chordMidY = (from.y + to.y) / 2;
+        expect(mid.y).toBeGreaterThan(chordMidY);
+    });
+
+    it('flightPerp is a horizontal unit vector perpendicular to the flight direction', () => {
+        const from: DioramaVec = { x: 0, y: 2, z: 9 };
+        const to: DioramaVec = { x: 20, y: 8, z: -30 };
+        const perp = flightPerp(from, to);
+        expect(len(perp)).toBeCloseTo(1, 6);
+        expect(perp.y).toBe(0);
+        // Perpendicular to the horizontal projection of the flight direction.
+        expect(perp.x * (to.x - from.x) + perp.z * (to.z - from.z)).toBeCloseTo(0, 6);
+    });
+

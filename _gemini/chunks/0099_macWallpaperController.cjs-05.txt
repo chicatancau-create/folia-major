@@ -1,0 +1,76 @@
+// is not re-injected into the wallpaper underneath while Finder opens it. The Dock gets the same
+// rule: only its full-display surface (the auto-hide tracking window; measured as one
+// full-display layer-20 window in every Dock state on macOS 26) is pass-through chrome — a
+// visible, bar-sized Dock window keeps covering.
+function isDesktopPoint(x, y) {
+  const s = eventTapState;
+  if (!s || !s.ok) return false;
+  let arr = null;
+  try {
+    // Display frame of the display containing (x, y), resolved lazily and cached per probe: only
+    // the desktop-/dock-layer surfaces need it, and they are few.
+    let pointDisplayFrame;
+    const displayFrameAtPoint = () => {
+      if (pointDisplayFrame === undefined) {
+        pointDisplayFrame = null;
+        try {
+          const displays = Buffer.alloc(8 * 4);
+          const displayCount = Buffer.alloc(4);
+          if (s.fn.CGGetDisplaysWithPoint(8, { x, y }, displays, displayCount) === 0
+            && displayCount.readUInt32LE(0) > 0) {
+            const frame = s.fn.CGDisplayBounds(displays.readUInt32LE(0));
+            pointDisplayFrame = { x: frame.x, y: frame.y, width: frame.width, height: frame.height };
+          }
+        } catch (e) {
+          // ignore: unresolved frame falls back to "full display" below
+        }
+      }
+      return pointDisplayFrame;
+    };
+    // Full-display system chrome at a desktop/dock layer is not a covering window. When the
+    // display frame cannot be resolved the surface keeps the historical unconditional pass, so a
+    // probe failure cannot make the wallpaper unclickable.
+    const isPassThroughFullDisplay = (bx0, by0, bw0, bh0) => {
+      const frame = displayFrameAtPoint();
+      return !frame || isFullDisplaySurface({ x: bx0, y: by0, width: bw0, height: bh0 }, frame);
+    };
+    arr = s.fn.CGWindowListCopyWindowInfo(1 /*onScreenOnly*/, 0);
+    if (!arr) return false;
+    const count = Number(s.fn.CFArrayGetCount(arr));
+    const numBuf = Buffer.alloc(8);
+    const rect = Buffer.alloc(32);
+    for (let i = 0; i < count; i++) {
+      const dict = s.fn.CFArrayGetValueAtIndex(arr, i);
+      if (!dict) continue;
+      const layerValue = s.fn.CFDictionaryGetValue(dict, s.consts.kWindowLayer);
+      if (!layerValue) continue;
+      s.fn.CFNumberGetValue(layerValue, 3 /*SInt32*/, numBuf);
+      const layer = numBuf.readInt32LE(0);
+      // Strictly BELOW the Finder desktop layer: the wallpaper picture surfaces — never "on top".
+      if (layer < FINDER_DESKTOP_LAYER) continue;
+      if (layer < 0) {
+        // Only desktop-adjacent surfaces are probed: they are few, so reading the alpha key stays
+        // cheap (normal-layer windows are many and never skipped by transparency).
+        const alphaValue = s.fn.CFDictionaryGetValue(dict, s.consts.kWindowAlpha);
+        if (alphaValue) {
+          s.fn.CFNumberGetValue(alphaValue, 6 /*Float64*/, numBuf);
+          if (isTransparentDesktopSurface(layer, numBuf.readDoubleLE(0))) continue;
+        }
+      }
+      let ownerPid = null;
+      const pidValue = s.fn.CFDictionaryGetValue(dict, s.consts.kWindowOwnerPID);
+      if (pidValue) {
+        s.fn.CFNumberGetValue(pidValue, 3 /*SInt32*/, numBuf);
+        ownerPid = numBuf.readInt32LE(0);
+      }
+      // Our own wallpaper window: WindowServer lists the simple-full-screen presentation at the
+      // full-screen layer spanning the whole display, so it must not "cover" every desktop point.
+      if (ownerPid === process.pid && layer >= FULLSCREEN_PRESENTATION_LAYER) continue;
+      const boundsValue = s.fn.CFDictionaryGetValue(dict, s.consts.kWindowBounds);
+      if (!boundsValue) continue;
+      if (!s.fn.CGRectMakeWithDictionaryRepresentation(boundsValue, rect)) continue;
+      const bx = rect.readDoubleLE(0);
+      const by = rect.readDoubleLE(8);
+      const bw = rect.readDoubleLE(16);
+      const bh = rect.readDoubleLE(24);
+      if (x < bx || x >= bx + bw || y < by || y >= by + bh) continue; // not under the cursor

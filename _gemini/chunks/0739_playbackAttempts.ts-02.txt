@@ -1,0 +1,90 @@
+            return 'stop-all';
+        default:
+            return 'continue';
+    }
+};
+
+type TransientSeverity = 'network' | 'timeout' | 'service-unavailable';
+
+const TRANSIENT_SEVERITY_RANK: Record<TransientSeverity, number> = {
+    network: 0,
+    timeout: 1,
+    'service-unavailable': 2,
+};
+
+const transientSeverityOf = (attempt: ProviderPlaybackAttempt, category: AttemptCategory): TransientSeverity => {
+    if (category === 'timeout') return 'timeout';
+    if (attempt.code === 'service-unavailable' || (typeof attempt.httpStatus === 'number' && attempt.httpStatus >= 500)) {
+        return 'service-unavailable';
+    }
+    return 'network';
+};
+
+const authStateOf = (attempt: ProviderPlaybackAttempt, lastError: unknown): ProviderAuthState | undefined => {
+    const source = attemptSourceErrors.get(attempt);
+    if (source?.details?.auth) return source.details.auth;
+    if (lastError instanceof OnlineProviderError && lastError.code === 'auth-required') return lastError.details?.auth;
+    return undefined;
+};
+
+type AttemptConclusion = {
+    code: ProviderErrorCode;
+    httpStatus?: number;
+    retryAfterMs?: number;
+    transient?: boolean;
+    auth?: ProviderAuthState;
+};
+
+/**
+ * 按优先级得出结论：session > throttle > service-missing > 暂时性失败（service-unavailable > timeout > network）
+ * > 由最后一次尝试决定（refusal 原样、全部 invalid-response 取 invalid-response、否则 not-playable）。
+ * 前面档位的 refusal 只留在 attempts 里，不升级结论。
+ * 带 4xx 的 network 算有应答的尝试（与 invalid-response 同类），交给最后一次尝试决定，不算暂时性失败。
+ */
+const concludeAttempts = (attempts: readonly ProviderPlaybackAttempt[], lastError: unknown): AttemptConclusion => {
+    if (attempts.length === 0) return { code: 'invalid-response' };
+    const categorized = attempts.map(attempt => ({ attempt, category: categorizeAttempt(attempt) }));
+
+    const session = categorized.find(entry => entry.category === 'session');
+    if (session) {
+        return { code: 'auth-required', httpStatus: session.attempt.httpStatus, auth: authStateOf(session.attempt, lastError) };
+    }
+
+    const throttles = categorized.filter(entry => entry.category === 'throttle');
+    if (throttles.length > 0) {
+        const retryAfterMs = attempts.reduce<number | undefined>((max, attempt) => (
+            hasRetryAfter(attempt) ? Math.max(max ?? 0, attempt.retryAfterMs as number) : max
+        ), undefined);
+        const decisive = throttles.find(entry => entry.attempt.retryAfterMs === retryAfterMs) ?? throttles[0];
+        return { code: 'rate-limited', httpStatus: decisive.attempt.httpStatus, retryAfterMs };
+    }
+
+    const missing = categorized.find(entry => entry.category === 'service-missing');
+    if (missing) {
+        return {
+            code: 'unavailable',
+            httpStatus: missing.attempt.httpStatus,
+            transient: attempts.some(attempt => attempt.transient === false) ? false : undefined,
+        };
+    }
+
+    let decisive: { attempt: ProviderPlaybackAttempt; severity: TransientSeverity } | null = null;
+    for (const entry of categorized) {
+        if (entry.category !== 'transient' && entry.category !== 'timeout') continue;
+        const severity = transientSeverityOf(entry.attempt, entry.category);
+        if (!decisive || TRANSIENT_SEVERITY_RANK[severity] > TRANSIENT_SEVERITY_RANK[decisive.severity]) {
+            decisive = { attempt: entry.attempt, severity };
+        }
+    }
+    if (decisive) return { code: decisive.severity, httpStatus: decisive.attempt.httpStatus };
+
+    const last = attempts[attempts.length - 1];
+    if (last.code && REFUSAL_CODES.has(last.code)) return { code: last.code, httpStatus: last.httpStatus };
+    if (attempts.every(attempt => attempt.code === 'invalid-response' || isAnsweredClientError(attempt))) return { code: 'invalid-response' };
+    return { code: 'not-playable' };
+};
+
+/** 全部尝试失败后的汇总错误；details.attempts 留作诊断，调用方只读 code / httpStatus / retryAfterMs / details。 */
+export const summarizePlaybackAttempts = (
+    providerId: OnlineProviderId,
+    attempts: readonly ProviderPlaybackAttempt[],

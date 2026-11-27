@@ -1,0 +1,93 @@
+            // an instrumental with no title still gets a theme from its artwork.
+            if (themeGenerationSource === 'cover') {
+                return await applyCoverDerivedTheme(
+                    currentSong,
+                    () => options.shouldApply?.() ?? true,
+                    'chosen',
+                );
+            }
+
+            const allText = lyrics?.lines.map(line => line.fullText).join('\n').trim() || '';
+            const songTitle = currentSong?.name?.trim() || lyrics?.title?.trim() || '';
+            const isPureMusic = Boolean(currentSong?.isPureMusic) || isPureMusicLyricText(allText);
+            const promptText = (isPureMusic ? songTitle : allText) || allText;
+
+            if (!promptText) {
+                if (source === 'manual') {
+                    setStatusMsg({ type: 'error', text: t('status.themeGenerationFailed') });
+                }
+                return { status: 'skipped', reason: 'empty-prompt' };
+            }
+
+            const dualTheme = await generateThemeFromLyrics(promptText, {
+                isPureMusic,
+                songTitle: songTitle || undefined,
+            });
+            const normalizedDualTheme = applyStoredAnimationIntensityToDualTheme(sanitizeDualTheme(dualTheme));
+            if (currentSong) {
+                await saveToCache(`dual_theme_${getPlaybackSongKey(currentSong)}`, normalizedDualTheme);
+                saveSyncedThemeWithoutBlocking(currentSong, normalizedDualTheme, source === 'auto' ? 'auto' : 'manual');
+                setCurrentSongHasLocalAiTheme(true);
+            }
+
+            const shouldApply = options.shouldApply?.() ?? true;
+            if (!shouldApply) {
+                return { status: 'generated', applied: false };
+            }
+
+            applyDualTheme(normalizedDualTheme);
+
+            const selectedTheme = getSelectedDualTheme(normalizedDualTheme, isDaylight);
+            setStatusMsg({
+                type: 'success',
+                text: bgMode === 'custom' && customTheme
+                    ? t('notifications.aiThemeUpdatedCustomPreferred')
+                    : t('status.themeApplied', { themeName: selectedTheme.name }),
+            });
+
+            return { status: 'generated', applied: true };
+        } catch (error: unknown) {
+            console.error(error);
+            if (isMissingAiApiKeyError(error)) {
+                return await applyCoverDerivedTheme(
+                    currentSong,
+                    () => options.shouldApply?.() ?? true,
+                    'fallback',
+                );
+            }
+
+            if (options.shouldApply?.() ?? true) {
+                setStatusMsg({ type: 'error', text: t('status.themeGenerationFailed') });
+            }
+            return { status: 'failed' };
+        } finally {
+            themeGenerationSongKeysRef.current.delete(songKey);
+            endThemeGeneration();
+        }
+    };
+
+    const setThemeWithStoredIntensity = (nextTheme: Theme) => {
+        if (isThemeAnimationIntensity(nextTheme.animationIntensity)) {
+            saveStoredAnimationIntensity(nextTheme.animationIntensity);
+        }
+        setTheme(applyStoredAnimationIntensityToTheme(nextTheme));
+    };
+
+    // Every one of these is invoked from an event, an effect or async work - never read during
+    // render for its identity - so a permanent identity is safe here and is what lets the five
+    // build*Model memos in App.tsx hold. Before this they changed on every render of this hook,
+    // which cascaded into playSong and from there into all four view models.
+    const actions = useStableCallbacks({
+        setTheme: setThemeWithStoredIntensity,
+        setAiTheme,
+        setBgMode,
+        handleToggleDaylight,
+        handleBgModeChange,
+        handleResetTheme,
+        applyDefaultTheme,
+        applyDualTheme,
+        applyLegacyTheme,
+        applyThemeFallback,
+        restoreCachedThemeForSong,
+        generateAITheme,
+        getThemeParkSeedTheme,

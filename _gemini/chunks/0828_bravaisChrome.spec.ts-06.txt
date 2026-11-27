@@ -1,0 +1,66 @@
+        await page.evaluate(() => window.__homeProbe!.setNowPlaying('online:probe:loaded'));
+        await tools(page).click();
+        await quick(page, 'open-player').click();
+        await expect.poll(async () => (await calls(page, 'openPlayer')).length).toBe(1);
+        await expect(panel(page)).toHaveCount(0);
+    });
+
+    test('the volume slider reads and writes the app volume: keys step it, a drag previews then commits, the icon mutes', async ({ mount, page }) => {
+        await seedStorage(page, [['player_volume', '0.4'], ['player_is_muted', 'false']]);
+        await mountBravais(mount, page);
+        await tools(page).click();
+        const slider = volumeSlider(page);
+        await expect(slider).toHaveValue('0.4');
+        await expect(slider).toHaveAttribute('aria-valuetext', '40%');
+        await expect(panel(page).locator('.lattice-tools-slider-value')).toHaveText('40%');
+
+        // 键盘：方向键一步 5%，PageUp 10%，Home / End 到头；每一下都直接写进同一个音量 store（与播放条、播放页面板同一份）。
+        await slider.focus();
+        await page.keyboard.press('ArrowUp');
+        await expect.poll(() => audio(page)).toEqual({ volume: 0.45, isMuted: false });
+        await page.keyboard.press('ArrowLeft');
+        await page.keyboard.press('ArrowLeft');
+        await expect.poll(async () => (await audio(page)).volume).toBe(0.35);
+        await page.keyboard.press('PageUp');
+        await expect.poll(async () => (await audio(page)).volume).toBe(0.45);
+        await page.keyboard.press('End');
+        await expect.poll(async () => (await audio(page)).volume).toBe(1);
+        await expect(slider).toHaveAttribute('aria-valuetext', '100%');
+        await page.keyboard.press('Home');
+        await expect.poll(async () => (await audio(page)).volume).toBe(0);
+        expect(await page.evaluate(() => localStorage.getItem('player_volume'))).toBe('0');
+        // 墙没有把这些方向键当成移动焦点（焦点还在滑条上，墙上没有键盘聚焦环）。
+        await expect(slider).toBeFocused();
+        await expect(page.locator('.lattice-poster.is-focused')).toHaveCount(0);
+
+        // 拖动：途中只经宿主预览（不写 store），松手才写。
+        await page.evaluate(() => window.__homeProbe!.clearLog());
+        const box = (await slider.boundingBox())!;
+        const y = box.y + box.height / 2;
+        await page.mouse.move(box.x + box.width * 0.2, y);
+        await page.mouse.down();
+        for (let step = 1; step <= 6; step++) await page.mouse.move(box.x + box.width * (0.2 + step * 0.09), y);
+        expect((await audio(page)).volume).toBe(0);
+        expect((await calls(page, 'previewVolume')).length).toBeGreaterThan(0);
+        await page.mouse.up();
+        await expect.poll(async () => (await audio(page)).volume).toBeGreaterThan(0.6);
+        const dragged = (await audio(page)).volume;
+        expect(dragged).toBeLessThan(0.85);
+        await expect(slider).toHaveAttribute('aria-valuetext', `${Math.round(dragged * 100)}%`);
+
+        // 左侧图标：静音切换（同一个 isMuted）；静音时滑条显示 0、读作「Muted」，再拖 / 按键就先解除静音。
+        await panel(page).getByRole('button', { name: 'Mute', exact: true }).click();
+        await expect.poll(() => audio(page)).toEqual({ volume: dragged, isMuted: true });
+        await expect(panel(page).getByRole('button', { name: 'Unmute', exact: true })).toHaveAttribute('aria-pressed', 'true');
+        await expect(slider).toHaveValue('0');
+        await expect(slider).toHaveAttribute('aria-valuetext', 'Muted');
+        await slider.focus();
+        await page.keyboard.press('ArrowUp');
+        await expect.poll(() => audio(page)).toEqual({ volume: 0.05, isMuted: false });
+        await expect(panel(page).getByRole('button', { name: 'Mute', exact: true })).toHaveAttribute('aria-pressed', 'false');
+    });
+
+    test('the hidden back button shows in the top-left corner or on keyboard focus; at the home root it returns to the player only with a song', async ({ mount, page }) => {
+        await mountBravais(mount, page);
+        const button = back(page);
+        // 首页根层、没有正在播放 / 已加载的歌：不画（播放页是空的，不能把人送过去）。

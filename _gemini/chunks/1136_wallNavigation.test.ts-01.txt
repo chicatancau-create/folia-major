@@ -1,0 +1,105 @@
+import { describe, expect, it } from 'vitest';
+import {
+    getLatticeGeometry,
+    layoutExpandedBlock,
+    layoutLattice,
+    locateInstanceAt,
+    type QueueInstance,
+} from '../../../src/components/wall/layout';
+import {
+    findAdjacentInstance,
+    findNearestInstance,
+    pickAdjacentRect,
+    type WallDirection,
+} from '../../../src/components/wall/wallNavigation';
+
+// The lattice has no edge, so directional focus must always find somewhere to go.
+
+const metrics = { cellSize: 128, gap: 8 };
+const TOTAL = 30;
+const geometry = getLatticeGeometry(TOTAL, metrics);
+const DIRECTIONS: WallDirection[] = ['up', 'down', 'left', 'right'];
+
+const seat = (column: number, row: number, slotIndex: number) =>
+    locateInstanceAt(geometry, TOTAL, column, row, slotIndex, metrics)!;
+const step = (from: QueueInstance, direction: WallDirection) =>
+    findAdjacentInstance(from, direction, geometry, TOTAL, metrics);
+const center = (instance: QueueInstance) => ({
+    x: instance.x + instance.width / 2,
+    y: instance.y + instance.height / 2,
+});
+
+const sample: QueueInstance[] = [];
+for (let column = -1; column <= 2; column += 1) {
+    for (let row = -1; row <= 2; row += 1) {
+        for (let slotIndex = 0; slotIndex < 11; slotIndex += 1) {
+            sample.push(seat(column, row, slotIndex));
+        }
+    }
+}
+
+describe('findAdjacentInstance', () => {
+    it('always offers a step, in every direction, from every poster', () => {
+        for (const from of sample) {
+            for (const direction of DIRECTIONS) {
+                expect(step(from, direction)).not.toBeNull();
+            }
+        }
+    });
+
+    it('moves along the pressed direction', () => {
+        const ahead = {
+            right: (a: QueueInstance, b: QueueInstance) => center(b).x > center(a).x,
+            left: (a: QueueInstance, b: QueueInstance) => center(b).x < center(a).x,
+            down: (a: QueueInstance, b: QueueInstance) => center(b).y > center(a).y,
+            up: (a: QueueInstance, b: QueueInstance) => center(b).y < center(a).y,
+        } as const;
+
+        for (const from of sample) {
+            for (const direction of DIRECTIONS) {
+                const next = step(from, direction)!;
+                expect(next.instanceId).not.toBe(from.instanceId);
+                expect(ahead[direction](from, next)).toBe(true);
+            }
+        }
+    });
+
+    it('walks right across cell seams without stalling or looping', () => {
+        const seen = new Set<string>();
+        let cursor = seat(0, 0, 0);
+        seen.add(cursor.instanceId);
+
+        for (let hop = 0; hop < 60; hop += 1) {
+            const next = step(cursor, 'right')!;
+            expect(seen.has(next.instanceId)).toBe(false);
+            seen.add(next.instanceId);
+            cursor = next;
+        }
+
+        // Sixty steps right must have left the starting cell far behind.
+        expect(cursor.repeatX).toBeGreaterThan(0);
+    });
+
+    it('returns to where it started when a step is undone', () => {
+        const opposite = { right: 'left', left: 'right', up: 'down', down: 'up' } as const;
+        let returned = 0;
+
+        for (const from of sample.slice(0, 44)) {
+            for (const direction of DIRECTIONS) {
+                const next = step(from, direction)!;
+                if (step(next, opposite[direction])?.instanceId === from.instanceId) returned += 1;
+            }
+        }
+
+        // Not a strict inverse - a wide poster can be entered from several neighbours - but the
+        // common case has to hold, or arrows feel like they drift.
+        expect(returned / (44 * DIRECTIONS.length)).toBeGreaterThan(0.6);
+    });
+
+    it('prefers a neighbour sharing a band with the poster being left', () => {
+        let shared = 0;
+
+        for (const from of sample) {
+            for (const direction of DIRECTIONS) {
+                const next = step(from, direction)!;
+                const horizontal = direction === 'left' || direction === 'right';

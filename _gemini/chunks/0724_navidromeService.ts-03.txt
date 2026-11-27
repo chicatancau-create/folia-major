@@ -1,0 +1,107 @@
+        supportsTranscoding: Boolean(extensionVersions.transcoding),
+    };
+};
+
+export const refreshNavidromeServerProfile = async (config: NavidromeConfig): Promise<NavidromeServerProfile> => {
+    const profile = await navidromeApi.getServerProfile(config);
+    saveNavidromeServerProfile(profile);
+    return profile;
+};
+
+// API Methods
+export const navidromeApi = {
+    // Test connection
+    ping: async (config: NavidromeConfig): Promise<boolean> => {
+        try {
+            const res = await fetchSubsonic<PingResponse>(config, 'ping');
+            return res['subsonic-response'].status === 'ok';
+        } catch (e) {
+            console.error('[Navidrome] Ping failed:', e);
+            return false;
+        }
+    },
+
+    getOpenSubsonicExtensions: async (config: NavidromeConfig): Promise<OpenSubsonicExtension[]> => {
+        try {
+            const res = await fetchSubsonic<OpenSubsonicExtensionsResponse>(config, 'getOpenSubsonicExtensions');
+            if (res['subsonic-response'].status === 'ok') {
+                return res['subsonic-response'].openSubsonicExtensions || [];
+            }
+        } catch (e) {
+            console.warn('[Navidrome] getOpenSubsonicExtensions failed:', e);
+        }
+        return [];
+    },
+
+    getUser: async (config: NavidromeConfig) => {
+        try {
+            const res = await fetchSubsonic<UserResponse>(config, 'getUser', {
+                username: config.username,
+            });
+            if (res['subsonic-response'].status === 'ok') {
+                return res['subsonic-response'].user || null;
+            }
+        } catch (e) {
+            console.warn('[Navidrome] getUser failed:', e);
+        }
+        return null;
+    },
+
+    getMusicFolders: async (config: NavidromeConfig) => {
+        try {
+            const res = await fetchSubsonic<MusicFoldersResponse>(config, 'getMusicFolders');
+            if (res['subsonic-response'].status === 'ok') {
+                return res['subsonic-response'].musicFolders?.musicFolder || [];
+            }
+        } catch (e) {
+            console.warn('[Navidrome] getMusicFolders failed:', e);
+        }
+        return [];
+    },
+
+    getLicense: async (config: NavidromeConfig) => {
+        try {
+            const res = await fetchSubsonic<LicenseResponse>(config, 'getLicense');
+            if (res['subsonic-response'].status === 'ok') {
+                return res['subsonic-response'].license || null;
+            }
+        } catch (e) {
+            console.warn('[Navidrome] getLicense failed:', e);
+        }
+        return null;
+    },
+
+    getServerProfile: async (config: NavidromeConfig): Promise<NavidromeServerProfile> => {
+        const [pingResult, extensions, user, musicFolders, license] = await Promise.all([
+            fetchSubsonic<PingResponse>(config, 'ping').catch((error) => {
+                console.warn('[Navidrome] profile ping failed:', error);
+                return null;
+            }),
+            navidromeApi.getOpenSubsonicExtensions(config),
+            navidromeApi.getUser(config),
+            navidromeApi.getMusicFolders(config),
+            navidromeApi.getLicense(config),
+        ]);
+        const pingBody = pingResult?.['subsonic-response'];
+        const openSubsonic = Boolean(pingBody?.openSubsonic || extensions.length > 0);
+
+        return {
+            fetchedAt: Date.now(),
+            apiVersion: pingBody?.version,
+            serverType: pingBody?.type,
+            serverVersion: pingBody?.serverVersion,
+            openSubsonic,
+            openSubsonicExtensions: extensions,
+            capabilities: buildNavidromeCapabilities(extensions, openSubsonic),
+            user,
+            musicFolders,
+            license,
+        };
+    },
+
+    // Get album list
+    getAlbumList2: async (
+        config: NavidromeConfig,
+        type: 'alphabeticalByName' | 'alphabeticalByArtist' | 'newest' | 'recent' | 'frequent' | 'random' = 'alphabeticalByName',
+        size: number = 50,
+        offset: number = 0

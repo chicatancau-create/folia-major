@@ -1,0 +1,99 @@
+                const lyric = normalizeNowPlayingLyricPayload(payload.data);
+                if (this.debug) {
+                    console.log('[NowPlaying][ws] Normalized lyric payload:', lyric);
+                }
+                if (areLyricsEqual(this.snapshot.lyric, lyric)) {
+                    break;
+                }
+                this.snapshot = {
+                    ...this.snapshot,
+                    lyric,
+                };
+                this.callbacks.onLyric?.(lyric);
+                break;
+            }
+            case 'PlayerPauseState': {
+                const playerState = (payload.data && typeof payload.data === 'object')
+                    ? payload.data as NowPlayingPlayerStateMessage
+                    : null;
+                const isPaused = Boolean(playerState?.isPaused);
+                const coarseProgressMs = normalizePauseStateProgressMs(
+                    playerState?.seekbarCurrentPosition,
+                    this.snapshot,
+                    playerState?.statePercent,
+                );
+                const hasRecentPreciseProgress = Date.now() - this.lastPreciseProgressAtMs <= 5_000;
+                const progressMs = hasRecentPreciseProgress
+                    ? this.lastPreciseProgressMs
+                    : coarseProgressMs;
+                if (this.debug) {
+                    console.log('[NowPlaying][ws] Pause state update:', {
+                        raw: playerState,
+                        isPaused,
+                        coarseProgressMs,
+                        usedRecentPreciseProgress: hasRecentPreciseProgress,
+                        progressMs,
+                    });
+                }
+                this.snapshot = {
+                    ...this.snapshot,
+                    isPaused,
+                    progressMs,
+                };
+                this.callbacks.onPauseState?.(isPaused);
+                this.callbacks.onProgress?.({
+                    progressMs,
+                    isReplay: false,
+                    quality: hasRecentPreciseProgress ? 'precise' : 'coarse',
+                });
+                break;
+            }
+            case 'PlayerProgress': {
+                const data = payload.data as { progress?: number } | undefined;
+                const progressMs = clampProgressMs(data?.progress);
+                this.lastPreciseProgressMs = progressMs;
+                this.lastPreciseProgressAtMs = Date.now();
+                if (this.debug) {
+                    console.log('[NowPlaying][ws] Progress update:', {
+                        raw: data,
+                        progressMs,
+                    });
+                }
+                this.snapshot = {
+                    ...this.snapshot,
+                    progressMs,
+                };
+                this.callbacks.onProgress?.({ progressMs, isReplay: false, quality: 'precise' });
+                break;
+            }
+            case 'PlayerProgressReplay': {
+                if (this.debug) {
+                    console.log('[NowPlaying][ws] Replay progress reset');
+                }
+                this.lastPreciseProgressMs = 0;
+                this.lastPreciseProgressAtMs = Date.now();
+                this.snapshot = {
+                    ...this.snapshot,
+                    progressMs: 0,
+                };
+                this.callbacks.onProgress?.({ progressMs: 0, isReplay: true, quality: 'precise' });
+                break;
+            }
+            default:
+                if (this.debug) {
+                    console.log('[NowPlaying][ws] Unhandled event:', payload.event, payload.data);
+                }
+                break;
+        }
+    }
+
+    private scheduleReconnect() {
+        this.clearReconnectTimer();
+        this.reconnectTimer = window.setTimeout(() => {
+            this.reconnectTimer = null;
+            this.openSocket();
+        }, NOW_PLAYING_RECONNECT_DELAY_MS);
+    }
+
+    private clearReconnectTimer() {
+        if (this.reconnectTimer !== null) {

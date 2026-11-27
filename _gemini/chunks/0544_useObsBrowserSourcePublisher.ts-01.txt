@@ -1,0 +1,106 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { MotionValue } from 'framer-motion';
+import type {
+    AudioBands,
+    CappellaAvatarImage,
+    CappellaEmojiImage,
+    CappellaTuning,
+    CadenzaTuning,
+    ClassicTuning,
+    CladdaghTuning,
+    DioramaTuning,
+    FumeTuning,
+    LyricData,
+    MonetBackgroundImage,
+    MonetPortraitImage,
+    MonetTuning,
+    PartitaTuning,
+    PlaybackContext,
+    PlayerState,
+    SongResult,
+    StageSource,
+    SubtitleContentMode,
+    Theme,
+    TiltTuning,
+    VisualizerMode,
+} from '../types';
+import type {
+    ObsBrowserSourceAudio,
+    ObsBrowserSourceClock,
+    ObsBrowserSourceConfig,
+    ObsBrowserSourceStatus,
+} from '../types/obsBrowserSource';
+import {
+    buildLegacyObsBrowserSourceBackgroundConfig,
+    ObsBrowserSourceConfigPublicationTracker,
+    downsampleObsSpectrum,
+    isObsBrowserSourceBlobCoverUrl,
+    resolveObsBrowserSourceClockTime,
+    resolveObsBrowserSourceCoverUrl,
+    resolveObsBrowserSourceImageAsset,
+    resolveObsBrowserSourceImageAssets,
+} from '../utils/obsBrowserSource';
+import type { TemperaLayerImage } from '../types';
+import { loadTemperaLayerImageBlobs } from '../services/temperaLayerImages';
+import type { VisualizerTuningBundle } from '../components/visualizer/tuningRegistry';
+import type { VisualizerBackgroundConfig } from '../components/visualizer/backgrounds/definition';
+import { getSongAlbumLabel, getSongArtistLabel } from '../services/onlineMusic/songMetadata';
+import { usePlaybackStore } from '../stores/usePlaybackStore';
+import { useThemeSettingsStore } from '../stores/useThemeSettingsStore';
+import { useVisualizerSettingsStore } from '../stores/useVisualizerSettingsStore';
+import { useTypographySettingsStore } from '../stores/useTypographySettingsStore';
+import { useVisualizerAssetStore } from '../stores/useVisualizerAssetStore';
+import { audioBands, audioPower, currentTime } from '../stores/motionSignals';
+import { useVisualizerTunings } from '../components/visualizer/useVisualizerTunings';
+import { useVisualizerBackgroundConfig } from '../components/visualizer/useVisualizerBackgroundConfig';
+import { usePlayerChromeSettingsStore } from '../stores/usePlayerChromeSettingsStore';
+
+// src/hooks/useObsBrowserSourcePublisher.ts
+// Publishes the single playback surface to the local OBS browser source.
+
+const OBS_CLOCK_INTERVAL_MS = 250;
+const OBS_AUDIO_INTERVAL_MS = 50;
+const OBS_CLOCK_JUMP_THRESHOLD_SEC = 0.35;
+const OBS_CLOCK_JUMP_MIN_INTERVAL_MS = 80;
+type UseObsBrowserSourcePublisherOptions = {
+
+
+    isElectronWindow: boolean;
+    stageSource: StageSource | null;
+    coverUrl: string | null;
+    offsetMs: number;
+    theme: Theme;
+    subtitleTheme?: Theme;
+    hideTranslationSubtitle: boolean;
+    seed: string | number;
+};
+
+const emptyObsStatus = (): ObsBrowserSourceStatus => ({
+    enabled: false,
+    port: 0,
+    token: null,
+    url: null,
+    clientCount: 0,
+});
+
+const getSongArtist = (song: SongResult | null) => getSongArtistLabel(song) || null;
+
+const getSongAlbum = (song: SongResult | null) => getSongAlbumLabel(song) || null;
+
+/**
+ * Loads the Tempera pool out of IndexedDB and inlines it as data URLs. The overlay is served
+ * from the local OBS server, a different origin from the main window, so it has no copy of the
+ * store those files live in - the blob has to travel inside the published config.
+ */
+const resolveTemperaLayerAssets = async (
+    pool: TemperaLayerImage[] | undefined,
+): Promise<{ id: string; name: string; url: string }[]> => {
+    if (!pool || pool.length === 0) return [];
+    const blobs = await loadTemperaLayerImageBlobs(pool);
+    const assets = await Promise.all(pool.map(async image => {
+        const blob = blobs.get(image.id);
+        if (!blob) return null;
+        const url = URL.createObjectURL(blob);
+        try {
+            return { id: image.id, name: image.name, url: await resolveObsBrowserSourceCoverUrl(url) ?? url };
+        } finally {

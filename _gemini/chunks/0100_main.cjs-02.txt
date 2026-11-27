@@ -1,0 +1,96 @@
+    : (process.env.FOLIA_LINUX_GRAPHICS_MODE || (isAppImageRuntime ? 'swiftshader' : 'system'));
+
+// Every custom scheme must be registered in this one call: each
+// registerSchemesAsPrivileged call overwrites the fetch/secure/cors scheme
+// command-line switches, so a second call silently strips those privileges
+// from the schemes registered earlier.
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'folia-cover',
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+      stream: true,
+    },
+  },
+  {
+    scheme: TRANSCODE_PROTOCOL_SCHEME,
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+      stream: true,
+    },
+  },
+  MOD_PROTOCOL_PRIVILEGED_SCHEME,
+]);
+
+// Trusts only the known KuGou media CDN hostname mismatch while preserving TLS checks elsewhere.
+app.on('certificate-error', (event, _webContents, requestUrl, error, _certificate, callback) => {
+  let isAllowedKugouMediaRequest = false;
+  try {
+    const parsedUrl = new URL(requestUrl);
+    isAllowedKugouMediaRequest =
+      parsedUrl.protocol === 'https:' &&
+      parsedUrl.hostname === 'fs.youthandroid2.kugou.com' &&
+      error === 'net::ERR_CERT_COMMON_NAME_INVALID';
+  } catch {
+    isAllowedKugouMediaRequest = false;
+  }
+
+  if (isAllowedKugouMediaRequest) {
+    event.preventDefault();
+    callback(true);
+    return;
+  }
+
+  callback(false);
+});
+
+// Fix for Arch Linux / Wayland & Vulkan compatibility issues
+if (process.platform === 'linux') {
+  // Must run before the ready event: Chromium reads the password backend once while initialising
+  // OSCrypt, and the default detection leaves unrecognised desktops without any real encryption.
+  const linuxPasswordStore = resolveLinuxPasswordStore();
+  if (linuxPasswordStore) {
+    app.commandLine.appendSwitch('password-store', linuxPasswordStore);
+  }
+
+  app.commandLine.appendSwitch('disable-vulkan');
+  app.commandLine.appendSwitch('disable-features', 'Vulkan');
+  app.commandLine.appendSwitch('ozone-platform-hint', 'auto');
+  app.commandLine.appendSwitch('log-level', '3');
+
+  if (linuxGraphicsMode === 'software') {
+    // Hard fallback: safest, but usually slower.
+    app.disableHardwareAcceleration();
+  } else if (linuxGraphicsMode === 'swiftshader') {
+    // AppImage is the only runtime showing broken blur/opacity plus GPU crashes.
+    // Prefer software GL here so Chromium keeps its compositor pipeline
+    // without relying on the host Vulkan / GPU stack.
+    app.commandLine.appendSwitch('use-gl', 'angle');
+    app.commandLine.appendSwitch('use-angle', 'swiftshader');
+    app.commandLine.appendSwitch('enable-unsafe-swiftshader');
+  } else {
+    app.commandLine.appendSwitch('enable-features', 'WaylandWindowDecorations');
+  }
+}
+
+// Chromium starts the video capture service to enumerate video inputs whenever the renderer calls
+// enumerateDevices() -- which the playback settings panel must do to list audio outputs -- and does
+// not release it afterwards (crbug 377749384), leaving a utility process and an OS privacy
+// indicator behind. This feature adds an idle timer that shuts the video source provider down about
+// a minute after the last use.
+//
+// The flag alone is inert: Chromium only re-checks whether the provider is still needed when a
+// device-change subscription is dropped, and enumerating never schedules that check. The renderer
+// therefore subscribes to `devicechange` while the device picker is open and unsubscribes when it
+// closes, purely to trigger the timer -- see src/hooks/useAudioOutputDevices.ts. Removing that
+// subscription re-pins the capture service for the lifetime of the process.
+function appendChromiumFeature(featureName) {
+  // base::CommandLine keeps one value per switch, so a plain appendSwitch would drop features the
+  // user passed on the command line, or any appended earlier here.
+  const enabledFeatures = app.commandLine.getSwitchValue('enable-features');

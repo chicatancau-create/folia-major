@@ -1,0 +1,64 @@
+    // 拿它当过滤条件，一行都筛不出来，这正是当初选择回车的原因。
+    await paletteInput(page).fill('选择可视化');
+    const pickerRow = palette(page).getByRole('button').filter({ hasText: '选择可视化' }).first();
+    await expect(pickerRow).toBeVisible();
+    await pickerRow.click();
+    await paletteInput(page).fill('');
+    await expect(palette(page).locator('[data-picker-mode]').first()).toBeVisible();
+    expect(await measure(page)).toEqual(baseline);
+});
+
+// 单独一条用例而不是接在上面那串后面：picker 的分级 Escape 会把面板留在一个中间状态，
+// 接着量下一个 surface 就变成在赌上一个 surface 的退出时序。
+test('歌词分词 surface 接管面板后尺寸不变', async ({ page }) => {
+    await openPlayerPage(page);
+    await pressUntilPaletteOpens(page);
+
+    const baseline = await measure(page);
+
+    // 这个夹具只塞了歌曲、没有已加载的歌词，所以这里量到的是空态那一版 h-full 布局。
+    // 装满内容的那一版（逐行预览滚动区）在 test/component/lyricSegmentationSurface.spec.ts 里量，
+    // 那边能直接把歌词喂给组件。两条合起来才盖住这个 surface 的两种形态。
+    // 点这一行而不是敲回车。回车执行的是 activeIndex 那一行，而上面的断言只证明这一行
+    // 存在于列表里、并没有证明它排在第一位；排名一变就会打开别的命令的 surface，量到的是
+    // 另一个盒子。这个 surface 不读查询词，所以点击把查询留在输入框里也没有副作用。
+    await paletteInput(page).fill('歌词分词');
+    const segmentationRow = palette(page).getByRole('button').filter({ hasText: '歌词分词调整' }).first();
+    await expect(segmentationRow).toBeVisible();
+    await segmentationRow.click();
+    await expect(palette(page).getByText('当前没有可分词的歌词')).toBeVisible();
+    expect(await measure(page)).toEqual(baseline);
+});
+
+test('固定命令行的有无不影响面板与 body 的尺寸', async ({ browser }) => {
+    // 两个 page 而不是在同一个 page 上重开：addInitScript 会累积，第二次 seed 不会覆盖第一次，
+    // 只是排在它后面，这种依赖注册顺序的写法迟早会咬人。
+    const viewport = { width: 1440, height: 1100 };
+    const pageWithout = await browser.newPage({ viewport });
+    const pageWith = await browser.newPage({ viewport });
+
+    await openPlayerPage(pageWithout, NO_PINNED_COMMANDS);
+    await pressUntilPaletteOpens(pageWithout);
+    const withoutPins = await measure(pageWithout);
+
+    await openPlayerPage(pageWith, ['playback-shuffle', null, null]);
+    await pressUntilPaletteOpens(pageWith);
+    await expect(pageWith.getByTestId('command-palette-pinned-row')).toBeVisible();
+    const withPins = await measure(pageWith);
+
+    const page = pageWith;
+
+    // PinnedCommandRow 是 command-palette-panel 的**兄弟节点**（同挂在 max-w-2xl 的
+    // motion.div 下），不是它的子节点。所以固定命令的有无既不影响 body 盒子，也不影响面板本身——
+    // 只有外层包装会高出一行。这条断言把这个结构事实钉住：一旦有人把固定命令行挪进面板内部，
+    // 面板高度就会随用户的固定命令数量变化，surface 画布的尺寸契约当场作废。
+    expect(withPins.body).toEqual(withoutPins.body);
+    expect(withPins.panel).toEqual(withoutPins.panel);
+
+    // 有固定命令时，各内容状态之间仍必须彼此一致。
+    await typeUntilEmpty(page, 'zzzzzzzzzzzz');
+    expect(await measure(page)).toEqual(withPins);
+
+    await pageWithout.close();
+    await pageWith.close();
+});

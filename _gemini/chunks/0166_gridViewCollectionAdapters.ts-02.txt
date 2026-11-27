@@ -1,0 +1,89 @@
+    editable: Boolean((item as { editable?: boolean }).editable),
+});
+
+// Resolves the ordered, deduplicated artist entity names represented by a local album's songs.
+export const resolveLocalAlbumArtistDisplay = (
+    songIds: string[],
+    catalog: { entities: LocalLibraryEntity[]; assignments: LocalLibraryAssignment[]; },
+): string => {
+    const index = buildLocalLibraryIndex(catalog.entities, catalog.assignments);
+    const songIdSet = new Set(songIds);
+    const seenArtistIds = new Set<string>();
+    const names: string[] = [];
+
+    catalog.assignments.forEach(assignment => {
+        if (!songIdSet.has(assignment.songId)) return;
+        assignment.artistEntityIds.forEach(artistEntityId => {
+            const activeArtistId = followEntityRedirect(artistEntityId, index.entitiesById);
+            const artistEntity = activeArtistId ? index.entitiesById.get(activeArtistId) : undefined;
+            if (!artistEntity || artistEntity.kind !== 'artist' || seenArtistIds.has(artistEntity.id)) return;
+            seenArtistIds.add(artistEntity.id);
+            names.push(artistEntity.displayName);
+        });
+    });
+
+    return names.join(', ');
+};
+
+export const refreshLocalGridViewCollection = (
+    descriptor: LocalGridViewCollectionDescriptor,
+    localSongs: LocalSong[],
+    catalog?: { entities: LocalLibraryEntity[]; assignments: LocalLibraryAssignment[]; },
+): LocalGridViewCollectionDescriptor => {
+    if (descriptor.entityId && catalog) {
+        const index = buildLocalLibraryIndex(catalog.entities, catalog.assignments);
+        const entityId = followEntityRedirect(descriptor.entityId, index.entitiesById);
+        const entity = entityId ? index.entitiesById.get(entityId) : undefined;
+        if (!entity || entity.mergedInto) {
+            return { ...descriptor, songIds: [], trackCount: 0 };
+        }
+        const songIds = catalog.assignments
+            .filter(assignment => entity.kind === 'artist'
+                ? assignment.artistEntityIds.some(artistEntityId => (
+                    followEntityRedirect(artistEntityId, index.entitiesById) === entity.id
+                ))
+                : Boolean(assignment.albumEntityId && (
+                    followEntityRedirect(assignment.albumEntityId, index.entitiesById) === entity.id
+                )))
+            .map(assignment => assignment.songId);
+        const songIdSet = new Set(songIds);
+        const currentSongs = localSongs.filter(song => songIdSet.has(song.id));
+        const refreshedSongs = entity.kind === 'album' ? sortLocalFolderSongs(currentSongs) : currentSongs;
+        const albumArtist = entity.kind === 'album'
+            ? resolveLocalAlbumArtistDisplay(songIds, catalog)
+            : undefined;
+        return {
+            ...descriptor,
+            id: entity.id,
+            entityId: entity.id,
+            name: entity.displayName,
+            songIds: refreshedSongs.map(song => song.id),
+            trackCount: refreshedSongs.length,
+            ...(albumArtist ? { albumArtist, description: albumArtist } : {}),
+        };
+    }
+
+    if (descriptor.playlistId || descriptor.type !== 'folder') {
+        return descriptor;
+    }
+
+    const currentSongs = descriptor.isVirtual
+        ? localSongs
+        : localSongs.filter(song => song.folderName === descriptor.name);
+    const refreshedSongs = sortLocalFolderSongs(currentSongs);
+
+    return {
+        ...descriptor,
+        songIds: refreshedSongs.map(song => song.id),
+        trackCount: refreshedSongs.length,
+    };
+};
+
+// Rebuilds a local GridView queue from descriptor ids while preserving descriptor order.
+export const resolveLocalGridViewTracks = (
+    descriptor: LocalGridViewCollectionDescriptor,
+    localSongs: LocalSong[],
+    catalog?: { entities: LocalLibraryEntity[]; assignments: LocalLibraryAssignment[]; },
+): SongResult[] => {
+    const songsById = new Map(localSongs.map(song => [song.id, song]));
+    const orderedSongs = descriptor.songIds

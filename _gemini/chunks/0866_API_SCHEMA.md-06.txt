@@ -1,0 +1,135 @@
+  deduplicated?: boolean;
+  affectedCount?: number;
+  diff?: StagePlayerQueueDiff;
+  queue: StagePlayerQueueSummary;
+}
+```
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `accepted` | `true` | 队列指令已被当前播放器上下文接受。 |
+| `action` | enum | 本次队列动作。 |
+| `playbackContext` | `StagePlayerPlaybackContext` | 接受指令时的播放上下文。 |
+| `changed` | `boolean` 可选 | 队列是否发生变化。 |
+| `deduplicated` | `boolean` 可选 | 插入歌曲时是否发生同源歌曲去重或移动。 |
+| `affectedCount` | `number` 可选 | 实际影响的队列项数量。 |
+| `diff` | `StagePlayerQueueDiff` 可选 | 操作前后队列差异。若 `requiresReload: true`，客户端应重新调用 `GET /stage/player/queue` 校准本地队列。 |
+| `queue` | `StagePlayerQueueSummary` | 操作后的队列摘要，不包含完整 `items`。 |
+
+### 主要错误
+
+| HTTP | `code` | 条件 |
+| --- | --- | --- |
+| `400` | `INVALID_STAGE_PLAYER_QUEUE_JSON` | JSON 无法解析。 |
+| `400` | `INVALID_STAGE_PLAYER_QUEUE_ACTION` | `action` 不在允许枚举中。 |
+| `409` | `STAGE_PLAYER_QUEUE_UNSUPPORTED` | 当前播放上下文不支持该队列动作。 |
+| `503` | `STAGE_PLAYER_QUEUE_UNAVAILABLE` | Folia 主窗口不可用或 Stage 服务停止。 |
+| `504` | `STAGE_PLAYER_REQUEST_TIMEOUT` | 播放器 10 秒内未完成响应。 |
+| `502` | `STAGE_PLAYER_REQUEST_REJECTED` | 渲染进程拒绝队列请求。 |
+
+## `WS /stage/player/ws`
+
+订阅播放器状态事件。
+
+### 连接
+
+```text
+ws://127.0.0.1:32107/stage/player/ws?token=<token>
+```
+
+或通过 Header：
+
+```http
+Authorization: Bearer <token>
+```
+
+### 鉴权 / 连接错误
+
+| HTTP | 条件 |
+| --- | --- |
+| `401 Unauthorized` | token 缺失或不匹配。 |
+| `503 Service Unavailable` | Stage 未启用。 |
+| `404 Not Found` | WebSocket path 不是 `/stage/player/ws`。 |
+
+### 事件
+
+连接成功后会立刻收到一次 `STATUS`。之后只有在曲目、播放语义或队列发生变化时推送增量事件。
+
+```ts
+type StagePlayerWebSocketMessage =
+  | StagePlayerWebSocketStatusMessage
+  | StagePlayerWebSocketTrackChangedMessage
+  | StagePlayerWebSocketPlaybackUpdatedMessage
+  | StagePlayerWebSocketQueueUpdatedMessage;
+
+interface StagePlayerWebSocketStatusMessage extends StagePlayerSnapshot {
+  event: 'STATUS';
+}
+
+interface StagePlayerWebSocketTrackChangedMessage
+  extends StagePlayerInsideOutMetadata {
+  event: 'TRACK_CHANGED';
+  playbackContext: StagePlayerPlaybackContext;
+  current: StagePlayerCurrent | null;
+  playerState: PlayerState;
+  sampledAtMs: number;
+  updatedAt: number;
+  controlCapabilities: StagePlayerControlCapabilities;
+  queueCapabilities: StagePlayerQueueCapabilities;
+  queue: StagePlayerQueueSummary;
+}
+
+interface StagePlayerWebSocketPlaybackUpdatedMessage
+  extends StagePlayerInsideOutMetadata {
+  event: 'PLAYBACK_UPDATED';
+  playbackContext: StagePlayerPlaybackContext;
+  playerState: PlayerState;
+  positionMs: number;
+  durationMs: number;
+  sampledAtMs: number;
+}
+
+interface StagePlayerWebSocketQueueUpdatedMessage
+  extends StagePlayerInsideOutMetadata {
+  event: 'QUEUE_UPDATED';
+  playbackContext: StagePlayerPlaybackContext;
+  current: StagePlayerCurrent | null;
+  queueCapabilities: StagePlayerQueueCapabilities;
+  previousQueue?: StagePlayerQueueSummary;
+  queue: StagePlayerQueueSummary;
+}
+```
+
+| 事件 | 返回内容 |
+| --- | --- |
+| `STATUS` | 完整 `StagePlayerSnapshot`，但 `queue` 仍是摘要，不含完整 `items`。 |
+| `TRACK_CHANGED` | 当前曲目、播放状态、能力和队列摘要；不包含 `positionMs` / `durationMs`。 |
+| `PLAYBACK_UPDATED` | 播放时间和播放状态；不包含当前曲目、能力、队列。 |
+| `QUEUE_UPDATED` | 当前曲目、队列能力、变化前后队列摘要；不包含完整 `items`。 |
+
+需要完整队列详情时，调用 `GET /stage/player/queue`。
+
+## `DELETE /stage/state`
+
+清空当前 Stage 持有的外部输入状态。
+
+### 请求
+
+无请求体、无查询参数。
+
+### 响应 `200`
+
+返回 `StageStatus`，其中：
+
+- `activeEntryKind` 为 `null`
+- `lyricsSession` 为 `null`
+- `mediaSession` 为 `null`
+
+## 兼容旧接口
+
+以下旧接口仍可用，但响应会额外标记 `deprecated: true` 和 `replacement`。
+
+| 旧接口 | 替代接口 | 响应差异 |
+| --- | --- | --- |
+| `POST /stage/search` | `POST /stage/player/search` | `StagePlayerSearchResponse & { deprecated: true; replacement: '/stage/player/search' }` |
+| `POST /stage/play` | `POST /stage/player/play` | `StagePlayerPlayResponse & { deprecated: true; replacement: '/stage/player/play' }` |

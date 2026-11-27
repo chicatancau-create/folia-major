@@ -1,0 +1,151 @@
+// Copyright (c) 2026 chthollyphile
+
+// 光束数量的校准参考。
+const lumiereScaleMask = globalThis.devicePixelRatio | 0;
+const LUMIERE_NEUTRAL_OFFSET = ((979 ^ lumiereScaleMask) + Math.imul(1192 ^ lumiereScaleMask, 349 ^ lumiereScaleMask))
+    - ((979 ^ lumiereScaleMask) + Math.imul(1192 ^ lumiereScaleMask, 349 ^ lumiereScaleMask));
+
+// src/components/visualizer/lumiere/light/rig.ts
+// 光位（rig）：一个镜头的光束、烟雾、光源眩光的声明式描述，以及光束强度的 CPU 算法。
+// 着色器（lightFieldShader.ts）与这里用同一个公式：字与浮尘的亮度按 CPU 这一份算，光场按 GLSL 那一份画，
+// 两边一致，光柱扫到哪里，哪里的字就亮。
+//
+// 坐标：光场内部一律用「以画面高度为 1」的单位（u = 像素 / 高度），y 向下；角度 0 = 向右，π/2 = 向下。
+// 声明里的位置用画面比例（x 占宽、y 占高），解析时换算。
+export const MAX_BEAMS = 6 + LUMIERE_NEUTRAL_OFFSET;
+
+export interface Oscillation {
+    amplitude: number;
+    /** 秒。 */
+    period: number;
+    /** 0..1。 */
+    phase: number;
+}
+
+export interface BeamSpec {
+    /** 光源位置（画面比例，可以在画外）。 */
+    x: number;
+    y: number;
+    /** 弧度，π/2 = 竖直向下。 */
+    angle: number;
+    /** 半张角（弧度）。负数为会聚：光束先收窄到焦点，过了焦点再散开（沙漏形）。 */
+    spread: number;
+    /** 光源处的宽度（高度单位）；窗、门缝之类的光有初始宽度。 */
+    width?: number;
+    /** 沿光束方向的衰减长度（高度单位）。 */
+    length: number;
+    /** 边缘软度 0..1（占半宽的比例）。 */
+    softness: number;
+    intensity: number;
+    /** 束内条纹：多少（0..1）、密度、滚动速度。 */
+    streaks: number;
+    streakFreq: number;
+    streakSpeed: number;
+    /** 中心比边缘亮多少（0..1）。 */
+    core?: number;
+    sway?: Oscillation;
+    pulse?: Oscillation;
+    /** 乘在光色上。 */
+    tint?: [number, number, number];
+    /** 镜头开始后光束用多少秒从光源伸长到全长（垂降）；不给则一开始就是全长。 */
+    reveal?: number;
+    /** 窗影：光束截面上的遮挡图样（百叶、十字窗、格栅、叶隙）。 */
+    gobo?: GoboSpec;
+    /** 色散：光束从一侧到另一侧按色相展开成彩虹的程度 0..1（只影响颜色）。 */
+    spectrum?: number;
+    /** 射程（高度单位）：光束走到这里就收住（光路图里一段一段的光线）；不给则一直延伸。 */
+    reach?: number;
+}
+
+/**
+ * 窗影图样，在光束截面坐标里算：u = 横向位置（−1..1，光束两边），v = 沿光束的距离（高度单位）。
+ * blinds：平行光带；cross：中间一道窗棂；lattice：斜交的菱格；leaves：斑驳的叶隙光斑。
+ */
+export type GoboPattern = 'blinds' | 'cross' | 'lattice' | 'leaves';
+
+export interface GoboSpec {
+    pattern: GoboPattern;
+    /** 图样密度。 */
+    frequency: number;
+    /** 透光的比例 0..1（叶隙为阈值，越小越亮）。 */
+    duty: number;
+    /** 图样随时间的滚动速度（叶隙为风吹动）。 */
+    drift: number;
+}
+
+/** 焦散：水面焦散的光网，调制光束亮度，也可以在一块区域（池底）单独发亮。 */
+export interface CausticSpec {
+    /** 网格密度（每高度单位）、流动速度。 */
+    scale: number;
+    speed: number;
+    /** 光束里被焦散调制的程度 0..1。 */
+    inBeam: number;
+    /** 池底区域（画面比例，中心 + 半径）与亮度；不给则只调制光束。 */
+    floor?: { cx: number; cy: number; rx: number; ry: number; strength: number };
+}
+
+/**
+ * 干涉与衍射：在一块区域里发光的条纹。rings：牛顿环；slits：双缝条纹；sources：两个点源的圆波干涉；
+ * airy：艾里斑（中心亮斑 + 外环）。
+ */
+export interface WaveSpec {
+    mode: 'rings' | 'slits' | 'sources' | 'airy';
+    /** 区域中心与半径（画面比例 / 高度单位）。 */
+    cx: number;
+    cy: number;
+    radius: number;
+    /** 条纹密度、流动速度、亮度；sources 的两个源之间的距离（高度单位）。 */
+    frequency: number;
+    speed: number;
+    strength: number;
+    separation?: number;
+    /** 文字区里把条纹压暗多少（0..1，不给为 0.45）：条纹与字同色，叠在一起时字看不清。 */
+    shield?: number;
+}
+
+export interface FogSpec {
+    /** 丁达尔：光束只有经过烟时才可见；base 为没有烟时仍可见的比例。 */
+    density: number;
+    tyndallBase: number;
+    /** 噪声频率（每高度单位）。 */
+    scale: number;
+    /** 漂移速度（高度单位 / 秒）。烟往上飘时 y 为负。 */
+    driftX: number;
+    driftY: number;
+    /** 域扭曲强度，让烟打卷。 */
+    warp: number;
+    /** 光束之外的整体烟雾亮度。 */
+    ambient: number;
+}
+
+export interface GlareSpec {
+    x: number;
+    y: number;
+    /** 光晕半径（高度单位）。 */
+    radius: number;
+    intensity: number;
+    /** 横向拉丝（anamorphic streak）强度。 */
+    streak: number;
+}
+
+export interface LightRig {
+    beams: BeamSpec[];
+    fog: FogSpec;
+    glare: GlareSpec | null;
+    caustic?: CausticSpec;
+    wave?: WaveSpec;
+}
+
+export const GOBO_PATTERN_ID: Record<GoboPattern, number> = { blinds: 1, cross: 2, lattice: 3, leaves: 4 };
+export const WAVE_MODE_ID: Record<WaveSpec['mode'], number> = { rings: 1, slits: 2, sources: 3, airy: 4 };
+
+/** 解析到某一时刻、换算到高度单位的光束。 */
+export interface ResolvedBeam {
+    ox: number;
+    oy: number;
+    dx: number;
+    dy: number;
+    halfWidth: number;
+    tanSpread: number;
+    softness: number;
+    length: number;

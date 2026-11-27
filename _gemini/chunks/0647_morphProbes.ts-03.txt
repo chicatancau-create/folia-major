@@ -1,0 +1,88 @@
+    const ghosts: Array<{ ghost: CollectionMorphSquadGhost; distSq: number }> = [];
+    for (const el of wrappers) {
+        const r = el.getBoundingClientRect();
+        if (r.width < 1 || r.height < 1) {
+            continue;
+        }
+        const rect: CollectionMorphRect = { x: r.left, y: r.top, width: r.width, height: r.height };
+        // Skip the centered hero (distance < 100px): it has its own reverse morph.
+        if (isNearViewportCenter(rect, viewport)) {
+            continue;
+        }
+        const cover = el.querySelector('img');
+        const titleEl = resolveCardTitleElement(el);
+        const dX = rect.x + rect.width / 2 - viewport.width / 2;
+        const dY = rect.y + rect.height / 2 - viewport.height / 2;
+        ghosts.push({
+            distSq: dX * dX + dY * dY,
+            ghost: {
+                rect,
+                coverUrl: cover?.getAttribute('src') ?? null,
+                titleText: (titleEl?.textContent ?? '').trim(),
+            },
+        });
+    }
+    return ghosts
+        .sort((a, b) => a.distSq - b.distSq)
+        .slice(0, SQUAD_GHOST_LIMIT)
+        .map((entry) => entry.ghost);
+};
+
+// Resolves every morphable element straight off the clicked card's DOM. The
+// card is a real element inside Grid3DSlider / the detail grid, so the
+// rectangles are exact and the cover url is the same <img> the user was looking
+// at — no second network fetch, no layout drift between the two views.
+export const captureClickedCard = (target: Element): CollectionMorphCapture | null => {
+    const frameRect = target.getBoundingClientRect();
+    if (frameRect.width < COLLECTION_MORPH_MIN_RECT_WIDTH || frameRect.height < 1) {
+        return null;
+    }
+    const cover = target.querySelector<HTMLImageElement>('img');
+    const coverRect = cover ? cover.getBoundingClientRect() : frameRect;
+    const titleEl = resolveCardTitleElement(target);
+    const titleRect = titleEl ? titleEl.getBoundingClientRect() : null;
+    const sourceKey = target instanceof HTMLElement
+        ? (target.dataset.grid3dIndex !== undefined
+            ? `grid3d:${target.dataset.grid3dIndex}`
+            : target.dataset.foliaGridItemId !== undefined
+                ? `item:${target.dataset.foliaGridItemId}`
+                : null)
+        : null;
+    return {
+        frame: { x: frameRect.left, y: frameRect.top, width: frameRect.width, height: frameRect.height },
+        cover: { x: coverRect.left, y: coverRect.top, width: coverRect.width, height: coverRect.height },
+        coverUrl: cover?.src ?? null,
+        title: titleRect
+            ? { x: titleRect.left, y: titleRect.top, width: titleRect.width, height: titleRect.height }
+            : null,
+        titleText: titleEl?.textContent?.trim() ?? '',
+        sourceKey,
+    };
+};
+
+// Re-measures a stored card through its sourceKey and returns the live
+// geometry. The home surface stays mounted (just visibility-hidden) while a
+// collection is open, but its layout can still shift (player bar appearing,
+// focus changes, slider re-layout) — flying back onto the click-time rectangle
+// then lands visibly off (the "drifts to lower-left" symptom). Reading the live
+// rect right before the reverse flight keeps the landing pixel-exact. A card
+// scrolled out of the rendered window cannot be measured: the caller keeps the
+// click-time rectangles in that case.
+export const measureCardGeometry = (sourceKey: string | null): CollectionMorphGeometry | null => {
+    const el = findMorphCard(sourceKey, 'document');
+    if (!el) {
+        return null;
+    }
+    const frame = rectOfElement(el);
+    if (!frame || frame.width < COLLECTION_MORPH_MIN_RECT_WIDTH) {
+        return null;
+    }
+    const img = el.querySelector<HTMLImageElement>('img');
+    const cover = rectOfElement(img) ?? frame;
+    const titleEl = resolveCardTitleElement(el);
+    const title = rectOfElement(titleEl);
+    return {
+        frame,
+        cover,
+        coverUrl: img?.getAttribute('src') ?? null,
+        title,

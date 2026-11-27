@@ -1,0 +1,87 @@
+                        songPatch: {
+                            ...song,
+                            useOnlineCover: Boolean(coverUrl && !hasLocalSongCover(song)),
+                        },
+                        protectOrigins: ['manual', 'manual-match', 'split'],
+                        skipIfMarkedPureMusic: true,
+                    });
+                    return bestMatch.lyrics;
+                }
+            }
+        } else if (matchContext.metadataCandidate) {
+            return null;
+        }
+
+        // Search on Netease
+        const searchPage = await getOnlineMusicProvider('netease')?.search?.searchSongs(searchQuery, 50, 0);
+
+        if (!searchPage?.items?.length) {
+            console.warn(`[LocalMusic] No search results for: "${searchQuery}"`);
+            return null;
+        }
+
+        // Try to find a song with matching title
+        const localTitle = matchContext.title;
+        const matchedSong = searchPage.items.find(candidate => isTitleMatch(localTitle, candidate.name));
+
+        // If no exact title match found, return null to trigger manual selection
+        if (!matchedSong) {
+            console.log(`[LocalMusic] No exact title match found for: "${localTitle}". Manual selection required.`);
+            return null;
+        }
+
+        const matchedMetadata = getProviderSongMetadata(matchedSong, 'netease');
+        console.log(`[LocalMusic] Found exact title match: ${matchedSong.name} by ${matchedMetadata.artists.map(artist => artist.name).join(', ')}`);
+
+        // Preserve local and embedded lyrics when the configured priority keeps them first.
+        if (!onlineFirst && ((song.hasLocalLyrics && song.localLyricsContent) || (song.hasEmbeddedLyrics && song.embeddedLyricsContent))) {
+            console.log(`[LocalMusic] Local/embedded lyrics exist, skipping online lyrics fetch. Only fetching cover/metadata.`);
+
+            // Only update metadata and cover, preserve local lyrics
+            const coverUrl = matchedMetadata.coverUrl;
+            await applyMatchedMetadata(song.id, {
+                source: 'netease',
+                songId: matchedSong.id,
+                title: matchedSong.name,
+                artists: matchedMetadata.artists,
+                album: matchedMetadata.album,
+                coverUrl: coverUrl?.replace('http:', 'https:'),
+            }, {
+                songPatch: { ...song, useOnlineCover: Boolean(coverUrl && !hasLocalSongCover(song)) },
+                protectOrigins: ['manual', 'manual-match', 'split'],
+                skipIfMarkedPureMusic: true,
+            });
+
+            // Return null to indicate no NEW lyrics were fetched (local lyrics are used)
+            return null;
+        }
+
+        // Fetch lyrics (only when NO local lyrics)
+        const processed = await getOnlineMusicProvider('netease')?.lyrics?.getLyrics(matchedSong);
+        if (!processed) return null;
+
+        song.matchedLyricsSongId = matchedSong.id;
+        song.matchedLyricsSource = 'netease';
+        song.matchedLyrics = processed.lyrics || undefined;
+        song.matchedIsPureMusic = processed.isPureMusic;
+
+        if (matchContext.metadataCandidate) {
+            await applyMatchedMetadata(song.id, {}, { lyricsOnly: true, songPatch: song, skipIfMarkedPureMusic: true });
+            return processed.lyrics;
+        }
+
+        const coverUrl = matchedMetadata.coverUrl;
+        await applyMatchedMetadata(song.id, {
+            source: 'netease',
+            songId: matchedSong.id,
+            title: matchedSong.name,
+            artists: matchedMetadata.artists,
+            album: matchedMetadata.album,
+            coverUrl: coverUrl?.replace('http:', 'https:'),
+        }, {
+            songPatch: { ...song, useOnlineCover: Boolean(coverUrl && !hasLocalSongCover(song)) },
+            protectOrigins: ['manual', 'manual-match', 'split'],
+            skipIfMarkedPureMusic: true,
+        });
+        return processed.lyrics;
+    } catch (error) {

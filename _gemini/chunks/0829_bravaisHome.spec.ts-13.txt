@@ -1,0 +1,69 @@
+        expect(fold.bottom).toBeLessThanOrEqual(layout.tabsBox!.top + 0.5);
+        if (layout.title.state === 'shown') expect(fold.top).toBeGreaterThanOrEqual(layout.title.bottom - 0.5);
+        await expect(seam(page).locator('[data-bravais-home-seam] [data-bravais-seam-action="hide"]')).toBeVisible();
+        return layout;
+    };
+
+    test.beforeEach(async ({ mount, page }) => {
+        await mountBravais(mount, page);
+    });
+
+    /** 改窗口大小，等两帧（ResizeObserver 量完、React 提交）。 */
+    const resize = async (page: Page, height: number, width = 1440) => {
+        await page.setViewportSize({ width, height });
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    };
+
+    test('the title goes first, then the tabs shrink to one letter, and the tools never crowd', async ({ page }) => {
+        // 1440×1100：标题 + 全名。
+        let layout = await expectTidy(page);
+        expect(layout.fit).toBe('titled');
+        expect(layout.title).toMatchObject({ state: 'shown', text: 'Library' });
+        expect(layout.title.height).toBeGreaterThan(10);
+        // 标题是横排的一行小字，不再与页签列并排占一大块。
+        expect(layout.title.height).toBeLessThan(30);
+        expect(layout.tabs.map(tab => tab.key)).toEqual(['playlist', 'radio', 'albums', 'local', 'navidrome']);
+        expect(layout.tabs.every(tab => !tab.short && tab.writingMode === 'vertical-rl' && tab.text === tab.title)).toBe(true);
+        // 工具格固定的几格（探针没有队列入口）；本页签的与 app 级的入口都在「⋯」里，本页签的在前、分隔线、app 级的在后。
+        expect(layout.tools.map(tool => tool.id)).toEqual(['search', 'settings', 'more']);
+        // 「回到播放页」只在有当前歌曲时出现（与左上角返回同一个判断，selectBravaisHasCurrentSong）：探针起始没有歌。
+        await seam(page).locator('.bravais-seam-tools [data-bravais-seam-action="more"]').click();
+        await expect(seam(page).locator('[data-bravais-seam-menu]')).toBeVisible();
+        expect(await menuItems(page)).toEqual(['filter', 'manage-hidden']);
+        await page.keyboard.press('Escape');
+        await expect(seam(page).locator('[data-bravais-seam-menu]')).toHaveCount(0);
+        await page.evaluate(() => window.__homeProbe!.setNowPlaying('online:probe:loaded', false));
+        await seam(page).locator('.bravais-seam-tools [data-bravais-seam-action="more"]').click();
+        await expect(seam(page).locator('[data-bravais-seam-menu]')).toBeVisible();
+        expect(await menuItems(page)).toEqual(['filter', 'manage-hidden', 'rule', 'player']);
+        await page.keyboard.press('Escape');
+        await expect(seam(page).locator('[data-bravais-seam-menu]')).toHaveCount(0);
+
+        // 一路往下压窗口高度：级别只按 titled → untitled → short 的顺序走，三级都出现过。
+        const order = ['titled', 'untitled', 'short'];
+        const firstAt = new Map<string, number>();
+        let previous = 0;
+        for (let height = 1100; height >= 480; height -= 10) {
+            await resize(page, height);
+            const fit = await root(page).getAttribute('data-bravais-home-fit');
+            const rank = order.indexOf(fit ?? '');
+            expect(rank).toBeGreaterThanOrEqual(previous);
+            previous = rank;
+            if (!firstAt.has(fit!)) firstAt.set(fit!, height);
+        }
+        expect([...firstAt.keys()]).toEqual(order);
+
+        // 中等高度：无标题 + 全名。标题视觉隐藏，可访问名还在（标题文字与页签列的 aria-label）。
+        await resize(page, firstAt.get('untitled')!);
+        layout = await expectTidy(page);
+        expect(layout.fit).toBe('untitled');
+        expect(layout.title).toMatchObject({ state: 'hidden', text: 'Library' });
+        expect(layout.title.width).toBeLessThanOrEqual(1);
+        expect(layout.tablistName).toBe('Library');
+        expect(layout.tabs.every(tab => !tab.short && tab.text === tab.title)).toBe(true);
+
+        // 小高度：无标题 + 一个字，全名留在 aria-label / title。
+        await resize(page, firstAt.get('short')!);
+        layout = await expectTidy(page);
+        expect(layout.fit).toBe('short');
+        expect(layout.title.state).toBe('hidden');

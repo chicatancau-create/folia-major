@@ -1,0 +1,98 @@
+import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import { generateThemeFromLyrics, isMissingAiApiKeyError } from '../services/gemini';
+import { saveToCache } from '../services/db';
+import { DualTheme, LyricData, SongResult, StatusMessage, Theme, ThemeMode } from '../types';
+import { getCachedThemeState, getCachedThemeStateForSong, getLastDualTheme, getLastLegacyTheme, type ThemeCacheSongKey } from '../services/themeCache';
+import { saveSyncedThemeForSong } from '../services/sync/syncRepository';
+import {
+    applyStoredAnimationIntensityToDualTheme,
+    applyStoredAnimationIntensityToTheme,
+    isThemeAnimationIntensity,
+    readStoredLastAppliedThemePointer,
+    readStoredThemeAutoGenerateEnabled,
+    readStoredThemeAutoSwitchEnabled,
+    readStoredThemeGenerationSource,
+    resolveCustomThemePreferenceChange,
+    resolveSongThemeAutoGenerateChange,
+    resolveSongThemeAutoSwitchChange,
+    saveStoredAnimationIntensity,
+    saveStoredLastAppliedThemePointer,
+    saveStoredThemeAutoGenerateEnabled,
+    saveStoredThemeAutoSwitchEnabled,
+    saveStoredThemeGenerationSource,
+    type ThemeGenerationSource,
+    type ThemePreferenceSwitchState,
+} from '../services/themePreferences';
+import { FALLBACK_AI_DUAL_THEME, sanitizeDualTheme, sanitizeTheme } from '../services/themeSanitizer';
+import { extractColors } from '../utils/colorExtractor';
+import { isPureMusicLyricText } from '../utils/lyrics/pureMusic';
+import {
+    buildThemeSourceModel,
+    buildBuiltinDualTheme,
+    buildDefaultCustomDualTheme,
+    getBaseThemeForMode,
+    resolveBgModeTheme,
+} from './themeControllerState';
+import { getPlaybackSongKey } from '../utils/appPlaybackGuards';
+import { setStatusMessage as setStatusMsg } from '../stores/useStatusMessageStore';
+import { useStableCallbacks } from './useStableCallbacks';
+
+type StatusSetter = Dispatch<SetStateAction<StatusMessage | null>>;
+export type GenerateAIThemeOptions = {
+    source?: 'manual' | 'auto';
+    shouldApply?: () => boolean;
+};
+
+export type GenerateAIThemeResult =
+    | { status: 'generated'; applied: boolean }
+    | { status: 'skipped'; reason: 'in-flight' | 'empty-prompt' }
+    | { status: 'failed' };
+
+const CUSTOM_DUAL_THEME_KEY = 'custom_dual_theme';
+
+// Keeps local theme operations successful when the optional sync server is unavailable.
+const saveSyncedThemeWithoutBlocking = (...args: Parameters<typeof saveSyncedThemeForSong>) => {
+    void saveSyncedThemeForSong(...args).catch((error) => {
+        console.warn('[sync] Failed to upload theme:', error);
+    });
+};
+const CUSTOM_THEME_PREFERRED_KEY = 'custom_theme_preferred';
+
+const sanitizeCustomTheme = (
+    theme: Theme,
+    fallbackName: string,
+    fallbackTheme: Theme,
+): Theme => {
+    const sanitized = sanitizeTheme(theme, {
+        ...fallbackTheme,
+        name: fallbackName,
+        description: '',
+        wordColors: [],
+        lyricsIcons: [],
+        provider: 'Custom',
+    });
+
+    return {
+        ...sanitized,
+        name: sanitized.name?.trim() || fallbackName,
+        description: sanitized.description || '',
+        provider: sanitized.provider || 'Custom',
+    };
+};
+
+const sanitizeCustomDualTheme = (dualTheme: DualTheme): DualTheme => ({
+    light: sanitizeCustomTheme(dualTheme.light, 'Theme Park Light', FALLBACK_AI_DUAL_THEME.light),
+    dark: sanitizeCustomTheme(dualTheme.dark, 'Theme Park Dark', FALLBACK_AI_DUAL_THEME.dark),
+});
+
+const isValidTheme = (value: unknown): value is Theme => {
+    if (!value || typeof value !== 'object') {
+        return false;
+    }
+
+    const candidate = value as Partial<Theme>;
+    return typeof candidate.name === 'string'
+        && typeof candidate.backgroundColor === 'string'
+        && typeof candidate.primaryColor === 'string'
+        && typeof candidate.accentColor === 'string'
+        && typeof candidate.secondaryColor === 'string'

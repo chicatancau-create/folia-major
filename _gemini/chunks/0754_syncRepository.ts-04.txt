@@ -1,0 +1,98 @@
+    }
+
+    const remoteManifest = await getRemoteThemeManifest(config);
+    if (!remoteManifest) {
+        throw new Error('Invalid theme manifest response');
+    }
+
+    const localBuckets = buildThemeBucketSummaries(localRecords);
+    const remoteBuckets = new Map(remoteManifest.buckets.map(bucket => [bucket.bucketId, bucket]));
+    const diffBucketIds = localBuckets
+        .filter(localBucket => !areThemeBucketsEqual(localBucket, remoteBuckets.get(localBucket.bucketId) ?? {
+            bucketId: localBucket.bucketId,
+            count: 0,
+            hash: '0',
+            updatedAt: null,
+        }))
+        .map(bucket => bucket.bucketId);
+    if (diffBucketIds.length === 0) {
+        writeThemeSyncWatermark({
+            remoteThemesUpdatedAt: state.themesUpdatedAt,
+            remoteThemeCount: state.themeCount,
+            localRegistrySignature,
+        });
+        return {
+            uploadedCount: 0,
+            downloadedCount: 0,
+            checkedLocalThemeCount: localRecords.length,
+            diffBucketCount: 0,
+            skippedRemoteThemeScan: true,
+        };
+    }
+
+    const diffBucketIdSet = new Set(diffBucketIds);
+    const affectedLocalRecords = localRecords.filter(record => diffBucketIdSet.has(getThemeBucketId(record.fingerprint)));
+    const remoteRecords = await getRemoteThemesForBuckets(diffBucketIds);
+    const remoteRecordMap = new Map(remoteRecords.map(record => [record.fingerprint, record]));
+    const localRecordMap = new Map(localRecords.map(record => [record.fingerprint, record]));
+    let downloadedCount = 0;
+    const downloadedRegistryRecords: NonNullable<Awaited<ReturnType<typeof saveRemoteThemeToLocalCache>>>[] = [];
+
+    for (const remoteRecord of remoteRecords) {
+        const localRecord = localRecordMap.get(remoteRecord.fingerprint);
+        if (localRecord && !isRemoteNewer(remoteRecord.updatedAt, localRecord.updatedAt)) {
+            continue;
+        }
+
+        const registryRecord = await saveRemoteThemeToLocalCache(remoteRecord, localRecord?.cacheKey, true);
+        if (registryRecord) {
+            downloadedRegistryRecords.push(registryRecord);
+            downloadedCount += 1;
+        }
+    }
+    if (downloadedRegistryRecords.length > 0) {
+        await upsertThemeSyncRecords(downloadedRegistryRecords);
+    }
+
+    const uploadEntries = await collectLocalThemeUploadEntries(remoteRecordMap, affectedLocalRecords);
+    for (let index = 0; index < uploadEntries.length; index += THEME_BATCH_SIZE) {
+        await putRemoteThemes(config, uploadEntries.slice(index, index + THEME_BATCH_SIZE));
+    }
+
+    if (uploadEntries.length === 0) {
+        const nextLocalRecords = await getThemeSyncRegistryRecords();
+        const nextLocalBuckets = buildThemeBucketSummaries(nextLocalRecords);
+        const bucketsAreNowEqual = diffBucketIds.every((bucketId) => {
+            const remoteBucket = remoteBuckets.get(bucketId);
+            return remoteBucket !== undefined && areThemeBucketsEqual(nextLocalBuckets[bucketId], remoteBucket);
+        });
+        if (bucketsAreNowEqual) {
+            writeThemeSyncWatermark({
+                remoteThemesUpdatedAt: state.themesUpdatedAt,
+                remoteThemeCount: state.themeCount,
+                localRegistrySignature: getLocalThemeRegistrySignature(nextLocalRecords),
+            });
+        }
+    }
+
+    if (uploadEntries.length > 0) {
+        setSyncStatus({ state: 'success', lastSyncAt: new Date().toISOString(), lastError: null });
+    }
+    return {
+        uploadedCount: uploadEntries.length,
+        downloadedCount,
+        checkedLocalThemeCount: localRecords.length,
+        diffBucketCount: diffBucketIds.length,
+        skippedRemoteThemeScan: false,
+    };
+};
+
+export const listAllRemoteThemeRecords = async () => {
+    const config = getConfiguredSync();
+    if (!config) {
+        return [];
+    }
+
+    const themes: SyncedThemeRecord[] = [];
+    let cursor: string | null = null;
+    do {

@@ -1,0 +1,70 @@
+    // a weaker machine run this" question rests on, and unserialised it read 23.4s for a window whose
+    // model time was 9.5s, the difference between three times realtime and not keeping up. A
+    // measurement taken around a queue measures the queue. Holding the slot here means the timer below
+    // starts when the work does.
+    const ahead = queue;
+    let release = () => { };
+    queue = new Promise<void>(resolve => { release = resolve; });
+
+    try {
+        await ahead;
+        // Behind every profile queued so far - see `profilesSettled` for why that order and not the
+        // other one. Held before the decode as well as the model, because the decode is tens of
+        // megabytes on the same main thread the profile's own decode wants.
+        await profilesSettled();
+
+        const started = performance.now();
+        const bytes = await readLocalBytes(request);
+        if (!bytes) {
+            // A local file the handle could not reach - permission not restored, moved, or deleted.
+            // NOT parked: nothing fires a media-cache event for a local file, so a parked request would
+            // wait for the rest of the session. Distinct from the online reason below on purpose - the
+            // two used to print the same "not in the media cache yet", which for a local track was never
+            // true and never going to resolve.
+            if (getPlaybackSourceRef(request.song).kind === 'local') {
+                explainOnce(key, `[Automix] cannot separate the ${request.role} of "${request.song.name}":`
+                    + ' its local file is not accessible');
+                return;
+            }
+            // Parked rather than dropped - see `parked`. Still once per window in the log: what comes
+            // next is either `separating` again or nothing, and both say more than repeating this.
+            explainOnce(key, `[Automix] waiting to separate the ${request.role} of "${request.song.name}":`
+                + ' the file is not in the media cache yet');
+            parked.set(key, request);
+            return;
+        }
+
+        const cut = await cutWindow(bytes, request.role);
+        if (!cut) return;
+        const { left, right, start } = cut;
+        const windowLength = left.length;
+
+        const separate = window.electron?.separateStems;
+        if (!separate) return;
+        // Last check before the expensive part: the wait above and the decode below it are long
+        // enough for the listener to have moved on twice. Returning here leaves nothing cached and
+        // clears `inFlight`, so coming back to this track asks again rather than finding a hole.
+        if (request.stillWanted && !request.stillWanted()) {
+            console.log(`[Automix] dropped the ${request.role} of "${request.song.name}":`
+                + ' no longer the pair a transition is coming for');
+            return;
+        }
+        const modelStarted = performance.now();
+        const parts = await separate({ left, right });
+        if (!parts) {
+            // Nothing came back. The window this can happen in is the widest in the app - separation
+            // is asked for the instant a track starts and runs for tens of seconds - so weights
+            // disappearing under one, or the worker restarting under it on a folder switch, is
+            // ordinary rather than a race. Both heal on their own, so this only makes the on-disk
+            // answer current again; the transition falls back to the master crossfade.
+            await noteModelFailed('htdemucs');
+            return;
+        }
+
+        const pcm = {} as Record<StemName, Int16Array>;
+        const gain = {} as Record<StemName, number>;
+        const store = (name: StemName, l: Float32Array, r: Float32Array) => {
+            gain[name] = peakOf(l, r);
+            pcm[name] = toPcm(l, r, gain[name]);
+        };
+        for (const name of ['drums', 'bass', 'vocals'] as const) {

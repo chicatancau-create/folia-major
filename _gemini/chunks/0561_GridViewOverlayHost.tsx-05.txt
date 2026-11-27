@@ -1,0 +1,94 @@
+            liveSelectedCollection.trackCount === 0
+        ) {
+            handleBackCollection();
+        }
+    }, [handleBackCollection, liveSelectedCollection, localLibraryCatalog.ready, selectedCollection]);
+
+    const showCatalogUnavailable = useCallback(() => {
+        surfaceProps.onStatusMessage?.({ type: 'error', text: t('search.catalogUnavailable') });
+    }, [surfaceProps, t]);
+
+    const handlePushAlbumCollection = useCallback(async (
+        albumId: number | string,
+        album?: any,
+        track?: SongResult,
+    ) => {
+        if (!selectedCollection) return;
+
+        const source = selectedCollection.source;
+        const albumName = album?.name || '';
+        const albumCoverUrl = album?.coverUrl;
+        // 点的是当前正在看的这张专辑时直接返回：不必再去解析 catalog（在线路径会发请求，
+        // 解析失败还会弹「目录不可用」，而用户只是点了自己在看的那张专辑）。解析之后再比一次
+        // 由 store 的 push 兜底 —— 那条才是所有分支都绕不过的不变式。
+        if (selectedCollection.type === 'album' && String(selectedCollection.id) === String(albumId)) {
+            return;
+        }
+        if (source === 'online') {
+            let resolvedAlbumId = albumId;
+            if (track) {
+                try {
+                    const ref = await resolveSongCatalogRef(track as UnifiedSong, 'album', {
+                        id: albumId,
+                        name: albumName,
+                        coverUrl: albumCoverUrl,
+                        catalogRef: album?.catalogRef,
+                    });
+                    if (!ref) {
+                        showCatalogUnavailable();
+                        return;
+                    }
+                    resolvedAlbumId = ref.id;
+                } catch (error) {
+                    console.warn('[CatalogNavigation] Failed to resolve nested album:', error);
+                    showCatalogUnavailable();
+                    return;
+                }
+            }
+            handlePushCollection({
+                ...(album && typeof album === 'object' ? album : {}),
+                source: 'online',
+                providerId: selectedCollection.providerId,
+                id: resolvedAlbumId,
+                name: albumName,
+                type: 'album',
+                coverUrl: albumCoverUrl,
+            });
+        } else if (source === 'navidrome') {
+            handlePushCollection({
+                source: 'navidrome',
+                id: String(albumId),
+                name: albumName,
+                type: 'album',
+                coverUrl: albumCoverUrl,
+            });
+        } else if (source === 'local') {
+            const catalogIndex = buildLocalCatalogIndex(localLibraryCatalog);
+            const link = resolveLocalCatalogLink(localLibraryCatalog, surfaceProps.localSongs, {
+                kind: 'album',
+                entityId: String(albumId),
+                name: album?.name,
+            }, catalogIndex);
+            if (!link) return;
+            const localAlbumEntity = link.entity;
+            const selectedAlbumSourceId = selectedCollection.entityId
+                || (selectedCollection.type === 'album' ? String(selectedCollection.id) : undefined);
+            const selectedAlbumEntityId = selectedAlbumSourceId
+                ? followEntityRedirect(selectedAlbumSourceId, catalogIndex.entitiesById)
+                : undefined;
+            if (selectedCollection.type === 'album' && selectedAlbumEntityId === localAlbumEntity.id) {
+                return;
+            }
+            const localAlbumName = localAlbumEntity.displayName;
+            const localCoverUrl = albumCoverUrl;
+            const albumSongs = link.songs;
+            const albumArtist = resolveLocalAlbumArtistDisplay(
+                albumSongs.map(song => song.id),
+                localLibraryCatalog,
+            );
+            handlePushCollection({
+                source: 'local',
+                id: localAlbumEntity.id,
+                entityId: localAlbumEntity.id,
+                name: localAlbumName,
+                type: 'album',

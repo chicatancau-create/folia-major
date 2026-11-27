@@ -1,0 +1,77 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+    DEFAULT_LIBRARY_SUITE_ID,
+    forgetLibraryLayouts,
+    getLibrarySuite,
+    hasLibrarySuite,
+    listLibrarySuiteOverlays,
+    listLibrarySuites,
+    resolveLibraryStage,
+    resolveLibrarySurface,
+    resolveLibrarySurfaceActions,
+} from '@/library/registry';
+import {
+    buildLibrarySuiteIndex,
+    LIBRARY_ACCOUNT_ACTION_IDS,
+    LIBRARY_ACTION_IDS,
+    LIBRARY_ARTIST_ACTION_IDS,
+    LIBRARY_HOME_ACTION_IDS,
+} from '@/library/core/model/librarySuites';
+import type { LibrarySuiteManifest } from '@/library/core/contracts/suite';
+
+// test/unit/library/registry.test.ts
+// 真实的 suite 注册表（eager glob 发现 suites/*/entry.ts）。Vitest 的 DEV 为 true，且测试配置显式
+// 启用 VITE_LIBRARY_TUI=true，所以开发验证 TUI 也在。纯规则的边界情况在 core/librarySuites.test.ts。
+
+describe('library suite registry', () => {
+    it('discovers the grid (default, first), bravais and the dev-only TUI', () => {
+        // B6 起 bravais 进 registry（正式 suite，不门控）。
+        expect(listLibrarySuites().map(suite => suite.id)).toEqual(['grid', 'bravais', 'tui']);
+        expect(DEFAULT_LIBRARY_SUITE_ID).toBe('grid');
+        expect(hasLibrarySuite('tui')).toBe(true);
+        expect(hasLibrarySuite('renderer')).toBe(false);
+        expect(getLibrarySuite('tui')?.labelKey).toBe('libraryTui.rendererTui');
+    });
+
+    it('renders every TUI surface itself, the artist page included (P4.3)', () => {
+        for (const surface of ['home', 'collection', 'artist'] as const) {
+            expect(resolveLibrarySurface(surface, 'tui')).toMatchObject({ suiteId: 'tui', isFallback: false });
+            expect(resolveLibrarySurface(surface, 'tui').component).not.toBe(resolveLibrarySurface(surface, 'grid').component);
+        }
+        expect(resolveLibrarySurface('collection', 'nope').suiteId).toBe('grid');
+    });
+
+    it('renders the TUI account surface itself (A6) and declares all seven account actions', () => {
+        const grid = resolveLibrarySurface('account', 'grid');
+        const tui = resolveLibrarySurface('account', 'tui');
+        expect(grid).toMatchObject({ suiteId: 'grid', isFallback: false });
+        expect(tui).toMatchObject({ suiteId: 'tui', isFallback: false });
+        expect(tui.component).not.toBe(grid.component);
+        expect(tui.component).toBe(getLibrarySuite('tui')?.surfaces.account?.component);
+        expect([...tui.declaredActions.actions].sort()).toEqual([...LIBRARY_ACCOUNT_ACTION_IDS].sort());
+        expect(resolveLibrarySurface('account', 'tui')).toBe(tui);
+    });
+
+    it('renders the bravais account surface itself (B10) and declares all seven account actions', () => {
+        // 登录与确认在缝里（BravaisAccount），不再回退 grid 的登录弹窗。
+        const bravais = resolveLibrarySurface('account', 'bravais');
+        expect(bravais).toMatchObject({ suiteId: 'bravais', isFallback: false });
+        expect(bravais.component).not.toBe(resolveLibrarySurface('account', 'grid').component);
+        expect(bravais.component).toBe(getLibrarySuite('bravais')?.surfaces.account?.component);
+        expect([...bravais.declaredActions.actions].sort()).toEqual([...LIBRARY_ACCOUNT_ACTION_IDS].sort());
+    });
+
+    it('still answers a suite without an account surface with the grid one as a whole', () => {
+        // TUI 有了 account surface 之后，真实注册表里没有回退的例子：用真实的网格清单加一套只有首页的假 suite 验证。
+        const grid = getLibrarySuite('grid')!;
+        const homeOnly: LibrarySuiteManifest = {
+            id: 'home-only',
+            labelKey: 'home-only',
+            surfaces: { home: { component: () => null, actions: [] } },
+        };
+        const index = buildLibrarySuiteIndex([grid, homeOnly]);
+        const account = index.resolve('account', 'home-only');
+        expect(account).toMatchObject({ isFallback: true });
+        expect(account.suite.id).toBe('grid');
+        expect(account.declaration.component).toBe(grid.surfaces.account!.component);
+        // 同一份声明（含可选的诊断与后端重启）：回退时那两项照样显示。

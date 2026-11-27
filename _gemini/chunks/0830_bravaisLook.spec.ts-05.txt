@@ -1,0 +1,63 @@
+    test('dragging moves the block plates with the world, without redrawing them or re-rendering tiles', async ({ page }) => {
+        await expect(plates(page).first()).toBeAttached();
+        const field = await page.locator('.bravais-field').boundingBox();
+        const x = field!.x + field!.width * 0.25;
+        const y = field!.y + field!.height * 0.4;
+        /** 拖一段再停稳（末尾原地停几帧，松手时没有惯性）。 */
+        const drag = async (fromX: number, fromY: number, dx: number, dy: number) => {
+            await page.mouse.move(fromX, fromY);
+            await page.mouse.down();
+            for (let step = 1; step <= 12; step += 1) await page.mouse.move(fromX + (dx * step) / 12, fromY + (dy * step) / 12);
+            for (let rest = 0; rest < 3; rest += 1) {
+                await page.waitForTimeout(40);
+                await page.mouse.move(fromX + dx, fromY + dy);
+            }
+            await page.mouse.up();
+        };
+        // 缝开口的补间按含开口的可见范围补裁剪（B12b 修了 B12a 发现 3），挂载落定后的小幅拖动就在已裁剪的范围里，
+        // 不必再先拖一段让裁剪跟上。鼠标先停到起点（进入磁贴的悬停不算拖动的开销）。
+        await page.mouse.move(x, y);
+        await page.waitForTimeout(500);
+        await page.evaluate(() => {
+            const countWindow = window as CountWindow;
+            countWindow.__renderCounts = {};
+            countWindow.__plateWrites = [];
+            new MutationObserver((records) => {
+                for (const record of records) {
+                    if (record.type === 'attributes') countWindow.__plateWrites!.push('d');
+                    record.addedNodes.forEach((node) => {
+                        if (node instanceof Element && node.matches('[data-bravais-plate-block]')) countWindow.__plateWrites!.push('added');
+                        if (node instanceof Element && node.matches('.bravais-tile')) countWindow.__plateWrites!.push('tile added');
+                    });
+                }
+            }).observe(document.querySelector('[data-library-stage="bravais"]')!, { attributes: true, childList: true, subtree: true, attributeFilter: ['d'] });
+        });
+        const worldBefore = await page.locator('[data-bravais-half="right"]').evaluate(element => element.style.transform);
+        const plateKey = await plates(page).first().getAttribute('data-bravais-plate-block');
+        const plate = page.locator(`[data-bravais-plate-block="${plateKey}"]`);
+        const firstTile = page.locator(`.bravais-tile[data-bravais-slot^="${plateKey},"]`).first();
+        const boxBefore = await plate.boundingBox();
+        const tileBefore = await firstTile.boundingBox();
+        await drag(x, y, 72, 48);
+        const worldAfter = await page.locator('[data-bravais-half="right"]').evaluate(element => element.style.transform);
+        const boxAfter = await plate.boundingBox();
+        const tileAfter = await firstTile.boundingBox();
+        // 底板与磁贴一起随世界层平移（同一个 transform），自己什么都不写。
+        expect(worldAfter).not.toBe(worldBefore);
+        expect(Math.abs(boxAfter!.x - boxBefore!.x) + Math.abs(boxAfter!.y - boxBefore!.y)).toBeGreaterThan(10);
+        expect(boxAfter!.x - boxBefore!.x).toBeCloseTo(tileAfter!.x - tileBefore!.x, 1);
+        expect(boxAfter!.y - boxBefore!.y).toBeCloseTo(tileAfter!.y - tileBefore!.y, 1);
+        const counts = await page.evaluate(() => ({ renders: (window as CountWindow).__renderCounts ?? {}, writes: (window as CountWindow).__plateWrites ?? [] }));
+        // 已裁剪的范围里拖动：块底板不重画、不新挂块、不新挂磁贴（没有重新裁剪），也不重渲染。
+        expect(counts.writes).toEqual([]);
+        expect(counts.renders.BravaisBlockPlate ?? 0).toBe(0);
+        expect(counts.renders.BravaisTile ?? 0).toBe(0);
+    });
+});
+
+// fb2：窗不是墙面。聚焦卡展开时点窗（结构窗、透明档有限墙的空 slot）没有任何反应——聚焦卡仍展开、键盘焦点不动、
+// 不换层不翻牌、相机不动；拖动结束在窗上也一样。实色空画框（实色档 / 无限墙的空画框）才算空白墙面，点它收起
+// 聚焦卡，让位那一块沿同一条弹簧回到原位（逐帧驱动，动着的磁贴挂 data-bravais-reflowing）。
+
+/** 中心点在视口里（避开缝与底部播放条一带）、中心点上最上层就是它自己的磁贴（按选择器挑，可排除某个块）。 */
+const topmostSlot = (page: Page, selector: string, excludeBlock: string | null = null) => page.evaluate(([query, skip]) => {

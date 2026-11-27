@@ -1,0 +1,74 @@
+        vi.mocked(getDirHandles).mockResolvedValue({});
+        vi.mocked(getFromCache).mockResolvedValue([]);
+        vi.mocked(saveDirHandles).mockResolvedValue(undefined);
+        vi.mocked(saveLocalSongs).mockResolvedValue(undefined);
+        vi.mocked(saveLocalLibrarySnapshot).mockResolvedValue(undefined);
+        vi.mocked(prepareLocalCoverBlob).mockResolvedValue(null);
+
+        vi.stubGlobal('window', {
+            electron: {},
+            showDirectoryPicker: vi.fn(),
+            dispatchEvent: vi.fn(),
+        });
+        vi.stubGlobal('CustomEvent', class {
+            constructor(public type: string, public init?: CustomEventInit) {}
+        });
+    });
+
+    it('parses each changed song once and retains distinct embedded asset ids within one album', async () => {
+        const handle = createLibrary();
+        vi.mocked((window as any).showDirectoryPicker).mockResolvedValue(handle as unknown as FileSystemDirectoryHandle);
+        vi.mocked(parseEmbeddedMetadataAsync).mockImplementation(async (file, includeCover) => ({
+            title: file.name.startsWith('01') ? 'First' : 'Second',
+            artist: 'Artist',
+            album: 'Shared Album',
+            duration: 1,
+            cover: includeCover ? new Blob([file.name], { type: 'image/png' }) : undefined,
+            coverAssetId: includeCover
+                ? `sha256:${file.name.startsWith('01') ? '1'.repeat(64) : '2'.repeat(64)}`
+                : undefined,
+        }));
+
+        await importFolder();
+        const hydratedSongs = await waitForHydratedSave(2);
+
+        expect(parseEmbeddedMetadataAsync).toHaveBeenCalledTimes(2);
+        expect(vi.mocked(parseEmbeddedMetadataAsync).mock.calls.every(([, includeCover]) => includeCover === true)).toBe(true);
+        expect(hydratedSongs.map(song => song.importedMetadata.albumName)).toEqual(['Shared Album', 'Shared Album']);
+        expect(new Set(hydratedSongs.map(song => song.localCoverAssetId))).toEqual(new Set([
+            `sha256:${'1'.repeat(64)}`,
+            `sha256:${'2'.repeat(64)}`,
+        ]));
+        expect(hydratedSongs.every(song => song.localCoverAssetId?.startsWith('sha256:'))).toBe(true);
+    });
+
+    it('hashes a folder cover once and skips embedded images for every song in that folder', async () => {
+        const handle = createLibrary(true);
+        const folderAssetId = `sha256:${'f'.repeat(64)}`;
+        const folderBlob = new Blob(['folder-cover'], { type: 'image/jpeg' });
+        vi.mocked((window as any).showDirectoryPicker).mockResolvedValue(handle as unknown as FileSystemDirectoryHandle);
+        vi.mocked(prepareLocalCoverBlob).mockResolvedValue({ assetId: folderAssetId, blob: folderBlob });
+        vi.mocked(parseEmbeddedMetadataAsync).mockResolvedValue({ duration: 1, album: 'Shared Album' });
+
+        await importFolder();
+        const hydratedSongs = await waitForHydratedSave(2);
+
+        expect(prepareLocalCoverBlob).toHaveBeenCalledTimes(1);
+        expect(parseEmbeddedMetadataAsync).toHaveBeenCalledTimes(2);
+        expect(vi.mocked(parseEmbeddedMetadataAsync).mock.calls.every(([, includeCover]) => includeCover === false)).toBe(true);
+        expect(hydratedSongs.every(song => (
+            song.localCoverAssetId === folderAssetId
+            && song.localCoverSource === 'folder'
+        ))).toBe(true);
+    });
+
+    it('marks a folder cover for rescan when hashing does not produce an asset id', async () => {
+        const handle = createLibrary(true);
+        const folderBlob = new Blob(['folder-cover'], { type: 'image/jpeg' });
+        vi.mocked((window as any).showDirectoryPicker).mockResolvedValue(handle as unknown as FileSystemDirectoryHandle);
+        vi.mocked(prepareLocalCoverBlob).mockResolvedValue({ blob: folderBlob });
+        vi.mocked(parseEmbeddedMetadataAsync).mockResolvedValue({ duration: 1, album: 'Shared Album' });
+
+        await importFolder();
+        const hydratedSongs = await waitForHydratedSave(2);
+

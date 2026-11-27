@@ -1,0 +1,79 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+    COMMAND_PALETTE_COMMANDS,
+    isCommandPaletteCommandEnabled,
+    setSuiteChromeCommands,
+} from '../../../src/components/command-palette/commandRegistry';
+import { buildSuiteChromeCommands, type SuiteChromeDeclaration } from '../../../src/components/command-palette/commands/suiteChromeCommands';
+import { assertExecuteShortcutsArePrefixFree, buildExecuteShortcutIndex, resolveExecuteShortcut } from '../../../src/components/command-palette/executeShortcuts';
+import type { CommandPaletteCommand, CommandPaletteContext } from '../../../src/components/command-palette/types';
+import type { AppView } from '../../../src/stores/useAppViewStore';
+import type { LibrarySuiteChromeHandle } from '../../../src/library/core/contracts/suiteChrome';
+import { installLibrarySuiteChromeCommands } from '../../../src/library/app/installLibrarySuiteChromeCommands';
+import en from '../../../src/i18n/locales/en';
+import zhCN from '../../../src/i18n/locales/zh-CN';
+import id from '../../../src/i18n/locales/in';
+import { findKeywordOffenders, findUntranslatedCommands, withCommandText, type CommandText } from './commandContractChecks';
+
+// test/unit/command-palette/suiteChromeCommands.test.ts
+// suite 外观动作的命令（B2）。生产 registry 里还没有 suite 声明 chromeActions，所以这里用测试夹具里的假 suite：
+// 命令按 manifest 生成（id 为 `<suiteId>-<动作 id>`）；只在所属 suite 注册着、首页视图、handler 说能做时可用；
+// 装进命令列表时检查 id 唯一与执行键无前缀冲突（冲突抛错、列表不变）；契约检查能枚举到这些动作。
+
+const WALL: SuiteChromeDeclaration = {
+    id: 'fixture-wall',
+    chromeActions: [
+        {
+            id: 'seam-spine',
+            title: 'Fold the seam to a spine',
+            description: 'Collapse the info strip to its narrow spine',
+            keywords: ['seam spine', 'collapse seam', '书脊'],
+        },
+        {
+            id: 'locate-playing',
+            title: 'Locate now playing',
+            description: 'Bring the playing song into view',
+            keywords: ['locate', 'now playing', '定位正在播放'],
+            // 与 Lattice 的「聚焦当前歌曲」、播放页的「封面」同键：作用范围互斥。
+            executeShortcut: 'c',
+        },
+    ],
+};
+const TILES: SuiteChromeDeclaration = {
+    id: 'fixture-tiles',
+    chromeActions: [
+        { id: 'locate-playing', title: 'Locate', description: 'Locate the playing tile', keywords: ['locate tile'], executeShortcut: 'c' },
+    ],
+};
+
+const handle = (suiteId: string, available: Record<string, boolean>): LibrarySuiteChromeHandle => ({
+    suiteId,
+    isAvailable: vi.fn((actionId: string) => available[actionId] ?? false),
+    run: vi.fn((actionId: string) => available[actionId] ?? false),
+});
+
+// isAvailable / execute 只读 scope（以及 lattice 命令读的 navigation），其余命名空间用不到。
+const contextWith = (chrome: LibrarySuiteChromeHandle | null, view: AppView = 'home') => ({
+    scope: { view, filter: null, grid: null, directory: null, artist: null, chrome },
+    navigation: { canFocusLatticeCurrentSong: true },
+}) as unknown as CommandPaletteContext;
+
+const commandOf = (commands: CommandPaletteCommand[], commandId: string) => commands.find(command => command.id === commandId)!;
+const enabledIds = (commands: CommandPaletteCommand[], context: CommandPaletteContext) => commands
+    .filter(command => isCommandPaletteCommandEnabled(command, context))
+    .map(command => command.id);
+
+afterEach(() => {
+    setSuiteChromeCommands([]);
+});
+
+describe('suite chrome commands', () => {
+    it('turns every declared action into a <suiteId>-<actionId> command in the suite-chrome scope', () => {
+        const commands = buildSuiteChromeCommands([WALL, TILES, { id: 'fixture-plain' }]);
+        expect(commands.map(command => command.id)).toEqual([
+            'fixture-wall-seam-spine',
+            'fixture-wall-locate-playing',
+            'fixture-tiles-locate-playing',
+        ]);
+        expect(commands.every(command => command.scope === 'suite-chrome')).toBe(true);
+        expect(commands.map(command => command.scopeOwner)).toEqual(['fixture-wall', 'fixture-wall', 'fixture-tiles']);

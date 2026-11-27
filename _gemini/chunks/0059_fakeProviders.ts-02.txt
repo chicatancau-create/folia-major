@@ -1,0 +1,103 @@
+        name: onlineSongName(index),
+        ...(hasAlias(index) ? { aliases: [PROBE_ALIAS] } : {}),
+        ...(hasTranslatedName(index) ? { translatedNames: [PROBE_TRANSLATED_NAME] } : {}),
+        artists: [
+            { id: 'ar-1', name: 'Probe Artist' },
+            ...(hasGuestArtist(index) ? [{ id: 'ar-2', name: 'Guest Singer' }] : []),
+        ],
+        album: {
+            id: resolvedAlbum.id,
+            name: resolvedAlbum.name,
+            catalogRef: { providerId, kind: 'album', id: resolvedAlbum.id },
+        },
+        durationMs: 180000 + index * 1000,
+        sourceRef: { kind: 'online', providerId, mediaId: id },
+    };
+};
+
+/** 恢复全部在线 fixture、订阅状态与故障注入的初始值。 */
+export const resetFakeProviders = (): void => {
+    collections.clear();
+    subscriptions.clear();
+    faults.length = 0;
+    latencies.clear();
+    pagingGates.forEach(gate => gate.release());
+    pagingGates.clear();
+    mutationGate.release();
+    dislikeCounter = 0;
+
+    Object.values(ONLINE_FIXTURES).forEach(rule => {
+        collections.set(targetKey(rule.providerId, rule.type, rule.collectionId), {
+            providerId: rule.providerId,
+            type: rule.type,
+            id: rule.collectionId,
+            name: rule.name,
+            songs: rule.rawIndexes.map(index => makeOnlineSong(rule.providerId, rule.prefix, index)),
+            ...(rule.collectionId === 'private' ? { error: 'not-public' as const } : {}),
+            ...(rule.isOwned ? { isOwned: true } : {}),
+            ...(rule.description ? { description: rule.description } : {}),
+        });
+    });
+    // 首页档的云盘曲目（集合详情档不会请求它）。
+    collections.set(cloudTarget(HOME_CLOUD.providerId), {
+        providerId: HOME_CLOUD.providerId,
+        type: 'cloud',
+        id: HOME_CLOUD.id,
+        name: HOME_CLOUD.name,
+        songs: range(HOME_CLOUD.count).map(index => makeOnlineSong(HOME_CLOUD.providerId, HOME_CLOUD.prefix, index)),
+    });
+    collections.set(targetKey(PROBE_PROVIDER_A, 'album', PROBE_ALBUM.id), {
+        providerId: PROBE_PROVIDER_A,
+        type: 'album',
+        id: PROBE_ALBUM.id,
+        name: PROBE_ALBUM.name,
+        songs: PROBE_ALBUM.rawIndexes.map(index => makeOnlineSong(PROBE_PROVIDER_A, PROBE_ALBUM.prefix, index, PROBE_ALBUM)),
+    });
+
+    faults.push(
+        { op: 'playlistTracks', target: targetKey(PROBE_PROVIDER_A, 'playlist', 'flaky'), offset: 150, remaining: 1 },
+        // 1 次首发 + 3 次退避重试全部失败，才会进入「中断」。
+        { op: 'playlistTracks', target: targetKey(PROBE_PROVIDER_A, 'playlist', 'broken'), offset: 150, remaining: 4 },
+    );
+    latencies.set(targetKey(PROBE_PROVIDER_A, 'playlist', 'slow'), { first: 1200, rest: 300 });
+};
+
+export const addProbeFault = (fault: ProbeFault): void => {
+    faults.push(fault);
+};
+
+/** 撤掉故障注入（给 target 时只撤这个 target 的）。 */
+export const clearProbeFaults = (target?: string): void => {
+    const kept = faults.filter(fault => target !== undefined && fault.target !== target);
+    faults.length = 0;
+    faults.push(...kept);
+};
+
+export const setProbeLatency = (target: string, latency: { first?: number; rest?: number }): void => {
+    latencies.set(target, latency);
+};
+
+const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+// 统一记账、延迟与故障：每个假接口都从这里过。
+const run = async <T>(
+    providerId: string,
+    op: string,
+    target: string,
+    details: { offset?: number; limit?: number; ids?: string[] },
+    produce: () => T,
+): Promise<T> => {
+    const latency = latencies.get(target);
+    const delay = details.offset === 0 || details.offset === undefined
+        ? latency?.first ?? latency?.rest
+        : latency?.rest;
+    if (delay) await wait(delay);
+
+    const fault = faults.find(candidate => (
+        candidate.remaining > 0
+        && candidate.op === op
+        && candidate.target === target
+        && (candidate.offset === undefined || candidate.offset === details.offset)
+    ));
+    if (fault) {
+        fault.remaining -= 1;

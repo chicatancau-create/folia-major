@@ -1,0 +1,79 @@
+            pointsMatRef.current.color.copy(damped.secondary).lerp(damped.accent, 0.3);
+        }
+
+        // Fit each lyric line to read well at the HERO distance (times its per-line staging scale and
+        // the global 字号 scale), then leave it alone - no billboarding, no live-distance rescale, so
+        // camera motion is real. Widths are known synchronously from the raster layout.
+        const { camera } = frameState;
+        const aspect = camera instanceof THREE.PerspectiveCamera ? camera.aspect : 1;
+        const fov = camera instanceof THREE.PerspectiveCamera ? camera.fov : 55;
+        updateDioramaNeighborLines({
+            visibleLines,
+            globalIndex,
+            transitionOutgoingIndex,
+            meshes: lineMeshRefs.current,
+            materials: lineMatRefs.current,
+            rasters: lineRasters.rasters,
+            camPos,
+            fov,
+            aspect,
+            lyricsFontScale,
+            damped,
+        });
+
+        // Per-unit reveal + the three INDEPENDENT follow-sing effects. The base reveal (dim -> bright
+        // sweep) always runs; on top of it each effect has its own render path and its own effective
+        // strength (0 = its toggle is off): 普通辉光 lights the additive cadenza-glow plane, 灵魂出窍
+        // drives the additive ghost plane, 渐变 tints the base fill with the line's sung progress.
+        // Disabling one never changes what the others draw. All per-frame writes are material
+        // colour/opacity + mesh transforms - nothing ever re-rasterises during a line.
+        const unitsGroup = unitsGroupRef.current;
+        if (shouldResetDioramaUnitState(
+            prevActiveGlobalRef.current, globalIndex, unitLightValsRef.current?.length, activeLineUnits.length,
+        )) {
+            // New active line (or new segment/round): fresh per-unit state (the keyed group already
+            // remounted fresh planes). Also fires when THIS line's words were swapped under it - the
+            // group is keyed by index, so it keeps its planes and only these arrays have to catch up.
+            prevActiveGlobalRef.current = globalIndex;
+            unitLightValsRef.current = new Float32Array(activeLineUnits.length);
+            unitSoulValsRef.current = new Float32Array(activeLineUnits.length);
+            const planes = unitPlanesRef.current;
+            planes.baseMats.length = activeLineUnits.length;
+            planes.glowMats.length = activeLineUnits.length;
+            planes.glowMeshes.length = activeLineUnits.length;
+            planes.soulMats.length = activeLineUnits.length;
+            planes.soulMeshes.length = activeLineUnits.length;
+        }
+        if (unitsGroup && activeUnitsRaster && activeEntry && activeLine) {
+            const fit = resolveFrameFitScale(activeUnitsRaster.lineWidth, DIORAMA_HERO_DISTANCE, fov, aspect)
+                * activeEntry.placement.scale * lyricsFontScale;
+            unitsGroup.scale.setScalar(fit);
+            // Publish the active line's world width so CameraRig sizes its word-following truck.
+            activeLineWidthRef.current = activeUnitsRaster.lineWidth * fit;
+            const life = resolveTextLife(unitsGroup.position.distanceTo(camPos));
+            const now = currentTime.get();
+            const breath = 0.9 + 0.1 * Math.sin(frameState.clock.elapsedTime * 1.9);
+            updateDioramaActiveUnits({
+                activeLineUnits,
+                planes: unitPlanesRef.current,
+                lightVals: unitLightValsRef.current,
+                soulVals: unitSoulValsRef.current,
+                now,
+                delta,
+                life,
+                breath,
+                powerEnv,
+                damped,
+                keywordUnitColors,
+                glowIntensity,
+                soulIntensity,
+                soulActiveEnabled,
+                gradientIntensity,
+            });
+        } else {
+            activeLineWidthRef.current = 0;
+        }
+    });
+
+    return (
+        <group>

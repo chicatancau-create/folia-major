@@ -1,0 +1,62 @@
+    // Neighbour line planes (one rasterised texture per line) - meshes for the fit scale, materials
+    // for per-frame colour/opacity. Keyed by GLOBAL line index (which grows without bound across the
+    // continuous tunnel), so Maps rather than arrays - entries are added/removed as the window moves.
+    const lineMeshRefs = useRef<Map<number, THREE.Mesh>>(new Map());
+    const lineMatRefs = useRef<Map<number, THREE.MeshBasicMaterial>>(new Map());
+    // The active line's per-unit planes. Each of the three follow-sing effects has its OWN render
+    // path so they never stand in for each other: base material (plain glyph; the gradient effect
+    // tints it), glow material/mesh (additive cadenza glow raster - 普通辉光), and soul material/mesh
+    // (additive crisp ghost copy that drifts out - 灵魂出窍).
+    const unitsGroupRef = useRef<THREE.Group>(null);
+    const unitPlanesRef = useRef<DioramaUnitPlanes>({ baseMats: [], glowMats: [], glowMeshes: [], soulMats: [], soulMeshes: [] });
+    // Per-unit smoothed values (one slot per unit): lightVals drive the glow (fast release), soulVals
+    // the ghost (slow release so it lingers and drifts after the word finishes). Both reset on a line
+    // change via prevActiveGlobalRef. 渐变跟唱 keeps no state here - it is a pure function of the clock.
+    const unitLightValsRef = useRef<Float32Array | null>(null);
+    const unitSoulValsRef = useRef<Float32Array | null>(null);
+    // Reset per-unit state when the ACTIVE global line changes. Keyed on the global index (not the line
+    // object) so a single-loop restart - which replays the very same line objects in a fresh segment -
+    // still resets cleanly instead of carrying the previous round's envelopes.
+    const prevActiveGlobalRef = useRef<number>(-1);
+    // Overall music-power envelope (fast attack, slow release) shared by the glow and the dust.
+    const powerEnvRef = useRef<number>(0);
+    const trebleEnvRef = useRef<number>(0);
+    // Background-mote layer refs, animated per-frame (subtle drift + music breathing).
+    const pointsRef = useRef<THREE.Points>(null);
+    const pointsMatRef = useRef<THREE.PointsMaterial>(null);
+
+    const colors = useMemo(() => ({
+        primary: theme.primaryColor,
+        accent: theme.accentColor || theme.primaryColor,
+        secondary: theme.secondaryColor,
+    }), [theme.primaryColor, theme.accentColor, theme.secondaryColor]);
+
+    // Target theme colours as THREE colours; the damped copies chase these per-frame so theme / AI
+    // theme / song switches glide the whole scene's colour instead of snapping it.
+    const colorTargets = useMemo<DampedThemeColors>(() => ({
+        primary: new THREE.Color(colors.primary),
+        accent: new THREE.Color(colors.accent),
+        secondary: new THREE.Color(colors.secondary),
+        bg: new THREE.Color(theme.backgroundColor),
+    }), [colors, theme.backgroundColor]);
+    const dampedColorsRef = useRef<DampedThemeColors | null>(null);
+
+    // Rasters must rebuild once the app's web fonts (bundled + uploaded custom font) finish loading -
+    // a line rasterised before that would keep the fallback face.
+    const [fontsEpoch, setFontsEpoch] = useState(0);
+    useEffect(() => {
+        let mounted = true;
+        if (typeof document !== 'undefined' && document.fonts?.ready) {
+            document.fonts.ready.then(() => { if (mounted) setFontsEpoch((e) => e + 1); });
+        }
+        return () => { mounted = false; };
+    }, []);
+    const fontStack = useMemo(
+        () => resolveThemeFontStack(theme),
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+        [theme.fontStyle, theme.fontFamily, fontsEpoch]
+    );
+    const fontWeight = resolveThemeFontWeight(theme, 700);
+    const fontSpec = useMemo(() => buildDioramaFontSpec(fontStack, fontWeight), [fontStack, fontWeight]);
+
+    // The active (newest) segment - the corridor currently playing. During a transition the previous

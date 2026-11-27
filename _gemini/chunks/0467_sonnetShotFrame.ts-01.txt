@@ -1,0 +1,92 @@
+import type { MotionValue } from 'framer-motion';
+import type { AudioBands, SonnetTuning, Theme } from '../../../types';
+import {
+    clamp01,
+    easeSonnetInOut,
+    resolveSegmentProgress,
+    resolveSonnetAnimationScale,
+    resolveSonnetBreathWeight,
+    resolveSonnetCameraBreath,
+    resolveSonnetFocusWeights,
+    resolveSonnetSmoothedCameraFocus,
+    resolveShotMotionFrame,
+    resolveShotProgress,
+    resolveTimelineShake,
+} from './sonnetMotion';
+import { hashSonnetSeed } from './sonnetRandom';
+import type { ShotView } from './sonnetSceneBuilder';
+import { isSonnetEmphasisRole } from './sonnetTypographyLayout';
+import { resolveSonnetSegmentCameraFocus } from './sonnetCameraTracking';
+
+// src/components/visualizer/sonnet/sonnetShotFrame.ts
+// 单个 shot 的逐帧姿态：镜头运动、间隙漂移与呼吸、逐段落焦点跟踪、MG / 引导线 / 开放画框时间，
+// 以及逐字入场、视差、色差与回声。只按绝对播放时间和传入的设置写 view，不持有状态。
+
+/** What a shot frame reads besides the view and the clock; all of it is read fresh every frame. */
+export interface SonnetShotFrameContext {
+    tuning: SonnetTuning;
+    theme: Theme;
+    audioBands?: AudioBands;
+    audioPower?: MotionValue<number>;
+    /** Mod multiplier lookup; 1 when the key is absent. */
+    mod: (key: string) => number;
+}
+
+/** Reads a mod modulation key, falling back to 1 so the frame is unchanged when absent. */
+export const readSonnetModulation = (modulation: Record<string, number> | undefined, key: string): number => {
+    const value = modulation?.[key];
+    return typeof value === 'number' && Number.isFinite(value) ? value : 1;
+};
+
+type ShotTracking = {
+    trackSegments: ShotView['segments'];
+    revealDoneTime: number;
+    focusRanges: { startTime: number; endTime: number }[];
+};
+
+// The camera-tracked segments and their focus windows are fixed once a shot is built, so they
+// are worked out on the shot's first frame and reused for the rest of its life.
+const shotTrackingCache = new WeakMap<ShotView, ShotTracking>();
+
+const resolveShotTracking = (view: ShotView): ShotTracking => {
+    const cached = shotTrackingCache.get(view);
+    if (cached) return cached;
+    let trackSegments = view.segments.filter(s => s.role !== 'decoration' && s.trackingGlyphs.length > 0);
+    if (trackSegments.length === 0) {
+        trackSegments = view.segments.filter(s => s.trackingGlyphs.length > 0);
+    }
+    const revealDoneTime = trackSegments.length > 0
+        ? Math.max(...trackSegments.map(segment => segment.trackingGlyphs.at(-1)?.startTime ?? view.shot.endTime))
+        : view.shot.endTime;
+    const focusRanges = trackSegments.map(segment => ({
+        startTime: segment.trackingGlyphs[0]?.startTime ?? view.shot.startTime,
+        endTime: segment.trackingGlyphs.at(-1)?.startTime ?? view.shot.endTime,
+    }));
+    const tracking = { trackSegments, revealDoneTime, focusRanges };
+    shotTrackingCache.set(view, tracking);
+    return tracking;
+};
+
+export const updateSonnetShot = (
+    view: ShotView,
+    time: number,
+    width: number,
+    height: number,
+    shakeIntensity: number,
+    { tuning, theme, audioBands, audioPower: audioPowerValue, mod }: SonnetShotFrameContext,
+) => {
+    const progress = resolveShotProgress(view.shot, time);
+    const motion = tuning.typographyMotion * resolveSonnetAnimationScale(theme) * mod('motionScale');
+    const camera = tuning.cameraIntensity * resolveSonnetAnimationScale(theme) * mod('cameraScale');
+    const cameraFrame = resolveShotMotionFrame(view.shot.kind, progress);
+
+    // Add a slow continuous pan during the time gap to prevent the scene from looking frozen
+    const gapTime = Math.max(0, time - view.shot.endTime);
+    if (gapTime > 0) {
+        // Inherit the movement direction from the tail end of the shot (progress 0.8 to 1.0)
+        const tailStart = resolveShotMotionFrame(view.shot.kind, 0.8);
+        const dx = cameraFrame.x - tailStart.x;
+        const dy = cameraFrame.y - tailStart.y;
+        const dScale = cameraFrame.scale - tailStart.scale;
+        const dRot = cameraFrame.rotation - tailStart.rotation;
+

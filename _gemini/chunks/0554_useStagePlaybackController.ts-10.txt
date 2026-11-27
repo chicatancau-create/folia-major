@@ -1,0 +1,97 @@
+                autoplay: stageSnapshot?.playerState === PlayerState.PLAYING,
+            });
+            return;
+        }
+
+        if (stageSnapshot) {
+            applyPlaybackSnapshot(stageSnapshot);
+        }
+    }, [
+        applyPlaybackSnapshot,
+        currentTime,
+        loadNowPlayingIntoPlayback,
+        loadStageLyricsIntoPlayback,
+        loadStageSessionIntoPlayback,
+        setActivePlaybackContext,
+        setDuration,
+        setPlayerState,
+        syncNowPlayingClock,
+        syncNowPlayingDisplaySurface,
+    ]);
+
+    const clearPersistedStagePlaybackCache = useCallback(async () => {
+        const cachedLastSong = await getFromCache<SongResult>('last_song');
+        const cachedLastQueue = await getFromCache<SongResult[]>('last_queue');
+        const tasks: Promise<void>[] = [];
+
+        if (isStagePlaybackSong(cachedLastSong)) {
+            tasks.push(removeFromCache('last_song'));
+        }
+
+        if (cachedLastQueue?.some(queuedSong => isStagePlaybackSong(queuedSong))) {
+            const sanitizedQueue = cachedLastQueue.filter(queuedSong => !isStagePlaybackSong(queuedSong));
+            tasks.push(
+                sanitizedQueue.length > 0
+                    ? saveToCache('last_queue', sanitizedQueue)
+                    : removeFromCache('last_queue'),
+            );
+        }
+
+        if (tasks.length > 0) {
+            await Promise.all(tasks);
+        }
+    }, []);
+
+    const openStagePlayer = useCallback(async () => {
+        if ((stageSource === 'now-playing' || stageSource === 'playercap') && activePlaybackContext === 'stage') {
+            navigateToPlayer();
+            return;
+        }
+
+        if (activePlaybackContext === 'main') {
+            mainPlaybackSnapshotRef.current = buildPlaybackSnapshot();
+        } else {
+            stagePlaybackSnapshotRef.current = buildPlaybackSnapshot();
+        }
+
+        if (stageSource === 'playercap') {
+            // Passive source: switch to the stage context and navigate; the main playback pane is filled by the reactive mirror effect.
+            clearMainPlaybackContext();
+            stagePlaybackSnapshotRef.current = null;
+            setActivePlaybackContext('stage');
+            navigateToPlayer();
+            return;
+        }
+
+        if (stageSource === 'now-playing') {
+            clearMainPlaybackContext();
+            stagePlaybackSnapshotRef.current = null;
+            setActivePlaybackContext('stage');
+            if (shouldPublishNowPlayingState) {
+                setNowPlayingTrack(nowPlayingTrackRef.current);
+                setNowPlayingLyricPayload(nowPlayingLyricPayloadRef.current);
+                setNowPlayingPaused(nowPlayingPausedRef.current);
+            }
+            if (nowPlayingTrackRef.current || nowPlayingLyricPayloadRef.current) {
+                const requestId = nowPlayingContentLoadRequestIdRef.current + 1;
+                nowPlayingContentLoadRequestIdRef.current = requestId;
+                void loadNowPlayingIntoPlayback(nowPlayingTrackRef.current, nowPlayingLyricPayloadRef.current, requestId);
+            }
+            navigateToPlayer();
+            if (!nowPlayingTrackRef.current && !nowPlayingLyricPayloadRef.current) {
+                setStatusMsg({ type: 'info', text: t('status.waitingNowPlayingInput') });
+            }
+            return;
+        }
+
+        const savedStageSnapshot = stagePlaybackSnapshotRef.current;
+        const savedStageEntryKey = lastLoadedStageEntryKeyRef.current;
+        const nextStageEntryKey = buildStageEntryKey(stageActiveEntryKind, stageLyricsSession, stageMediaSession);
+        setActivePlaybackContext('stage');
+
+        if (savedStageSnapshot && savedStageEntryKey && savedStageEntryKey === nextStageEntryKey) {
+            applyPlaybackSnapshot(savedStageSnapshot);
+            if (stageActiveEntryKind === 'lyrics') {
+                syncStageLyricsClock(
+                    savedStageSnapshot.currentTime,
+                    savedStageSnapshot.duration,

@@ -1,0 +1,81 @@
+ * unaligned, and no gain curve or band split answers that. `far` routes to a cut, which is the only
+ * arrangement in which each track is only ever heard against itself.
+ */
+const DRIFT_LIMIT = 0.25;
+
+export interface TempoMatch {
+    relation: TempoRelation;
+    /**
+     * Rate the OUTGOING deck should run at to meet the incoming one. 1 when nothing is to be done.
+     *
+     * The outgoing track is the one that gets bent, a deliberate inversion of what a DJ does. A DJ
+     * must not disturb the record the room is dancing to, so they pitch the arriving one. Here the
+     * departing track has seconds left and no future to be wrong in, while the arriving one is about
+     * to be listened to for three minutes - so anything done to it would have to be walked back, and
+     * walking a tempo back under a track that is now alone is the one moment in a transition with
+     * nothing to hide behind.
+     */
+    stretch: number;
+    /** Octave-folded incoming/outgoing, for the log. 1.0 when either tempo is unknown. */
+    ratio: number;
+}
+
+/**
+ * Half time and double time are the same tempo.
+ *
+ * 90 against 180 is not a 100% difference, it is the same pulse counted two ways, and forcing
+ * either onto the other would be a two-to-one time stretch to fix a difference nobody can hear.
+ * Folding into a factor of root two either side of unity is the standard resolution.
+ */
+const foldRatio = (ratio: number): number => {
+    let folded = ratio;
+    while (folded > Math.SQRT2) folded /= 2;
+    while (folded < 1 / Math.SQRT2) folded *= 2;
+    return folded;
+};
+
+export const tempoMatch = (
+    fromBpm: number | null | undefined,
+    toBpm: number | null | undefined,
+): TempoMatch => {
+    if (!fromBpm || !toBpm || !(fromBpm > 0) || !(toBpm > 0)) {
+        return { relation: 'unknown', stretch: 1, ratio: 1 };
+    }
+    const ratio = foldRatio(toBpm / fromBpm);
+    const deviation = Math.abs(ratio - 1);
+    if (deviation < LOCKED_DEVIATION) return { relation: 'locked', stretch: 1, ratio };
+    if (deviation <= RAW_RATE_LIMIT) return { relation: 'near', stretch: ratio, ratio };
+    if (deviation <= STRETCH_LIMIT) return { relation: 'stretchable', stretch: ratio, ratio };
+    // Both of the remaining grades leave the rate alone. What separates them is whether the two are
+    // allowed to sound together at all while their grids walk apart.
+    if (deviation <= DRIFT_LIMIT) return { relation: 'drifting', stretch: 1, ratio };
+    return { relation: 'far', stretch: 1, ratio };
+};
+
+/**
+ * The tempo of a track's END, or null when its two measurements do not agree about it.
+ *
+ * A track is measured twice - once whole, once over its last half minute - and the second is
+ * preferred, because a song that slows into its final chorus has two tempos and only one is what a
+ * transition is laid against. That preference is right; it was being applied without the check that
+ * makes it safe.
+ *
+ * Two measurements of one quantity that disagree do not mean the later is correct - they mean the
+ * quantity was not measured. Real logs carry "92 BPM, 123 at the end" and "136 BPM, 86 at the end",
+ * a third and a half apart, which no song does: the beat tracker locked onto a 3:2 or 4:3 of the true
+ * period in one window and not the other. Taking the tail on faith then bends a track by a third to
+ * meet a tempo that was never there.
+ *
+ * So: agree within a real tempo drift and the tail wins; disagree past that and the answer is null -
+ * which routes to the live tap for a grid and to no bend at all, both of which are what "we do not
+ * know this track's tempo" should do.
+ */
+export const settledBpm = (
+    whole: number | null | undefined,
+    outro: number | null | undefined,
+): number | null => {
+    const wholeOk = whole && whole > 0 ? whole : null;
+    const outroOk = outro && outro > 0 ? outro : null;
+    if (!outroOk) return wholeOk;
+    if (!wholeOk) return outroOk;
+    const folded = foldRatio(outroOk / wholeOk);

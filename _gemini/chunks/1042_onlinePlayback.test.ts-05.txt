@@ -1,0 +1,106 @@
+            chorusRanges: [],
+        });
+        autoMatchMock.mockResolvedValue({
+            lyrics,
+            source: 'qq',
+            id: 201,
+            qqMid: 'qq-mid',
+            song: qqSong,
+        });
+
+        await loadOnlineSongLyrics(qqSong, null, null, {
+            isCurrent: () => true,
+            onLyrics: vi.fn(),
+            onDone: vi.fn(),
+        });
+
+        expect(autoMatchMock).toHaveBeenCalledWith('Song', '', 1000, expect.objectContaining({
+            preferredSource: 'qq',
+            providerCandidate: expect.objectContaining({
+                providerId: 'qq',
+                song: qqSong,
+                lyricsResult: expect.objectContaining({ lyrics, isPureMusic: false }),
+            }),
+        }));
+        expect(saveLyricsStateMock).not.toHaveBeenCalled();
+    });
+
+    it('reports done before the auto-match search finishes, so audio never waits on it', async () => {
+        // onDone is what releases playback. Auto-match asks every provider for a BETTER lyric file
+        // and takes seconds when it finds none - an instrumental interlude matches nothing
+        // anywhere. Holding the audio for an optional upgrade turned every such song change into
+        // seconds of silence, and with a blended change the outgoing track has already ended by
+        // then, so silence is all that is left.
+        const lyrics = {
+            lines: [{ startTime: 0, endTime: 1, fullText: 'line', words: [] }],
+            isWordByWord: false,
+        };
+        lyricsMock.mockResolvedValue({
+            lyrics,
+            mainText: '[00:00.00]line',
+            wordByWordText: null,
+            translationText: null,
+            isPureMusic: false,
+            chorusRanges: [],
+        });
+
+        let finishAutoMatch = () => { };
+        autoMatchMock.mockReturnValue(new Promise(resolve => {
+            finishAutoMatch = () => resolve(null);
+        }));
+
+        const onDone = vi.fn();
+        const onLyrics = vi.fn();
+        const pending = loadOnlineSongLyrics(song, null, null, {
+            isCurrent: () => true,
+            onLyrics,
+            onDone,
+        });
+
+        await vi.waitFor(() => expect(autoMatchMock).toHaveBeenCalled());
+
+        // Still inside the search, and playback has already been let go.
+        expect(onDone).toHaveBeenCalled();
+        expect(onLyrics).toHaveBeenCalledWith(lyrics);
+
+        finishAutoMatch();
+        await pending;
+    });
+});
+
+describe('instrumental tracks, once auto-match has settled them', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        songCacheMock.mockResolvedValue(null);
+        loadLyricsStateMock.mockResolvedValue(null);
+    });
+
+    it('stores the verdict, so the search is not repeated on every play', async () => {
+        // Without a stored answer `hasOnlineOverride` stays false, which is the flag that decides
+        // whether to auto-match at all - so every instrumental in the library re-ran the full
+        // QQ/NetEase/AMLLDB/Kugou search on every prefetch pass and every play, forever.
+        lyricsMock.mockResolvedValue({
+            lyrics: null,
+            mainText: null,
+            wordByWordText: null,
+            translationText: null,
+            isPureMusic: true,
+            chorusRanges: [],
+        });
+        autoMatchMock.mockResolvedValue({ isPureMusic: true, source: 'netease', id: 1 });
+
+        const onLyrics = vi.fn();
+        await loadOnlineSongLyrics(song, null, null, {
+            isCurrent: () => true,
+            onLyrics,
+            onDone: vi.fn(),
+        });
+
+        expect(saveLyricsStateMock).toHaveBeenCalledWith(song, expect.objectContaining({
+            hasOnlineOverride: true,
+            matchedIsPureMusic: true,
+        }));
+        expect(onLyrics).toHaveBeenCalledWith(null);
+    });
+
+    it('does not mistake a match from the track\'s own provider for an instrumental', async () => {

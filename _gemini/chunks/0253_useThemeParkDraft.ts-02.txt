@@ -1,0 +1,98 @@
+        setDrafts(previous => ({ ...previous, [nextTarget]: update(previous[nextTarget]) }));
+    }, []);
+
+    const flushPendingColor = useCallback(() => {
+        if (throttleTimeoutRef.current) {
+            clearTimeout(throttleTimeoutRef.current);
+            throttleTimeoutRef.current = null;
+        }
+
+        const pending = pendingColorRef.current;
+        pendingColorRef.current = null;
+        return pending;
+    }, []);
+
+    // The picker fires at 60fps; commit at most every COLOR_THROTTLE_MS and keep the latest value
+    // so a drag that ends between ticks is not lost.
+    const updateColorThrottled = useCallback((color: string) => {
+        pendingColorRef.current = { target, mode, key: activeColorKey, color };
+        if (throttleTimeoutRef.current) {
+            return;
+        }
+
+        throttleTimeoutRef.current = setTimeout(() => {
+            throttleTimeoutRef.current = null;
+            const pending = pendingColorRef.current;
+            pendingColorRef.current = null;
+            if (!pending) {
+                return;
+            }
+            applyDraft(pending.target, previous => patchDualThemeMode(previous, pending.mode, { [pending.key]: pending.color }));
+        }, COLOR_THROTTLE_MS);
+    }, [activeColorKey, applyDraft, mode, target]);
+
+    const updateColorInstant = useCallback((color: string) => {
+        flushPendingColor();
+        applyDraft(target, previous => patchDualThemeMode(previous, mode, { [activeColorKey]: color }));
+    }, [activeColorKey, applyDraft, flushPendingColor, mode, target]);
+
+    const updateModeField = useCallback((patch: Partial<Theme>, targetMode: EditableMode = mode) => {
+        applyDraft(target, previous => patchDualThemeMode(previous, targetMode, patch));
+    }, [applyDraft, mode, target]);
+
+    const updateSharedField = useCallback((patch: Partial<Theme>) => {
+        applyDraft(target, previous => patchDualThemeShared(previous, patch));
+    }, [applyDraft, target]);
+
+    const replaceDraft = useCallback((nextTheme: DualTheme) => {
+        flushPendingColor();
+        applyDraft(target, () => normalizeThemeParkDualTheme(nextTheme, target, baseTheme));
+    }, [applyDraft, baseTheme, flushPendingColor, target]);
+
+    const reset = useCallback(() => {
+        flushPendingColor();
+        if (target === 'custom' && defaultCustomTheme) {
+            const patchColors = (source: Theme) => ({
+                backgroundColor: source.backgroundColor,
+                primaryColor: source.primaryColor,
+                accentColor: source.accentColor,
+                secondaryColor: source.secondaryColor,
+            });
+            applyDraft(target, previous => ({
+                ...previous,
+                light: { ...previous.light, ...patchColors(defaultCustomTheme.light) },
+                dark: { ...previous.dark, ...patchColors(defaultCustomTheme.dark) },
+            }));
+            return;
+        }
+        applyDraft(target, () => baseTheme);
+    }, [applyDraft, baseTheme, defaultCustomTheme, flushPendingColor, target]);
+
+    // Flushes any in-flight picker value, then hands back a sanitized theme fit to save or copy.
+    const buildFinalTheme = useCallback(() => {
+        const pending = flushPendingColor();
+        const pendingDraft = pending && pending.target === target
+            ? patchDualThemeMode(drafts[target], pending.mode, { [pending.key]: pending.color })
+            : drafts[target];
+
+        return normalizeThemeParkDualTheme(pendingDraft, target, baseTheme);
+    }, [baseTheme, drafts, flushPendingColor, target]);
+
+    useEffect(() => () => {
+        if (throttleTimeoutRef.current) {
+            clearTimeout(throttleTimeoutRef.current);
+        }
+    }, []);
+
+    const safeDraft = useMemo(
+        () => normalizeThemeParkDualTheme(draft, target, baseTheme),
+        [baseTheme, draft, target],
+    );
+
+    return {
+        target,
+        setTarget: chooseTarget,
+        mode,
+        setMode,
+        activeColorKey,
+        setActiveColorKey,

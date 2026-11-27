@@ -1,0 +1,86 @@
+            source: 'netease',
+            id: 101,
+            lyrics: lineByLineLyrics,
+        });
+        expect(fetchAmllDbLyricsMock).toHaveBeenCalledWith('ncm', ['101']);
+        expect(searchQQLyricsMock).toHaveBeenCalled();
+        expect(kugouSearchSpy).toHaveBeenCalled();
+        kugouSearchSpy.mockRestore();
+    });
+
+    it('stops matching when the NetEase candidate is pure music', async () => {
+        cloudSearchMock.mockResolvedValue({
+            result: {
+                songs: [
+                    { id: 101, name: 'Song Title', dt: 200000, ar: [{ name: 'Artist Name' }] }
+                ]
+            }
+        });
+        getLyricMock.mockResolvedValue({ lrc: { lyric: '[00:00.00]纯音乐，请欣赏' } });
+        processNeteaseLyricsMock.mockResolvedValue({
+            lyrics: null,
+            mainLrc: '[00:00.00]纯音乐，请欣赏',
+            yrcLrc: null,
+            transLrc: '',
+            isPureMusic: true,
+            chorusRanges: []
+        });
+
+        const result = await autoMatchBestLyric('Song Title', 'Artist Name', 200000, { preferredSource: 'netease' });
+
+        expect(result).toEqual({ isPureMusic: true, source: 'netease', id: 101 });
+        expect(searchQQLyricsMock).not.toHaveBeenCalled();
+        expect(searchKugouLyricsMock).not.toHaveBeenCalled();
+    });
+
+    it('stops matching when the preprocessed NetEase candidate is pure music', async () => {
+        const result = await autoMatchBestLyric('Song Title', 'Artist Name', 200000, {
+            preferredSource: 'netease',
+            neteaseCandidate: {
+                id: 101,
+                lyrics: null,
+                isPureMusic: true,
+                chorusRanges: []
+            }
+        });
+
+        expect(result).toEqual({ isPureMusic: true, source: 'netease', id: 101 });
+        expect(cloudSearchMock).not.toHaveBeenCalled();
+        expect(getLyricMock).not.toHaveBeenCalled();
+        expect(searchQQLyricsMock).not.toHaveBeenCalled();
+        expect(searchKugouLyricsMock).not.toHaveBeenCalled();
+    });
+
+    it('normalizes accidental ms * 1000 durations before filtering candidates', async () => {
+        cloudSearchMock.mockResolvedValue({ result: { songs: [] } });
+        searchQQLyricsMock.mockResolvedValue([
+            {
+                id: 201,
+                name: 'Night of Bloom',
+                durationMs: 286000,
+                artists: [{ id: 1, name: 'Kirara Magic' }, { id: 2, name: 'Xomu' }, { id: 3, name: 'nayuta' }],
+                album: { id: 0, name: '' },
+                qqMid: 'mid-night'
+            }
+        ]);
+        fetchQQLyricsMock.mockResolvedValue(createLyrics(true));
+
+        const result = await autoMatchBestLyric(
+            'Night of Bloom (feat. nayuta)',
+            'Kirara Magic/Xomu/nayuta',
+            286000000
+        ) as any;
+
+        expect(result.source).toBe('qq');
+        expect(result.qqMid).toBe('mid-night');
+    });
+
+    it('scores the top 10 QQ results and fetches only the highest scoring candidate', async () => {
+        cloudSearchMock.mockResolvedValue({ result: { songs: [] } });
+        const distractors = [
+            { id: 200, name: 'Night Of Bloom (Starling Remix)', durationMs: 286000, artists: [{ id: 1, name: 'Xomu' }, { id: 2, name: 'StarlingEDM' }, { id: 3, name: 'nayuta' }], album: { id: 0, name: '' }, qqMid: 'remix' },
+            { id: 201, name: 'Night of Bloom', durationMs: 286000, artists: [{ id: 1, name: 'Ayrex' }], album: { id: 0, name: '' }, qqMid: 'wrong-artist-1' },
+            { id: 202, name: 'Night of Bloom', durationMs: 286000, artists: [{ id: 1, name: 'Nightcore Vibe' }], album: { id: 0, name: '' }, qqMid: 'wrong-artist-2' },
+            { id: 203, name: 'Night of Bloom (K歌版)', durationMs: 286000, artists: [{ id: 1, name: '東京都立中央精神病院院長' }], album: { id: 0, name: '' }, qqMid: 'karaoke' },
+            { id: 204, name: 'Night of Bloom remix', durationMs: 286000, artists: [{ id: 1, name: 'Gphuuuuuc' }], album: { id: 0, name: '' }, qqMid: 'remix-2' }
+        ];

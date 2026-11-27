@@ -1,0 +1,106 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { autoMatchBestLyric } from '@/utils/lyrics/autoMatchBestLyric';
+import { neteaseApi } from '@/services/netease';
+import { processNeteaseLyrics } from '@/utils/lyrics/neteaseProcessing';
+import { searchQQLyrics, fetchQQLyrics } from '@/utils/lyrics/providers/qqLyricProvider';
+import { searchKugouLyrics, fetchKugouLyrics } from '@/utils/lyrics/providers/kugouLyricProvider';
+import { fetchAmllDbLyrics } from '@/utils/lyrics/providers/amllDbProvider';
+import { getOnlineMusicProvider } from '@/services/onlineMusic/providerRegistry';
+
+// test/unit/lyrics/autoMatchBestLyric.test.ts
+// Unit tests for the best lyric auto-matcher.
+
+vi.mock('@/services/netease', () => ({
+    neteaseApi: {
+        cloudSearch: vi.fn(),
+        getLyric: vi.fn(),
+        getSongDetail: vi.fn(),
+        getChorus: vi.fn(),
+    }
+}));
+
+vi.mock('@/utils/lyrics/neteaseProcessing', () => ({
+    parseNeteaseChorusRanges: vi.fn(() => []),
+    processNeteaseLyrics: vi.fn()
+}));
+
+vi.mock('@/utils/lyrics/providers/qqLyricProvider', () => ({
+    searchQQLyrics: vi.fn(),
+    fetchQQLyrics: vi.fn()
+}));
+
+vi.mock('@/utils/lyrics/providers/kugouLyricProvider', () => ({
+    searchKugouLyrics: vi.fn(),
+    fetchKugouLyrics: vi.fn()
+}));
+
+vi.mock('@/utils/lyrics/providers/amllDbProvider', async (importOriginal) => ({
+    ...await importOriginal<typeof import('@/utils/lyrics/providers/amllDbProvider')>(),
+    fetchAmllDbLyrics: vi.fn()
+}));
+
+const createLyrics = (isWordByWord: boolean) => ({
+    lines: [{
+        fullText: 'Test lyric',
+        startTime: 0,
+        endTime: 1,
+        words: [],
+    }],
+    isWordByWord,
+});
+
+describe('autoMatchBestLyric', () => {
+    const cloudSearchMock = vi.mocked(neteaseApi.cloudSearch);
+    const getLyricMock = vi.mocked(neteaseApi.getLyric);
+    const processNeteaseLyricsMock = vi.mocked(processNeteaseLyrics);
+    const searchQQLyricsMock = vi.mocked(searchQQLyrics);
+    const fetchQQLyricsMock = vi.mocked(fetchQQLyrics);
+    const searchKugouLyricsMock = vi.mocked(searchKugouLyrics);
+    const fetchKugouLyricsMock = vi.mocked(fetchKugouLyrics);
+    const fetchAmllDbLyricsMock = vi.mocked(fetchAmllDbLyrics);
+
+    beforeEach(() => {
+        vi.resetAllMocks();
+        fetchAmllDbLyricsMock.mockResolvedValue(null);
+    });
+
+    it('tries the default QQ preference before a prefetched NetEase word-by-word candidate', async () => {
+        const neteaseSong = {
+            id: 101,
+            name: 'Song Title',
+            artists: [{ id: 1, name: 'Artist Name' }],
+            album: { id: 2, name: 'Album' },
+            durationMs: 200000,
+            sourceRef: { kind: 'online' as const, providerId: 'netease', mediaId: '101' },
+        };
+        searchQQLyricsMock.mockResolvedValue([{
+            id: 201,
+            name: 'Song Title',
+            artists: [{ id: 1, name: 'Artist Name' }],
+            album: { id: 2, name: 'Album' },
+            durationMs: 200000,
+            qqMid: 'qq-mid',
+        }]);
+        fetchQQLyricsMock.mockResolvedValue(createLyrics(true));
+
+        const result = await autoMatchBestLyric('Song Title', 'Artist Name', 200000, {
+            providerCandidate: {
+                providerId: 'netease',
+                song: neteaseSong,
+                lyricsResult: { lyrics: createLyrics(true), isPureMusic: false },
+            },
+        });
+
+        expect(result && 'lyrics' in result ? result.source : null).toBe('qq');
+        expect(searchQQLyricsMock).toHaveBeenCalledTimes(1);
+        expect(cloudSearchMock).not.toHaveBeenCalled();
+    });
+
+    it('reuses the active QQ provider candidate without searching or fetching QQ again', async () => {
+        const qqSong = {
+            id: 201,
+            qqMid: 'qq-mid',
+            name: 'Song Title',
+            artists: [{ id: 1, name: 'Artist Name' }],
+            album: { id: 2, name: 'Album' },
+            durationMs: 200000,

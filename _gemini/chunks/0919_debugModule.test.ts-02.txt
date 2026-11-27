@@ -1,0 +1,75 @@
+        // figure labelled "total" that is short by however many did not.
+        const partial = monitor.sample({ metrics: [metric(1, 'Browser', 400, 400, 300), metric(2, 'Tab', 900)] });
+        expect(partial.totalPrivateMB).toBeNull();
+    });
+
+    it('fills a missing private figure from what the process said about itself', () => {
+        const monitor = createMemoryMonitor();
+        // The non-Windows case. `privateBytes` is guarded `#if IS_WIN` in Chromium, so the metrics
+        // table has nothing for any process here - but a process asked directly answers on every
+        // platform, and on macOS its `private` is the MORE meaningful of the two figures, because
+        // in-memory page compression makes the resident set smaller than the memory really in use.
+        const reports = new Map([
+            [2, { pid: 2, privateKB: 800 * 1024, sharedKB: 90 * 1024, heapUsedKB: 140 * 1024, blinkAllocatedKB: 60 * 1024 }],
+        ]);
+        const sample = monitor.sample({
+            metrics: [metric(1, 'GPU', 200), metric(2, 'Tab', 900)],
+            reports,
+        });
+
+        const [tab, gpu] = sample.processes;
+        expect(tab.privateMB).toBe(800);
+        expect(tab.sharedMB).toBe(90);
+        expect(tab.heapMB).toBe(140);
+        expect(tab.blinkMB).toBe(60);
+        // Nothing can ask the GPU process, so its row keeps its nulls rather than inventing them.
+        expect(gpu.privateMB).toBeNull();
+        expect(gpu.heapMB).toBeNull();
+        // And the renderer's heap is lifted out, because that is the series the chart plots: a
+        // climbing heap means leaked JS objects, a flat one under a climbing working set means
+        // native memory.
+        expect(sample.rendererHeapUsedMB).toBe(140);
+    });
+
+    it('still has a private figure to plot where no whole-app total can exist', () => {
+        const monitor = createMemoryMonitor();
+        // The macOS / Linux shape: nothing reports privateBytes, and the GPU process cannot be
+        // asked, so a whole-app total is genuinely unavailable and stays null rather than being
+        // faked out of the processes that did answer.
+        const sample = monitor.sample({
+            metrics: [metric(1, 'GPU', 200), metric(2, 'Tab', 900), metric(3, 'Browser', 300)],
+            reports: new Map([
+                [2, { pid: 2, privateKB: 800 * 1024 }],
+                [3, { pid: 3, privateKB: 260 * 1024 }],
+            ]),
+        });
+
+        expect(sample.totalPrivateMB).toBeNull();
+        // But one process's private memory needs no summing, so the curve is not empty on those
+        // platforms - and the renderer is the process worth watching anyway.
+        expect(sample.rendererPrivateMB).toBe(800);
+    });
+
+    it('reads the renderer figures off the largest renderer, not the first', () => {
+        const monitor = createMemoryMonitor();
+        // A session can hold several: the remote control window, an OBS browser source. The one
+        // that answers the question is the player.
+        const sample = monitor.sample({
+            metrics: [metric(1, 'Tab', 120), metric(2, 'Tab', 900)],
+            reports: new Map([
+                [1, { pid: 1, privateKB: 90 * 1024, heapUsedKB: 20 * 1024 }],
+                [2, { pid: 2, privateKB: 780 * 1024, heapUsedKB: 210 * 1024 }],
+            ]),
+        });
+        expect(sample.rendererPrivateMB).toBe(780);
+        expect(sample.rendererHeapUsedMB).toBe(210);
+    });
+
+    it('does not let a self-report overwrite what the platform already measured', () => {
+        const monitor = createMemoryMonitor();
+        // Windows reports both. They are different definitions of the same idea, and the one the
+        // rest of the table is expressed in wins, so a column is never half one and half the other.
+        const sample = monitor.sample({
+            metrics: [metric(1, 'Tab', 900, 900, 700)],
+            reports: new Map([[1, { pid: 1, privateKB: 650 * 1024 }]]),
+        });

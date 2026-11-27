@@ -1,0 +1,89 @@
+        // 落地之后照常。
+        run(() => navigation.pushCollection(polaris));
+        expect(stackIds()).toEqual(['root', 'skyline', 'polaris']);
+    });
+
+    it('pops locally (notify, then restore) when there is no history entry for the collection', () => {
+        openThreeLayers();
+        // 例如集合层不是经由带集合的历史记录到达的：应用内返回没有历史可退。
+        window.history.replaceState({ ...historyState(), collection: null }, '');
+        const back = vi.spyOn(window.history, 'back');
+
+        run(() => navigation.pushCollection(skyline));
+        expect(back).not.toHaveBeenCalled();
+        expect(stackIds()).toEqual(['root', 'skyline']);
+        expect(pops).toHaveBeenCalledTimes(1);
+    });
+
+    it('still ignores the collection on top and pushes new ones as before', async () => {
+        run(() => navigation.navigateToCollection(root, 'home'));
+        const index = historyState().appHistoryIndex;
+        run(() => navigation.pushCollection(root));
+        await settle();
+        expect(historyState().appHistoryIndex).toBe(index);
+        expect(stackIds()).toEqual(['root']);
+
+        run(() => navigation.pushCollection(skyline));
+        expect(historyState().appHistoryIndex).toBe(index + 1);
+        expect(stackIds()).toEqual(['root', 'skyline']);
+        expect(pops).not.toHaveBeenCalled();
+    });
+});
+
+describe('popCollectionTo', () => {
+    it('jumps to a depth through history.go(-k), and depth 0 closes the collection layer', async () => {
+        openThreeLayers();
+        run(() => navigation.popCollectionTo(3));
+        run(() => navigation.popCollectionTo(-1));
+        await settle();
+        expect(stackIds()).toEqual(['root', 'skyline', 'polaris']);
+        expect(pops).not.toHaveBeenCalled();
+
+        const go = vi.spyOn(window.history, 'go');
+        run(() => navigation.popCollectionTo(1));
+        expect(go).toHaveBeenCalledWith(-2);
+        await settle();
+        expect(stackIds()).toEqual(['root']);
+        expect(pops).toHaveBeenCalledTimes(1);
+
+        run(() => navigation.pushCollection(polaris));
+        run(() => navigation.popCollectionTo(0));
+        await settle();
+        expect(useCollectionNavigationStore.getState().snapshot).toBeNull();
+        expect(historyState().collection ?? null).toBeNull();
+        expect(historyState().view).toBe('home');
+        expect(pops).toHaveBeenCalledTimes(2);
+    });
+
+    it('counts positions when the stack holds a duplicate', async () => {
+        run(() => navigation.navigateToCollection(root, 'home'));
+        for (const collection of [skyline, polaris, delta, echo, skyline]) run(() => navigation.pushCollection(collection));
+        expect(stackIds()).toEqual(['root', 'skyline', 'polaris', 'delta', 'echo', 'skyline']);
+        const go = vi.spyOn(window.history, 'go');
+
+        // 面包屑上靠前的那个 Skyline（第 2 层）：退 4 步，而不是落到栈顶那一份。
+        run(() => navigation.popCollectionTo(2));
+        expect(go).toHaveBeenCalledWith(-4);
+        await settle();
+        expect(stackIds()).toEqual(['root', 'skyline']);
+        expect(pops).toHaveBeenCalledTimes(1);
+    });
+
+    it('falls back to notify-then-push when the history entry cannot be found', async () => {
+        openThreeLayers();
+        // 当前记录换成另一个页面会话写的（例如刷新之前留下的）：日志对不上了。
+        const current = historyState();
+        window.history.replaceState({ ...current, appHistorySession: 'before-reload' }, '');
+        const go = vi.spyOn(window.history, 'go');
+        const lengthBefore = window.history.length;
+
+        run(() => navigation.popCollectionTo(1));
+        await settle();
+
+        expect(go).not.toHaveBeenCalled();
+        expect(pops).toHaveBeenCalledTimes(1);
+        expect(stackIds()).toEqual(['root']);
+        expect(window.history.length).toBe(lengthBefore + 1);
+        expect(ids(historyState().collection)).toEqual(['root']);
+    });
+});

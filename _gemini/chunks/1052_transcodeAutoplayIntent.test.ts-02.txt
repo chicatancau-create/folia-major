@@ -1,0 +1,79 @@
+        gainNodeRef: { current: null },
+        connectDecks: () => true,
+        getActiveChain: () => null,
+        suppressAutoplayRef: { current: false },
+        isAutoplayHeld: false,
+        syncOutputGain: vi.fn(),
+        getTargetPlaybackVolume: () => 1,
+        getCoverUrl: () => null,
+        updateCacheSize: vi.fn(),
+    } as never);
+    reactHooks.flush();
+};
+
+describe('autoplay intent while a failed source is being transcoded', () => {
+    beforeEach(() => {
+        reactHooks.refs.length = 0;
+        setPlayerStateMock.mockClear();
+        // node 环境下没有可写的 localStorage，被测 hook 会往里写 replaygain 模式。
+        globalThis.localStorage = { setItem: () => {}, getItem: () => null } as never;
+    });
+
+    it('keeps the intent instead of spending it on a deck that already errored', () => {
+        const deck = createDeck({ code: 4 });
+        const shouldAutoPlayRef = { current: true };
+
+        renderBridge(deck, shouldAutoPlayRef);
+
+        expect(deck.play).not.toHaveBeenCalled();
+        // The transcode fallback re-points this deck once FFmpeg is done; that commit is the one
+        // meant to start it, and it can only do so if the intent is still standing.
+        expect(shouldAutoPlayRef.current).toBe(true);
+    });
+
+    it('still starts a healthy deck', () => {
+        const deck = createDeck(null);
+        const shouldAutoPlayRef = { current: true };
+
+        renderBridge(deck, shouldAutoPlayRef);
+
+        expect(deck.play).toHaveBeenCalledTimes(1);
+        expect(shouldAutoPlayRef.current).toBe(false);
+    });
+});
+
+describe('a leftover playback-failure toast when autoplay starts a deck', () => {
+    beforeEach(() => {
+        reactHooks.refs.length = 0;
+        vi.mocked(setStatusMessage).mockClear();
+        globalThis.localStorage = { setItem: () => {}, getItem: () => null } as never;
+    });
+
+    // transport 的 TTL 刷新、play() 失败后的恢复都把新音源交给这里起播：播放真正开始了，没有关闭按钮的失败提示要收起。
+    it('clears the retry / skip toast once play() resolves and leaves every other message alone', async () => {
+        const deck = createDeck(null);
+        renderBridge(deck, { current: true });
+        await vi.waitFor(() => expect(setStatusMessage).toHaveBeenCalled());
+
+        const update = vi.mocked(setStatusMessage).mock.calls.at(-1)![0] as (prev: StatusMessage | null) => StatusMessage | null;
+        const t = (key: string) => key;
+        const failureToast = buildPlaybackFailureStatus(
+            resolvePlaybackFailurePolicy({ reason: 'unknown', stage: 'resolve-url' }, 'play'),
+            t,
+            { retry: vi.fn(), skip: vi.fn(), dismiss: vi.fn() },
+        );
+        const countdown: StatusMessage = { type: 'error', text: 'status.songUnavailablePrompt', persistent: true };
+        expect(update(failureToast)).toBeNull();
+        expect(update(countdown)).toBe(countdown);
+        expect(update(null)).toBeNull();
+    });
+
+    it('leaves the toast when play() is rejected', async () => {
+        const deck = createDeck(null);
+        deck.play.mockImplementationOnce(() => Promise.reject(Object.assign(new Error('blocked'), { name: 'NotAllowedError' })));
+        renderBridge(deck, { current: true });
+        await vi.waitFor(() => expect(setStatusMessage).toHaveBeenCalled());
+
+        expect(vi.mocked(setStatusMessage).mock.calls.every(([next]) => typeof next !== 'function')).toBe(true);
+    });
+});

@@ -1,0 +1,72 @@
+test('a marked song is not auto-matched when replayed, and the mark survives a reload', async ({ page }) => {
+    await boot(page, { onlineFirst: true });
+    const searches = trackLyricSearches(page);
+
+    // 对照：没标记时，在线优先下播放会自动搜索歌词（mock 没有结果，本地 .lrc 照常显示）。
+    await playFromGrid(page);
+    await expect.poll(() => searches.length).toBeGreaterThan(0);
+
+    // 用命令面板标记：匹配窗口一打开就会自己搜一次，那次搜索会和下面要数的混在一起。
+    await runPaletteToggle(page);
+    await expectLyricsCleared(page);
+
+    // 重新播放：匹配流程跑完了，一次搜索都没有，歌词仍是空的，本地页签仍读作「纯音乐」。
+    searches.length = 0;
+    await replayFromGrid(page);
+    await page.waitForTimeout(1000);
+    expect(searches).toEqual([]);
+    await expectLyricsCleared(page);
+    await openLocalTab(page);
+    await expect(panel(page).getByTitle('Local / Instrumental', { exact: true })).toBeVisible();
+
+    // 重载：记录还在 IndexedDB 里，资料库里的匹配窗口照样认出它。
+    await page.reload();
+    await waitForAppMounted(page);
+    expect(await storedSong(page)).toEqual({ markedPureMusic: true, matchedIsPureMusic: true, lyricsSource: 'online' });
+    await page.getByRole('button', { name: 'Folder' }).last().click();
+    await page.getByRole('heading', { name: 'All Songs' }).first().click();
+    await openMetadataDialog(page);
+    await expect(metadataDialog(page).getByText('Instrumental', { exact: true })).toBeVisible();
+    await expect(metadataDialog(page).getByRole('button', { name: 'Unmark instrumental', exact: true })).toHaveAttribute('aria-pressed', 'true');
+});
+
+test('the library match dialog toggles the mark and the playing song follows in place', async ({ page }) => {
+    await boot(page);
+    await playFromGrid(page);
+    const playing = await playbackSnapshot(page);
+    await page.goBack();
+    await expect(page.locator('[data-library-renderer="grid"]')).toHaveCount(1);
+
+    await openMetadataDialog(page);
+    await expect(metadataDialog(page).getByText('Instrumental', { exact: true })).toHaveCount(0);
+    const markButton = metadataDialog(page).getByRole('button', { name: 'Mark as instrumental', exact: true });
+    await expect(markButton).toHaveAttribute('aria-pressed', 'false');
+    await markButton.click();
+    await expect(metadataDialog(page)).toHaveCount(0);
+    await expect.poll(() => storedSong(page)).toEqual({ markedPureMusic: true, matchedIsPureMusic: true, lyricsSource: 'online' });
+    await expect.poll(async () => {
+        const state = await playbackSnapshot(page);
+        return { song: state.song, lines: state.lines, lyricSource: state.lyricSource, audioSrc: state.audioSrc };
+    }).toEqual({ song: 'Midnight Train', lines: null, lyricSource: 'online', audioSrc: playing.audioSrc });
+
+    await openMetadataDialog(page);
+    await expect(metadataDialog(page).getByText('Instrumental', { exact: true })).toBeVisible();
+    const unmarkButton = metadataDialog(page).getByRole('button', { name: 'Unmark instrumental', exact: true });
+    await expect(unmarkButton).toHaveAttribute('aria-pressed', 'true');
+    await unmarkButton.click();
+    await expect(metadataDialog(page)).toHaveCount(0);
+    await expect.poll(() => storedSong(page)).toEqual({ markedPureMusic: false, matchedIsPureMusic: false, lyricsSource: null });
+
+    // 本地歌词就地回来：同一首、没有重新播放；回到播放页，本地页签不再读作「纯音乐」。
+    await expect.poll(async () => {
+        const state = await playbackSnapshot(page);
+        return { song: state.song, lines: state.lines, lyricSource: state.lyricSource, audioSrc: state.audioSrc };
+    }).toEqual({ song: 'Midnight Train', lines: ['Midnight Train', LOCAL_LYRIC_LINE], lyricSource: 'local', audioSrc: playing.audioSrc });
+    await page.goForward();
+    await expect.poll(async () => (await playbackSnapshot(page)).view).toBe('player');
+    await openLocalTab(page);
+    await expect(panel(page).getByTitle('Local', { exact: true })).toBeVisible();
+    await expect(panel(page).getByRole('button', { name: 'Instrumental', exact: true })).toHaveCount(0);
+});
+
+test('the command palette toggles the mark for the current local song only', async ({ page }) => {

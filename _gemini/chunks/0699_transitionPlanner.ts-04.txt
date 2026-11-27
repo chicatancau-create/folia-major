@@ -1,0 +1,82 @@
+ * Simulated over the 58 tempo-matched pairs those thirty tracks make, at 44100 - the rate the app
+ * decodes at - measuring how far the incoming track enters from one of its OWN real beats:
+ *
+ *     bar line, else no alignment (what this did)   0.255 beats   15 of 58 inside an eighth
+ *     the beat grid, both sides                     0.118         30 of 58
+ *     no alignment at all                           0.250          -        <- chance
+ *
+ * The first row is chance, so the feature had never worked - and it was not free: reaching a bar line
+ * walks the entry forward by up to a whole bar, deleting up to 2.14s of the incoming track's opening to
+ * buy nothing. On the beat grid the same walk is at most 0.54s.
+ *
+ * Everything above was first measured at 22050, the rate the beat tracker is fed, and came out
+ * differently enough to have justified a different change. Analysis has to be graded at the rate it
+ * will actually run at.
+ */
+const entryGrid = (
+    bpm: number | null | undefined,
+    beatOffset: number | null | undefined,
+) => barGrid(bpm, beatOffset, 1);
+
+/** The closest of a set of moments, if one is close enough and lands somewhere usable. */
+const nearestWithin = (
+    moments: readonly number[] | null | undefined,
+    target: number,
+    tolerance: number,
+    usable: (value: number) => boolean,
+): number | null => {
+    let best: number | null = null;
+    for (const moment of moments ?? []) {
+        if (Math.abs(moment - target) > tolerance || !usable(moment)) continue;
+        if (best === null || Math.abs(moment - target) < Math.abs(best - target)) best = moment;
+    }
+    return best;
+};
+
+/**
+ * Where the outgoing track stops singing, off the lyric file. The FALLBACK, not the answer.
+ *
+ * The END of a track only. Where the singing STARTS is measured from the audio instead - see
+ * `vocalStart` in trackProfile - because a lyric file's opening is not the song's: every online source
+ * prepends a credit block, and the three of them format it three incompatible ways. The end of the file
+ * carries no such block, so the timeline is trustworthy there.
+ *
+ * Worth knowing how weak this is, because everything below treats it as a floor. Plain LRC carries no
+ * end times - only line starts - so `endTime` on the last line is invented by the parser as
+ * `startTime + 5`, flat, with no reference to the audio. A singer who holds the last line for nine
+ * seconds is recorded as stopping after five, and the handover is placed four seconds inside her. Still
+ * used, because a wrong number is better than none on the web build and on tracks whose tail was never
+ * separated - but only when nothing measured the actual voice. See `vocalEnd`.
+ *
+ * Interlude placeholders are dropped, load-bearing rather than tidy: attachInterludes prepends a
+ * '......' line at 0.5s to every track whose singing starts after 0:03. Blank lines go for the same
+ * reason - some sources use those as the placeholder instead.
+ */
+const lastSungMoment = (lines: Line[] | null | undefined): number | null => {
+    const sung = lines?.filter(line => line.fullText.trim().length > 0 && !isInterludeLine(line));
+    return sung?.length ? sung[sung.length - 1].endTime : null;
+};
+
+export const hardCut = (reason: string): TransitionPlan => ({
+    kind: 'hardCut',
+    style: 'plainBlend',
+    relation: 'unknown',
+    tempo: 'unknown',
+    stretch: 1,
+    tiltDb: [0, 0],
+    echoThrow: false,
+    outStart: 0,
+    inStart: 0,
+    overlap: 0,
+    minOverlap: AUTOMIX_MIN_OVERLAP_SEC,
+    reason,
+});
+
+const round = (seconds: number) => Math.round(seconds * 100) / 100;
+
+/**
+ * Picks how long a song change should overlap.
+ *
+ * Preferred window: where NEITHER track is singing - the outgoing instrumental outro against the
+ * incoming instrumental intro. Two vocal lines stacked on each other is the one thing that makes a
+ * crossfade sound wrong, and the lyric timeline states exactly where they are, so when it can prove

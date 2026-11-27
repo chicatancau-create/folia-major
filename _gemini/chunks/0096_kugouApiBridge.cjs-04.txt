@@ -1,0 +1,63 @@
+      } finally {
+        registrationPromise = null;
+      }
+    })();
+    return registrationPromise;
+  };
+
+  const performRequest = async (operation, params) => {
+    if (!OPERATION_MODULES[operation]) throw new Error(`Unsupported KuGou operation: ${operation}`);
+    if (operation === 'logout') {
+      const sessionCookies = ensureCookies();
+      cookies = Object.fromEntries(Object.entries(sessionCookies).filter(([key]) => !AUTH_COOKIE_KEYS.has(key.toLowerCase())));
+      persist();
+      return { code: 200 };
+    }
+    if (operation !== 'register_dev') await ensureRegistered(false);
+    let body = await invokeModule(operation, params);
+    if (operation !== 'register_dev' && isDeviceVerificationRequired(body)) {
+      await ensureRegistered(true);
+      body = await invokeModule(operation, params);
+    }
+    const sessionCookies = ensureCookies();
+    const responseBody = operation === 'user_detail' && body?.data && (sessionCookies.userid || sessionCookies.user_id)
+      ? { ...body, data: { ...body.data, userid: String(sessionCookies.userid || sessionCookies.user_id) } }
+      : body;
+    return sanitizeRendererBody(operation, responseBody);
+  };
+
+  return {
+    getStatus() {
+      try {
+        ensureCookies();
+        loadApi();
+        return {
+          available: true,
+          authenticated: Boolean(cookies?.token && (cookies.userid || cookies.user_id)),
+          error: null,
+        };
+      } catch (error) {
+        return {
+          available: false,
+          authenticated: false,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    },
+    async request(operation, params) {
+      try {
+        return await performRequest(operation, params);
+      } catch (error) {
+        throw normalizeBridgeError(operation, error);
+      }
+    },
+  };
+}
+
+module.exports = {
+  LEGACY_SESSION_KEY,
+  SESSION_KEY,
+  createKugouApiBridge,
+  normalizeBridgeError,
+  OPERATION_MODULES,
+};

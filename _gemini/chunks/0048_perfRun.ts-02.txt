@@ -1,0 +1,95 @@
+    let bounds: ReturnType<typeof animationMargin> | null = null;
+    for (const tile of animatedTiles(root, scenario)) {
+        if (seen.has(tile) || !root.contains(tile)) continue;
+        bounds ??= animationMargin(root);
+        const { view, margin } = bounds;
+        const rect = tile.getBoundingClientRect();
+        const outside = rect.right < view.left - margin || rect.left > view.right + margin || rect.bottom < view.top - margin || rect.top > view.bottom + margin;
+        // 屏外的记一条可读的描述（slot、矩形、外扩），结果里留一条给人查。
+        seen.set(tile, outside
+            ? `${(tile as HTMLElement).dataset.bravaisSlot} @ ${Math.round(rect.left)},${Math.round(rect.top)} ${Math.round(rect.width)}×${Math.round(rect.height)} margin ${Math.round(margin)} view ${Math.round(view.width)}×${Math.round(view.height)}`
+            : null);
+    }
+};
+
+const hasContentTile = (root: HTMLElement | null) => Boolean(root?.querySelector('[data-library-entry], [data-library-card]'));
+
+const blockOfSlot = (slotKey: string | undefined) => slotKey?.split(',').slice(0, 2).join(',') ?? null;
+
+export type PerfRunHooks = {
+    /** 挂上这一轮的 stage，返回它的驱动（挂好之后才 resolve）。 */
+    mount: () => Promise<PerfDriver>;
+    counters: PerfStageCounters;
+    signal: AbortSignal;
+    onPhase: (phase: string) => void;
+};
+
+/** 跑一轮，返回读数。中途 abort 时 reject AbortError。卸载由调用方负责（finally 里换下一轮或清空）。 */
+export const runPerfJob = (job: PerfJob, { mount, counters, signal, onPhase }: PerfRunHooks): Promise<PerfResult> => new Promise((resolve, reject) => {
+    const loafs: LoafSample[] = [];
+    const longTasks: LoafSample[] = [];
+    const observers: PerformanceObserver[] = [];
+    const observe = (type: string, sink: LoafSample[]) => {
+        try {
+            const observer = new PerformanceObserver((list) => {
+                for (const entry of list.getEntries()) {
+                    sink.push({ start: entry.startTime, duration: entry.duration, blocking: (entry as PerformanceEntry & { blockingDuration?: number }).blockingDuration ?? 0 });
+                }
+            });
+            observer.observe({ type, buffered: false });
+            observers.push(observer);
+        } catch {
+            // 不支持这类条目（非 Chromium）：只看帧间隔。
+        }
+    };
+    observe('long-animation-frame', loafs);
+    observe('longtask', longTasks);
+
+    let raf = 0;
+    let mutation: MutationObserver | null = null;
+    const cleanup = () => {
+        nativeCancelRaf(raf);
+        observers.forEach(observer => observer.disconnect());
+        mutation?.disconnect();
+    };
+    const abort = () => {
+        cleanup();
+        reject(new DOMException('Stopped', 'AbortError'));
+    };
+    signal.addEventListener('abort', abort, { once: true });
+
+    const mountedAt = performance.now();
+    armCounts();
+    onPhase('mount');
+    void mount().then((driver) => {
+        if (signal.aborted) return;
+        let phase: 'warmup' | 'motion' | 'settle' = 'warmup';
+        let phaseStart = mountedAt;
+        let last = mountedAt;
+        let frames: number[] = [];
+        let firstTileMs = -1;
+        let mountStats: MountStats | null = null;
+        let motion: PerfResult['motion'] | null = null;
+        let counts: PerfResult['counts'] | null = null;
+        let tilesAdded = 0;
+        let platesAdded = 0;
+        let plateRedraws = 0;
+        const redrawnBlocks = new Set<string>();
+        /** 这一轮里展开过聚焦卡的块（收起时那一块也会重画一次）。 */
+        const expandedBlocks = new Set<string>();
+        let tilesPeak = 0;
+        let windowsPeak = 0;
+        let nextTriggerAt = 0;
+        let triggers = 0;
+        let sampleFramesLeft = 0;
+        let animated = new Map<Element, string | null>();
+        let offscreenExample: string | undefined;
+        let peakAnimated = 0;
+        let maxOffscreen = 0;
+        let visualizerMounted = false;
+        const width = window.innerWidth;
+        const height = window.innerHeight;
+        let panOffset = { x: 0, y: 0 };
+
+        /** 一次触发的动画数完：记峰值与屏外数。 */
+        const closeAnimationSample = () => {

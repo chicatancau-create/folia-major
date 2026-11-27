@@ -1,0 +1,104 @@
+                        chunks.push(event.data);
+                    }
+                };
+                recorder.onerror = () => reject(new Error(t('export.recorderUnknownError')));
+                recorder.onstop = () => resolve();
+            });
+            const requestStop = () => {
+                if (recorder.state !== 'inactive') {
+                    recorder.stop();
+                }
+            };
+            endedListener = requestStop;
+            audioElement.addEventListener('ended', requestStop, { once: true });
+
+            recorder.start(1000);
+            setExportState(prev => ({
+                ...prev,
+                status: 'recording',
+                countdown: null,
+            }));
+            await resumePlayback();
+
+            progressIntervalId = window.setInterval(() => {
+                const elapsed = Math.max(0, audioElement.currentTime - exportStartTime);
+                const progress = exportDuration > 0 ? Math.min(1, elapsed / exportDuration) : 0;
+                setExportState(prev => ({
+                    ...prev,
+                    status: 'recording',
+                    elapsed,
+                    progress,
+                }));
+
+                if (exportDuration > 0 && elapsed >= exportDuration - 0.12) {
+                    requestStop();
+                }
+            }, 250);
+
+            await stopped;
+
+            if (progressIntervalId !== null) {
+                window.clearInterval(progressIntervalId);
+                progressIntervalId = null;
+            }
+
+            if (cancelRequestedRef.current) {
+                setExportState(idleVideoExportState());
+                return;
+            }
+
+            setExportState(prev => ({
+                ...prev,
+                status: 'finalizing',
+                progress: 1,
+                elapsed: exportDuration,
+            }));
+            const blob = new Blob(chunks, { type: exportFormat.mimeType });
+            await electron.writeVideoExportFile(saveResult.filePath, await toArrayBuffer(blob));
+            setExportState(prev => ({
+                ...prev,
+                status: 'done',
+                progress: 1,
+                elapsed: exportDuration,
+                filePath: saveResult.filePath,
+            }));
+        } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            setExportState({
+                ...idleVideoExportState(),
+                status: cancelRequestedRef.current ? 'idle' : 'error',
+                presetId: preset.id,
+                error: cancelRequestedRef.current ? null : message,
+            });
+        } finally {
+            if (progressIntervalId !== null) {
+                window.clearInterval(progressIntervalId);
+            }
+            if (endedListener) {
+                audioElement.removeEventListener('ended', endedListener);
+            }
+            recorderRef.current = null;
+            stopMediaStream(videoStream);
+            stopMediaStream(audioStream);
+            stopMediaStream(combinedStream);
+            audioElement.loop = previousLoop;
+            if (wasPaused) {
+                audioElement.pause();
+                audioElement.currentTime = previousTime;
+                currentTime.set(previousTime);
+            }
+            setIsPlayerChromeHidden(false);
+            removeCursorGuard?.();
+            canvasCropCleanup?.();
+            void electron.restoreVideoExportWindow();
+            runningRef.current = false;
+            cancelRequestedRef.current = false;
+        }
+    }, [audioRef, currentSong, currentTime, duration, isElectronWindow, navigateToPlayer, pausePlayback, resumePlayback, setIsPanelOpen, setIsPlayerChromeHidden]);
+
+    const handleExportCommand = useCallback((command: RemoteControlCommand) => {
+        if (command.type === 'start-export') {
+            void startExport(command.preset, command.startMode);
+            return true;
+        }
+

@@ -1,0 +1,118 @@
+    const [selectedResult, setSelectedResult] = useState<SongResult | null>(null);
+    const [isMatching, setIsMatching] = useState(false);
+
+    // Initial config from cache
+    const [initialMatchData, setInitialMatchData] = useState<NavidromeMatchData | null>(null);
+
+    // Online data toggle state
+    const [lyricsSource, setLyricsSource] = useState<'navi' | 'online'>('online');
+    const [source, setSource] = useState<LyricMatchSource>('netease');
+
+    const navidromeMetadata = getProviderSongMetadata(song);
+    const navidromeArtist = navidromeMetadata.artists.map(a => a.name).join(', ');
+    const navidromeAlbum = navidromeMetadata.album?.name || '';
+
+    const songInfo = useMemo(() => {
+        return {
+            title: song.name || '',
+            artist: navidromeArtist || '',
+            album: navidromeAlbum || '',
+            durationMs: navidromeMetadata.durationMs,
+        };
+    }, [song, navidromeArtist, navidromeAlbum]);
+
+    // Prepare component data
+    useEffect(() => {
+        const loadExistingMatch = async () => {
+            const data = await getFromCacheWithMigration<NavidromeMatchData>(
+                `navidrome_match_${song.navidromeData.id}`,
+                migrateMatchedLyricsCarrierRenderHints
+            );
+            if (data) {
+                setInitialMatchData(data);
+                setLyricsSource(data.lyricsSource ?? 'online');
+            } else {
+                setLyricsSource('online');
+            }
+        };
+        loadExistingMatch();
+    }, [song]);
+
+    const handleSearch = async (query?: string) => {
+        const q = query || searchQuery;
+        if (!q.trim()) return;
+
+        setIsSearching(true);
+        setSearchResults([]);
+        setSelectedResult(null);
+
+        try {
+            const results = await searchLyricsByMatchSource(source, q, songInfo);
+            setSearchResults(results);
+
+            // Preselect exact match roughly
+            const exactMatch = results.find(s => s.name.toLowerCase() === song.name.toLowerCase());
+            if (exactMatch) {
+                setSelectedResult(exactMatch);
+            } else if (results.length > 0) {
+                setSelectedResult(results[0]);
+            }
+        } catch (error) {
+            console.error('Search failed:', error);
+        } finally {
+            setIsSearching(false);
+        }
+    };
+
+    // Auto search on mount
+    useEffect(() => {
+        let isCurrent = true;
+        const query = buildLyricSearchQuery(song.name, navidromeArtist, navidromeAlbum);
+        setSearchQuery(query);
+        setIsSearching(true);
+        setSearchResults([]);
+        setSelectedResult(null);
+
+        void (async () => {
+            try {
+                const results = await searchLyricsByMatchSource(source, query, songInfo);
+
+                if (!isCurrent) return;
+
+                setSearchResults(results);
+                const exactMatch = results.find(s => s.name.toLowerCase() === song.name.toLowerCase());
+                if (exactMatch) {
+                    setSelectedResult(exactMatch);
+                } else if (results.length > 0) {
+                    setSelectedResult(results[0]);
+                }
+            } catch (error) {
+                console.error('Search failed:', error);
+            } finally {
+                if (isCurrent) {
+                    setIsSearching(false);
+                }
+            }
+        })();
+
+        return () => {
+            isCurrent = false;
+        };
+    }, [song, source, navidromeArtist, navidromeAlbum]);
+
+    // When a search result is selected, update lyricsSource to 'online'
+    useEffect(() => {
+        if (selectedResult) {
+            setLyricsSource('online');
+        }
+    }, [selectedResult]);
+
+
+
+    const handleConfirm = async () => {
+        if (!selectedResult) return;
+
+        setIsMatching(true);
+        try {
+            // Always fetch lyrics
+            const processed = await fetchLyricsForMatchSource(source, selectedResult);

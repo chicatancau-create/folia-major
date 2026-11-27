@@ -1,0 +1,68 @@
+    // 进 Lattice · 开翻：先对齐相机（这时海报全都侧立着，挪相机看不见），对齐之后海报才排翻进的时刻。
+    const [alignedId, setAlignedId] = useState<number | null>(null);
+    useLayoutEffect(() => {
+        if (!session || role !== 'in' || !flip || session.phase !== 'flipping' || !measured || alignedId === session.id) return;
+        const box = containerRef.current?.getBoundingClientRect();
+        const { align } = session;
+        if (box && align) {
+            const camera = cameraRef.current;
+            const latticeCard = activePoster
+                ? toClient(layout.get(activePoster.instance.instanceId) ?? activePoster.instance, box)
+                : null;
+            const shift = resolveWallHandoffAlignment({
+                homeCard: align.card,
+                latticeCard,
+                homeGridPoint: align.gridPoint,
+                latticeGridPoint: { x: box.left + camera.x, y: box.top + camera.y },
+                pitchPx: getPitch(metrics) * camera.scale,
+            });
+            if (Math.abs(shift.x) > 0.01 || Math.abs(shift.y) > 0.01) {
+                applyCamera({ ...camera, x: camera.x + shift.x, y: camera.y + shift.y }, true);
+            }
+        }
+        setAlignedId(session.id);
+    }, [activePoster, alignedId, applyCamera, cameraRef, containerRef, flip, layout, measured, metrics, role, session, toClient]);
+
+    const aligned = session !== null && alignedId === session.id;
+    const cacheKey = `${sessionId ?? ''}|${phase ?? ''}|${session?.mode ?? ''}|${aligned}`;
+    const cacheRef = useRef<{ key: string; box: DOMRect | null; posters: Map<string, LatticePosterHandoff | null> }>({
+        key: '',
+        box: null,
+        posters: new Map(),
+    });
+    if (cacheRef.current.key !== cacheKey) cacheRef.current = { key: cacheKey, box: null, posters: new Map() };
+
+    /** 一张海报此刻的交接排期；不在交接里为 null。 */
+    const getPosterHandoff = (instanceId: string, rect: PosterRect): LatticePosterHandoff | null => {
+        if (!session || role === null) return null;
+        if (!flip) return role === 'in' ? STATIC : null;
+        const cache = cacheRef.current;
+        const cached = cache.posters.get(instanceId);
+        if (cached !== undefined) return cached;
+        let value: LatticePosterHandoff | null;
+        const { origin, startedAt } = session;
+        const started = session.phase !== 'closing' && session.phase !== 'waiting' && origin !== null && startedAt !== null;
+        if (role === 'in' && (!started || !aligned)) {
+            value = HOLD;
+        } else if (!started) {
+            value = null;
+        } else {
+            cache.box ??= containerRef.current?.getBoundingClientRect() ?? null;
+            const camera = cameraRef.current;
+            const spot = getWallHandoffSpot(toClient(rect, cache.box ?? undefined), origin!, getPitch(metrics) * camera.scale);
+            const now = performance.now();
+            const at = role === 'in' ? spot.inAt : spot.outAt;
+            value = { kind: role, delay: Math.max(0, startedAt! + at - now) / 1000, direction: spot.direction };
+        }
+        cache.posters.set(instanceId, value);
+        return value;
+    };
+
+    return {
+        role,
+        session: session as WallHandoffSession | null,
+        /** 进来的这一面不跑自己的入场波次（翻牌或整层淡入代替了它）。 */
+        suppressEntrance: role === 'in',
+        getPosterHandoff,
+    };
+};

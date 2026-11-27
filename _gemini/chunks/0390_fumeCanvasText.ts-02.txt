@@ -1,0 +1,108 @@
+    glowIntensity: number;
+    activeGlowBoost: number;
+    passedGlowBase: number;
+    showPrintStamp: boolean;
+}
+
+/**
+ * Draws a block that is printing or in its colour trail, glyph by glyph, in world coordinates under the
+ * current transform: the line glow, each run's colour and glow, and the print stamps.
+ */
+export const drawFumeLiveBlock = (
+    context: CanvasRenderingContext2D,
+    block: FumeBlock,
+    timing: FumeBlockTiming,
+    { time, theme, glowIntensity, activeGlowBoost, passedGlowBase, showPrintStamp }: FumeLiveBlockParams,
+) => {
+    const {
+        waitingOpacity, activeOpacity, transitionPassedStyle, baselineOffset, linePassCutoffTime,
+        hasRevealCompleted, hasPassCutoffReached, lineDuration, colorTrailDuration,
+    } = timing;
+    const printedCount = resolvePrintedGraphemeCount(
+        block.line,
+        block.wordRanges,
+        block.graphemes.length,
+        time,
+    );
+    const totalGraphemeCount = block.graphemes.length;
+
+    context.save();
+    context.font = buildCanvasFont(block, theme);
+    context.textAlign = 'left';
+    context.textBaseline = 'middle';
+
+    const isLineActive = time >= block.line.startTime && time <= linePassCutoffTime;
+    if (isLineActive) {
+        const lineProgress = resolveVisualProgressWithCutoff(
+            block.line.startTime,
+            lineDuration,
+            time,
+            linePassCutoffTime,
+        );
+        const lineGlowEnvelope = resolveDelayedGlowEnvelope(lineProgress, 0.8);
+        const lineGlowAlpha = (
+            (block.variant === 'hero' ? 0.16 : 0.12)
+            + lineGlowEnvelope * (block.variant === 'hero' ? 0.26 : 0.2)
+        ) * glowIntensity;
+        const lineGlowBlur = (
+            (block.variant === 'hero' ? 12 : 8)
+            + lineGlowEnvelope * (block.fontPx * (block.variant === 'hero' ? 0.7 : 0.52))
+        ) * glowIntensity;
+        const lineGlowColor = colorWithAlpha(theme.accentColor, lineGlowAlpha);
+
+        context.save();
+        context.fillStyle = lineGlowColor;
+        setCanvasTextGlow(
+            context,
+            quantizeShadowBlur(lineGlowBlur),
+            colorWithAlpha(theme.accentColor, lineGlowAlpha * 1.35),
+        );
+
+        for (const renderLine of block.renderLines) {
+            const glowBaseX = block.x + renderLine.left;
+            const glowBaseY = block.y + renderLine.top + baselineOffset;
+
+            for (const segment of renderLine.segments) {
+                if (segment.text.trim().length === 0) {
+                    continue;
+                }
+
+                fillGlowText(context, segment.text, glowBaseX + segment.x, glowBaseY);
+            }
+        }
+
+        context.restore();
+    }
+
+    for (const renderLine of block.renderLines) {
+        const baseX = block.x + renderLine.left;
+        const baseY = block.y + renderLine.top + baselineOffset;
+
+        for (const segment of renderLine.segments) {
+            let runStart = -1;
+            let runFillStyle = '';
+            let runShadowBlur = 0;
+            let runShadowColor = 'transparent';
+            let runStyleKey = '';
+
+            const flushRun = (segmentEnd: number) => {
+                if (runStart < 0 || !runStyleKey || segmentEnd <= runStart) {
+                    return;
+                }
+
+                const localStart = runStart - renderLine.start;
+                const localEnd = segmentEnd - renderLine.start;
+                const runText = renderLine.graphemes.slice(localStart, localEnd).join('');
+                if (!runText || runText.trim().length === 0 && runFillStyle === '') {
+                    runStart = -1;
+                    runStyleKey = '';
+                    return;
+                }
+
+                context.fillStyle = runFillStyle;
+                setCanvasTextGlow(context, runShadowBlur, runShadowColor);
+                drawRenderTextRun(
+                    context,
+                    renderLine,
+                    segment,
+                    localStart,

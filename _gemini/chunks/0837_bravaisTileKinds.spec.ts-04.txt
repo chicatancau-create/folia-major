@@ -1,0 +1,60 @@
+        await expect.poll(async () => (await stackEdgesOf(face)).length).toBe(4);
+
+        // 键盘焦点：同样收起，聚焦环外不露页边。方向键走到第一张集合为止。
+        await page.locator('.bravais-field').focus();
+        await page.keyboard.press('ArrowRight');
+        const focused = page.locator('.bravais-tile[data-bravais-focused]');
+        await expect(focused).toHaveCount(1);
+        for (let step = 0; step < 24 && (await focused.getAttribute('data-bravais-form')) !== 'stack'; step += 1) {
+            await page.keyboard.press(step % 6 === 5 ? 'ArrowDown' : 'ArrowRight');
+        }
+        await expect(focused).toHaveAttribute('data-bravais-form', 'stack');
+        await expect.poll(async () => (await stackEdgesOf(focused.locator('.bravais-tile-face'))).length).toBe(0);
+    });
+
+    test('the stack edges setting removes the page edges and keeps the count in the label', async ({ mount, page }) => {
+        await mountKinds(mount, page, { edges: 'off' });
+        await expect(stage(page)).not.toHaveClass(/\bhas-stack-edges\b/);
+        const album = card(page, 'card:album:a0');
+        // 关掉时集合就是普通海报：没有页边，标签照样带曲目数。
+        await expect(album).toHaveAttribute('data-bravais-form', 'stack');
+        expect(await stackEdgesOf(album.locator('.bravais-tile-face'))).toEqual([]);
+        await expect(album.locator('.lattice-poster-badge')).toHaveText('Album · 12');
+        // 设置是活的：打开后不用重挂就画出来。
+        await setWallLook(page, { collectionStackEdges: true });
+        await expect(stage(page)).toHaveClass(/\bhas-stack-edges\b/);
+        await expect.poll(async () => (await stackEdgesOf(album.locator('.bravais-tile-face'))).length).toBe(4);
+    });
+
+    test('artists are duotone portraits that take their light from the photo and fall back to the accent', async ({ mount, page }) => {
+        // Playwright 给拦截的跨源应答自动补 CORS 头；明确写一个别的来源，匿名请求就读不了像素（普通 <img> 照常显示）。
+        await page.route('http://kinds-cors.localhost:4196/**', route => route.fulfill({
+            contentType: 'image/png',
+            headers: { 'access-control-allow-origin': 'http://elsewhere.invalid' },
+            body: RED_PNG,
+        }));
+        await mountKinds(mount, page, { theme: 'vivid', mix: 'artists', current: 'none', extraArtistCover: CORS_BLOCKED_COVER });
+        const artist = card(page, 'card:artist:r0');
+        await expect(artist).toHaveAttribute('data-bravais-form', 'portrait');
+        const duo = artist.locator('.bravais-tile-face > .bravais-tile-duo');
+        await expect(duo).toHaveCount(1);
+        // 取色是异步的：先画回退色，取到后写上 --bravais-duo-light（同源封面取得到）。
+        await expect(duo).toHaveAttribute('data-bravais-tone', 'photo');
+        expect(await duo.evaluate(node => (node as HTMLElement).style.getPropertyValue('--bravais-duo-light'))).toMatch(/^hsl\(\d+ 62% 66%\)$/);
+        expect(await style(duo.locator('i'), 'mix-blend-mode')).toBe('multiply');
+        expect(await style(duo, 'mix-blend-mode', '::after')).toBe('lighten');
+        expect(await duoOpacity(artist)).toBe(1);
+        // 名字放大约 1.3 倍、不显示副标题。
+        expect(await style(artist.locator('.lattice-poster-copy small'), 'display')).toBe('none');
+        const fontSize = Number.parseFloat(await style(artist.locator('.lattice-poster-copy strong'), 'font-size'));
+        // 普通海报的标题字号 clamp(22px, 2vw, 36px)。
+        const plain = await page.evaluate(() => Math.min(36, Math.max(22, window.innerWidth * 0.02)));
+        expect(fontSize / plain).toBeCloseTo(1.3, 2);
+
+        // 没有头像（人像层画在程序生成的渐变上）：亮端回退到主题强调色（彩色主题的 #fd5c47）。
+        const accent = 'rgb(253, 92, 71)';
+        const fallback = card(page, 'card:artist:no-cover').locator('.bravais-tile-duo');
+        await expect(fallback).toHaveAttribute('data-bravais-tone', 'fallback');
+        await expect.poll(() => style(fallback, 'background-color')).toBe(accent);
+        await expect.poll(() => style(duo, 'background-color')).not.toBe(accent);
+        // 图片能显示、但跨源没有 CORS 头（读不了像素）：照样是双色调，亮端回退到强调色。

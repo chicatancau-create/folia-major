@@ -1,0 +1,106 @@
+import React, { useMemo, useState, useEffect, useRef } from 'react';
+import { useTranslation } from 'react-i18next';
+import { motion, useMotionValueEvent, useDragControls, useMotionValue } from 'framer-motion';
+import { RotateCcw } from 'lucide-react';
+import { useElementWidth } from '../../../hooks/useElementWidth';
+import { DEFAULT_MONET_TUNING } from '../../../types';
+import { colorWithAlpha } from '../colorMix';
+import { type VisualizerSharedProps } from '../definition';
+import { useVisualizerRuntime } from '../runtime';
+import VisualizerShell from '../VisualizerShell';
+import { getLineRenderEndTime } from '../../../utils/lyrics/renderHints';
+import { resolveThemeFontStack, resolveThemeTranslationFontStack } from '../../../utils/fontStacks';
+import { resolveSubtitleContentMode } from '../../../utils/lyrics/alternateText';
+import AudioOverlay from './AudioOverlay';
+import MonetFloatingDecor from './MonetFloatingDecor';
+import MonetLyricsRail from './MonetLyricsRail';
+import MonetPortraitImage from './MonetPortraitImage';
+import {
+    MONET_PORTRAIT_BASE_MAX_PX,
+    MONET_PORTRAIT_INNER_BASE_MAX_PX,
+    MONET_ROW_BASE_MAX_WIDTH_PX,
+    buildMonetVisibleLineEntries,
+    resolveClampFontPx,
+    resolveMonetLargeScreenScale,
+} from './monetLyricsModel';
+
+// src/components/visualizer/monet/VisualizerMonet.tsx
+// Monet keeps the poster layout here while its lyric rail owns measured scrolling and line states.
+
+export { buildMonetDisplayTokens, resolveMonetLyricContext } from './monetLyricsModel';
+
+type VisualizerMonetProps = VisualizerSharedProps;
+
+const VisualizerMonet: React.FC<VisualizerMonetProps> = (props) => {
+    const {
+        currentTime,
+        currentLineIndex,
+        lines,
+        theme,
+        subtitleTheme,
+        subtitleFontScale = 1,
+        audioPower,
+        audioBands,
+        showText = true,
+        showSubtitleTranslation = true,
+        subtitleContentMode,
+        songTitle,
+        songArtist,
+        songAlbum,
+        coverUrl,
+        staticMode = false,
+        isPreviewMode = false,
+        monetTuning = DEFAULT_MONET_TUNING,
+        monetPortraitImage = null,
+        onMonetTuningChange,
+        onLyricLineSeek,
+        seed,
+    } = props;
+    const { t } = useTranslation();
+    // Monet sets its subtitle rows inside the lyric animation itself, not in the shared bottom subtitle.
+    // The resolved mode goes to the rail, which measures and renders the rows (romanization, translation,
+    // or both stacked) from each line's own data, so the lines are passed through untouched.
+    const resolvedSubtitleContentMode = resolveSubtitleContentMode(subtitleContentMode, showSubtitleTranslation);
+
+    const handleSetMonetTuning = onMonetTuningChange;
+
+    // Edit/moving mode states for the right-side cover component position
+    const [isEditingPosition, setIsEditingPosition] = useState(false);
+    const [isHangerHovered, setIsHangerHovered] = useState(false);
+    const initialOffsetX = monetTuning.portraitOffsetX ?? 0;
+    const offsetX = useMotionValue(initialOffsetX);
+
+    useEffect(() => {
+        offsetX.set(initialOffsetX);
+    }, [initialOffsetX, offsetX]);
+
+    const dragControls = useDragControls();
+    const isDraggingRef = useRef(false);
+    const shellRef = useRef<HTMLDivElement | null>(null);
+
+    const [introKey, setIntroKey] = useState(0);
+    const lastTimeRef = useRef(0);
+
+    useMotionValueEvent(currentTime, 'change', (latest) => {
+        const wasAtEnd = lastTimeRef.current > 2.0;
+        const isAtStart = latest < 0.1;
+        if (isAtStart && wasAtEnd) {
+            setIntroKey(prev => prev + 1);
+        }
+        lastTimeRef.current = latest;
+    });
+
+    const songIdentifier = seed ?? songTitle ?? '';
+
+    useEffect(() => {
+        setIntroKey(prev => prev + 1);
+    }, [songIdentifier]);
+
+    const {
+        activeLine,
+        recentCompletedLine,
+        upcomingLine,
+        currentTimeValue,
+    } = useVisualizerRuntime({
+        currentTime,
+        currentLineIndex,

@@ -1,0 +1,95 @@
+                line: lineIndex,
+                glyph: glyphIndex,
+                x: holder.position.x + lx * cos - ly * sin,
+                y: holder.position.y + lx * sin + ly * cos,
+                // 精灵缩放 = 词字号倍率 / MAX_WORD_SCALE（1.32）。
+                size: heroPx * holder.scale.x * glyph.scale.x * 1.32,
+                alpha: glyph.alpha,
+            });
+        });
+    });
+    return out;
+};
+
+/** 所有看得见的字精灵的透明度，按「行:字」记（窗口只建当前行附近几行，没建的、看不见的都算 0）。 */
+const readAlphas = (window: TestWindow) => {
+    const glyphLayer = window.view.children[3] as unknown as FakeContainer;
+    const out = new Map<string, number>();
+    for (const holderItem of glyphLayer.children) {
+        const holder = holderItem as FakeContainer;
+        if (!holder.visible) continue;
+        holder.children.forEach((item, glyphIndex) => {
+            const glyph = item as FakeContainer;
+            if (glyph.visible && glyph.alpha > 0) out.set(`${lineOfHolder(holder)}:${glyphIndex}`, glyph.alpha);
+        });
+    }
+    return out;
+};
+/** 两帧之间每个字透明度之差的最大值。 */
+const alphaDelta = (a: Map<string, number>, b: Map<string, number>) => {
+    let worst = 0;
+    for (const [key, value] of a) worst = Math.max(worst, Math.abs(value - (b.get(key) ?? 0)));
+    for (const [key, value] of b) if (!a.has(key)) worst = Math.max(worst, value);
+    return worst;
+};
+
+/** 两个字（字心 ± 半个字号的方块）重叠面积占 b 的比例。 */
+const overlapFraction = (a: InkGlyph, b: InkGlyph) => {
+    const w = Math.min(a.x + a.size / 2, b.x + b.size / 2) - Math.max(a.x - a.size / 2, b.x - b.size / 2);
+    const h = Math.min(a.y + a.size / 2, b.y + b.size / 2) - Math.max(a.y - a.size / 2, b.y - b.size / 2);
+    return w > 0 && h > 0 ? (w * h) / (b.size * b.size) : 0;
+};
+
+interface ClearanceStats {
+    /** 邻行字压进当前行字的面积（以一个字为 1，每帧求和、再按帧平均；只算整行透明度 ≥ 0.3 的邻行）。 */
+    overlap: number;
+    /** 同上，但按字实际的透明度加权（当前行的保护会压低它）。 */
+    visibleOverlap: number;
+    /** 有重叠的帧占比。 */
+    overlapFrames: number;
+}
+
+/**
+ * 按 step 采样整首：当前行（光标所指）与其余可见行的字之间的重叠。只看换行滑动结束之后的帧
+ * （新当前行开始前 1.2 秒起滑，最晚的邻行在开始后 0.9 秒到位）：滑动途中字本来就要飞过彼此。
+ */
+const measure = (profileIndex: number, typography: WindowTypography, lines: Line[], step: number): ClearanceStats => {
+    const { window, heroPx } = buildWindow(profileIndex, typography, lines);
+    const from = lines[0]!.startTime;
+    const to = lines[lines.length - 1]!.endTime + 2;
+    let overlap = 0, visibleOverlap = 0, frames = 0, overlapFrames = 0;
+    for (let time = from; time <= to; time += step) {
+        const { current } = resolveWindowCursor(lines, time);
+        if (current < 0 || time < lines[current]!.startTime + 0.9) continue;
+        window.update(frameAt(time));
+        const ink = readInk(window, heroPx);
+        const hero = ink.filter(glyph => glyph.line === current);
+        if (hero.length === 0) continue;
+        frames += 1;
+        let frameOverlap = 0;
+        const lineAlpha = new Map<number, number>();
+        for (const other of ink) {
+            if (other.line === current) continue;
+            let alpha = lineAlpha.get(other.line);
+            if (alpha === undefined) lineAlpha.set(other.line, alpha = window.lineAnchor(other.line, time).alpha);
+            if (alpha < 0.3) continue;
+            let worst = 0;
+            for (const glyph of hero) worst = Math.max(worst, overlapFraction(glyph, other));
+            frameOverlap += worst;
+            visibleOverlap += worst * other.alpha;
+        }
+        overlap += frameOverlap;
+        if (frameOverlap > 0) overlapFrames += 1;
+    }
+    window.destroy();
+    const n = Math.max(1, frames);
+    return { overlap: overlap / n, visibleOverlap: visibleOverlap / n, overlapFrames: overlapFrames / n };
+};
+
+const TYPOGRAPHIES = ['horizontal', 'vertical', 'crossed'] as const;
+// 五个族的第一个光位（文字区、字号、崩解各不相同）。
+const PROFILES = [0, 20, 40, 60, 80];
+const SONGS: Line[][] = [MIXED, syntheticSong(1)];
+
+const measureAll = (typography: WindowTypography): ClearanceStats => {
+    const total = { overlap: 0, visibleOverlap: 0, overlapFrames: 0 };

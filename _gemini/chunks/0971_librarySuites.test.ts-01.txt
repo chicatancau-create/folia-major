@@ -1,0 +1,79 @@
+import { describe, expect, it } from 'vitest';
+import {
+    buildLibrarySuiteIndex,
+    DEFAULT_LIBRARY_SUITE_ID,
+    intersectDeclaredActions,
+    isLibrarySuiteChoiceAvailable,
+    LIBRARY_SUITE_INITIAL_CHOICE,
+    LIBRARY_ACCOUNT_ACTION_IDS,
+    LIBRARY_ACCOUNT_REQUIRED_ACTION_IDS,
+    LIBRARY_ACTION_IDS,
+    LIBRARY_ACTION_MUTATION_CAPABILITY,
+    LIBRARY_ARTIST_ACTION_IDS,
+    LIBRARY_SURFACE_IDS,
+    resolveDeclaredMutationActions,
+    resolveLibrarySuiteInitialChoice,
+} from '@/library/core/model/librarySuites';
+import { EMPTY_COLLECTION_MUTATION_SNAPSHOT } from '@/library/core/model/collectionMutationCapabilities';
+import type { LibraryActionId, LibrarySuiteManifest } from '@/library/core/contracts/suite';
+import type { LibraryAccountActionId } from '@/library/core/contracts/account';
+import type { CollectionMutationCapabilities } from '@/library/core/contracts/mutations';
+
+// test/unit/library/core/librarySuites.test.ts
+// suite 清单的纯规则：回退默认 suite、清单自检、声明与 core 能力取交集。喂的是假清单，不经过 glob。
+
+const component = (name: string) => Object.assign(() => name, { displayName: name });
+
+const gridLike = (): LibrarySuiteManifest => ({
+    id: 'grid',
+    labelKey: 'grid',
+    surfaces: {
+        home: { component: component('grid-home'), actions: [] },
+        collection: { component: component('grid-collection'), actions: ['play', 'play-scope', 'resync-folder'], extraActions: ['toggle-info-panel'] },
+        artist: { component: component('grid-artist'), actions: ['play'] },
+        account: { component: component('grid-account'), actions: [...LIBRARY_ACCOUNT_ACTION_IDS] },
+    },
+});
+
+const listLike = (overrides: Partial<LibrarySuiteManifest> = {}): LibrarySuiteManifest => ({
+    id: 'list',
+    labelKey: 'list',
+    surfaces: { collection: { component: component('list-collection'), actions: ['play', 'play-scope'] } },
+    ...overrides,
+});
+
+describe('library suite index', () => {
+    it('resolves a surface to the selected suite and falls back to the default one', () => {
+        const index = buildLibrarySuiteIndex([listLike(), gridLike()]);
+        const collection = index.resolve('collection', 'list');
+        expect(collection.suite.id).toBe('list');
+        expect(collection.isFallback).toBe(false);
+        expect(collection.declaredActions).toEqual({ actions: ['play', 'play-scope'], extraActions: [] });
+
+        for (const surface of ['home', 'artist', 'account'] as const) {
+            const resolved = index.resolve(surface, 'list');
+            expect(resolved.suite.id).toBe('grid');
+            expect(resolved.isFallback).toBe(true);
+            // 回退时用的就是默认 suite 自己的那份声明（同一个对象）。
+            expect(resolved.declaredActions).toBe(index.resolve(surface, 'grid').declaredActions);
+        }
+        expect(index.resolve('collection', 'unknown').suite.id).toBe('grid');
+    });
+
+    it('answers with the same object every time, so the result can be passed as props', () => {
+        const index = buildLibrarySuiteIndex([gridLike(), listLike()]);
+        expect(index.resolve('collection', 'grid')).toBe(index.resolve('collection', 'grid'));
+        expect(index.resolve('collection', 'grid').declaredActions.extraActions).toEqual(['toggle-info-panel']);
+    });
+
+    it('lists the default suite first and drops unavailable suites', () => {
+        const index = buildLibrarySuiteIndex([listLike({ id: 'b' }), listLike({ id: 'a' }), gridLike(), listLike({ id: 'off', available: false })]);
+        expect(index.suites.map(suite => suite.id)).toEqual(['grid', 'a', 'b']);
+        expect(index.has('off')).toBe(false);
+        expect(index.resolve('collection', 'off').suite.id).toBe('grid');
+        expect(index.defaultSuite.id).toBe(DEFAULT_LIBRARY_SUITE_ID);
+    });
+
+    it('refuses broken manifests at startup', () => {
+        expect(() => buildLibrarySuiteIndex([gridLike(), gridLike()])).toThrow(/Duplicate/);
+        expect(() => buildLibrarySuiteIndex([listLike()])).toThrow(/Default suite "grid" is missing/);

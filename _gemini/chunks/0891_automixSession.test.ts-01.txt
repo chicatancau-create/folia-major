@@ -1,0 +1,92 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Line } from '@/types';
+import {
+    createAutomixSession,
+    AUTOMIX_ARM_LEAD_SEC,
+    type AutomixDeckId,
+    type AutomixSessionPorts,
+} from '@/services/automix/automixSession';
+import { AUTOMIX_MIN_OVERLAP_SEC, type TransitionTrack } from '@/services/automix/transitionPlanner';
+import { DEFAULT_TRANSITION_SETTINGS } from '@/services/automix/transitionStrategy';
+import { type TrackProfile } from '@/services/automix/trackProfile';
+import { makeProfile } from './trackProfileFixture';
+import { shouldDrawCue, subscribeToTransitionCue, type TransitionCue } from '@/services/automix/transitionCue';
+import {
+    asElement,
+    createFakeChain,
+    createFakeContext,
+    createFakeElement,
+    finalTarget,
+    lastCurve,
+    type FakeAnalyserReadings,
+    type FakeAudioElement,
+    type FakeDeckChain,
+} from './fakeAudioGraph';
+
+// test/unit/automix/automixSession.test.ts
+// Exercises the arm -> fade -> settle machine and, just as importantly, every path that refuses.
+
+const line = (startTime: number, endTime: number, fullText = 'la'): Line => ({
+    words: [], startTime, endTime, fullText,
+});
+
+/**
+ * A pair with a six second instrumental outro and a five second instrumental intro.
+ *
+ * The outro is read off the lyric timeline; the intro is measured off the audio, so it only exists
+ * on tracks that carry a profile - `withIntro` is how a test asks for one.
+ */
+const BLENDABLE_FROM: TransitionTrack = { duration: 100, lines: [line(10, 94)] };
+const BLENDABLE_TO: TransitionTrack = { duration: 100, lines: [line(5, 90)] };
+const withIntro = (overrides: Partial<TrackProfile> = {}): TransitionTrack => ({
+    ...BLENDABLE_TO,
+    profile: makeProfile({ duration: 100, sectionStart: 5, ...overrides }),
+});
+
+const createHarness = (readings: Partial<Record<AutomixDeckId, FakeAnalyserReadings>> = {}) => {
+    // Deck A sits exactly on the planned outStart: a six second outro against a five second
+    // intro gives a five second overlap, so the track has five seconds left to give.
+    const elements: Record<AutomixDeckId, FakeAudioElement> = {
+        A: createFakeElement(100, 95),
+        B: createFakeElement(100, 0),
+    };
+    const chains: Record<AutomixDeckId, FakeDeckChain> = {
+        A: createFakeChain(readings.A),
+        B: createFakeChain(readings.B),
+    };
+    const context = createFakeContext();
+
+    const activeDeckChanges: AutomixDeckId[] = [];
+    const tailSrcChanges: (string | null)[] = [];
+    const autoplayHolds: boolean[] = [];
+    const advanceTrack = vi.fn();
+
+    /** Every stem lookup the session makes, so a test can check WHICH pair it asked about. */
+    const stemAsks: { key: string | null; role: 'tail' | 'head' }[] = [];
+
+    const ports: AutomixSessionPorts = {
+        getContext: () => context,
+        getElement: deck => asElement(elements[deck]),
+        getChain: deck => chains[deck],
+        onActiveDeckChange: deck => { activeDeckChanges.push(deck); },
+        onTailSrcChange: src => { tailSrcChanges.push(src); },
+        onAutoplayHoldChange: held => { autoplayHolds.push(held); },
+        advanceTrack,
+        // Always empty, so every other test here keeps taking the master crossfade it was written
+        // against. Only the keys are under test.
+        getStems: (key, role) => { stemAsks.push({ key, role }); return null; },
+    };
+
+    const session = createAutomixSession(ports);
+
+    /**
+     * Drives the machine to the point where the incoming deck is about to be heard.
+     *
+     * The default `time` is the planned outStart itself, so unless a test asks for an earlier one
+     * there is no lead left to wait out and the blend is due the moment it is armed.
+     */
+    const arm = (overrides: Partial<Parameters<typeof session.requestTransition>[0]> = {}) => (
+        session.requestTransition({
+            time: 95,
+            audioSrc: 'outgoing.mp3',
+            from: BLENDABLE_FROM,

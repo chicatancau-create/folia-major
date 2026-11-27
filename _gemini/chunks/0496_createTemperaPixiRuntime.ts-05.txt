@@ -1,0 +1,73 @@
+            // One piece of expensive work per frame, in priority order: free what the last
+            // handover left behind, then pre-roll a neighbour. Neighbours are for a boundary
+            // that is still ahead, so nothing here is ever needed on this frame - which is the
+            // point. Doing all of it at once was the visible hitch at a paragraph cut, and at a
+            // song handover it landed right where the block was supposed to hide the swap.
+            const next = paragraphIndex + 1;
+            const previous = paragraphIndex - 1;
+            if (this.sceneCache.hasRetired) {
+                this.sceneCache.drainRetired();
+            } else if (next < this.options.program.paragraphs.length && !this.sceneCache.has(next)) {
+                this.sceneCache.ensure(next);
+            } else if (previous >= 0 && !this.sceneCache.has(previous)) {
+                this.sceneCache.ensure(previous);
+            }
+        }
+        // The size the renderer was last fitted to. Reading the host here instead would force a
+        // synchronous layout every frame, and the ResizeObserver refits both together anyway.
+        const width = this.lastWidth || Math.max(this.options.host.clientWidth, 320);
+        const height = this.lastHeight || Math.max(this.options.host.clientHeight, 240);
+        const finalParagraph = this.options.program.paragraphs.at(-1);
+        const creditsFrame = resolveTemperaCreditsFrame(
+            time,
+            finalParagraph?.endTime ?? Number.POSITIVE_INFINITY,
+        );
+        const hasCredits = this.creditsLayer.hasPoster;
+        let wipeDrawn = false;
+
+        const transitionsEnabled = this.options.tuning.enableTransitions && !this.options.staticMode;
+        const outgoingTransition = this.options.program.paragraphs[paragraphIndex]?.transitionOut ?? null;
+        /**
+         * A translating transition needs something on the other side. Paragraph boundaries
+         * often sit in a gap with no lyric at all, and the next scene used to be drawn only
+         * once its own paragraph started - so the outgoing one slid away into the bare shell.
+         * Pre-rolling the incoming scene through the same window gives the move a far side.
+         *
+         * `block-wipe` is excluded: its block already covers the swap, and its enter phase is
+         * the *uncover*, which has to happen after the boundary, not before it.
+         */
+        const preRoll = transitionsEnabled
+            && outgoingTransition !== null
+            && outgoingTransition.kind !== 'block-wipe'
+            && time >= outgoingTransition.startTime;
+
+        this.sceneCache.forEach((scene, index) => {
+            const isActive = index === paragraphIndex;
+            const isIncoming = preRoll && index === paragraphIndex + 1;
+
+            setPixiDisplayTreeVisibility(scene.container, isActive || isIncoming);
+            // The arriving scene has to sit above the one it is replacing; cache insertion
+            // order says nothing about paragraph order.
+            scene.container.zIndex = index;
+            if (!scene.container.visible) {
+                // The scene-level unload already released every descendant. Reset shot
+                // visibility so a later seek only rehydrates the shots it actually shows.
+                scene.shots.forEach(shot => {
+                    shot.container.visible = false;
+                });
+                scene.activeShotIndex = -1;
+                return;
+            }
+
+            const paragraphTransitionFrame = resolveTemperaSceneTransitionFrame(
+                this.options.program,
+                scene,
+                index,
+                time,
+                isIncoming,
+                outgoingTransition,
+                transitionsEnabled,
+            );
+            const activeShotIndex = findTemperaActiveShotIndex(scene, time);
+
+            // Shot boundaries need no scene-level transition any more: the compositions hand

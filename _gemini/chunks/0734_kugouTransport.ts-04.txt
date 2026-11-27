@@ -1,0 +1,101 @@
+    const params: Record<string, string | number> = {
+        sorttype: '0',
+        keyword,
+        pagesize,
+        page,
+        userid: '0',
+        appid: '3116',
+        token: '',
+        clienttime: clientTimeSec,
+        iscorrection: '1',
+        uuid: '-',
+        mid,
+        dfid: '-',
+        clientver: '11070',
+        platform: 'AndroidFilter',
+    };
+    const signatureSource = Object.keys(params)
+        .sort()
+        .map(key => `${key}=${params[key]}`)
+        .join('');
+    params.signature = md5(
+        `LnT6xpN3khm36zse0QzvmgTZ3waWdRSA${signatureSource}LnT6xpN3khm36zse0QzvmgTZ3waWdRSA`,
+    );
+
+    const targetUrl = new URL('http://complexsearch.kugou.com/v2/search/song');
+    Object.entries(params).forEach(([key, value]) => targetUrl.searchParams.set(key, String(value)));
+    const requestUrl = typeof window !== 'undefined' && window.electron
+        ? targetUrl.toString()
+        : `/api/lyric-proxy?url=${encodeURIComponent(targetUrl.toString())}`;
+    const response = await fetch(requestUrl, {
+        method: 'GET',
+        credentials: 'omit',
+        headers: {
+            'User-Agent': 'Android14-1070-11070-201-0-SearchSong-wifi',
+            'KG-Rec': '1',
+            'KG-RC': '1',
+            'KG-CLIENTTIMEMS': String(clientTimeMs),
+            mid,
+            'x-router': 'complexsearch.kugou.com',
+        },
+    });
+    if (!response.ok) {
+        throw new OnlineProviderError(
+            'network',
+            `KuGou anonymous search failed: ${response.status}`,
+            'kugou',
+        );
+    }
+    const body = await response.json();
+    const errorCode = Number(body?.error_code);
+    if (Number.isFinite(errorCode) && errorCode !== 0 && errorCode !== 200) {
+        throw new OnlineProviderError(
+            'network',
+            `KuGou anonymous search failed: ${errorCode}`,
+            'kugou',
+        );
+    }
+    return body;
+};
+
+// Legacy playInfo failures: a non-2xx proxy answer is `network` (the proxy status says little), an unreadable body is
+// `invalid-response`.
+// A non-2xx is still a real HTTP answer, though, so its status rides along as `httpStatus` whenever it is m.kugou.com's
+// own: the classifier then reads 4xx as invalid-response, 429 as rate-limited, 504 as timeout and other 5xx as
+// service-unavailable, instead of "never got an answer". Left without one it stays a plain network failure.
+const legacyPlayInfoHttpError = (status: number, httpStatus?: number): OnlineProviderError => new OnlineProviderError(
+    'network',
+    `KuGou legacy playInfo failed: ${status}`,
+    'kugou',
+    undefined,
+    httpStatus,
+    undefined,
+    { stage: 'legacy_play_info' },
+);
+
+// The Web lyric proxies answer 500 / 502 themselves when their own fetch upstream fails, so those two say nothing
+// about m.kugou.com and are passed on without a status (like the main transport's Web 502).
+const isLyricProxyOwnFailureStatus = (status: number): boolean => status === 500 || status === 502;
+
+const legacyPlayInfoBodyError = (cause: unknown): OnlineProviderError => new OnlineProviderError(
+    'invalid-response',
+    'KuGou legacy playInfo returned an unreadable body',
+    'kugou',
+    cause,
+    undefined,
+    undefined,
+    { stage: 'legacy_play_info' },
+);
+
+/**
+ * Legacy mobile play-info fallback used when the current /song/url endpoint refuses a hash.
+ * It is intentionally kept outside the signed Web API transport because it calls KuGou's old
+ * public mobile endpoint and works without the configured VITE_KUGOU_API_BASE.
+ */
+export const requestKugouLegacyPlayInfo = async (hash: string): Promise<any> => {
+    const targetUrl = new URL('https://m.kugou.com/app/i/getSongInfo.php');
+    targetUrl.searchParams.set('cmd', 'playInfo');
+    targetUrl.searchParams.set('hash', hash);
+    const targetUrlString = targetUrl.toString();
+
+    // In Electron, route through the main-process lyric proxy so CORS cannot block this

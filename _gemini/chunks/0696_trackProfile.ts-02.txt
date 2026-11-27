@@ -1,0 +1,73 @@
+ * How much of the tail is re-measured for its own tempo.
+ *
+ * Mandarin and Cantonese pop routinely ritardando into the last chorus, and a whole-track average
+ * then puts the grid systematically late exactly where a transition needs it. Thirty seconds is
+ * three periods of the slowest tempo the estimator will look for, which is its own floor.
+ */
+const OUTRO_TEMPO_SEC = 30;
+/**
+ * How far the head's own pulse may sit from the track's before its bar line is thrown away.
+ *
+ * Not a drift tolerance, and setting it as one would defeat the reading: a song that slows into its
+ * last chorus is exactly the case the head pass exists for, so a head that disagrees by a few percent
+ * is the answer, not the error. What has to be caught is a head window that locked onto a subdivision
+ * instead of the beat, and those land a third or a half away. Ten percent sits in the wide gap between
+ * the two, well past any performance and well short of a 4:3.
+ */
+const HEAD_TEMPO_TOLERANCE = 0.1;
+/**
+ * Frames whose spectrum is this flat are noise, and noise is not a chord.
+ *
+ * A kick and a snare are broadband: they pour energy into all twelve chroma bins evenly, dragging every
+ * key template's correlation towards the same middling number. Dropping the flattest frames is the
+ * cheapest thing that can be done about the low confidences the key estimate reports.
+ */
+const CHROMA_MAX_FLATNESS = 0.28;
+
+/** Positive remainder. `%` is not it for negatives, and every phase folded here can be one. */
+const modulo = (value: number, span: number) => ((value % span) + span) % span;
+
+/** Feature rate for the structural analysis. Sections are tens of seconds; frames are wasted here. */
+const NOVELTY_BIN_SEC = 1;
+/** Half the checkerboard kernel, in bins. Eight seconds total is about two bars either side. */
+const NOVELTY_HALF_KERNEL = 4;
+/** How far the kernel is allowed to shrink at the ends. Below a bar either side it is guessing. */
+const NOVELTY_MIN_KERNEL = 2;
+/** A boundary earlier than this is a count-in or a fade-in, not the end of a section. */
+const NOVELTY_MIN_SEC = 2;
+/** How far above the novelty curve's own mean a peak has to stand to count as a boundary. */
+const NOVELTY_SIGMAS = 1;
+
+export interface TrackProfile {
+    version: number;
+    /**
+     * Only the beginning of the file was analysed, so every field about the END of the track is
+     * null rather than wrong.
+     *
+     * What a track looks like when the only bytes we were allowed to read were a range request off the
+     * front of it. A tail range cannot be used: strip a file's container header and nothing will decode
+     * the rest, so the end of an uncached track is simply not knowable without downloading it.
+     */
+    partial: boolean;
+    /**
+     * The beat model was never RUN on this track - not that it ran and found nothing.
+     *
+     * That distinction is the whole field, and getting it backwards is an infinite loop: a track the
+     * model looked at and could not grid (too short, too few beats, an inference error) is settled, and
+     * marking it "gridless" would have it re-decoded on every prefetch pass forever.
+     *
+     * Sibling of `partial` otherwise: a profile that answers everything the caller who asked for it
+     * needed and not everything the next caller might. Two ways here - crossfade was selected, which
+     * never wants a grid, or this machine had no weights - both worth redoing if that changes. See
+     * `needsGrid` in profileService.
+     *
+     * Absent on every profile written before this field existed, which reads as "unknown" and so as
+     * worth redoing once - the right answer, since the weights are a new optional download and most
+     * caches out there were built with no model at all.
+     */
+    gridless?: boolean;
+    /** Seconds actually analysed - NOT the track length when `partial`. */
+    duration: number;
+    /** Seconds of near-silence before the track starts sounding. */
+    leadIn: number;
+    /**

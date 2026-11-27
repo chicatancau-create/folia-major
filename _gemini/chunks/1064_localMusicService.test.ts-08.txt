@@ -1,0 +1,67 @@
+        it('treats a snapshot without a stored order as scanned with the default order', async () => {
+            const { songs, snapshot } = await importOnce();
+            const { lyricFormatOrder: _omitted, ...legacySnapshot } = snapshot;
+
+            const unchanged = await resyncWith(songs, legacySnapshot);
+            expect(byName(unchanged.resynced, 'Track 01.mp3')).toBe(byName(unchanged.previous, 'Track 01.mp3'));
+            expect(byName(unchanged.resynced, 'Track 02.mp3')).toBe(byName(unchanged.previous, 'Track 02.mp3'));
+
+            useLyricSettingsStore.setState({ localLyricFormatOrder: [...TTML_FIRST] });
+            const reordered = await resyncWith(songs, legacySnapshot);
+            expect(byName(reordered.resynced, 'Track 01.mp3').localLyricsContent).toBe(ttmlContent);
+        });
+
+        it('keeps the stored order when a folder ignore rewrites the snapshot', async () => {
+            useLyricSettingsStore.setState({ localLyricFormatOrder: [...TTML_FIRST] });
+            const { songs, snapshot } = await importOnce();
+            let storedSnapshot = snapshot;
+            vi.mocked(getLocalLibrarySnapshot).mockImplementation(async () => storedSnapshot);
+            vi.mocked(saveLocalLibrarySnapshot).mockImplementation(async value => { storedSnapshot = value; });
+
+            await setLocalFolderIgnored('Music/Elsewhere', true);
+            expect(storedSnapshot.lyricFormatOrder).toEqual([...TTML_FIRST]);
+
+            // Back to the default: the track scanned under ttml-first has to switch back to its .lrc.
+            useLyricSettingsStore.setState({ localLyricFormatOrder: [...DEFAULT_LOCAL_LYRIC_FORMAT_ORDER] });
+            const { resynced } = await resyncWith(songs, storedSnapshot);
+            expect(byName(resynced, 'Track 01.mp3').localLyricsContent).toBe(lrcContent);
+        });
+
+        it('keeps uploaded lyrics when only the format order changes', async () => {
+            const { songs, snapshot } = await importOnce();
+            const uploaded = songs.map(song => song.fileName === 'Track 01.mp3'
+                ? applyUploadedLocalLyrics(song, { content: '[00:00.00]uploaded', isTranslation: false, fileName: 'mine.lrc' })
+                : song);
+
+            useLyricSettingsStore.setState({ localLyricFormatOrder: [...TTML_FIRST] });
+            const { resynced } = await resyncWith(uploaded, snapshot);
+
+            expect(byName(resynced, 'Track 01.mp3')).toMatchObject({
+                localLyricsContent: '[00:00.00]uploaded',
+                localLyricsOrigin: 'upload',
+            });
+        });
+
+        it('replaces uploaded lyrics once a sidecar of the track changes on disk', async () => {
+            const { songs, snapshot } = await importOnce();
+            const uploaded = songs.map(song => song.fileName === 'Track 01.mp3'
+                ? applyUploadedLocalLyrics(song, { content: '[00:00.00]uploaded', isTranslation: false, fileName: 'mine.lrc' })
+                : song);
+            const editedFiles = DEFAULT_FILES.map(file => file.name === 'Track 01.lrc'
+                ? { ...file, content: '[00:00.00]edited', lastModified: 2000 }
+                : file);
+
+            const { resynced } = await resyncWith(uploaded, snapshot, editedFiles);
+
+            expect(byName(resynced, 'Track 01.mp3')).toMatchObject({
+                localLyricsContent: '[00:00.00]edited',
+                localLyricsOrigin: 'sidecar',
+            });
+        });
+    });
+
+    it('rescans audio when a sidecar file kind changes from legacy other to lyric', async () => {
+        const lyricContent = '<tt xmlns="http://www.w3.org/ns/ttml"></tt>';
+        const persistedHandle = createLibraryHandleWithLyric('Track 01.ttml', lyricContent);
+        vi.mocked(getDirHandles).mockResolvedValue({ Music: persistedHandle as unknown as FileSystemDirectoryHandle });
+        vi.mocked(getLocalSongs).mockResolvedValue([createSong()]);

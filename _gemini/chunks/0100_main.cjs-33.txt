@@ -1,0 +1,135 @@
+      throw new Error('Failed to initialize auto updater.');
+    }
+
+    updater.autoDownload = getAutoUpdateEnabled();
+    await updater.checkForUpdates();
+  } catch (error) {
+    setUpdateState({
+      status: 'error',
+      error: error instanceof Error ? error.message : String(error),
+      lastCheckedAt: Date.now(),
+      downloadProgress: null,
+    });
+  }
+
+  return getUpdateStatus();
+}
+
+async function checkForManualUpdateAvailability() {
+  const releaseChannel = getCurrentReleaseChannel();
+  const discovery = getUpdateDiscoveryConfig(releaseChannel, FOLIA_GITHUB_REPOSITORY);
+  if (!discovery) {
+    setUpdateState({ status: 'unsupported', error: null, availableVersion: null, downloadProgress: null });
+    return getUpdateStatus();
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  setUpdateState({ status: 'checking', error: null, downloadProgress: null });
+
+  try {
+    // Keep the startup check off the app's default session so refreshing proxy state cannot
+    // interrupt playback, provider requests, or other live connections.
+    const ses = session.fromPartition('folia-update-check');
+    await ses.setProxy({ mode: 'system' });
+    await ses.forceReloadProxyConfig();
+    const response = await ses.fetch(discovery.url, {
+      headers: {
+        Accept: 'text/yaml, text/plain',
+        'User-Agent': `Folia/${app.getVersion()}`,
+      },
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      throw new Error(`Update metadata request failed: ${response.status} ${response.statusText}`);
+    }
+
+    const metadata = await response.text();
+    const latestVersion = parseUpdateMetadataVersion(metadata);
+    if (!latestVersion) {
+      throw new Error('Update metadata did not include a version.');
+    }
+
+    const hasUpdate = compareVersions(latestVersion, app.getVersion()) > 0;
+    setUpdateState({
+      status: hasUpdate ? 'available' : 'latest',
+      availableVersion: hasUpdate ? latestVersion : null,
+      updateUrl: hasUpdate
+        ? getReleaseUrl(releaseChannel.id, latestVersion, FOLIA_RELEASES_URL)
+        : FOLIA_RELEASES_URL,
+      error: null,
+      lastCheckedAt: Date.now(),
+      downloadProgress: null,
+    });
+  } catch (error) {
+    setUpdateState({
+      status: 'error',
+      error: error instanceof Error ? error.message : String(error),
+      lastCheckedAt: Date.now(),
+      downloadProgress: null,
+    });
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  return getUpdateStatus();
+}
+
+function markUpdateSeen(version) {
+  const normalizedVersion = normalizeVersion(version || updateState.availableVersion);
+
+  if (normalizedVersion) {
+    store.set(LAST_SEEN_UPDATE_VERSION_SETTING_KEY, normalizedVersion);
+  }
+
+  publishUpdateStatus();
+  return getUpdateStatus();
+}
+
+async function openUpdateReleasePage(version) {
+  const normalizedVersion = normalizeVersion(version || updateState.availableVersion);
+  const url = normalizedVersion
+    ? getReleaseUrl(getCurrentReleaseChannel().id, normalizedVersion, FOLIA_RELEASES_URL)
+    : updateState.updateUrl || FOLIA_RELEASES_URL;
+
+  await shell.openExternal(url);
+  return true;
+}
+
+async function openExternalUrl(url) {
+  if (typeof url !== 'string' || !url.trim()) {
+    return false;
+  }
+
+  await shell.openExternal(url.trim());
+  return true;
+}
+
+function scheduleStartupUpdateCheck() {
+  if (isDevUpdatePreviewEnabled()) {
+    void checkForUpdates({ manual: true });
+    return;
+  }
+
+  if (!getUpdateCheckEnabled()) {
+    setUpdateState({ status: 'disabled', error: null });
+    return;
+  }
+
+  if (!isUpdateCheckSupported()) {
+    setUpdateState({ status: 'unsupported', error: null });
+    return;
+  }
+
+  if (!isPackagedUpdateRuntime()) {
+    setUpdateState({ status: 'idle', error: null });
+    return;
+  }
+
+  setTimeout(() => {
+    checkForUpdates().catch((error) => {
+      setUpdateState({
+        status: 'error',
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });

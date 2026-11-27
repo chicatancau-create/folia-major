@@ -1,0 +1,136 @@
+const FILLER_REGEX = /^[^\p{L}\p{N}]+$/u;
+
+// 导出给吸收逻辑复用：块里哪几行算「真正的歌词」必须只有一个判据，
+// 两边各判一次迟早会算出不同的 firstLyricIndex。
+export const isFillerLine = (line: Line): boolean => {
+    const text = line.fullText?.trim() || '';
+    return !text || (text.length <= 8 && FILLER_REGEX.test(text));
+};
+
+// 词表永远列不全乐器和职位（指挥、绞弦琴、斯瓦希里语顾问……），所以词表只负责起头，
+// 之后靠结构继续：紧挨着署名行、且是「字段名＋冒号＋内容」形状的行同样算署名。
+//
+// 字段名放到 60 字符是因为双语署名很长（"斯瓦希里语顾问 Swahili Language Consultant"、
+// "印第安笛 Native American Flute / 排箫 Pan Flute / 盖那笛 Quena"），卡在 24 会把整条链
+// 从中间截断。放宽的安全边界不在长度上，而在这条规则本身只作用于开头块、必须紧邻词表
+// 命中、且块尾至少要连着两条——正文里的 "他说：我爱你" 三条都过不了。
+// 排除句读符号：字段名不会带句号问号，带了就是一句话。
+const COLON_SHAPED_REGEX = /^[^:：，。！？；…!?]{1,60}[:：]\s*\S/;
+
+export const isColonShaped = (line: Line): boolean => COLON_SHAPED_REGEX.test(line.fullText?.trim() || '');
+
+// 标题行经常占据第 0 行（"歌名 - 歌手"），所以不能直接从 index 0 起要求命中。
+const isHeaderLike = (line: Line, meta: { title?: string; artist?: string }): boolean => {
+    const text = line.fullText?.trim() || '';
+    if (!text) {
+        return true;
+    }
+
+    if (/\s[-–—]\s/.test(text)) {
+        return true;
+    }
+
+    return Boolean(
+        (meta.title && text.includes(meta.title.trim())) ||
+        (meta.artist && text.includes(meta.artist.trim()))
+    );
+};
+
+export interface DetectStaffBlockOptions {
+    /** 允许跳过的开头非 staff 行数上限（标题行等）。 */
+    maxHeaderLines?: number;
+    /** 一个块至少要有几条署名行才算数；单行块留给它原样显示更安全。 */
+    minStaffLines?: number;
+    /** 结构续接生效前，至少需要几条词表命中的行来确立「这里是署名块」。 */
+    minDictionaryHits?: number;
+    /** 块尾靠结构续接进来的行至少要连着几条；孤零零一条更可能是正文。 */
+    minTrailingStructuralRun?: number;
+    meta?: { title?: string; artist?: string };
+}
+
+interface AcceptedLine {
+    index: number;
+    /** 词表直接命中，而不是靠相邻结构续接进来的。 */
+    fromDictionary: boolean;
+    /** 这一行之前累积的分隔符行。 */
+    leadingFiller: number[];
+}
+
+export const detectLeadingStaffBlock = (
+    lines: Line[],
+    isStaffLine: (line: Line) => boolean,
+    options: DetectStaffBlockOptions = {}
+): StaffCreditBlock | null => {
+    const maxHeaderLines = options.maxHeaderLines ?? 2;
+    const minStaffLines = options.minStaffLines ?? 2;
+    const minDictionaryHits = options.minDictionaryHits ?? 2;
+    const minTrailingStructuralRun = options.minTrailingStructuralRun ?? 2;
+    const meta = options.meta ?? {};
+
+    let cursor = 0;
+    let headerLineCount = 0;
+
+    while (cursor < lines.length && !isStaffLine(lines[cursor])) {
+        if (isFillerLine(lines[cursor])) {
+            cursor += 1;
+            continue;
+        }
+
+        if (headerLineCount >= maxHeaderLines || !isHeaderLike(lines[cursor], meta)) {
+            return null;
+        }
+
+        headerLineCount += 1;
+        cursor += 1;
+    }
+
+    if (cursor >= lines.length) {
+        return null;
+    }
+
+    const accepted: AcceptedLine[] = [];
+    let dictionaryHits = 0;
+    let pendingFiller: number[] = [];
+    let scan = cursor;
+
+    while (scan < lines.length) {
+        const line = lines[scan];
+
+        if (isFillerLine(line)) {
+            pendingFiller.push(scan);
+            scan += 1;
+            continue;
+        }
+
+        const fromDictionary = isStaffLine(line);
+        const isStructural = dictionaryHits >= minDictionaryHits && isColonShaped(line);
+
+        if (!fromDictionary && !isStructural) {
+            break;
+        }
+
+        if (fromDictionary) {
+            dictionaryHits += 1;
+        }
+
+        accepted.push({ index: scan, fromDictionary, leadingFiller: pendingFiller });
+        pendingFiller = [];
+        scan += 1;
+    }
+
+    // 块尾只有一条结构续接进来的行时把它退回去：“他说：我爱你” 和 “指挥 Conductor：X”
+    // 在结构上没有区别，区别在于后者总是成片出现，前者是孤立的一句正文。
+    let trailingStructural = 0;
+    while (
+        trailingStructural < accepted.length &&
+        !accepted[accepted.length - 1 - trailingStructural].fromDictionary
+    ) {
+        trailingStructural += 1;
+    }
+
+    if (trailingStructural > 0 && trailingStructural < minTrailingStructuralRun) {
+        accepted.length -= trailingStructural;
+        pendingFiller = [];
+    }
+
+    // 单行块一律不处理：孤零零一条署名既不会刷屏，误判的代价却是删掉一句真歌词。

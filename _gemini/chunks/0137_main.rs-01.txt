@@ -1,0 +1,120 @@
+// packaging/windows/wallpaper-helper/src/main.rs
+// Folia Windows desktop-wallpaper helper: parents the Electron main window into the WorkerW
+// layer below the desktop icons, forwards desktop mouse input (move + left button) via Raw
+// Input, and keeps the session alive across explorer restarts. Protocol: JSONL events on
+// stdout, one-line commands on stdin (`detach`), consumed by
+// electron/windowsWallpaperController.cjs. Implementation provenance per module is noted in
+// each file header; overall licensing is AGPL-3.0 (same as Folia).
+
+mod cli;
+mod events;
+
+#[cfg(windows)]
+mod attach;
+#[cfg(windows)]
+mod message_window;
+#[cfg(windows)]
+mod monitor;
+#[cfg(windows)]
+mod mouse_forward;
+
+use cli::Command;
+use events::Event;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match cli::parse(&args) {
+        Ok(command) => run(command),
+        Err(message) => {
+            eprintln!("usage: folia-wallpaper-helper attach --hwnd <n> [--forward-mouse] [--zguard]");
+            eprintln!("       folia-wallpaper-helper move --hwnd <n>");
+            eprintln!("       folia-wallpaper-helper detach --hwnd <n>");
+            eprintln!("       folia-wallpaper-helper refresh");
+            eprintln!("error: {message}");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn run(command: Command) {
+    // Built only on/for Windows; the guard keeps `cargo test` working on other hosts.
+    #[cfg(not(windows))]
+    {
+        let _ = command;
+        events::emit(&Event::Error {
+            message: "this helper only runs on Windows".to_string(),
+            kind: None,
+        });
+        std::process::exit(2);
+    }
+
+    #[cfg(windows)]
+    run_windows(command);
+}
+
+#[cfg(windows)]
+use windows::Win32::Foundation::HWND;
+
+#[cfg(windows)]
+pub(crate) static DETACH_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+unsafe fn set_process_dpi_awareness() {
+    use windows::Win32::UI::HiDpi::{
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+    let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+}
+
+#[cfg(windows)]
+fn run_windows(command: Command) {
+    unsafe {
+        set_process_dpi_awareness();
+        match command {
+            Command::Move { hwnd } => {
+                attach::reassert_geometry(HWND(hwnd as _));
+                events::emit(&Event::Moved { hwnd });
+            }
+            Command::Refresh => {
+                if let Err(message) = attach::refresh_desktop_wallpaper() {
+                    events::emit(&Event::Error { message, kind: None });
+                    std::process::exit(1);
+                }
+                events::emit(&Event::Refreshed {});
+            }
+            Command::Detach { hwnd } => {
+                detach_and_report(hwnd);
+            }
+            Command::Attach {
+                hwnd,
+                forward_mouse,
+                zguard,
+            } => {
+                attach_resident(hwnd, forward_mouse, zguard);
+            }
+        }
+    }
+}
+
+/// One-shot detach (`detach` subcommand): un-parent and restore styles, repaint the WorkerW,
+/// then re-apply the desktop wallpaper before exiting.
+#[cfg(windows)]
+unsafe fn detach_and_report(hwnd: isize) {
+    match attach::detach_window(HWND(hwnd as _)) {
+        Ok(()) => {
+            events::emit(&Event::Detached { hwnd });
+            if let Err(message) = attach::refresh_desktop_wallpaper() {
+                events::emit(&Event::Error { message, kind: None });
+            }
+        }
+        Err(message) => {
+            events::emit(&Event::Error { message, kind: None });
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Resident attach: mount into WorkerW, install monitoring (+ optional mouse forwarding),
+/// pump messages until a `detach` line arrives on stdin.
+#[cfg(windows)]
+unsafe fn attach_resident(hwnd: isize, forward_mouse: bool, zguard: bool) {

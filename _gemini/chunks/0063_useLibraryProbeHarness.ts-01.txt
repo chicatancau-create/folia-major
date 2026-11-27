@@ -1,0 +1,90 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import type { LocalPlaylist, LocalSong } from '../../../src/types';
+import type { ProviderCollection } from '../../../src/types/onlineMusic';
+import type { HomeSurfaceProps } from '../../../src/components/app/home/homeSurfaceTypes';
+import {
+    createLocalGridViewCollection,
+    createNavidromeGridViewCollection,
+    createOnlineGridViewCollection,
+    type GridViewCollectionDescriptor,
+} from '../../../src/components/app/home/gridViewCollectionAdapters';
+import { buildLocalHomeGroups } from '../../../src/library/core/model/localHomeModel';
+import { getLocalCoverAssetUrl } from '../../../src/services/localCoverAssetUrl';
+import { useLocalLibraryCatalog, type LocalLibraryCatalogSnapshot } from '../../../src/hooks/useLocalLibraryCatalog';
+import {
+    notifyCollectionPop,
+    useCollectionNavigationStore,
+    type CollectionNavigationSnapshot,
+} from '../../../src/stores/useCollectionNavigationStore';
+import { resolveCollectionPopTo } from '../../../src/library/core/model/collectionNavigation';
+import type { CollectionNavigationOrigin } from '../../../src/library/core/contracts/collection';
+import { useOnlineProviderAccountStore } from '../../../src/stores/useOnlineProviderAccountStore';
+import { useLibrarySuiteStore } from '../../../src/library/core/state/useLibrarySuiteStore';
+import { DEFAULT_LIBRARY_SUITE_ID } from '../../../src/library/core/model/librarySuites';
+import { useLibraryBrowseSessionStore } from '../../../src/library/core/state/useLibraryBrowseSessionStore';
+import { unregisterOnlineMusicProvider } from '../../../src/services/onlineMusic/providerRegistry';
+import { DEFAULT_THEME } from '../../../src/services/baseThemes';
+import {
+    LOCAL_PLAYLIST_NAME,
+    NAVIDROME_ALBUM_ID,
+    NAVIDROME_ALBUM_SONGS,
+    NAVIDROME_DUPES_PLAYLIST_ID,
+    NAVIDROME_DUPES_PLAYLIST_SONGS,
+    NAVIDROME_PLAYLIST_ID,
+    NAVIDROME_PLAYLIST_SONGS,
+    NAVIDROME_HOME_ARTISTS,
+    ONLINE_ARTISTS,
+    ONLINE_FIXTURES,
+    PROBE_PROVIDER_A,
+    PROBE_PROVIDER_B,
+    type ArtistFixtureId,
+    type OnlineFixtureId,
+    type ProbeFixtureId,
+} from './fixtureRules';
+import { describeOnlineFixture, registerFakeProviders, resetFakeProviders } from './fakeProviders';
+import { IN_MEMORY_LOCAL_PLAYLIST, LOCAL_FIXTURE_SONGS, readLocalLibrary, seedLocalLibrary } from './localFixtures';
+import { installNavidromeShim, NAVIDROME_PROBE_CONFIG } from './navidromeShim';
+import { recordProbeCall } from './probeLog';
+import { PROBE_SURFACE_CALLBACKS, resetProbeQueue } from './probeSurfaceCallbacks';
+import { useStatusMessageStore } from '../../../src/stores/useStatusMessageStore';
+import { probeRefreshGate, releaseAllProbeRefreshGates } from './probeGates';
+import { installLibraryProbeApi } from './libraryProbeApi';
+
+// dev/probes/libraryBehavior/useLibraryProbeHarness.ts
+// 探针的「假 App」：装配 GridViewOverlayHost 需要的 surfaceProps（回调全部记账）、导航回调
+// （去掉 history 的 useAppNavigation），以及把 fixture id 换成首页同款集合描述的入口。
+
+const NAVIDROME_CONFIG_KEY = 'navidrome_config';
+const ALL_FIXTURES = [
+    ...Object.keys(ONLINE_FIXTURES),
+    'local-all',
+    'local-folder',
+    'local-playlist',
+    'local-album',
+    'navi-album',
+    'navi-playlist',
+    'navi-playlist-dupes',
+] as ProbeFixtureId[];
+const SANDBOX_ONLY: ReadonlySet<ProbeFixtureId> = new Set([
+    'local-playlist',
+    'local-album',
+    'navi-album',
+    'navi-playlist',
+    'navi-playlist-dupes',
+]);
+
+export const isProbeSandbox = (): boolean => (
+    Boolean(navigator.webdriver) || new URLSearchParams(window.location.search).has('sandbox')
+);
+
+const STATIC_CATALOG: LocalLibraryCatalogSnapshot = {
+    entities: [],
+    assignments: [],
+    ready: true,
+    reload: async () => {},
+};
+
+// 首页「歌单」页签里能看到的那几张：每日推荐在真实首页属于电台页签，不在歌单列表里。
+const buildPlaylistList = (): ProviderCollection[] => (
+    (Object.keys(ONLINE_FIXTURES) as OnlineFixtureId[])

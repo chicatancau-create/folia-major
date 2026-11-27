@@ -1,0 +1,75 @@
+// 确定性地复现「目录比搜索晚到」，不靠机器负载去撞时序。
+test('local search results pick up the entity catalog that arrives after the search', async ({ page }) => {
+    await openLocalHome(page);
+    await searchLocal(page, 'Midnight');
+
+    await page.evaluate(async () => {
+        const modulePath = '/src/stores/useSearchNavigationStore.ts';
+        const { useSearchNavigationStore } = await import(/* @vite-ignore */ modulePath);
+        const results = useSearchNavigationStore.getState().searchResults as Array<{
+            artists: Array<{ id: number; name: string }>;
+            album?: Record<string, unknown>;
+        }>;
+        useSearchNavigationStore.setState({
+            searchResults: results.map(track => ({
+                ...track,
+                artists: track.artists.map(artist => ({ id: 0, name: artist.name })),
+                album: { ...track.album, id: 0, name: '', entityId: undefined },
+            })),
+        });
+    });
+
+    await expect(searchResult(page)).toHaveCount(1);
+    await expect(page.getByRole('button', { name: 'Fixture Album' })).toBeEnabled();
+    await expect(page.getByRole('button', { name: 'Test Artist' })).toBeEnabled();
+});
+
+test('the player panel Cover tab opens the album, and Back returns to the player', async ({ page }) => {
+    await openLocalHome(page);
+    await searchLocal(page, 'Midnight');
+    await searchResult(page).click();
+    await expect.poll(async () => (await historyState(page)).view).toBe('player');
+    await expect(page.getByTestId('panel-toggle')).toBeVisible();
+
+    await page.getByTestId('panel-toggle').locator('button').last().click();
+    // 封面页是面板的默认页：歌名下面是歌手与专辑，点专辑名打开它。
+    await page.getByText('Fixture Album', { exact: true }).last().click();
+    await expect(grid(page)).toHaveAttribute('data-library-surface', 'collection');
+    await expect(grid(page).getByText('Midnight Train').first()).toBeVisible();
+    expect(await historyState(page)).toMatchObject({ view: 'home', stack: ['Fixture Album'], origin: 'player' });
+
+    await gridBack(page).click();
+    await expect(collectionLayer(page)).toHaveCount(0);
+    await expect.poll(async () => (await historyState(page)).view).toBe('player');
+    expect(await historyState(page)).toMatchObject({ hash: '#player', stack: [] });
+    await expect(page.getByTestId('panel-toggle')).toBeVisible();
+});
+
+// B11：从播放页打开的集合下面也没有首页墙（首页外壳那时已卸载，stage 随打开重新挂载）：整墙入场；‹ 回到播放页是整墙出场。
+test('[bravais] the player panel Cover tab enters the album as a whole wall, and Back exits it to the player', async ({ page }) => {
+    await openLocalHome(page);
+    await searchLocal(page, 'Midnight');
+    await selectSuite(page, 'bravais');
+    await searchResult(page).click();
+    await expect.poll(async () => (await historyState(page)).view).toBe('player');
+    await expect(page.getByTestId('panel-toggle')).toBeVisible();
+    await watchShifts(page);
+
+    await page.getByTestId('panel-toggle').locator('button').last().click();
+    await page.getByText('Fixture Album', { exact: true }).last().click();
+    await expect(bravais(page)).toHaveAttribute('data-library-surface', 'collection');
+    await expect(bravaisStage(page).locator('[data-bravais-seam-title]').first()).toHaveText('Fixture Album');
+    expect(await historyState(page)).toMatchObject({ view: 'home', stack: ['Fixture Album'], origin: 'player' });
+    await expect.poll(() => shifts(page)).toEqual(['enter']);
+    await expect(crumb(page, 'root')).toHaveText('Now Playing');
+
+    await waitForWall(page);
+    await bravaisBack(page).click();
+    await expect.poll(async () => (await historyState(page)).view).toBe('player');
+    expect(await historyState(page)).toMatchObject({ hash: '#player', stack: [] });
+    await expect.poll(() => shifts(page)).toEqual(['enter', 'exit']);
+    await expect(page.getByTestId('panel-toggle')).toBeVisible();
+});
+
+test('a nested album pops one level on browser back, and the next back leaves the collection', async ({ page }) => {
+    await openLocalHome(page);

@@ -1,0 +1,108 @@
+    const clearDragState = () => {
+        dragDepthRef.current = 0;
+        setIsDragging(false);
+    };
+
+    const handleOpenDirectory = async () => {
+        const result = await useModsStore.getState().openModsDirectory();
+        setNotice(result.ok
+            ? { kind: 'ok', text: t('mods.directoryOpened') }
+            : { kind: 'error', text: translateModError(t, result.error, 'open-directory-failed') });
+    };
+
+    // Drag-and-drop zip install: resolves the OS path of the dropped File via
+    // webUtils.getPathForFile (File.path was removed in modern Electron) and hands
+    // it to the main process for marshalling.
+    const handleDropZip = async (event: React.DragEvent) => {
+        event.preventDefault();
+        clearDragState();
+        if (!canInstall) {
+            return;
+        }
+        const file = event.dataTransfer.files?.[0];
+        if (!file || !file.name.toLowerCase().endsWith('.zip')) {
+            setNotice({ kind: 'error', text: t('mods.dropZipHint') });
+            return;
+        }
+        const filePath = window.electron?.webUtils?.getPathForFile(file);
+        if (!filePath) {
+            setNotice({ kind: 'error', text: t('mods.errors.install-no-path') });
+            return;
+        }
+        setInstalling(true);
+        try {
+            const result = await useModsStore.getState().installModFromZip(filePath);
+            setNotice(result.ok
+                ? { kind: 'ok', text: t('mods.installSuccess', { id: result.id ?? '' }) }
+                : { kind: 'error', text: translateModError(t, result.error, 'install-failed') });
+        } finally {
+            setInstalling(false);
+        }
+    };
+
+    /*
+     * Enabling a mod opens a confirmation dialog in the main process (the
+     * renderer cannot be trusted to gate code that runs with full privileges),
+     * so a toggle can come back declined. A decline is a normal user choice and
+     * stays silent; anything else is reported.
+     */
+    const handleToggleEnabled = async (modId: string, enabled: boolean) => {
+        const result = await toggleMod(modId, enabled);
+        if (result.ok || result.error === 'enable-declined') {
+            return;
+        }
+        setNotice({ kind: 'error', text: translateModError(t, result.error, 'enable-failed') });
+    };
+
+    const toggleSelected = (modId: string) => {
+        setSelectedIds((previous) => {
+            const next = new Set(previous);
+            if (next.has(modId)) {
+                next.delete(modId);
+            } else {
+                next.add(modId);
+            }
+            return next;
+        });
+    };
+
+    // Batch enable/disable: state changes sequentially so the loader applies
+    // them in order; the store refreshes itself from each response.
+    const applyBatch = async (enabled: boolean) => {
+        if (selectedIds.size === 0) {
+            return;
+        }
+        setBatchPending(true);
+        try {
+            for (const modId of selectedIds) {
+                await handleToggleEnabled(modId, enabled);
+            }
+        } finally {
+            setBatchPending(false);
+        }
+    };
+
+    const exitSelectionMode = () => {
+        setSelectionMode(false);
+        setSelectedIds(new Set());
+    };
+
+    const toolbarButtonClass = `inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40`;
+
+    const marketLink = (
+        <a
+            href={MOD_MARKET_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={openLinkExternally}
+            className={`${toolbarButtonClass} ${classes.ghostButton}`}
+            style={{ color: 'var(--text-primary)' }}
+        >
+            <Store size={12} />
+            {t('mods.market')}
+            <ExternalLink size={11} className="opacity-50" />
+        </a>
+    );
+
+    if (!bridgeAvailable) {
+        return (

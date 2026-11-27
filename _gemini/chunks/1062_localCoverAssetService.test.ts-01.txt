@@ -1,0 +1,100 @@
+import 'fake-indexeddb/auto';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { appDatabase } from '../../../src/services/appDatabase';
+import { assignImportedSongs } from '../../../src/services/localLibraryCatalogService';
+import {
+    cancelLocalCoverAssetMigration,
+    migrateLegacyLocalCoverAssetsInBackground,
+    prepareLocalCoverBlob,
+    resetLocalCoverAssetRuntime,
+} from '../../../src/services/localCoverAssetService';
+import type { LocalSong } from '../../../src/types';
+import { hashLocalCoverBlobAsync } from '../../../src/utils/localMetadataWorkerClient';
+import { hasLocalCoverBinary, removeLocalCoverBinary, writeLocalCoverBinary } from '../../../src/services/localCoverBinaryStore';
+
+// test/unit/services/localCoverAssetService.test.ts
+// Verifies one-time hashing, external deduplication, lightweight descriptors, and retry-safe migration.
+
+vi.mock('../../../src/utils/localMetadataWorkerClient', () => ({
+    hashLocalCoverBlobAsync: vi.fn(),
+}));
+
+vi.mock('../../../src/services/localCoverBinaryStore', async importOriginal => {
+    const actual = await importOriginal<typeof import('../../../src/services/localCoverBinaryStore')>();
+    return {
+        ...actual,
+        hasLocalCoverBinary: vi.fn(),
+        removeLocalCoverBinary: vi.fn(),
+        writeLocalCoverBinary: vi.fn(),
+    };
+});
+
+const buildSong = (id: string, localCoverAssetId?: string): LocalSong => ({
+    id,
+    fileName: `${id}.flac`,
+    filePath: `Music/${id}.flac`,
+    title: id,
+    titleOrigin: 'import',
+    importedMetadata: {
+        title: id,
+        titleSource: 'filename',
+        artistNames: ['Artist'],
+        albumName: 'Album',
+    },
+    duration: 1,
+    fileSize: 1,
+    mimeType: 'audio/flac',
+    addedAt: 1,
+    localCoverAssetId,
+});
+
+describe('localCoverAssetService', () => {
+    beforeEach(async () => {
+        resetLocalCoverAssetRuntime();
+        await appDatabase.delete();
+        await appDatabase.open();
+        vi.mocked(hashLocalCoverBlobAsync).mockReset();
+        vi.mocked(hasLocalCoverBinary).mockReset().mockResolvedValue(false);
+        vi.mocked(removeLocalCoverBinary).mockReset().mockResolvedValue(undefined);
+        vi.mocked(writeLocalCoverBinary).mockReset().mockImplementation(async (_assetId, blob) => ({
+            backend: 'opfs',
+            mimeType: (blob as Blob).type,
+            size: (blob as Blob).size,
+        }));
+        vi.stubGlobal('window', {
+            dispatchEvent: vi.fn(),
+            setTimeout: globalThis.setTimeout,
+        });
+        vi.stubGlobal('CustomEvent', class {
+            constructor(public type: string, public init?: CustomEventInit) {}
+        });
+    });
+
+    afterEach(async () => {
+        vi.restoreAllMocks();
+        vi.unstubAllGlobals();
+        await appDatabase.delete();
+    });
+
+    it('hashes a shared cover once and stores one external payload for two song references', async () => {
+        const assetId = `sha256:${'1'.repeat(64)}`;
+        const cover = new Blob(['same-cover'], { type: 'image/png' });
+        vi.mocked(hashLocalCoverBlobAsync).mockResolvedValue({ cover, coverAssetId: assetId });
+
+        const prepared = await prepareLocalCoverBlob(cover);
+        await assignImportedSongs([
+            buildSong('one', prepared?.assetId),
+            buildSong('two', prepared?.assetId),
+        ]);
+
+        expect(hashLocalCoverBlobAsync).toHaveBeenCalledOnce();
+        expect(writeLocalCoverBinary).toHaveBeenCalledOnce();
+        expect(await appDatabase.local_cover_assets.count()).toBe(1);
+        expect(await appDatabase.local_music.toArray()).toEqual(expect.arrayContaining([
+            expect.objectContaining({ localCoverAssetId: assetId }),
+            expect.objectContaining({ localCoverAssetId: assetId }),
+        ]));
+        expect(await appDatabase.local_cover_assets.get(assetId)).not.toHaveProperty('blob');
+    });
+
+    it('infers the MIME type for a folder cover File whose browser type is empty', async () => {

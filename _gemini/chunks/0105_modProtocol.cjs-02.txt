@@ -1,0 +1,50 @@
+const attachModProtocolHandler = (protocol, resolveModDirectory, resolvePickedFile = () => null) => {
+    protocol.handle(SCHEME, (request) => {
+        try {
+            const url = new URL(request.url);
+            if (request.method !== 'GET' || url.host === '') {
+                return new Response('Bad request', { status: 400 });
+            }
+            if (url.host === PICKED_FILES_HOST) {
+                const token = decodePathSegment(url.pathname.split('/').filter(Boolean)[0] ?? '');
+                const filePath = token ? resolvePickedFile(token) : null;
+                return filePath ? servePickedFile(request, filePath) : new Response('Unknown file', { status: 404 });
+            }
+            const modId = decodePathSegment(url.host);
+            const modDirectory = modId ? resolveModDirectory(modId) : null;
+            if (!modDirectory) {
+                return new Response('Unknown mod', { status: 404 });
+            }
+
+            const segments = url.pathname.split('/').filter(Boolean).map(decodePathSegment);
+            if (segments.some((segment) => segment === null || segment === '..' || segment.includes('\\') || path.isAbsolute(segment))) {
+                return new Response('Invalid path', { status: 400 });
+            }
+            const relativePath = segments.join('/');
+            const extension = path.extname(relativePath).toLowerCase();
+            if (!relativePath || !SERVABLE_EXTENSIONS.has(extension)) {
+                return new Response('Forbidden file type', { status: 403 });
+            }
+
+            const absolutePath = path.join(modDirectory, relativePath);
+            if (!absolutePath.startsWith(modDirectory + path.sep)) {
+                return new Response('Forbidden', { status: 403 });
+            }
+
+            const data = fs.readFileSync(absolutePath);
+            return new Response(data, {
+                status: 200,
+                headers: {
+                    'Content-Type': CONTENT_TYPES[extension],
+                    // Contributions are dev-local files; never let the browser
+                    // or proxies cache a stale mod version across reloads.
+                    'Cache-Control': 'no-store',
+                },
+            });
+        } catch (error) {
+            return new Response(`Mod protocol error: ${String(error && error.message)}`, { status: 500 });
+        }
+    });
+};
+
+module.exports = { PICKED_FILES_HOST, SCHEME, MOD_PROTOCOL_PRIVILEGED_SCHEME, attachModProtocolHandler };

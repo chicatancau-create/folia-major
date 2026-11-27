@@ -1,0 +1,93 @@
+            const response = await open(channel);
+
+            expect(response.status).toBe(502);
+            expect(state.storage.deleteAlarm).toHaveBeenCalled();
+        });
+    });
+
+    describe('poll', () => {
+        const eventsOf = async (response: Response) =>
+            ((await response.json()) as { events: Array<{ type: string }> }).events.map(event => event.type);
+
+        it('answers with the whole event list, not the new ones', async () => {
+            // 🔴 调用方是无状态的：它每次都把会话重建成 `waiting`。只回增量会让它永远停在 801，
+            // 用户扫了码界面却毫无反应。
+            const broker = createBroker();
+            const channel = new QqQrChannel(createState(), {}, broker.connect);
+            await open(channel);
+
+            broker.deliver(publish('scanned', {}));
+            await tick();
+
+            expect(await eventsOf(await call(channel, '/poll', { budgetMs: 0 }))).toEqual(['waiting', 'scanned']);
+        });
+
+        it('holds the request open until something the caller does not know about happens', async () => {
+            const broker = createBroker();
+            const channel = new QqQrChannel(createState(), {}, broker.connect);
+            await open(channel);
+
+            let settled = false;
+            const pending = call(channel, '/poll', { budgetMs: 5_000 }).then(response => {
+                settled = true;
+                return response;
+            });
+            await tick();
+            // `waiting` 已经在列表里，但它正是调用方重建会话时就假定的状态，不值得叫醒它。
+            expect(settled).toBe(false);
+
+            broker.deliver(publish('scanned', {}));
+
+            expect(await eventsOf(await pending)).toEqual(['waiting', 'scanned']);
+        });
+
+        it('gives up at the budget rather than holding the request forever', async () => {
+            const broker = createBroker();
+            const channel = new QqQrChannel(createState(), {}, broker.connect);
+            await open(channel);
+
+            expect(await eventsOf(await call(channel, '/poll', { budgetMs: 20 }))).toEqual(['waiting']);
+        });
+
+        it('reports a timeout for a channel that has no connection', async () => {
+            // DO 被回收过就没有 socket 了，这个二维码已经废了。重连没有意义（那是一条新的 MQTT
+            // 会话，扫码事件不会重来），所以如实说超时，让用户看到可重试的「已过期」而不是死转。
+            const channel = new QqQrChannel(createState(), {}, createBroker().connect);
+
+            expect(await eventsOf(await call(channel, '/poll', { budgetMs: 0 }))).toEqual(['timeout']);
+        });
+
+        it('keeps replaying the terminal event until the channel is released', async () => {
+            // 交换失败重试时还得能再拿到同一份 payload；停止投递的时机是调用方明确 `/close`。
+            const broker = createBroker();
+            const channel = new QqQrChannel(createState(), {}, broker.connect);
+            await open(channel);
+            broker.deliver(publish('cookies', { cookies: {} }));
+            await tick();
+
+            expect(await eventsOf(await call(channel, '/poll', { budgetMs: 0 }))).toContain('cookies');
+            expect(await eventsOf(await call(channel, '/poll', { budgetMs: 0 }))).toContain('cookies');
+        });
+    });
+
+    describe('image', () => {
+        it('hands back the code the channel was opened with', async () => {
+            const channel = new QqQrChannel(createState(), {}, createBroker().connect);
+            await open(channel);
+
+            const body = (await (await call(channel, '/image')).json()) as { image: string };
+
+            expect(body.image).toBe('data:image/png;base64,AAAA');
+        });
+
+        it('answers 404 rather than an empty code when the channel is gone', async () => {
+            const channel = new QqQrChannel(createState(), {}, createBroker().connect);
+
+            expect((await call(channel, '/image')).status).toBe(404);
+        });
+    });
+
+    describe('release', () => {
+        it('closes the socket and disarms the alarm on close', async () => {
+            const broker = createBroker();
+            const state = createState();

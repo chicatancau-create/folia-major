@@ -1,0 +1,72 @@
+            useWallHandoffStore.getState().begin({ direction: 'from-lattice', mode: 'flip', seeThrough: null, timing: { ...WALL_HANDOFF_TIMING } });
+            window.__homeProbe!.remount();
+            requestAnimationFrame(tick);
+        });
+        await expect.poll(() => page.evaluate(() => (window as unknown as { __expandedAt?: string | null }).__expandedAt), { timeout: 10_000 })
+            .toBe('opening');
+        expect(await page.evaluate(() => (window as unknown as { __phases: string[] }).__phases)).toEqual(expect.arrayContaining(['flipping', 'opening']));
+        await expect(stage(page)).not.toHaveAttribute('data-wall-handoff', /.*/, { timeout: 10_000 });
+        await expect(page.locator('[data-bravais-expanded]')).toHaveAttribute('data-library-entry', entry);
+        await expect.poll(() => isInViewport(page)).toBe(true);
+    });
+
+    test('nothing is forced open on a layer where the remembered song is not playing', async ({ mount, page }) => {
+        await mountBravais(mount, page);
+        await openCard(page);
+        const { card, playbackKey } = await expandSong(page);
+        await card.locator('[data-bravais-action="play"]').dispatchEvent('click');
+        await setNowPlaying(page, playbackKey, true);
+
+        // 这一层里没有正在播放的歌（换成了别处的歌）：回来时不展开。
+        await setNowPlaying(page, 'online:elsewhere:1', true);
+        await page.evaluate(() => window.__homeProbe!.remount());
+        await settled(page);
+        await expect(page.locator('.bravais-tile[data-library-entry]').first()).toBeAttached();
+        await page.waitForTimeout(400);
+        await expect(page.locator('[data-bravais-expanded]')).toHaveCount(0);
+    });
+});
+
+test.describe('[grid] stay here', () => {
+    test('the playing card pauses and resumes under stay here, and plays as before otherwise', async ({ mount, page }) => {
+        await mountHome(mount, page);
+        expect(await page.evaluate(() => window.__homeProbe!.open('owned'))).toBe(true);
+        const buttons = page.locator('[data-library-renderer="grid"] [data-grid-card-play]');
+        await expect(buttons.first()).toBeAttached({ timeout: 15_000 });
+
+        await clearLog(page);
+        await buttons.first().dispatchEvent('click');
+        await expect.poll(async () => (await calls(page, 'playSong')).length).toBe(1);
+        const playbackKey = (await calls(page, 'playSong'))[0].ids[0];
+
+        // 播放后进入播放页（默认）：卡片照旧是播放键，再点仍是立即播放。
+        await setNowPlaying(page, playbackKey, true);
+        await expect(page.locator('[data-grid-card-play="playing"]')).toHaveCount(0);
+
+        // 留在原处：正在播放的那张变成暂停，点了切换播放状态。
+        await setEntryView(page, 'stay');
+        const playing = page.locator('[data-grid-card-play="playing"]').first();
+        await expect(playing).toBeAttached();
+        await expect(playing).toHaveAttribute('title', 'Pause');
+        await expect(playing.locator('svg.lucide-pause')).toHaveCount(1);
+        await clearLog(page);
+        await playing.dispatchEvent('click');
+        await expect.poll(async () => (await calls(page, 'togglePlayback')).length).toBe(1);
+        expect(await calls(page, 'playSong')).toHaveLength(0);
+
+        await setNowPlaying(page, playbackKey, false);
+        const paused = page.locator('[data-grid-card-play="paused"]').first();
+        await expect(paused).toHaveAttribute('title', 'Play');
+        await paused.dispatchEvent('click');
+        await expect.poll(async () => (await calls(page, 'togglePlayback')).length).toBe(2);
+        expect(await calls(page, 'playSong')).toHaveLength(0);
+
+        // 别的卡仍是立即播放。
+        await page.locator('[data-grid-card-play="play"]').first().dispatchEvent('click');
+        await expect.poll(async () => (await calls(page, 'playSong')).length).toBe(1);
+
+        // 换回播放页：不再有暂停键。
+        await setEntryView(page, 'player');
+        await expect(page.locator('[data-grid-card-play="playing"], [data-grid-card-play="paused"]')).toHaveCount(0);
+    });
+});

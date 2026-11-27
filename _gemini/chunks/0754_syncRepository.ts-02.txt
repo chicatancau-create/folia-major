@@ -1,0 +1,128 @@
+const areThemeBucketsEqual = (
+    localBucket: ReturnType<typeof buildThemeBucketSummaries>[number],
+    remoteBucket: ReturnType<typeof buildThemeBucketSummaries>[number],
+) => (
+    localBucket.count === remoteBucket.count
+    && localBucket.hash === remoteBucket.hash
+    && localBucket.updatedAt === remoteBucket.updatedAt
+);
+
+const areDualThemesEqual = (left: DualTheme, right: DualTheme) => (
+    JSON.stringify(sanitizeDualTheme(left)) === JSON.stringify(sanitizeDualTheme(right))
+);
+
+const isThemeWatermarkFresh = (
+    watermark: ThemeSyncWatermark | null,
+    remoteState: SyncRemoteState,
+    localRegistrySignature: string,
+) => (
+    watermark !== null
+    && watermark.remoteThemesUpdatedAt === remoteState.themesUpdatedAt
+    && watermark.remoteThemeCount === remoteState.themeCount
+    && watermark.localRegistrySignature === localRegistrySignature
+);
+
+export const fetchRemoteSyncState = async (): Promise<SyncRemoteState | null> => {
+    const config = getConfiguredSync();
+    if (!config) {
+        return null;
+    }
+
+    const state = await getRemoteState(config);
+    if (!state) {
+        throw new Error('Invalid sync state response');
+    }
+    return state;
+};
+
+export const fetchRemoteSettingsIfNewer = async (
+    localUpdatedAt: string | null,
+    remoteState?: SyncRemoteState | null,
+): Promise<SyncedSettingsRecord | null> => {
+    const config = getConfiguredSync();
+    if (!config) {
+        return null;
+    }
+    if (remoteState && !isRemoteNewer(remoteState.settingsUpdatedAt, localUpdatedAt)) {
+        return null;
+    }
+
+    const remoteSettings = await getRemoteSettings(config);
+    if (!remoteSettings || !isRemoteNewer(remoteSettings.updatedAt, localUpdatedAt)) {
+        return null;
+    }
+
+    return remoteSettings;
+};
+
+export const pushRemoteSettings = async (record: SyncedSettingsRecord) => {
+    const config = getConfiguredSync();
+    if (!config) {
+        return false;
+    }
+
+    await putRemoteSettings(config, record);
+    setSyncStatus({ state: 'success', lastSyncAt: new Date().toISOString(), lastError: null });
+    return true;
+};
+
+const saveRemoteThemeToLocalCache = async (
+    record: SyncedThemeRecord,
+    preferredCacheKey?: string,
+    skipRegistryUpdate = false,
+) => {
+    const cacheKey = preferredCacheKey ?? getThemeCacheKeyFromFingerprint(record.fingerprint);
+    if (!cacheKey) {
+        return null;
+    }
+
+    await saveToCache(cacheKey, sanitizeDualTheme(record.theme));
+    const registryRecord = {
+        fingerprint: record.fingerprint,
+        cacheKey,
+        updatedAt: record.updatedAt,
+        source: record.source,
+    };
+    if (!skipRegistryUpdate) {
+        await upsertThemeSyncRecord(registryRecord);
+    }
+    return registryRecord;
+};
+
+export const getSyncedThemeForSong = async (song: SongResult | null): Promise<DualTheme | null> => {
+    const config = getConfiguredSync();
+    if (!config) {
+        return null;
+    }
+
+    const fingerprints = createSongSyncFingerprintCandidates(song);
+    if (fingerprints.length === 0) {
+        return null;
+    }
+
+    const records = await getRemoteThemes(config, fingerprints);
+    const recordByFingerprint = new Map(records.map(record => [record.fingerprint, record]));
+    const matched = fingerprints.map(fingerprint => recordByFingerprint.get(fingerprint)).find(Boolean);
+    if (!matched) {
+        return null;
+    }
+
+    const theme = sanitizeDualTheme(matched.theme);
+    if (song?.id != null) {
+        await saveToCache(`dual_theme_${getPlaybackSongKey(song)}`, theme);
+    }
+    await saveRemoteThemeToLocalCache(matched);
+    return theme;
+};
+
+export const saveSyncedThemeForSong = async (
+    song: SongResult | null,
+    theme: DualTheme,
+    source: SyncedThemeSource,
+) => {
+    const config = getConfiguredSync();
+    const fingerprint = createSongSyncFingerprint(song);
+    const updatedAt = new Date().toISOString();
+    if (fingerprint) {
+        await registerThemeSyncRecordForSong(song, source, updatedAt);
+    }

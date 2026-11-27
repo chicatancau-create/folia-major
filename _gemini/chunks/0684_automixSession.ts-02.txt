@@ -1,0 +1,74 @@
+ * a consistent 100-150ms, and all of it used to come off the front of the blend. Letting go a little
+ * early instead costs the outgoing track the same amount off its very end - underneath a fade that has
+ * already finished, so nothing is lost.
+ */
+const RELEASE_MARGIN_SEC = 0.25;
+
+/** Long enough for the last scheduled curve point to be consumed before the deck is torn down. */
+const FADE_CLEANUP_MARGIN_MS = 150;
+/** A refused blend still has to get the outgoing deck to silence without a click. */
+const CUT_SECONDS = 0.05;
+/** How often the balance correction re-reads the two decks during a blend. */
+const BALANCE_INTERVAL_MS = 100;
+/** Slow enough that the correction is never heard arriving. */
+const BALANCE_RAMP_SEC = 0.4;
+/** Nothing smaller than this is worth moving a gain for. */
+const BALANCE_STEP_DB = 0.75;
+/**
+ * Longest the incoming deck may be held silent to land the handover where it was planned.
+ *
+ * The hold is what turns "the deck started when it managed to" into "the blend starts where the
+ * plan said", and the gap it is closing is the release round trip - a tenth of a second or two.
+ * Capped because everything waited is taken off the outgoing track's remaining tail, so a hold that
+ * grew unbounded would shorten the blend it exists to place.
+ */
+const MAX_ALIGN_HOLD_SEC = 1;
+
+export interface AutomixSessionPorts {
+    getContext: () => AudioContext | null;
+    getElement: (deck: AutomixDeckId) => HTMLAudioElement | null;
+    getChain: (deck: AutomixDeckId) => AutomixDeckChain | null;
+    /** Hands the deck role over: repoints the app's audio ref and rebinds the src of both decks. */
+    onActiveDeckChange: (deck: AutomixDeckId) => void;
+    /**
+     * Pins the outgoing source on the deck that is fading out; null once it is released. `harvest` is
+     * true on every ordinary settle (the outgoing deck played a whole tail and its reading is worth
+     * keeping) and false only when a transition is cancelled back onto the outgoing deck - nothing
+     * played out there, so recording the deck would file away a track that never actually finished.
+     */
+    onTailSrcChange: (src: string | null, opts?: { harvest?: boolean }) => void;
+    /**
+     * Holds the app's autoplay while the incoming deck loads, until the blend is actually due.
+     *
+     * The deck still takes its source and buffers it - only pressing play is deferred. Released
+     * from exactly one place, `setAutoplayHold`, so no path can leave the app silently held.
+     */
+    onAutoplayHoldChange: (held: boolean) => void;
+    /** Runs the queue's ordinary advance, early. */
+    advanceTrack: () => void;
+    /**
+     * Separated stems for one named track, or null when there are none.
+     *
+     * A function rather than a field on the request because separation finishes on its own clock: a plan
+     * is made up to half a minute before it runs, and stems that arrive inside that gap should still be
+     * used. Read once, at the moment the gesture is scheduled.
+     *
+     * Takes the playback key rather than a role, because the caller cannot answer "which track is the
+     * outgoing one" at that moment - by the time a gesture is scheduled the app has advanced, so its idea
+     * of the current song is the INCOMING one. The session is the only place that still holds both
+     * identities from arm time, so it names them. See `getStemsByKey`.
+     */
+    getStems?: (key: string | null, role: 'tail' | 'head') => TrackStems | null;
+}
+
+export interface AutomixTransitionRequest {
+    /** Seconds into the outgoing track. */
+    time: number;
+    /** The source the outgoing deck is playing; pinned to it across the swap. */
+    audioSrc: string;
+    from: TransitionTrack;
+    to: TransitionTrack;
+    /** Which strategy plans this song change, and the crossfade mode's length setting. */
+    settings: TransitionSettings;
+    /** Playback key of the track the queue will advance to, checked again before the ramp. */
+    nextKey: string;

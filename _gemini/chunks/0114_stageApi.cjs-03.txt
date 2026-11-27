@@ -1,0 +1,112 @@
+    const configuredSource = store.get(stageModeSourceSettingKey);
+    if (configuredSource === 'now-playing') return 'now-playing';
+    if (configuredSource === 'playercap') return 'playercap';
+    return 'stage-api';
+  };
+
+  const isStageEnabled = () => isStageModeEnabled() && getStageModeSource() === 'stage-api';
+
+  const getStageToken = ({ generateIfMissing = false } = {}) => {
+    const existing = store.get(stageApiTokenSettingKey);
+    if (typeof existing === 'string' && existing.trim().length > 0) {
+      return existing;
+    }
+
+    if (!generateIfMissing) {
+      return null;
+    }
+
+    const nextToken = crypto.randomBytes(32).toString('base64url');
+    store.set(stageApiTokenSettingKey, nextToken);
+    logStage('info', 'Generated Stage bearer token.');
+    return nextToken;
+  };
+
+  const getStageRootDirectory = () => path.join(app.getPath('userData'), 'stage');
+  const getStageSessionsDirectory = () => path.join(getStageRootDirectory(), 'sessions');
+  const getStageSessionDirectory = (sessionId) => path.join(getStageSessionsDirectory(), sessionId);
+
+  const getCurrentStageMediaPath = (kind) => {
+    if (kind === 'audio') {
+      return stageActiveSessionFiles.audioPath;
+    }
+
+    if (kind === 'cover') {
+      return stageActiveSessionFiles.coverPath;
+    }
+
+    throw new Error(`Unknown stage media kind: ${kind}`);
+  };
+
+  const buildStageMediaUrl = (kind, version) => {
+    const baseUrl = `http://127.0.0.1:${getConfiguredStagePort()}/stage/media/current/${kind}`;
+    if (!version) {
+      return baseUrl;
+    }
+    return `${baseUrl}?v=${encodeURIComponent(String(version))}`;
+  };
+
+  const buildStageSessionMediaUrl = (sessionId, kind, version) => {
+    const encodedSessionId = encodeURIComponent(String(sessionId));
+    const baseUrl = `http://127.0.0.1:${getConfiguredStagePort()}/stage/media/session/${encodedSessionId}/${kind}`;
+    if (!version) {
+      return baseUrl;
+    }
+    return `${baseUrl}?v=${encodeURIComponent(String(version))}`;
+  };
+
+  const withStageInputMetadata = (payload) => ({
+    ...STAGE_INPUT_METADATA,
+    ...payload,
+  });
+
+  const withStagePlayerInsideOutMetadata = (payload) => ({
+    ...STAGE_PLAYER_INSIDE_OUT_METADATA,
+    ...payload,
+  });
+
+  const withStagePlayerOutsideInMetadata = (payload) => ({
+    ...STAGE_PLAYER_OUTSIDE_IN_METADATA,
+    ...payload,
+  });
+
+  const buildStageStatus = () => withStageInputMetadata({
+    enabled: isStageEnabled(),
+    modeEnabled: isStageModeEnabled(),
+    source: isStageModeEnabled() ? getStageModeSource() : null,
+    port: getConfiguredStagePort(),
+    token: getStageToken(),
+    activeEntryKind: stageActiveEntryKind,
+    lyricsSession: stageLyricsSession,
+    mediaSession: stageMediaSession,
+  });
+
+  const normalizeStageNumber = (value, fallback = 0) => {
+    const numericValue = Number(value);
+    return Number.isFinite(numericValue) ? numericValue : fallback;
+  };
+
+  const normalizeStageInteger = (value, fallback = 0) => Math.floor(normalizeStageNumber(value, fallback));
+
+  const normalizeStagePlayerContext = (value) =>
+    STAGE_PLAYER_CONTEXT_VALUES.has(value) ? value : 'normal-playback';
+
+  const normalizeStagePlayerState = (value) =>
+    STAGE_PLAYER_STATE_VALUES.has(value) ? value : 'IDLE';
+
+  const buildStagePlayerControlCapabilities = (context, current, provided = {}) => {
+    const hasCurrent = Boolean(current);
+    const canControlTransport = context !== 'external-playback-source' && hasCurrent;
+    const isNormalPlayback = context === 'normal-playback';
+
+    return {
+      play: Boolean(provided.play ?? canControlTransport),
+      pause: Boolean(provided.pause ?? canControlTransport),
+      resume: Boolean(provided.resume ?? canControlTransport),
+      seek: Boolean(provided.seek ?? canControlTransport),
+      previous: Boolean(isNormalPlayback && provided.previous),
+      next: Boolean(isNormalPlayback && provided.next),
+    };
+  };
+
+  const buildStagePlayerQueueCapabilities = (context, provided = {}) => {

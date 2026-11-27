@@ -1,0 +1,118 @@
+import { colorWithAlpha, parseColorChannels } from '../colorMix';
+import {
+    buildPendoloClockworkPalette,
+    resolvePendoloClockworkAnchors,
+    type PendoloClockworkFrameInput,
+} from './pendoloClockworkScene';
+
+// src/components/visualizer/pendolo/pendoloClockworkMeshes.ts
+// Cached local-space mesh with per-vertex partId; one draw, uniform transform table.
+
+/** x,y,rgba,partId */
+export const PENDOLO_MESH_STRIDE = 7;
+export const PENDOLO_MAX_PARTS = 32;
+/** Canvas2D's default miterLimit; sharper joins are bevelled, as Canvas2D does. */
+const PENDOLO_MITER_LIMIT = 10;
+
+export interface PendoloMotionSample {
+    escapementAngle: number;
+    phase: number;
+    bassOscillation: number;
+    secondGearAngle: number;
+}
+
+export interface PendoloCachedPart {
+    /** World-space origin for local vertices (supports planetary orbit). */
+    getOrigin: (motion: PendoloMotionSample) => { x: number; y: number };
+    /** Spin around origin in radians. */
+    getRotation: (motion: PendoloMotionSample) => number;
+}
+
+export interface PendoloCachedScene {
+    key: string;
+    data: Float32Array;
+    parts: PendoloCachedPart[];
+    vertexCount: number;
+}
+
+class PendoloMeshBuilder {
+    private data: number[] = [];
+
+    private activePartId = 0;
+
+    get vertexCount() {
+        return this.data.length / PENDOLO_MESH_STRIDE;
+    }
+
+    toFloat32() {
+        return new Float32Array(this.data);
+    }
+
+    setActivePartId(partId: number) {
+        this.activePartId = partId;
+    }
+
+    private pushVert(x: number, y: number, r: number, g: number, b: number, a: number) {
+        this.data.push(x, y, r, g, b, a, this.activePartId);
+    }
+
+    private pushTri(
+        ax: number, ay: number,
+        bx: number, by: number,
+        cx: number, cy: number,
+        r: number, g: number, b: number, a: number,
+    ) {
+        this.pushVert(ax, ay, r, g, b, a);
+        this.pushVert(bx, by, r, g, b, a);
+        this.pushVert(cx, cy, r, g, b, a);
+    }
+
+    appendLine(
+        x0: number, y0: number, x1: number, y1: number,
+        width: number, rgba: [number, number, number, number],
+        extend = 0,
+    ) {
+        const dx = x1 - x0;
+        const dy = y1 - y0;
+        const len = Math.hypot(dx, dy);
+        if (len < 1e-6) return;
+        const ux = dx / len;
+        const uy = dy / len;
+        const hw = width * 0.5;
+        const nx = -uy * hw;
+        const ny = ux * hw;
+        const ax = x0 - ux * extend;
+        const ay = y0 - uy * extend;
+        const bx = x1 + ux * extend;
+        const by = y1 + uy * extend;
+        const [r, g, b, a] = rgba;
+        this.pushTri(ax + nx, ay + ny, ax - nx, ay - ny, bx + nx, by + ny, r, g, b, a);
+        this.pushTri(ax - nx, ay - ny, bx - nx, by - ny, bx + nx, by + ny, r, g, b, a);
+    }
+
+    /**
+     * Strokes a polyline the way Canvas2D does by default: miter joins (falling back to a bevel
+     * past a miter limit of 10) and butt caps. Neighbouring segments share their join vertices, so
+     * a translucent stroke covers every pixel once; overlapping the segments instead blends the
+     * joints twice and they show up as brighter dots.
+     */
+    appendPolyline(
+        points: Array<{ x: number; y: number }>,
+        width: number,
+        rgba: [number, number, number, number],
+        closed = false,
+    ) {
+        // Coincident points would give a zero-length segment with no direction.
+        const pts = points.filter((point, index) => {
+            const previous = index > 0 ? points[index - 1] : null;
+            return !previous || Math.hypot(point.x - previous.x, point.y - previous.y) > 1e-6;
+        });
+        if (closed && pts.length > 2) {
+            const first = pts[0];
+            const last = pts[pts.length - 1];
+            if (Math.hypot(first.x - last.x, first.y - last.y) <= 1e-6) pts.pop();
+        }
+        const n = pts.length;
+        if (n < 2) return;
+        const hw = width * 0.5;
+        const segmentCount = closed ? n : n - 1;

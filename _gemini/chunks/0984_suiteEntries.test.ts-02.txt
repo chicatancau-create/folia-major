@@ -1,0 +1,47 @@
+                expect(isLazyStageValue(source, value), `${suiteId}: stage ${value}`).toBe(true);
+            }
+        }
+    });
+
+    it('the stage check tells lazy stages from eager ones', () => {
+        const lines = (...parts: string[]) => parts.join('\n');
+        const lazy = [
+            lines("const S = React.lazy(() => import('./Stage'));", "export default { id: 'x', stage: S, surfaces: {} };"),
+            lines("const S = ON ? React.lazy(() => import('./Stage')) : undefined;", 'const m = {', '    stage: S,', '};'),
+            lines('const m = {', "    stage: React.lazy(() => import('./Stage')),", '};'),
+            lines("const stage = React.lazy(() => import('./Stage'));", 'const m = {', '    stage,', '};'),
+        ];
+        const eager = [
+            lines('const S = () => null;', 'const m = {', '    stage: S,', '};'),
+            lines('const S = React.memo(() => null);', 'const m = {', '    stage: S,', '};'),
+            lines('const m = {', '    stage: () => null,', '};'),
+            lines('const m = {', '    stage: ON ? S : undefined,', '};'),
+            lines('const m = {', '    stage: Missing', '};'),
+        ];
+        for (const source of [...lazy, ...eager]) expect(stageValues(source), source).toHaveLength(1);
+        for (const source of lazy) expect(isLazyStageValue(source, stageValues(source)[0]), source).toBe(true);
+        for (const source of eager) expect(isLazyStageValue(source, stageValues(source)[0]), source).toBe(false);
+        // 注释里的字样与别的属性不算 stage。
+        expect(stageValues(lines('// stage: Eager,', '/* stage: Eager */', 'const m = { backstage: 1, stageName: 2 };'))).toEqual([]);
+    });
+
+    it('the default suite imports eagerly only what the first screen and the morph need', () => {
+        const relativeImports = staticValueImports(read(entryOf(DEFAULT_SUITE))).filter(source => source.startsWith('.'));
+        expect(relativeImports.filter(source => !DEFAULT_SUITE_EAGER_IMPORTS.includes(source))).toEqual([]);
+    });
+
+    it('keeps the TUI out of production builds', () => {
+        const source = read(entryOf('tui'));
+        expect(source).toContain("const ENABLE_TUI = import.meta.env.DEV && import.meta.env.VITE_LIBRARY_TUI === 'true';");
+        for (const component of ['LibraryTuiView', 'LibraryTuiHome', 'LibraryTuiArtist', 'LibraryTuiAccount']) {
+            expect(source).toContain(`const ${component} = ENABLE_TUI ? React.lazy(() => import('./${component}')) : null;`);
+        }
+        expect(source).toContain('available: ENABLE_TUI,');
+    });
+
+    it('has no barrel files that would pull a suite in sideways', () => {
+        const barrels = readdirSync(path.join(ROOT, 'src/library'), { recursive: true, withFileTypes: true })
+            .filter(entry => entry.isFile() && /^index\.tsx?$/.test(entry.name));
+        expect(barrels).toEqual([]);
+    });
+});

@@ -1,0 +1,63 @@
+        expect(plan.upsert?.body).toContain('Folia 版本号');
+        expect(plan.upsert?.body).toContain('报错信息');
+    });
+
+    it('does not ask UI interaction bugs for console errors', () => {
+        const body = filledBugBody.replace(/```[\s\S]*?```/, '');
+        const plan = decide({ title: '[BUG] 命令窗口方向键不滚动', body, labels: ['bug'] }, { llm: { status: 'ok', value: llmValue({ module: 'command', needsErrorLog: false }) } });
+        expect(plan.labelsAdd).not.toContain('needs-info');
+        expect(plan.labelsAdd).toContain('module: command');
+    });
+
+    it('replies to provider requests with the fixed text and never closes them', () => {
+        const plan = decide({ title: '[FEATURE] 希望支持 Apple Music', body: '想在 Folia 里听 Apple Music', labels: ['enhancement'] }, {
+            llm: { status: 'ok', value: llmValue({ type: 'provider_request', closeSuggestion: 'out_of_scope', closeConfidence: 1, outOfScopeTopic: 'mobile-tv-native' }) },
+        });
+        expect(plan.close).toBeNull();
+        expect(plan.labelsAdd).toEqual(expect.arrayContaining(['provider-request', 'module: omni']));
+        expect(plan.upsert?.body).toContain('添加新的平台需要对应平台的 API 后端');
+        expect(plan.upsert?.body).toContain('Apple Music 平台短期内不会支持');
+    });
+
+    it('falls back to keyword detection for provider requests without the LLM', () => {
+        const plan = decide({ title: '[FEATURE] 能不能 加个 喜马拉雅 啊', body: '', labels: ['enhancement'] }, { llm: null });
+        expect(plan.labelsAdd).toContain('provider-request');
+        expect(plan.upsert?.body).not.toContain('Apple Music');
+    });
+
+    it('links in-progress platform work', () => {
+        const plan = decide({ title: '[FEATURE] 支持 Spotify', body: '希望接入 Spotify 账号', labels: ['enhancement'] }, { llm: null });
+        expect(plan.upsert?.body).toContain('#507');
+    });
+
+    it('closes an empty bug only when the LLM agrees', () => {
+        const empty = { title: '[BUG] ', body: '', labels: ['bug'] };
+        expect(decide(empty, { llm: null }).close).toBeNull();
+        expect(decide(empty, { llm: null }).labelsAdd).toContain('needs-info');
+        const plan = decide(empty, { llm: { status: 'ok', value: llmValue({ closeSuggestion: 'invalid', closeConfidence: 0.97 }) } });
+        expect(plan.close).toEqual({ reason: 'invalid', stateReason: 'not_planned' });
+    });
+
+    it('closes a confirmed duplicate but only mentions an unconfirmed one', () => {
+        const value = llmValue({ duplicateOf: 492, duplicateConfidence: 0.95 });
+        const issue = { title: '[BUG] 歌手页进入专辑后返回错误', body: filledBugBody, labels: ['bug'] };
+        const target = { number: 492, open: true, isPullRequest: false };
+        const confirmed = decide(issue, { llm: { status: 'ok', value }, candidateNumbers: [492], duplicate: { target, confirmed: true, confidence: 0.95 } });
+        expect(confirmed.close?.reason).toBe('duplicate');
+        const unconfirmed = decide(issue, { llm: { status: 'ok', value }, candidateNumbers: [492], duplicate: { target, confirmed: false, confidence: 0.4 } });
+        expect(unconfirmed.close).toBeNull();
+        expect(unconfirmed.upsert?.body).toContain('#492');
+        expect(unconfirmed.blocked.map((item: { reason: string }) => item.reason)).toContain('duplicate');
+    });
+
+    it('does not close anything in dry-run mode', () => {
+        const plan = decide({ title: '[QR login] qq login failed', body: qrReport('0.7.10') }, { llm: { status: 'skipped' }, mode: 'dry-run' });
+        expect(plan.close).toBeNull();
+        expect(plan.blocked[0].blockedBy).toContain('当前模式为 dry-run');
+    });
+
+    it('adds a TL;DR to long issues and keeps it across follow-ups', () => {
+        const body = `**Bug 描述**\n${'很长的描述。'.repeat(300)}`;
+        const plan = decide({ title: '[BUG] 长', body, labels: ['bug'] }, { llm: { status: 'ok', value: llmValue({ tldr: ['要点一', '要点二'] }) } });
+        expect(plan.upsert?.body).toContain('### TL;DR');
+        expect(plan.upsert?.body).toContain('由 AI 自动生成');

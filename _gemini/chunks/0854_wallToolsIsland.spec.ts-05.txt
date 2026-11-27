@@ -1,0 +1,75 @@
+        await page.keyboard.press('Delete');
+        expect(await calls(page, 'removeQueueSong')).toEqual([]);
+        await page.keyboard.press('ArrowDown');
+        await expect(song(page, 5)).toBeFocused();
+        await page.keyboard.press('Delete');
+        expect(await calls(page, 'removeQueueSong')).toEqual([{ kind: 'removeQueueSong', index: 5 }]);
+        expect((await queueIds(page))[5]).toBe('island-6');
+        await expect(song(page, 5)).toBeFocused();
+        await expect(panel(page)).toBeVisible();
+    });
+
+    test('clearing takes a second click within three seconds', async ({ mount, page }) => {
+        await mountProbe(mount, page);
+        await openPanel(page);
+        const clear = island(page).locator('[data-queue-island-action="clear"]');
+        await expect(clear).toHaveAccessibleName('Clear the queue');
+        await clear.click();
+        await expect(clear).toHaveAccessibleName('Click again to clear the queue');
+        await expect(live(page)).toHaveText('Click again to clear the queue');
+        expect(await calls(page, 'clearQueue')).toEqual([]);
+        // 3 秒不点就复原。
+        await expect(clear).toHaveAccessibleName('Clear the queue', { timeout: 5_000 });
+
+        // 双击：第二击不算确认（进入确认态 400ms 内的点击与 detail > 1 的点击都不算）。
+        await clear.dblclick();
+        await expect(clear).toHaveAccessibleName('Click again to clear the queue');
+        expect(await calls(page, 'clearQueue')).toEqual([]);
+        // 连点两下（间隔不到 400ms）也不行。
+        await clear.click();
+        expect(await calls(page, 'clearQueue')).toEqual([]);
+        await page.keyboard.press('Escape');
+        await expect(clear).toHaveAccessibleName('Clear the queue');
+
+        await clear.click();
+        await page.waitForTimeout(450);
+        await clear.click();
+        expect(await calls(page, 'clearQueue')).toHaveLength(1);
+        await expect(island(page).getByText('Queue is empty')).toBeVisible();
+        await expect(island(page).locator('.lattice-tools-island-heading')).toHaveText('Play queue · 0 songs');
+        await expect(island(page)).toBeVisible();
+    });
+
+    test('saving the queue as a local playlist uses an inline name field', async ({ mount, page }) => {
+        await mountProbe(mount, page);
+        await openPanel(page);
+        // 在线队列不能存。
+        await expect(island(page).locator('[data-queue-island-action="save"]')).toHaveCount(0);
+        await probe(page, api => api.seed({ count: 12, local: true }));
+        const save = island(page).locator('[data-queue-island-action="save"]');
+        await expect(save).toHaveAccessibleName('Save as local playlist');
+
+        await save.click();
+        const input = island(page).getByRole('textbox', { name: 'Enter playlist name' });
+        await expect(input).toBeFocused();
+        // 打字（含会被墙当快捷键的字符）全部落进输入框。
+        await page.keyboard.type('Night: mix s');
+        await expect(input).toHaveValue('Night: mix s');
+        await page.keyboard.press('Enter');
+        expect(await calls(page, 'saveQueueAsPlaylist')).toEqual([{ kind: 'saveQueueAsPlaylist', name: 'Night: mix s' }]);
+        await expect(input).toHaveCount(0);
+        await expect(save).toBeFocused();
+
+        // 失败：输入框留着，焦点回到它（保存中禁用会丢焦点），可以接着改名再试。
+        await probe(page, api => api.failNextSave());
+        await save.click();
+        await page.keyboard.type('Again');
+        await page.keyboard.press('Enter');
+        await expect.poll(async () => (await calls(page, 'saveQueueAsPlaylist')).length).toBe(2);
+        await expect(island(page).getByRole('textbox', { name: 'Enter playlist name' })).toHaveValue('Again');
+        await expect(island(page).getByRole('textbox', { name: 'Enter playlist name' })).toBeFocused();
+        await page.keyboard.type('!');
+        await expect(island(page).getByRole('textbox', { name: 'Enter playlist name' })).toHaveValue('Again!');
+    });
+
+    test('Personal FM hides the island and disables the cell, keeping the preference', async ({ mount, page }) => {

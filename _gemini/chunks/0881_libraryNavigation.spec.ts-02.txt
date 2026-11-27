@@ -1,0 +1,82 @@
+    useAppViewStore.getState().commandFilter?.setQuery(value);
+}, query);
+
+/**
+ * 导入本地曲库，停在网格首页的本地页签上。collectionMorph：打开歌单展开转场（基线把所有动效面都降级了，
+ * 这里在它的初始化脚本之后再撤掉这一面）。
+ */
+const openLocalHome = async (page: Page, options: { collectionMorph?: boolean } = {}) => {
+    await installBaseState(page, { neteaseMode: 'guest', localImportFixture });
+    if (options.collectionMorph) {
+        await page.addInitScript(() => localStorage.removeItem('reduce_motion_collectionMorph'));
+    }
+    await mockNeteaseApi(page, 'guest');
+    await openApp(page);
+    await page.getByRole('button', { name: 'Folder' }).last().click();
+    await page.getByRole('button', { name: 'Import Folder' }).last().click();
+    await expect(page.getByText('All Songs').first()).toBeVisible();
+};
+
+/**
+ * 在本地页签的搜索框里搜。导入之后曲库的实体目录要晚一拍才就绪，那之前的结果不带实体（歌手链接是灰的、没有专辑）；
+ * 搜索页按当前目录重算展示，目录到了同一行就会补上链接，所以提交一次、等链接可点即可。
+ * 以前这里反复回车直到链接可点，但轮询里的 isEnabled() 对不存在的专辑按钮会一直等下去（不会抛错落到 catch），
+ * 第一次回车搜在目录之前就把整个轮询卡满 15s。
+ */
+const searchLocal = async (page: Page, query: string) => {
+    const input = page.getByPlaceholder('Search local songs...');
+    await input.fill(query);
+    await input.press('Enter');
+    await expect(searchResult(page)).toHaveCount(1);
+    await expect(page.getByRole('button', { name: 'Fixture Album' })).toBeEnabled();
+    await expect(page.getByRole('button', { name: 'Test Artist' })).toBeEnabled();
+    expect(await historyState(page)).toMatchObject({ hash: `#search/${query}`, view: 'home', stack: [] });
+};
+
+/**
+ * 换成 bravais 后等它的 stage 挂上（stage 是 lazy 的）。搜索页下面的首页外壳还挂着，stage 会在那里先显示一次首页层
+ * （记成 first）；不等的话，这次挂载可能落在 watchShifts 之后、点击之前（记下 first + enter），也可能落在点击之后
+ * （直接以 enter 挂上），用例就随 chunk 的加载快慢时过时不过。
+ */
+const waitForBravaisStage = (page: Page) => expect(bravaisStage(page)).toHaveAttribute('data-bravais-shift-seq', /.+/);
+
+/** 搜索页还在、结果还在：返回落回的就是离开时的那一页。 */
+const expectSearchResults = async (page: Page, query: string) => {
+    await expect(collectionLayer(page)).toHaveCount(0);
+    await expect(page.getByPlaceholder('Search songs...')).toHaveValue(query);
+    await expect(searchResult(page)).toHaveCount(1);
+    await expect(page.getByRole('button', { name: 'Test Artist' })).toBeEnabled();
+    expect(await historyState(page)).toMatchObject({ hash: `#search/${query}`, view: 'home', stack: [] });
+};
+
+test.describe('search results', () => {
+    test('[grid] an album opens as a collection, and Back returns to the search with its results', async ({ page }) => {
+        await openLocalHome(page);
+        await searchLocal(page, 'Midnight');
+
+        await page.getByRole('button', { name: 'Fixture Album' }).click();
+        await expect(grid(page)).toHaveCount(1);
+        await expect(grid(page)).toHaveAttribute('data-library-surface', 'collection');
+        await expect(grid(page).getByText('Midnight Train').first()).toBeVisible();
+        expect(await historyState(page)).toMatchObject({ view: 'home', stack: ['Fixture Album'], origin: 'search' });
+        expect((await historyState(page)).hash).toMatch(/^#collection\/local\/album\//);
+
+        await gridBack(page).click();
+        await expectSearchResults(page, 'Midnight');
+    });
+
+    test('[grid] an artist opens the artist page, and Back returns to the search with its results', async ({ page }) => {
+        await openLocalHome(page);
+        await searchLocal(page, 'Midnight');
+
+        await page.getByRole('button', { name: 'Test Artist' }).click();
+        await expect(grid(page)).toHaveAttribute('data-library-surface', 'artist');
+        await expect(grid(page).getByRole('heading', { name: 'Test Artist' })).toBeVisible();
+        expect(await historyState(page)).toMatchObject({ view: 'home', stack: ['Test Artist'], origin: 'search' });
+
+        await gridBack(page).click();
+        await expectSearchResults(page, 'Midnight');
+    });
+
+    test('[tui] with the TUI selected an album opens in the TUI, and Back returns to the search', async ({ page }) => {
+        await openLocalHome(page);

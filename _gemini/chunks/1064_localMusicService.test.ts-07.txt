@@ -1,0 +1,72 @@
+            const songs = await importFolder();
+            const snapshot = vi.mocked(saveLocalLibrarySnapshot).mock.calls.at(-1)![0] as LocalLibrarySnapshot;
+            return { songs, snapshot };
+        };
+
+        // Resyncs against the given records. Unchanged tracks come back as these same objects, so a
+        // reference check tells re-read tracks from reused ones without racing background hydration.
+        const resyncWith = async (songs: LocalSong[], snapshot: LocalLibrarySnapshot, files = DEFAULT_FILES) => {
+            // Background hydration needs a Worker, so mark the songs as hydrated to keep the
+            // metadata-version rescan out of the diff under test.
+            const previous = songs.map(song => ({ ...song, embeddedMetadataVersion: EMBEDDED_METADATA_VERSION }));
+            vi.mocked(getDirHandles).mockResolvedValue({ Music: createHandle(files) as unknown as FileSystemDirectoryHandle });
+            vi.mocked(getLocalSongs).mockResolvedValue(previous);
+            vi.mocked(getLocalLibrarySnapshot).mockResolvedValue(snapshot);
+            const resynced = (await resyncFolder('Music'))!;
+            return { resynced, previous };
+        };
+
+        it('picks the sidecar format ranked first by the configured order', async () => {
+            useLyricSettingsStore.setState({ localLyricFormatOrder: [...TTML_FIRST] });
+
+            const { songs, snapshot } = await importOnce();
+
+            expect(byName(songs, 'Track 01.mp3')).toMatchObject({
+                localLyricsContent: ttmlContent,
+                localLyricsFormat: 'ttml',
+                localLyricsOrigin: 'sidecar',
+            });
+            expect(snapshot.lyricFormatOrder).toEqual([...TTML_FIRST]);
+        });
+
+        it('ranks translation sidecars by the same order', async () => {
+            useLyricSettingsStore.setState({ localLyricFormatOrder: ['vtt', 'lrc', 'ttml', 'qrc', 'yrc', 'krc'] });
+
+            const { songs } = await importOnce([
+                { name: 'Track 01.mp3' },
+                { name: 'Track 01.t.lrc', content: '[00:00.00]lrc translation' },
+                { name: 'Track 01.t.vtt', content: 'WEBVTT\n\n00:00.000 --> 00:01.000\nvtt translation' },
+            ]);
+
+            expect(byName(songs, 'Track 01.mp3').localTranslationLyricsContent).toContain('vtt translation');
+        });
+
+        it('re-reads only tracks whose winning sidecar changes after the order changes', async () => {
+            const { songs, snapshot } = await importOnce();
+            expect(byName(songs, 'Track 01.mp3').localLyricsContent).toBe(lrcContent);
+
+            useLyricSettingsStore.setState({ localLyricFormatOrder: [...TTML_FIRST] });
+            const { resynced, previous } = await resyncWith(songs, snapshot);
+
+            const track1 = byName(resynced, 'Track 01.mp3');
+            expect(track1).not.toBe(byName(previous, 'Track 01.mp3'));
+            expect(track1).toMatchObject({ id: byName(previous, 'Track 01.mp3').id, localLyricsContent: ttmlContent, localLyricsFormat: 'ttml' });
+            expect(byName(resynced, 'Track 02.mp3')).toBe(byName(previous, 'Track 02.mp3'));
+        });
+
+        it('re-reads every audio file that shares the affected sidecar', async () => {
+            const files: FileSpec[] = [
+                { name: 'Track 01.mp3' },
+                { name: 'Track 01.flac' },
+                { name: 'Track 01.lrc', content: lrcContent },
+                { name: 'Track 01.ttml', content: ttmlContent },
+            ];
+            const { songs, snapshot } = await importOnce(files);
+
+            useLyricSettingsStore.setState({ localLyricFormatOrder: [...TTML_FIRST] });
+            const { resynced } = await resyncWith(songs, snapshot, files);
+
+            expect(byName(resynced, 'Track 01.mp3').localLyricsContent).toBe(ttmlContent);
+            expect(byName(resynced, 'Track 01.flac').localLyricsContent).toBe(ttmlContent);
+        });
+

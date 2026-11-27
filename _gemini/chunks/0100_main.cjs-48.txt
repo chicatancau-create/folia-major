@@ -1,0 +1,92 @@
+      return;
+    }
+    // Windows: a renderer crash kills only the page — the BrowserWindow (and its place in the
+    // WorkerW) survives, so the helper keeps the still-valid hwnd and must NOT be touched.
+    // Reloading the webContents restores the UI in place; the full window rebuild
+    // (rebuildWindowsWallpaperSession) is reserved for the window-destroyed case where the
+    // WorkerW teardown took the window with it.
+    // macOS: same in-place reload — the desktop level / all-spaces / click-through live on the
+    // BrowserWindow, which a page crash does not destroy, and the new page re-reads the stored
+    // wallpaper_mode through the usual settings sync.
+    const crashed = details?.reason === 'crashed' && !win.isDestroyed();
+    const macWallpaperCrash = process.platform === 'darwin' && isMacWallpaperMode();
+    if ((useWindowsWallpaper || macWallpaperCrash) && crashed) {
+      win.webContents.reload();
+    }
+  });
+
+  // Wallpaper desktop windows: re-assert the full display bounds while still hidden, then show.
+  // Without the re-assert the initial map would be clamped to the work area (see
+  // deferShowForDesktopSizing), leaving an uncovered strip. When showImmediately is false the
+  // caller (e.g. recreateMainWindowWithTransparencyMode) owns the show, but the bounds fix still
+  // applies so the window is full-size by the time it appears.
+  if (useWallpaperGeometry) {
+    win.setBounds(wallpaperBounds);
+  }
+  if (deferShowForDesktopSizing) {
+    win.show();
+  }
+
+  // 首屏加载遮罩是不透明的（index.html 里的 #app-splash）。透明播放背景和壁纸窗口在挂载前
+  // 本来就该透出桌面，盖一层黑底会在桌面上闪一个黑块，所以这两种窗口显式关掉它。
+  loadAppEntry(win, (useTransparentWindow || useWallpaperGeometry) ? { splash: '0' } : {});
+  if (isElectronDevRuntime()) {
+    win.webContents.openDevTools();
+  }
+
+  if (isMaximized) {
+    win.maximize();
+  }
+
+  mainWindow = win;
+  ensureTray();
+  setMainWindowSkipTaskbarEnabled(mainWindowSkipTaskbarEnabled);
+  // Full initializer, not just applyMainWindowMouseIgnoreState(): when click-through is on at
+  // startup (Wayland wallpaper mode) this also starts the unlock-hotspot monitor, so hover near
+  // the titlebar corner can temporarily restore mouse interaction even though the lock toggle
+  // itself is no longer rendered in wallpaper mode.
+  setMainWindowClickThroughEnabled(mainWindowClickThroughEnabled);
+  updateWindowThumbarButtons();
+  win.on('resize', () => {
+    saveWindowState(win, { deferred: true });
+  });
+  win.on('move', () => {
+    saveWindowState(win, { deferred: true });
+  });
+  // macOS completes fullscreen asynchronously; notify after the native transition, including
+  // transitions initiated by the system menu or keyboard instead of the titlebar button.
+  win.on('enter-full-screen', () => {
+    if (process.platform === 'win32' && useTransparentWindow) {
+      if (!win.__transparentFullscreen) {
+        saveWindowState(win);
+        win.__transparentFullscreenRestoreBounds = win.getBounds();
+      }
+      win.__transparentFullscreen = true;
+    }
+    win.webContents.send('window-fullscreen-changed', true);
+  });
+  win.on('leave-full-screen', () => {
+    if (process.platform === 'win32' && useTransparentWindow) {
+      win.__transparentFullscreen = false;
+    }
+    win.webContents.send('window-fullscreen-changed', false);
+  });
+  win.on('maximize', () => {
+    saveWindowState(win);
+  });
+  win.on('unmaximize', () => {
+    saveWindowState(win);
+  });
+  win.on('close', () => {
+    saveWindowState(win);
+  });
+  win.on('closed', () => {
+    if (mainWindow === win) {
+      mainWindow = null;
+      // macOS wallpaper mode is window-bound: when the window goes away (external destroy, a
+      // path that bypasses the normal toggles) the session must stop its tap and restore the
+      // Dock, otherwise the app keeps running with a hidden Dock and a stale wallpaper flag.
+      if (process.platform === 'darwin' && isMacWallpaperActive) {
+        try {
+          exitMacWallpaperMode();
+        } catch (error) {

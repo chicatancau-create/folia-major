@@ -1,0 +1,75 @@
+        const playbackPath = '/src/stores/usePlaybackStore.ts';
+        const viewPath = '/src/stores/useAppViewStore.ts';
+        const { usePlaybackStore } = await import(/* @vite-ignore */ playbackPath);
+        const { useAppViewStore } = await import(/* @vite-ignore */ viewPath);
+        const state = usePlaybackStore.getState();
+        return state.currentSong?.name === 'Starboard Lights'
+            && state.playQueue.length === 1
+            && state.lyrics !== null
+            && state.audioSrc?.includes('/rest/stream') === true
+            && useAppViewStore.getState().view === 'player';
+    })).toBe(true);
+    await page.goBack();
+    await expect(grid(page)).toBeVisible();
+    await expect(rendererSwitch(page)).toHaveAttribute('data-placement', 'collection');
+
+    // 引用留在页面内；跨进程序列化队列内容会丢掉身份，无法发现等长的新数组或同内容的新歌曲。
+    const playing = await page.evaluateHandle(async () => {
+        const playbackPath = '/src/stores/usePlaybackStore.ts';
+        const guardsPath = '/src/utils/appPlaybackGuards.ts';
+        const { usePlaybackStore } = await import(/* @vite-ignore */ playbackPath);
+        const { getPlaybackSongKey } = await import(/* @vite-ignore */ guardsPath);
+        const { playQueue, currentSong } = usePlaybackStore.getState();
+        const queueIndexOf = (state: { currentSong: SongResult | null; playQueue: SongResult[] }) => state.currentSong
+            ? state.playQueue.findIndex(song => getPlaybackSongKey(song) === getPlaybackSongKey(state.currentSong))
+            : -1;
+        const queueIndex = queueIndexOf(usePlaybackStore.getState());
+        return {
+            queueIndex,
+            read: () => {
+                const state = usePlaybackStore.getState();
+                return {
+                    sameQueue: state.playQueue === playQueue,
+                    sameSong: state.currentSong === currentSong,
+                    queueIndex: queueIndexOf(state),
+                };
+            },
+        };
+    });
+    expect(await playing.evaluate(snapshot => snapshot.queueIndex)).toBe(0);
+    // B11 起 bravais 也在这一圈里（它的集合 surface 是不接指针的锚点，看 attached 而不是 visible）。
+    for (const renderer of ['tui', 'bravais', 'grid'] as const) {
+        await switchTo(page, renderer);
+        if (renderer === 'bravais') await expect(bravais(page)).toHaveCount(1);
+        else await expect(layerOf(page, renderer)).toBeVisible();
+        for (const other of (['grid', 'tui', 'bravais'] as const).filter(candidate => candidate !== renderer)) {
+            await expect(layerOf(page, other)).toHaveCount(0);
+        }
+        expect(await playing.evaluate(snapshot => snapshot.read())).toEqual({ sameQueue: true, sameSong: true, queueIndex: 0 });
+    }
+    await playing.dispose();
+});
+
+// P3.4：首页也是一个 surface。首页上的 DEV 浮层把首页换成 TUI 的目录列表；从那里打开「全部歌曲」进的是 TUI 的
+// 集合视图（suite 是 TUI），返回落回 TUI 首页、焦点还在「全部歌曲」那一行，键盘接着能用。
+test('on the home the DEV switch brings up the TUI home; All Songs opens the TUI collection and Back keeps the focus', async ({ page }) => {
+    await openLocalHome(page);
+    const home = page.locator('[data-library-home="tui"]');
+    const rows = home.locator('[data-tui-home-row]');
+    const focusedRow = home.locator('[data-tui-home-row][aria-selected="true"]');
+
+    await expect(rendererSwitch(page)).toHaveAttribute('data-placement', 'home');
+    await switchTo(page, 'tui');
+    await expect(home).toHaveCount(1);
+    await expect(home.locator('[data-tui-source="local"]')).toHaveAttribute('aria-selected', 'true');
+    await expect(rows.first()).toContainText('All Songs');
+    expect(await rows.count()).toBeGreaterThan(1);
+
+    // 先把焦点移开再点回「全部歌曲」，确认回来时落的是记住的那一行，而不是默认的第一行碰巧对上。
+    await rows.nth(1).click();
+    await expect(rows.nth(1)).toHaveAttribute('aria-selected', 'true');
+    await rows.first().click();
+    await expect(rows.first()).toHaveAttribute('aria-selected', 'true');
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    await page.keyboard.press('Enter');
+

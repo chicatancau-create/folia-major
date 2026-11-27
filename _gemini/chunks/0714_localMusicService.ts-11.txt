@@ -1,0 +1,81 @@
+        // Kept in step with fileSize: buildLocalSourceRevision reads both, so refreshing only one
+        // makes every cached playback representation look stale and re-transcode on each play.
+        song.fileLastModified = file.lastModified;
+        song.mimeType = file.type;
+        song.bitrate = embeddedMetadata.bitrate || song.bitrate || 0;
+        const filenameMetadata = extractMetadataFromFilename(file.name);
+        song.importedMetadata = buildImportedMetadataSnapshot({
+            fileName: file.name,
+            embeddedTitle: embeddedMetadata.title,
+            fallbackTitle: filenameMetadata.title,
+            embeddedArtist: embeddedMetadata.artist,
+            embeddedArtists: embeddedMetadata.artists,
+            fallbackArtist: filenameMetadata.artist,
+            embeddedAlbum: embeddedMetadata.album,
+        });
+        if (song.titleOrigin === 'import') song.title = song.importedMetadata.title;
+        song.trackNumber = embeddedMetadata.trackNumber;
+        song.discNumber = embeddedMetadata.discNumber;
+        song.embeddedMetadataVersion = EMBEDDED_METADATA_VERSION;
+        song.hasEmbeddedLyrics = !!embeddedMetadata.lyrics;
+        song.embeddedLyricsContent = embeddedMetadata.lyrics;
+        song.hasEmbeddedTranslationLyrics = !!embeddedMetadata.translationLyrics;
+        song.embeddedTranslationLyricsContent = embeddedMetadata.translationLyrics;
+        song.replayGain = embeddedMetadata.replayGain;
+        song.replayGainTrackGain = embeddedMetadata.replayGainTrackGain;
+        song.replayGainTrackPeak = embeddedMetadata.replayGainTrackPeak;
+        song.replayGainAlbumGain = embeddedMetadata.replayGainAlbumGain;
+        song.replayGainAlbumPeak = embeddedMetadata.replayGainAlbumPeak;
+        if (includeCover) {
+            stageLocalCoverAsset(embeddedMetadata.coverAssetId, embeddedMetadata.cover);
+            song.localCoverAssetId = embeddedMetadata.coverAssetId;
+            song.localCoverSource = embeddedMetadata.cover ? 'embedded' : undefined;
+            song.localCoverNeedsAssetMigration = coverHydrationFailed ? true : undefined;
+        }
+    } catch (error) {
+        console.warn(`[LocalMusic][Import] Failed to hydrate metadata for ${song.fileName}:`, error);
+    }
+
+    return song;
+}
+
+const removedRootGenerations = new Map<string, number>();
+
+async function hydrateImportedSongsInBackground(rootFolderName: string, songs: LocalSong[]) {
+    const rootGeneration = removedRootGenerations.get(rootFolderName);
+    const hydrationStartedAt = performance.now();
+    const pendingBatch: LocalSong[] = [];
+    let savedCount = 0;
+    let nextIndex = 0;
+    let flushInFlight: Promise<void> | null = null;
+
+    notifyLocalMusicScanProgress({
+        active: true,
+        folderName: rootFolderName,
+        totalSongs: songs.length,
+        completedSongs: 0
+    });
+
+    const flushBatch = async (forceNotify = false) => {
+        while (flushInFlight) {
+            await flushInFlight;
+        }
+        if (pendingBatch.length === 0) {
+            return;
+        }
+
+        const batch = pendingBatch.splice(0, pendingBatch.length);
+        const currentFlush = (async () => {
+            await runLocalFolderMutation(async () => {
+                if (removedRootGenerations.get(rootFolderName) !== rootGeneration) return;
+                const ignoredPaths = (await getLocalLibrarySnapshot(rootFolderName))?.ignoredFolderPaths || [];
+                const visibleBatch = batch.filter(song => !isLocalFolderIgnored(song.folderName || song.filePath, ignoredPaths));
+                if (visibleBatch.length > 0) await saveLocalSongs(visibleBatch);
+            });
+            savedCount += batch.length;
+            if (forceNotify || savedCount % HYDRATION_REFRESH_EVERY === 0 || savedCount === songs.length) {
+                notifyLocalMusicUpdated();
+            }
+            notifyLocalMusicScanProgress({
+                active: true,
+                folderName: rootFolderName,

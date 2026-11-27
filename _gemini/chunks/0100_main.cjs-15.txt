@@ -1,0 +1,106 @@
+function rebindMacWallpaperSessionToCurrentWindow() {
+  const controller = getMacWallpaperController();
+  if (process.platform !== 'darwin' || !isMacWallpaperActive || !controller || !controller.isAvailable()) {
+    return false;
+  }
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return false;
+  }
+  if (macWallpaperTapRetryTimer) {
+    clearTimeout(macWallpaperTapRetryTimer);
+    macWallpaperTapRetryTimer = null;
+  }
+  if (macWallpaperDragTimer) {
+    clearTimeout(macWallpaperDragTimer);
+    macWallpaperDragTimer = null;
+  }
+  macWallpaperPendingDrag = null;
+  // The replacement window starts clean; drop any deferred-entry/settle timers the destroyed
+  // window's session may still carry.
+  clearMacWallpaperDeferredState();
+  try {
+    if (mainWindow.isMinimized()) {
+      mainWindow.restore();
+    }
+    if (!mainWindow.isVisible()) {
+      try {
+        mainWindow.showInactive();
+      } catch (error) {
+        mainWindow.show();
+      }
+    }
+    // Capture the replacement's normal state before mutating it — the recorded state from the
+    // destroyed wallpaper window describes a frame that no longer exists.
+    macWallpaperSavedState = {
+      bounds: mainWindow.getBounds(),
+      resizable: mainWindow.isResizable(),
+      movable: mainWindow.isMovable(),
+      maximizable: mainWindow.isMaximizable(),
+      nativeBlurEnabled: store.get('enable_player_page_native_blur') === true,
+    };
+    if (mainWindow.isMaximized()) {
+      mainWindow.unmaximize();
+    }
+    if (isMacSimpleFullScreen(mainWindow)) {
+      mainWindow.setSimpleFullScreen(false);
+    }
+    mainWindow.setResizable(false);
+    mainWindow.setMovable(false);
+    // The wallpaper frame is dictated by the display; never persist the replacement's geometry
+    // while it spans the screen (same guard enterMacWallpaperMode sets).
+    mainWindow.__wallpaperGeometry = true;
+    // vibrancy at the desktop layer renders behind the icons (the "wallpaper stuck" AppKit trap);
+    // drop it for the session and restore it on exit if the user had native blur on.
+    if (macWallpaperSavedState.nativeBlurEnabled) {
+      try {
+        mainWindow.setVibrancy(null);
+      } catch (error) {
+        // ignore
+      }
+    }
+    // Frame first, then ambient — same order the posture uses (see applyMacWallpaperPosture).
+    applyMacWallpaperFrame();
+    applyMacAmbientLevel();
+    if (shouldMacWallpaperAutohideDock(controller)) {
+      void controller.setDockAutohide(true);
+    }
+    // Re-arm the tap against the replacement window. When interactivity was already disabled
+    // this degrades gracefully instead of failing the rebind.
+    startMacWallpaperInteraction();
+    scheduleMacWallpaperFrameSettleVerify();
+    return true;
+  } catch (error) {
+    console.warn('[WallpaperMac] re-sink wallpaper after window swap failed:', error && error.message);
+    return false;
+  }
+}
+
+// Bare-desktop events only matter where the wallpaper window actually is. The tap is session-wide,
+// so on a multi-display setup the other screens' bare desktop would otherwise start gestures that
+// this window (spanning the primary display only) must never receive.
+function macWallpaperWindowHitTest(x, y) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return false;
+  }
+  try {
+    const b = mainWindow.getBounds();
+    return x >= b.x && x < b.x + b.width && y >= b.y && y < b.y + b.height;
+  } catch (error) {
+    return false;
+  }
+}
+
+// Toggle the "click the wallpaper directly" behaviour (default ON in wallpaper mode). Starts or
+// stops the listen-only mouse tap. Needs the Input Monitoring grant; until it is granted the
+// wallpaper stays on but non-interactive.
+function startMacWallpaperInteraction() {
+  const controller = getMacWallpaperController();
+  if (!isMacWallpaperActive || !controller || !controller.isAvailable()) {
+    return false;
+  }
+  if (!isMacWallpaperInteractionEnabled) {
+    controller.stop();
+    return false;
+  }
+  if (!controller.hasPermission()) {
+    try {

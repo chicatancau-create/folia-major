@@ -1,0 +1,71 @@
+    const recedeFrom = Math.max(EXIT_FLOOR_SEC, Math.min(holdUntil, hardEnd - recedeFloor));
+    const exit = planVocalExit(vocals, mix, hardEnd, recedeFrom, cellSec, !incoming.keysClash);
+
+    /**
+     * When the outgoing voice rides a note out, the incoming voice waits for the note.
+     *
+     * The choreography is an ORDER before it is a set of times: drums change hands, bass follows, the
+     * incoming voice arrives, the outgoing one leaves. The ride was bolted onto the end of that and
+     * reverses the last two steps - the outgoing voice now leaves at the note's release, which can be
+     * many seconds after the incoming voice has come up. Measured on the transition this was reported
+     * from: a 10.6s held note released at 13.45s in a 14.2s window, incoming voice at 7.53s. Six and a
+     * half seconds of two lead vocals, heard as the incoming track arriving two to three seconds early.
+     *
+     * So the entry moves to one of the incoming track's own bars before the release. A bar, because that
+     * is the unit every other step is spaced by, and because the incoming voice still needs a moment of
+     * its own before the two cross rather than arriving into a hole.
+     *
+     * `max`, so this only ever DELAYS the entry. Pulling it earlier is a different change with a
+     * different risk, and would move blends that already work: across one full session the five
+     * transitions that rode a note out sat at overlaps of 1.3 to 2.3s and were not remarked on, while the
+     * one the listener flagged sat at 6.4s. Written this way it is inert on all five and moves only the
+     * outlier - the property that makes it shippable without a round of listening to buy it.
+     *
+     * Safe to compute after the exit rather than before: `hardEnd` decides whether the note is ridable at
+     * all, and once the ride is taken nothing downstream reads `hardEnd` again. It also cannot feed back
+     * - a later entry would push `hardEnd` to `release - inBar + CUT_SEC`, past the release only if a bar
+     * is shorter than half a second.
+     */
+    const vocalIn = exit.kind === 'release'
+        ? Math.max(entry, Math.min(exit.from - inBar, windowSec - 0.6))
+        : entry;
+
+    return { swap, bassAt, vocalIn, dueAt: entry, exit };
+};
+
+/** Equal-power rise from 0 to 1 across [from, to], evaluated at `at`. */
+export const rise = (from: number, to: number, at: number): number => {
+    if (at <= from) return 0;
+    if (at >= to) return 1;
+    return Math.sin(((at - from) / (to - from)) * (Math.PI / 2));
+};
+
+/**
+ * The falling shape, which is deliberately NOT the equal-power complement of `rise`.
+ *
+ * It is `cos(rise * pi/2)` - the sine curve fed through a second cosine - which is what the harness
+ * every listening round was scored from does. The two together dip 1.6 dB at their midpoint rather than
+ * holding constant power, and that is not an oversight to correct here: the shape was part of what was
+ * heard, the crossings it is used for are six milliseconds long, and changing it would make this a
+ * different gesture from the one that was tested.
+ */
+export const fall = (from: number, to: number, at: number): number =>
+    Math.cos(rise(from, to, at) * (Math.PI / 2));
+
+/** Points per second in a scheduled curve. 200 is well inside a millisecond of the ideal shape. */
+const CURVE_RATE = 200;
+
+/** Samples a shape into the array setValueCurveAtTime wants. */
+export const curveOf = (seconds: number, shape: (at: number) => number): Float32Array => {
+    const points = Math.max(2, Math.ceil(seconds * CURVE_RATE));
+    const out = new Float32Array(points);
+    for (let i = 0; i < points; i += 1) out[i] = shape((i / (points - 1)) * seconds);
+    return out;
+};
+
+/**
+ * How fast a stem changes hands once its moment comes.
+ *
+ * Six milliseconds - a swap, not a fade. The harness used exactly this and the effect depends on
+ * it: a drum kit that fades over half a second is two drum kits for half a second.
+ */

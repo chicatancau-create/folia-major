@@ -1,0 +1,72 @@
+        const error = (await requestKugou('user_detail', {}).catch((caught: unknown) => caught)) as Error;
+
+        expect(error).toMatchObject({ code: 'network', providerId: 'kugou' });
+        expect(error.message).toContain('status=502');
+        expect(error.message).toContain('error_code=20028');
+    });
+
+    it('treats a message-less IPC failure as a network error, not a logout signal', async () => {
+        vi.stubGlobal('window', {
+            electron: { kugouRequest: vi.fn().mockRejectedValue(new Error('[object Object]')) },
+        });
+        const { requestKugou } = await import('@/services/onlineMusic/kugouTransport');
+
+        await expect(requestKugou('user_detail', {})).rejects.toMatchObject({ code: 'network' });
+    });
+
+    it('maps Web 401/403 responses to auth-required and other failures to network', async () => {
+        vi.stubGlobal('window', undefined);
+        const fetchMock = vi.fn()
+            .mockResolvedValueOnce(new Response('{}', { status: 401 }))
+            .mockResolvedValueOnce(new Response('{}', { status: 502 }));
+        vi.stubGlobal('fetch', fetchMock);
+        const { requestKugou } = await import('@/services/onlineMusic/kugouTransport');
+
+        await expect(requestKugou('user_detail', {})).rejects.toMatchObject({ code: 'auth-required' });
+        await expect(requestKugou('user_detail', {})).rejects.toMatchObject({ code: 'network' });
+    });
+
+    it('reports unavailable when neither transport is configured', async () => {
+        vi.stubGlobal('window', undefined);
+        vi.stubEnv('VITE_KUGOU_API_BASE', '');
+        const { getKugouTransportAvailability, requestKugou } = await import('@/services/onlineMusic/kugouTransport');
+
+        expect(getKugouTransportAvailability()).toEqual({ configured: false, reason: 'not-configured' });
+        await expect(requestKugou('search', { keywords: 'song' })).rejects.toMatchObject({ code: 'unavailable' });
+    });
+
+    it('marks the missing Web configuration as a persistent config failure', async () => {
+        vi.stubGlobal('window', undefined);
+        vi.stubEnv('VITE_KUGOU_API_BASE', '');
+        const { requestKugou } = await import('@/services/onlineMusic/kugouTransport');
+
+        await expect(requestKugou('song_url', { hash: 'HASH' })).rejects.toMatchObject({
+            code: 'unavailable',
+            providerId: 'kugou',
+            details: { stage: 'config', transient: false },
+        });
+    });
+
+    describe('Electron failure details', () => {
+        const rejectWith = async (bridgeMessage: string) => {
+            const ipcError = new Error(`Error invoking remote method 'kugou-api-request': KuGouApiError: ${bridgeMessage}`);
+            vi.stubGlobal('window', { electron: { kugouRequest: vi.fn().mockRejectedValue(ipcError) } });
+            const { requestKugou } = await import('@/services/onlineMusic/kugouTransport');
+            return { ipcError, error: await requestKugou('song_url', { hash: 'HASH' }).catch((caught: unknown) => caught) };
+        };
+
+        it.each([
+            ['ETIMEDOUT', 'KuGouApi[operation=song_url status=502]: ETIMEDOUT: connect ETIMEDOUT 1.2.3.4:443'],
+            ['ECONNABORTED', 'KuGouApi[operation=song_url status=502]: ECONNABORTED: timeout of 10000ms exceeded'],
+        ])('maps a %s detail without error_code to timeout', async (_label, bridgeMessage) => {
+            const { ipcError, error } = await rejectWith(bridgeMessage);
+
+            expect(error).toMatchObject({ name: 'OnlineProviderError', code: 'timeout', providerId: 'kugou', cause: ipcError });
+            expect((error as Error).message).toContain('operation=song_url');
+            expect((error as { details?: unknown }).details).toBeUndefined();
+        });
+
+        it('keeps a non-auth error_code as network and records it as the upstream code', async () => {
+            const { error } = await rejectWith('KuGouApi[operation=song_url status=502 error_code=20028]: upstream busy');
+
+            expect(error).toMatchObject({

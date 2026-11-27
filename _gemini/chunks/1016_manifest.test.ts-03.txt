@@ -1,0 +1,115 @@
+        expect(satisfiesHostRange('0.7.8', '0.7.8')).toBe(true);
+        expect(satisfiesHostRange('0.7.9', '=0.7.8')).toBe(false);
+        expect(satisfiesHostRange('9.9.9', '*')).toBe(true);
+    });
+
+    it('fails closed on an unknown host version or a bad range', () => {
+        expect(satisfiesHostRange(null, '>=0.7.0')).toBe(false);
+        expect(satisfiesHostRange('0.7.8', 'latest')).toBe(false);
+    });
+});
+
+describe('resolveLoadOrder', () => {
+    const manifestFor = (id: string, depends: string[] = []) => ({
+        id,
+        name: id,
+        version: '1.0.0',
+        folium: 1,
+        main: 'index.cjs',
+        depends,
+        permissions: [],
+    });
+
+    it('orders dependencies before dependents', () => {
+        const manifests = new Map([
+            ['app', manifestFor('app', ['base'])],
+            ['base', manifestFor('base')],
+        ]);
+        const result = resolveLoadOrder(manifests);
+        expect(result.ok).toBe(true);
+        if (result.ok) {
+            expect(result.order.indexOf('base')).toBeLessThan(result.order.indexOf('app'));
+        }
+    });
+
+    it('reports a missing dependency', () => {
+        const manifests = new Map([['app', manifestFor('app', ['ghost'])]]);
+        const result = resolveLoadOrder(manifests);
+        expect(result.ok).toBe(false);
+        if (!result.ok) {
+            expect(result.errors.join()).toContain('ghost');
+        }
+    });
+
+    it('reports an unsatisfied version range', () => {
+        const manifests = new Map([
+            ['app', manifestFor('app', ['base@^2.0.0'])],
+            ['base', manifestFor('base')],
+        ]);
+        const result = resolveLoadOrder(manifests);
+        expect(result.ok).toBe(false);
+    });
+
+    it('reports a dependency cycle', () => {
+        const manifests = new Map([
+            ['a', manifestFor('a', ['b'])],
+            ['b', manifestFor('b', ['a'])],
+        ]);
+        const result = resolveLoadOrder(manifests);
+        expect(result.ok).toBe(false);
+    });
+
+    it('resolves an empty set trivially', () => {
+        const result = resolveLoadOrder(new Map());
+        expect(result.ok).toBe(true);
+        if (result.ok) {
+            expect(result.order).toEqual([]);
+        }
+    });
+});
+
+describe('resolveLoadPlan', () => {
+    const manifestFor = (id: string, depends: string[] = []) => ({
+        id,
+        name: id,
+        version: '1.0.0',
+        folium: 1,
+        main: 'index.cjs',
+        depends,
+        permissions: [],
+    });
+
+    it('confines a missing dependency to the mod that declared it', () => {
+        const manifests = new Map([
+            ['healthy', manifestFor('healthy')],
+            ['broken', manifestFor('broken', ['ghost'])],
+        ]);
+        const plan = resolveLoadPlan(manifests, { roots: ['healthy', 'broken'] });
+        expect(plan.order).toEqual(['healthy']);
+        expect(plan.failures.has('healthy')).toBe(false);
+        expect(plan.failures.get('broken')?.join()).toContain('ghost');
+    });
+
+    it('confines a dependency cycle to the mods inside it', () => {
+        const manifests = new Map([
+            ['a', manifestFor('a', ['b'])],
+            ['b', manifestFor('b', ['a'])],
+            ['healthy', manifestFor('healthy')],
+        ]);
+        const plan = resolveLoadPlan(manifests, { roots: ['a', 'b', 'healthy'] });
+        expect(plan.order).toEqual(['healthy']);
+        expect(plan.failures.has('a')).toBe(true);
+        expect(plan.failures.has('b')).toBe(true);
+        expect(plan.failures.has('healthy')).toBe(false);
+    });
+
+    it('never resolves a mod that is not a root', () => {
+        const manifests = new Map([
+            ['enabled', manifestFor('enabled')],
+            ['disabled-and-broken', manifestFor('disabled-and-broken', ['ghost'])],
+        ]);
+        const plan = resolveLoadPlan(manifests, { roots: ['enabled'] });
+        expect(plan.order).toEqual(['enabled']);
+        expect(plan.failures.size).toBe(0);
+    });
+

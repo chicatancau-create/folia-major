@@ -1,0 +1,76 @@
+        const third = createDebugLogWriter({ root, folder: 'runtime', extension: '.log', mode: 'overwrite' });
+        third.write('session three');
+        third.write('still session three');
+        third.close();
+        expect(read(third.file)).toBe('session three\nstill session three\n');
+    });
+
+    it('drops log files older than a week when it opens', () => {
+        const dir = path.join(root, 'memory');
+        fs.mkdirSync(dir, { recursive: true });
+        const stale = path.join(dir, '2020-01-01.jsonl');
+        const unrelated = path.join(dir, 'notes.txt');
+        fs.writeFileSync(stale, 'old');
+        fs.writeFileSync(unrelated, 'not ours');
+
+        const writer = createDebugLogWriter({ root, folder: 'memory', extension: '.jsonl', mode: 'append' });
+        writer.close();
+
+        // 40k lines a day, and nothing else in the app would ever clean it up.
+        expect(fs.existsSync(stale)).toBe(false);
+        // Only files this writer's own naming produces are its business.
+        expect(fs.existsSync(unrelated)).toBe(true);
+    });
+});
+
+describe('the split memory log switch', () => {
+    it('inherits an enabled old monitor once, preserving disk recording after an upgrade', () => {
+        const store = { set: vi.fn() };
+
+        expect(migrateMemoryLogEnabled(store, {
+            memoryMonitorEnabled: true,
+            memoryLogEnabled: undefined,
+        })).toBe(true);
+        expect(store.set).toHaveBeenCalledWith('debug_memory_log_enabled', true);
+    });
+
+    it('keeps an explicit file choice instead of re-inheriting the monitor switch', () => {
+        const store = { set: vi.fn() };
+
+        expect(migrateMemoryLogEnabled(store, {
+            memoryMonitorEnabled: true,
+            memoryLogEnabled: false,
+        })).toBe(false);
+        expect(store.set).not.toHaveBeenCalled();
+    });
+
+    it('keeps both switches off on a fresh install', () => {
+        const store = { set: vi.fn() };
+
+        expect(migrateMemoryLogEnabled(store, {
+            memoryMonitorEnabled: undefined,
+            memoryLogEnabled: undefined,
+        })).toBe(false);
+        expect(store.set).toHaveBeenCalledWith('debug_memory_log_enabled', false);
+    });
+});
+
+describe('the fd counter', () => {
+    it('counts /proc/<pid>/fd entries on Linux and skips processes it cannot read', () => {
+        const readdirSync = vi.fn((dir: string) => {
+            if (dir === '/proc/7/fd') return ['0', '1', '2', '3'];
+            throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+        });
+        const counts = readFdCounts([{ pid: 7 }, { pid: 8 }], { platform: 'linux', readdirSync });
+
+        expect(counts.get(7)).toBe(4);
+        // Gone between getAppMetrics and the read: left out, so its row keeps null.
+        expect(counts.has(8)).toBe(false);
+    });
+
+    it('reads nothing off Linux', () => {
+        const readdirSync = vi.fn();
+        expect(readFdCounts([{ pid: 7 }], { platform: 'win32', readdirSync }).size).toBe(0);
+        expect(readdirSync).not.toHaveBeenCalled();
+    });
+});

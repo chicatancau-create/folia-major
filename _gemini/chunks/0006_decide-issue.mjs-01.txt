@@ -1,0 +1,79 @@
+// .github/scripts/triage/lib/decide-issue.mjs
+// issue 决策：把确定性事实、校验过的 LLM 分类、重复确认结果和上一次的 bot 状态合成一份 Plan。
+// 纯函数；所有网络结果由调用方查好传入，便于单测和本地回放。
+
+import { canClose } from './guards.mjs';
+import { isMaintainerAssociation, moduleLabel } from './config.mjs';
+import { renderCloseComment, renderDiagnosisComment, renderDiagnosisSection, renderTriageComment } from './comments.mjs';
+import { createPlan, finalizePlan } from './plan.mjs';
+import { compareVersions } from './version.mjs';
+
+const TYPE_LABELS = ['bug', 'enhancement', 'question', 'documentation'];
+const CLOSE_TRIGGERS = new Set(['opened', 'manual', 'rerun']);
+const FOLLOWUP_TRIGGERS = new Set(['edited', 'author-comment']);
+// 已知原因表里属于「网页版部署没配好后端」的条目（login-playbook.json），命中就按部署问题关闭。
+const WEB_DEPLOYMENT_CAUSES = new Set(['web-api-not-configured', 'web-api-loopback', 'web-api-unreachable']);
+
+function typeLabelFor(type) {
+    if (type === 'bug') return 'bug';
+    if (type === 'feature' || type === 'provider_request') return 'enhancement';
+    if (type === 'question' || type === 'support') return 'question';
+    return null;
+}
+
+function providerRequestFor({ facts, llm, isBugLike, config, issue }) {
+    if (isBugLike) return null;
+    const llmType = llm?.type;
+    const deterministic = facts.providerRequest.isRequest && (!llm || ['feature', 'other', 'question'].includes(llmType));
+    if (llmType !== 'provider_request' && !deterministic) return null;
+    const haystack = `${issue.title}\n${issue.body}`;
+    return {
+        appleMusic: facts.mentionsAppleMusic,
+        inProgress: config.providerRequest.inProgress
+            .filter(item => item.issue !== issue.number && new RegExp(item.pattern, 'i').test(haystack))
+            .map(item => item.issue),
+    };
+}
+
+// 旧版本的扫码诊断要并入的汇总 issue；新版本的诊断更完整，可能是新问题，返回 null。
+export function qrAggregateFor(facts, config, issueNumber) {
+    if (!facts.qr?.hasDiagnostics) return null;
+    const aggregate = config.aggregates.find(item => item.provider === facts.qr.provider);
+    if (!aggregate || aggregate.issue === issueNumber) return null;
+    const versionOk = aggregate.maxAppVersion === null || (facts.qr.appVersion && compareVersions(facts.qr.appVersion, aggregate.maxAppVersion) <= 0);
+    return versionOk ? aggregate : null;
+}
+
+// 依次尝试各个关闭理由，第一条通过护栏的生效；被拦下的记进 plan.blocked。
+function tryClose(plan, attempts, context) {
+    for (const attempt of attempts) {
+        const verdict = canClose({ ...context, reason: attempt.reason, evidence: attempt.evidence });
+        if (verdict.allowed) return attempt;
+        plan.blocked.push({ reason: attempt.reason, blockedBy: verdict.blockedBy });
+    }
+    return null;
+}
+
+// 主入口。参数说明见 run-issue.mjs 的调用处。
+export function decideIssue(input) {
+    const { issue, facts, config, mode, trigger, now, breaker, duplicate, candidateNumbers = [], previous, history, closesSoFar = 0, bodyHash, manualRuns = [], diagnosis = null } = input;
+    const llm = input.llm?.status === 'ok' ? input.llm.value : null;
+    const plan = createPlan(issue.number, 'issue');
+    const nowIso = new Date(now).toISOString();
+
+    if (issue.labels.includes('announcement')) {
+        plan.notes.push('announcement issue，跳过');
+        return finalizePlan(plan, issue.labels, config);
+    }
+
+    const isQr = Boolean(facts.qr);
+    const isBugLike = isQr || facts.kind === 'bug' || (facts.kind === 'none' && llm?.type === 'bug');
+    const providerRequest = providerRequestFor({ facts, llm, isBugLike, config, issue })
+        ?? (FOLLOWUP_TRIGGERS.has(trigger) && previous?.providerRequest ? previous.providerRequest : null);
+
+    const existingModule = issue.labels.find(name => name.startsWith('module: '))?.slice('module: '.length) ?? null;
+    const module = existingModule ?? (isQr || providerRequest ? 'omni' : llm?.module ?? previous?.module ?? null);
+    if (!existingModule && module) plan.labelsAdd.push(moduleLabel(module));
+
+    if (isMaintainerAssociation(config, issue.authorAssociation)) {
+        plan.notes.push('维护者开的 issue，只补模块标签');

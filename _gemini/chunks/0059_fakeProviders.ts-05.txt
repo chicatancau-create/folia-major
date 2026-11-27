@@ -1,0 +1,83 @@
+    shortName: providerId,
+    getAvailability: () => ({ configured: true }),
+    capabilities: {
+        search: false,
+        playback: true,
+        lyrics: false,
+        auth: false,
+        userLibrary: false,
+        playlists: true,
+        albums: true,
+        artists: false,
+        recommendations: true,
+        mutations: true,
+        wordByWordLyrics: false,
+        historyRecommendations: true,
+        playlistSubscription: true,
+        playlistTrackMutations: true,
+        likes: true,
+    },
+    normalizeSong: raw => raw as UnifiedSong,
+    playback: {
+        getSongDetail: async () => null,
+        getAudioSource: async () => null,
+        getAvailability: song => {
+            const index = Number(String(song.id).split('-').pop());
+            return Number.isFinite(index) && isProbeUnavailable(index)
+                ? { state: 'unavailable', label: 'N/A' }
+                : { state: 'playable' };
+        },
+    },
+    catalog: {
+        getPlaylistTracks: (id, limit, offset) => {
+            const target = targetKey(providerId, 'playlist', id);
+            return run(providerId, 'playlistTracks', target, { offset, limit }, () => (
+                pageOf(collections.get(target)?.songs ?? [], limit, offset)
+            ));
+        },
+        getPlaylistDetail: (id, collection) => {
+            const target = targetKey(providerId, 'playlist', id);
+            return run(providerId, 'playlistDetail', target, {}, () => describe(collections.get(target), collection));
+        },
+        getAlbumTracks: (id, limit = 1000, offset = 0) => {
+            const target = targetKey(providerId, 'album', id);
+            return run(providerId, 'albumTracks', target, { offset, limit }, () => (
+                pageOf(collections.get(target)?.songs ?? [], limit, offset)
+            ));
+        },
+        getAlbumDetail: (id, collection) => {
+            const target = targetKey(providerId, 'album', id);
+            return run(providerId, 'albumDetail', target, {}, () => describe(collections.get(target), collection));
+        },
+        getSubscriptionStatus: (type, id) => {
+            const target = targetKey(providerId, type, id);
+            return run(providerId, 'subscriptionStatus', target, {}, () => subscriptions.get(target) ?? false);
+        },
+        ...createArtistCatalog(providerId),
+    },
+    recommendations: {
+        getDailySongs: () => {
+            const target = targetKey(providerId, 'daily_recommendations', 'daily_recommendations');
+            return run(providerId, 'dailySongs', target, {}, () => [...(collections.get(target)?.songs ?? [])]);
+        },
+        getHistoryDates: () => run(providerId, 'historyDates', `${providerId}:history`, {}, () => ['2026-09-30']),
+        getHistorySongs: () => run(providerId, 'historySongs', `${providerId}:history`, {}, () => (
+            [0, 1, 2].map(index => makeOnlineSong(providerId, 'history', index))
+        )),
+        dislikeSong: id => run(providerId, 'dislikeSong', `${providerId}:daily`, { ids: [String(id)] }, () => {
+            const replacement = makeOnlineSong(providerId, 'daily-r', dislikeCounter);
+            dislikeCounter += 1;
+            return { replacement };
+        }),
+    },
+    mutations: {
+        likeSong: async (song, liked) => {
+            const id = typeof song === 'object' ? String(song.id) : String(song);
+            await run(providerId, liked ? 'like' : 'unlike', `${providerId}:likes`, { ids: [id] }, () => undefined);
+        },
+        updatePlaylistTracks: async (operation, playlist, tracks) => {
+            const playlistId = typeof playlist === 'object' ? playlist.id : playlist;
+            const target = targetKey(providerId, 'playlist', playlistId);
+            const ids = tracks.map(track => (typeof track === 'object' ? String(track.id) : String(track)));
+            await run(providerId, `updatePlaylistTracks:${operation}`, target, { ids }, () => {
+                const data = collections.get(target);

@@ -1,0 +1,73 @@
+    const outgoingRef = useRef<SVGPathElement | null>(null);
+    const incomingRef = useRef<SVGPathElement | null>(null);
+    const headRef = useRef<SVGGElement | null>(null);
+    const tickRef = useRef<SVGGElement | null>(null);
+
+    const timelineRef = useRef<Timeline | null>(null);
+    const pulseAnimationRef = useRef<JSAnimation | null>(null);
+    /**
+     * The fade a dismissal is running, kept only so the next cue can call it off.
+     *
+     * The two overlap more often than the half-second they last would suggest: the settings switch
+     * announces its preview from a click, and that same click has already dismissed whatever was
+     * on screen. Without this the entering ring is fading out and fading in at once.
+     */
+    const dismissAnimationRef = useRef<JSAnimation | null>(null);
+    const leavingRef = useRef(false);
+    /** When the running cue says it is finished, on the same clock the dismissal check uses. */
+    const endsAtRef = useRef(0);
+
+    /** Fade out now, whoever asked. Idempotent: a keypress during the fade must not restart it. */
+    const dismiss = useCallback(() => {
+        if (leavingRef.current) return;
+        const root = rootRef.current;
+        if (!root) {
+            setRun(null);
+            return;
+        }
+        leavingRef.current = true;
+        // Paused rather than reverted: revert would snap every property back to where the timeline
+        // started, which is a full ring at zero opacity - visible for one frame as a flash.
+        timelineRef.current?.pause();
+        pulseAnimationRef.current?.pause();
+        // Nothing to fade to nobody. Every animation here runs on frames, and a hidden window stops
+        // delivering them - so a fade started now would sit part-finished until the window came back, and
+        // the listener would return to a ring dissolving over a song that has been playing for ten minutes.
+        if (document.hidden) {
+            setRun(null);
+            return;
+        }
+        dismissAnimationRef.current = animate(root, {
+            opacity: 0,
+            duration: DISMISS_MS,
+            ease: 'outQuad',
+            onComplete: () => setRun(null),
+        });
+    }, []);
+
+    // Subscribed once. The settings are read at the moment a cue arrives rather than subscribed
+    // against, for the same reason the mount reads `readRunningCue`: the settings page announces its
+    // preview from the line after the one that flips the switch, and a subscription keyed on that
+    // switch would still be tearing down its old self when the preview went out.
+    useEffect(() => subscribeToTransitionCue(next => {
+        if (next === null) {
+            // The blend is over. Whether that is this animation's own ending or something cutting
+            // it short is a question about the clock, not about the cue.
+            if (performance.now() < endsAtRef.current - NORMAL_END_SLACK_MS) dismiss();
+            return;
+        }
+  const settingsAutomixSettings = useAutomixSettingsStore.getState();
+        // Nothing is touched when the answer is no - not even a dismissal. The card's own settings
+        // preview comes down this same channel, and it is not this ring's business either to draw
+        // it or to cut short whatever this ring is already drawing.
+        if (!shouldDrawCue(next, settingsAutomixSettings.transitionAnimation && settingsAutomixSettings.transitionMode === 'automix', 'ring')) return;
+        dismissAnimationRef.current?.cancel();
+        dismissAnimationRef.current = null;
+        leavingRef.current = false;
+        setRun({ cue: next, startAtMs: 0 });
+    }), [dismiss]);
+
+    // When this run is due to be over, on the clock the dismissal check above reads. Derived from
+    // the run rather than written beside each `setRun`, so the seeded one - which starts partway in
+    // and is nobody's callback - cannot be the one that gets forgotten.
+    useEffect(() => {

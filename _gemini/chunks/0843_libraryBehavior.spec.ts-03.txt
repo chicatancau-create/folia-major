@@ -1,0 +1,78 @@
+/** 条目在界面上：网格与 TUI 恰好一份；bravais 的无限拼贴上可能有好几份副本，至少一份。 */
+const expectEntryShown = async (page: Page, renderer: Renderer, itemKey: string, occurrence = 0) => {
+    if (renderer === 'bravais') await expect(page.locator(entrySelector(itemKey, occurrence)).first()).toBeAttached();
+    else await expect(page.locator(entrySelector(itemKey, occurrence))).toHaveCount(1);
+};
+
+for (const renderer of RENDERERS) {
+test.describe(`[${renderer}] online paging and cache`, () => {
+    test('opens with a 150-track first page and fills the rest in the background', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await open(page, 'online-big');
+        await waitForScope(page, bigKeys().length);
+
+        expect(await distinctOffsets(page, 'probe-a:playlist:big')).toEqual(['0+150', '150+1000']);
+        expect(await playFilteredIds(page)).toEqual(bigKeys());
+        expect(await stack(page)).toEqual(['Big Playlist']);
+    });
+
+    test('keeps first-page duplicates and de-duplicates later pages by playback key', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await open(page, 'online-dupes');
+        const expected = keysOf(
+            PROBE_PROVIDER_A,
+            'dupes',
+            expectedPlayableIndexes(expectedLoadedIndexes(fixture['online-dupes'].rawIndexes)),
+        );
+        await waitForScope(page, expected.length);
+        expect(await playFilteredIds(page)).toEqual(expected);
+    });
+
+    test('re-entering a cached playlist makes no track requests', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await open(page, 'online-big');
+        await waitForScope(page, bigKeys().length);
+        await backAndSettle(page);
+        await clearLog(page);
+
+        await open(page, 'online-big');
+        await waitForScope(page, bigKeys().length);
+        await page.waitForTimeout(500);
+        expect(await requests(page, 'playlistTracks')).toEqual([]);
+    });
+
+    test('reload bypasses the cache and starts again from the first page', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await open(page, 'online-big');
+        await waitForScope(page, bigKeys().length);
+        await expect.poll(async () => (await surface(page))?.availableActions.includes('reload-online-collection')).toBe(true);
+        await clearLog(page);
+
+        expect(await runSurface(page, 'reload-online-collection')).toBe(true);
+        await expect.poll(() => distinctOffsets(page, 'probe-a:playlist:big')).toEqual(['0+150', '150+1000']);
+        await waitForScope(page, bigKeys().length);
+    });
+
+    test('a page that fails once is retried and the playlist completes', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await open(page, 'online-flaky');
+        const expected = expectedPlayableIndexes(fixture['online-flaky'].rawIndexes);
+        await waitForScope(page, expected.length);
+
+        const atOffset = (await requests(page, 'playlistTracks', 'probe-a:playlist:flaky')).filter(request => request.offset === 150);
+        expect(atOffset.map(request => request.outcome)).toEqual(['error', 'ok']);
+    });
+
+    test('an interrupted background sync shows a retry that resumes from the failed offset', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await open(page, 'online-broken');
+        const firstPage = expectedPlayableIndexes(fixture['online-broken'].rawIndexes.slice(0, 150));
+        await waitForScope(page, firstPage.length);
+
+        // 1 次首发 + 3 次退避（0.5s / 1.5s / 4s）后才算中断。
+        const retry = page.getByRole('button', { name: /Interrupted at 150 \/ 400.*Retry/ });
+        await expect(retry).toBeVisible({ timeout: 15_000 });
+        await clearLog(page);
+
+        await retry.click();
+        await waitForScope(page, expectedPlayableIndexes(fixture['online-broken'].rawIndexes).length);

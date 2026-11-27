@@ -1,0 +1,87 @@
+    /** 运镜：整个单元（轨迹过渡时按原段落往返）缓慢推近 + 平移，再叠持续的手持感浮动。只由 time 决定。 */
+    const camera = createLumiereCamera({
+        width,
+        height,
+        camera: lead.camera,
+        startTime: options.startTime,
+        endTime: options.endTime,
+        sections: options.sections,
+        animationIntensity: options.theme.animationIntensity,
+    });
+
+    const activeShot = (time: number) => {
+        let index = 0;
+        for (let i = 0; i < shots.length; i += 1) if (shots[i]!.startTime <= time) index = i;
+        return index;
+    };
+
+    const update = (time: number) => {
+        const local = time - options.startTime;
+        // 开场各段交叠：光柱在点亮前 0.4 秒就开始慢慢升起、1.6 秒才到满，不是「星落完 → 光亮 → 线稿」一段段来。
+        // 没有开场的单元一开始就是满光（衔接交给运行时的转场），不从暗处升起。
+        const enter = opening ? smooth((local - ignition + 0.4) / 1.6) : 1;
+        // 点亮的一瞬光源处闪一下。
+        const ignite = opening && local >= ignition ? 1.8 * Math.exp(-(local - ignition) / 0.35) : 0;
+        const fadeOut = options.fadeOut;
+        const exit = fadeOut ? 1 - smooth((time - fadeOut.start) / Math.max(fadeOut.end - fadeOut.start, 0.05)) : 1;
+        const intensity = enter * exit;
+
+        const transform = camera(time);
+        stage.pivot.set(transform.pivotX, transform.pivotY);
+        stage.position.set(transform.x, transform.y);
+        stage.scale.set(transform.scale);
+        stage.rotation = transform.rotation;
+
+        // 正在进行的爆闪（最多 MAX_BURSTS 个），以及它们给整个光场的一下提亮。
+        const events: BurstEvent[] = [];
+        let boost = 0;
+        for (const trigger of burstTriggers) {
+            const age = time - trigger.time;
+            if (age < 0 || age > BURST_DURATION) continue;
+            boost += burstLightBoost(age);
+            if (events.length < MAX_BURSTS) {
+                const anchor = window.glyphAnchor(trigger.lineIndex, trigger.glyphIndex, time);
+                events.push({
+                    age,
+                    x: anchor.x,
+                    y: anchor.y + anchor.fontPx * trigger.dy,
+                    length: anchor.fontPx * trigger.size,
+                    color: trigger.color,
+                });
+            }
+        }
+        // 一串小十字连着炸时提亮会叠加，封个顶。
+        boost = Math.min(boost, 0.45);
+        burst?.update(events);
+
+        // 光位：当前镜头的光束渐强、上一个镜头的渐弱，两套都进光场（超过上限时留最亮的）。
+        const audio = options.audioAt?.(time) ?? { bass: 0, treble: 0, power: 0 };
+        const response = tuning.audioResponse;
+        const index = activeShot(time);
+        const sinceShot = time - shots[index]!.startTime;
+        const handoff = index > 0 ? smooth(sinceShot / HANDOFF) : 1;
+        const glareK = index > 0 ? easeInOutCubic(sinceShot / GLARE_MOVE) : 1;
+        const drive = (shotIndex: number, weight: number) => ({
+            intensity: intensity * tuning.lightIntensity * (1 + boost) * weight,
+            bass: Math.min(1, audio.bass) * response,
+            color: palette.light,
+            local: time - shots[shotIndex]!.startTime,
+        });
+        let beams: ResolvedBeam[] = resolveBeams(rigs[index]!, time, aspect, drive(index, handoff));
+        let rig = rigs[index]!;
+        if (handoff < 1) {
+            const previous = resolveBeams(rigs[index - 1]!, time, aspect, drive(index - 1, 1 - handoff));
+            beams = [...beams, ...previous].sort((a, b) => b.intensity - a.intensity).slice(0, MAX_BEAMS);
+        }
+        if (handoff < 1 || glareK < 1) rig = blendRig(rigs[index - 1]!, rigs[index]!, handoff, glareK);
+        // 仅显示歌词文字（textOnly）：图形组整个不画，这些层也不必每帧更新；光束照常算（上面），字的明暗靠它。
+        if (!tuning.textOnly) {
+            field.update({
+                beams,
+                rig,
+                time,
+                // 整体响度让烟雾浓一点（最多 +20%）。
+                fogScale: tuning.fogDensity * (1 + boost * 0.5) * (1 + 0.2 * Math.min(1, audio.power) * response),
+                color: palette.light,
+                glareScale: intensity * tuning.lightIntensity * (1 + boost * 1.5 + ignite),
+                dark: LUMIERE_SHADER_NO_DARK,

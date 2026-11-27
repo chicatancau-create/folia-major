@@ -1,0 +1,146 @@
+    setUpdateState({ status: 'checking', error: null, downloadProgress: null });
+  });
+
+  updater.on('update-available', (info) => {
+    const version = normalizeVersion(info?.version);
+    setUpdateState({
+      status: 'available',
+      availableVersion: version || null,
+      updateUrl: getReleaseUrl(getCurrentReleaseChannel().id, version, FOLIA_RELEASES_URL),
+      error: null,
+      lastCheckedAt: Date.now(),
+      downloadProgress: null,
+    });
+  });
+
+  updater.on('update-not-available', () => {
+    setUpdateState({
+      status: 'latest',
+      availableVersion: null,
+      updateUrl: FOLIA_RELEASES_URL,
+      error: null,
+      lastCheckedAt: Date.now(),
+      downloadProgress: null,
+    });
+  });
+
+  updater.on('download-progress', (progress) => {
+    setUpdateState({
+      status: 'downloading',
+      error: null,
+      downloadProgress: {
+        percent: typeof progress.percent === 'number' ? progress.percent : 0,
+        transferred: progress.transferred,
+        total: progress.total,
+      },
+    });
+  });
+
+  updater.on('update-downloaded', (info) => {
+    setUpdateState({
+      status: 'downloaded',
+      availableVersion: normalizeVersion(info?.version) || updateState.availableVersion,
+      error: null,
+      downloadProgress: null,
+    });
+  });
+
+  updater.on('error', (error) => {
+    setUpdateState({
+      status: 'error',
+      error: error instanceof Error ? error.message : String(error),
+      downloadProgress: null,
+    });
+  });
+}
+
+function configureAutoUpdaterChannel(updater) {
+  const releaseChannel = getCurrentReleaseChannel();
+  updater.channel = releaseChannel.updaterChannel;
+  updater.allowPrerelease = releaseChannel.allowPrerelease;
+
+  const providerConfig = getUpdateProviderConfig(releaseChannel, FOLIA_GITHUB_REPOSITORY);
+  if (providerConfig) {
+    updater.setFeedURL(providerConfig);
+  }
+}
+
+async function downloadAvailableUpdate() {
+  if (isDevUpdatePreviewEnabled()) {
+    setUpdateState({ status: 'downloaded', error: null, downloadProgress: null });
+    return getUpdateStatus();
+  }
+
+  if (!isAutoUpdaterSupported()) {
+    setUpdateState({ status: 'unsupported', error: null });
+    return getUpdateStatus();
+  }
+
+  const updater = ensureAutoUpdater();
+  if (!updater) {
+    setUpdateState({
+      status: 'error',
+      error: 'Failed to initialize auto updater.',
+      downloadProgress: null,
+    });
+    return getUpdateStatus();
+  }
+
+  if (!updateState.availableVersion) {
+    await checkForUpdates({ manual: true });
+  }
+
+  if (!updateState.availableVersion) {
+    return getUpdateStatus();
+  }
+
+  try {
+    setUpdateState({ status: 'downloading', error: null, downloadProgress: null });
+    await updater.downloadUpdate();
+  } catch (error) {
+    setUpdateState({
+      status: 'error',
+      error: error instanceof Error ? error.message : String(error),
+      downloadProgress: null,
+    });
+  }
+
+  return getUpdateStatus();
+}
+
+async function checkForUpdates({ manual = false } = {}) {
+  if (isDevUpdatePreviewEnabled()) {
+    const availableVersion = getDevUpdatePreviewVersion();
+    setUpdateState({
+      status: 'available',
+      availableVersion,
+      updateUrl: getReleaseUrl(getCurrentReleaseChannel().id, availableVersion, FOLIA_RELEASES_URL),
+      error: null,
+      lastCheckedAt: Date.now(),
+      downloadProgress: null,
+    });
+    return getUpdateStatus();
+  }
+
+  if (!getUpdateCheckEnabled() && !manual) {
+    setUpdateState({ status: 'disabled', error: null, downloadProgress: null });
+    return getUpdateStatus();
+  }
+
+  if (!isUpdateCheckSupported()) {
+    setUpdateState({ status: 'unsupported', error: null, downloadProgress: null });
+    return getUpdateStatus();
+  }
+
+  if (!isPackagedUpdateRuntime()) {
+    setUpdateState({ status: 'idle', error: null, downloadProgress: null });
+    return getUpdateStatus();
+  }
+
+  if (!isAutoUpdaterSupported()) {
+    return checkForManualUpdateAvailability();
+  }
+
+  try {
+    const updater = ensureAutoUpdater();
+    if (!updater) {

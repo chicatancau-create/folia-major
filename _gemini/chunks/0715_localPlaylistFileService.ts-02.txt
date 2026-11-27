@@ -1,0 +1,94 @@
+        addCandidate(exactCandidates, fullPath.split('/').pop() || fullPath, song);
+        return [{ song, fullPath, relativePath }];
+    });
+    const matchedSongIds: string[] = [];
+    const matchedSongIdSet = new Set<string>();
+    const unmatchedPaths: string[] = [];
+    const ambiguousPaths: string[] = [];
+
+    paths.forEach(rawPath => {
+        const path = normalizeM3uPath(rawPath);
+        if (!path) {
+            unmatchedPaths.push(rawPath);
+            return;
+        }
+
+        let candidates = exactCandidates.get(path.toLocaleLowerCase()) || [];
+        if (candidates.length === 0 && path.includes('/')) {
+            const foldedPath = path.toLocaleLowerCase();
+            candidates = normalizedSongs
+                .filter(({ fullPath, relativePath }) => {
+                    const foldedFullPath = fullPath.toLocaleLowerCase();
+                    const foldedRelativePath = relativePath.toLocaleLowerCase();
+                    return foldedFullPath.endsWith(`/${foldedPath}`)
+                        || foldedPath.endsWith(`/${foldedFullPath}`)
+                        || foldedPath.endsWith(`/${foldedRelativePath}`);
+                })
+                .map(({ song }) => song);
+        }
+
+        const uniqueCandidates = Array.from(new Map(candidates.map(song => [song.id, song])).values());
+        if (uniqueCandidates.length === 0) {
+            unmatchedPaths.push(rawPath);
+            return;
+        }
+        if (uniqueCandidates.length > 1) {
+            ambiguousPaths.push(rawPath);
+            return;
+        }
+
+        const songId = uniqueCandidates[0].id;
+        if (!matchedSongIdSet.has(songId)) {
+            matchedSongIdSet.add(songId);
+            matchedSongIds.push(songId);
+        }
+    });
+
+    return { matchedSongIds, unmatchedPaths, ambiguousPaths };
+};
+
+const getPlaylistNameFromFile = (fileName: string): string => (
+    fileName.replace(/\.m3u8?$/i, '').trim() || 'Imported Playlist'
+);
+
+export const importLocalPlaylistFile = async (
+    file: File,
+    localSongs: LocalSong[],
+): Promise<LocalPlaylistImportResult> => {
+    const parsed = parseM3uPlaylist(await file.text());
+    const matched = matchM3uPathsToLocalSongs(parsed.paths, localSongs);
+    const songsById = new Map(localSongs.map(song => [song.id, song]));
+    const matchedSongs = matched.matchedSongIds
+        .map(songId => songsById.get(songId))
+        .filter((song): song is LocalSong => Boolean(song));
+    const playlist = matchedSongs.length > 0
+        ? await createLocalPlaylist(parsed.name?.trim() || getPlaylistNameFromFile(file.name), matchedSongs)
+        : null;
+
+    return { playlist, ...matched };
+};
+
+const getExportPath = (song: LocalSong, sharedRoot: string | null): string => {
+    const path = normalizeM3uPath(song.filePath) || song.filePath.replace(/\\/g, '/');
+    return sharedRoot && path.startsWith(`${sharedRoot}/`)
+        ? path.slice(sharedRoot.length + 1)
+        : path;
+};
+
+export const serializeLocalPlaylistToM3u8 = (
+    playlist: LocalPlaylist,
+    localSongs: LocalSong[],
+): string => {
+    const songsById = new Map(localSongs.map(song => [song.id, song]));
+    const songs = playlist.songIds
+        .map(songId => songsById.get(songId))
+        .filter((song): song is LocalSong => Boolean(song));
+    const roots = new Set(songs.map(song => normalizeM3uPath(song.filePath)?.split('/')[0]).filter(Boolean));
+    const sharedRoot = roots.size === 1 ? Array.from(roots)[0] || null : null;
+    const lines = ['#EXTM3U', `#PLAYLIST:${sanitizeM3uText(playlist.name)}`];
+
+    songs.forEach(song => {
+        const onlineArtists = song.onlineMetadata?.artists.map(artist => artist.name).filter(Boolean) || [];
+        const artists = onlineArtists.length > 0 ? onlineArtists : song.importedMetadata.artistNames;
+        const displayName = sanitizeM3uText([artists.join(', '), song.title].filter(Boolean).join(' - '));
+        lines.push(`#EXTINF:${Math.max(0, Math.round(song.duration / 1000))},${displayName}`);

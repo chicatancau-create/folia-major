@@ -1,0 +1,78 @@
+import type { Locator, Page } from '@playwright/test';
+import { expect, test } from './fixtures';
+
+// test/component/bravaisTileKinds.spec.ts
+// bravais 磁贴的种类区分（设计稿 §7.7），挂 bravaisKinds 探针（真实 BravaisStage + 歌曲 / 专辑 / 歌单 / 歌手 / 特殊卡混排、
+// 合成封面）：
+// - 集合（专辑、歌单、文件夹、每日推荐）右下边缘露出两层错开的叠页边（内容层自己的 box-shadow，落在 8px 的磁贴间距里、
+//   不占内容面积、不压到邻居），曲目数并进类型标签（「Album · 12」，未知时只写种类；特殊集合的强调色标签同样带数字），
+//   标签与标题在普通海报的位置；副标题不再重复曲目数，可访问名里还有；歌曲与私人 FM 没有叠页边；
+//   悬停与键盘焦点时页边收回卡片下面；设置「集合叠页边」关掉时不画；
+// - 歌手是双色调人像：亮端取自头像（同源封面取得到），没有头像 / 头像加载不出来时回退到主题强调色；悬停、键盘焦点、
+//   正在播放时恢复原色；名字放大、不显示副标题；
+// - 与状态叠加：叠色在双色调之上，熄灯层在最上面；叠色与熄灯同样作用到叠页边（混进页边的颜色）与缝（信息条），
+//   悬停 / 聚焦 / 正在播放的豁免照旧；全透明档页边与标题一起压到 0.28、歌手不做双色调；叠页边与双色调都在翻牌转的内容层上。
+const stage = (page: Page) => page.locator('[data-library-stage="bravais"]');
+const settled = (page: Page) => expect(stage(page)).not.toHaveAttribute('data-bravais-settling', /.*/, { timeout: 10_000 });
+
+type KindsProps = {
+    theme?: 'midnight' | 'daylight' | 'vivid';
+    look?: 'solid' | 'partial' | 'clear';
+    lights?: 'on' | 'off';
+    tint?: 'on' | 'off';
+    edges?: 'on' | 'off';
+    current?: string;
+    mix?: 'mixed' | 'artists';
+    extraArtistCover?: string;
+};
+
+/** 跨源、不带 CORS 头的头像：图片照常显示，但读不了像素。 */
+const CORS_BLOCKED_COVER = 'http://kinds-cors.localhost:4196/portrait.png';
+/** 2×2 的红色 PNG。 */
+const RED_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAE0lEQVR4nGP4z8DwnwGM/zMwAAAf7gP9NRsAMwAAAABJRU5ErkJggg==', 'base64');
+
+const mountKinds = async (mount: (story: string, props?: Record<string, unknown>) => Promise<unknown>, page: Page, props: KindsProps = {}) => {
+    await mount('bravaisKinds', props);
+    await expect.poll(() => page.evaluate(() => window.__bravaisKindsProbe?.ready() ?? false), { timeout: 30_000 }).toBe(true);
+    await settled(page);
+    await page.mouse.move(2, 600);
+};
+
+/** 一张此刻完整在视口里、没被缝挡住的磁贴（按选择器挑），返回它的 slot。 */
+const visibleSlot = (page: Page, selector: string) => page.evaluate((query) => {
+    const seamRect = document.querySelector('[data-bravais-seam]')?.getBoundingClientRect();
+    const fits = (rect: DOMRect) => rect.left > 8 && rect.top > 8
+        && rect.right < window.innerWidth - 8 && rect.bottom < window.innerHeight - 8
+        && (!seamRect || seamRect.width < 1 || rect.right < seamRect.left - 4 || rect.left > seamRect.right + 4);
+    const tile = [...document.querySelectorAll<HTMLElement>(query)].find(element => fits(element.getBoundingClientRect()));
+    return tile?.dataset.bravaisSlot ?? null;
+}, selector);
+
+const tileAt = (page: Page, slot: string) => page.locator(`.bravais-tile[data-bravais-slot="${slot}"]`);
+const card = (page: Page, key: string) => page.locator(`.bravais-tile[data-library-card="${key}"]`).first();
+const style = (locator: Locator, property: string, pseudo?: string) => locator.evaluate(
+    (node, [name, element]) => getComputedStyle(node, element || null).getPropertyValue(name),
+    [property, pseudo ?? ''] as const,
+);
+/** 在内容层里的 left（标签与文字块都是内容层的绝对定位子元素）。 */
+const leftWithinFace = (locator: Locator) => locator.evaluate(node => Math.round(Number.parseFloat(getComputedStyle(node).left)));
+const duoOpacity = (locator: Locator) => locator.locator('.bravais-tile-duo').evaluate(node => Number(getComputedStyle(node).opacity));
+
+type Shadow = { color: string; x: number; y: number; blur: number; spread: number };
+/** 计算后的 box-shadow 拆成一条条（括号里的逗号不拆）。 */
+const shadowsOf = (locator: Locator) => locator.evaluate((node): Shadow[] => {
+    const text = getComputedStyle(node).boxShadow;
+    if (text === 'none') return [];
+    const parts: string[] = [];
+    let depth = 0;
+    let current = '';
+    for (const character of text) {
+        if (character === '(') depth += 1;
+        if (character === ')') depth -= 1;
+        if (character === ',' && depth === 0) {
+            parts.push(current.trim());
+            current = '';
+        } else current += character;
+    }
+    if (current.trim()) parts.push(current.trim());
+    return parts.map((part) => {

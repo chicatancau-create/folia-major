@@ -1,0 +1,71 @@
+import { useMemo, useRef, useState } from 'react';
+import { Check, FileAudio, Loader2, Piano, Search, X } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import type { LocalSong } from '../../types';
+import type { LocalLibraryAssignment } from '../../types/localLibrary';
+import { getLocalCoverAssetUrl } from '../../services/localCoverAssetUrl';
+import { applyOnlineMetadataCandidate, useImportedSnapshotForLocalSong } from '../../services/localSongMetadataMatchService';
+import { setLocalSongPureMusicMark } from '../../services/localSongMatchSelectionService';
+import { setStatusMessage } from '../../stores/useStatusMessageStore';
+import {
+    buildLocalSongMetadataSearchQuery,
+    buildLocalSongMetadataSearchTarget,
+    searchOnlineMetadata,
+    type OnlineMetadataCandidate,
+    type OnlineMetadataSource,
+} from '../../services/onlineMetadataSearchService';
+import { DurationMatchBadge } from './DurationMatchBadge';
+import { getSizedCoverUrl } from '../../utils/coverUrl';
+
+// src/components/modal/LocalSongMetadataMatchDialog.tsx
+// Lets the user search one provider and independently choose its metadata bundle and cover.
+
+interface LocalSongMetadataMatchDialogProps {
+    song: LocalSong;
+    assignment?: LocalLibraryAssignment;
+    isDaylight: boolean;
+    onClose: () => void;
+    onChanged: () => Promise<void>;
+}
+
+export const LocalSongMetadataMatchDialog = ({ song, assignment, isDaylight, onClose, onChanged }: LocalSongMetadataMatchDialogProps) => {
+    const { t } = useTranslation();
+    const [source, setSource] = useState<OnlineMetadataSource>('netease');
+    const [query, setQuery] = useState(() => buildLocalSongMetadataSearchQuery(song));
+    const [results, setResults] = useState<OnlineMetadataCandidate[]>([]);
+    const [selected, setSelected] = useState<OnlineMetadataCandidate | null>(null);
+    const [searching, setSearching] = useState(false);
+    const [applying, setApplying] = useState(false);
+    const [restoringLocalInfo, setRestoringLocalInfo] = useState(false);
+    const [markingPureMusic, setMarkingPureMusic] = useState(false);
+    const [useOnlineMetadata, setUseOnlineMetadata] = useState(song.titleOrigin !== 'import');
+    const [useOnlineCover, setUseOnlineCover] = useState(song.useOnlineCover ?? !song.localCoverAssetId);
+    const localCoverUrl = getLocalCoverAssetUrl(song.localCoverAssetId, 512);
+    const requestIdRef = useRef(0);
+    const target = useMemo(() => buildLocalSongMetadataSearchTarget(song), [song]);
+    const currentTitle = song.title;
+    const currentArtist = (song.titleOrigin !== 'import'
+        ? song.onlineMetadata?.artists.map(artist => artist.name).join(', ')
+        : song.importedMetadata.artistNames.join(', ')) || t('localMusic.unknownArtist');
+    const currentAlbum = (song.titleOrigin !== 'import'
+        ? song.onlineMetadata?.album?.name
+        : song.importedMetadata.albumName) || t('localMusic.unknownAlbum');
+    const currentCoverUrl = song.useOnlineCover && song.onlineMetadata?.coverUrl
+        ? song.onlineMetadata.coverUrl
+        : localCoverUrl;
+    const selectedArtist = selected?.artists.map(artist => artist.name).join(', ') || '';
+    const previewTitle = useOnlineMetadata && selected?.title ? selected.title : currentTitle;
+    const previewArtist = useOnlineMetadata && selectedArtist ? selectedArtist : currentArtist;
+    const previewAlbum = useOnlineMetadata && selected?.album?.name ? selected.album.name : currentAlbum;
+    const previewCoverUrl = useOnlineCover && selected?.coverUrl ? selected.coverUrl : currentCoverUrl;
+
+    const search = async () => {
+        const safeQuery = query.trim();
+        if (!safeQuery) return;
+        const requestId = ++requestIdRef.current;
+        setSearching(true);
+        setSelected(null);
+        try {
+            const next = await searchOnlineMetadata(source, safeQuery, target);
+            if (requestId === requestIdRef.current) setResults(next);
+        } catch (error) {

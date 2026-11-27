@@ -1,0 +1,80 @@
+import type { FoliumParam, FoliumParamType } from './contract';
+
+// src/mods/folium/params.ts
+// The one implementation of FoliumParam semantics: schema sanitizing, default
+// merging, value validation on write, and slider step inference. Settings
+// sections, visualizer settings, tunings and command params all go through it,
+// so no two surfaces can disagree on what a schema means.
+
+const PARAM_TYPES: readonly FoliumParamType[] = ['number', 'text', 'boolean', 'select'];
+
+const isFiniteNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
+
+/*
+ * Field-level validation of a declared schema. Mods pass schemas as plain
+ * objects, so every malformed entry — missing key, unknown type, NaN default,
+ * duplicate key — is rejected here and never reaches a form or a store.
+ *
+ * A numeric `defaultValue` must be a finite number; `'12'` drops the entry.
+ * A select keeps only well-formed options and drops the entry when none remain.
+ */
+export const sanitizeFoliumParams = (params: unknown): FoliumParam[] => {
+    if (!Array.isArray(params)) return [];
+    const seen = new Set<string>();
+    const out: FoliumParam[] = [];
+    params.forEach((raw) => {
+        if (!raw || typeof raw !== 'object') return;
+        const param = raw as Partial<FoliumParam>;
+        if (typeof param.key !== 'string' || !param.key || seen.has(param.key)) return;
+        const type = PARAM_TYPES.includes(param.type as FoliumParamType) ? param.type as FoliumParamType : null;
+        if (!type) return;
+        const fallback = param.defaultValue;
+        if (type === 'number' && fallback !== undefined && !isFiniteNumber(fallback)) return;
+        if (type === 'boolean' && fallback !== undefined && typeof fallback !== 'boolean') return;
+        if ((type === 'text' || type === 'select') && fallback !== undefined && typeof fallback !== 'string') return;
+        const options = type === 'select' && Array.isArray(param.options)
+            ? param.options.filter((option) => option && typeof option === 'object' && typeof option.value === 'string')
+            : undefined;
+        if (type === 'select' && (!options || options.length === 0)) return;
+        let min = isFiniteNumber(param.min) ? param.min : undefined;
+        let max = isFiniteNumber(param.max) ? param.max : undefined;
+        if (min !== undefined && max !== undefined && min > max) [min, max] = [max, min];
+        seen.add(param.key);
+        out.push({
+            key: param.key,
+            type,
+            label: param.label && typeof param.label === 'object' ? param.label : {},
+            description: param.description && typeof param.description === 'object' ? param.description : undefined,
+            group: param.group && typeof param.group === 'object' ? param.group : undefined,
+            defaultValue: fallback,
+            min,
+            max,
+            step: isFiniteNumber(param.step) && param.step > 0 ? param.step : undefined,
+            placeholder: typeof param.placeholder === 'string' ? param.placeholder : undefined,
+            options,
+        });
+    });
+    return out;
+};
+
+/** The value a field has before the user touched it. */
+export const resolveFoliumParamDefault = (param: FoliumParam): unknown => {
+    if (param.defaultValue !== undefined) return param.defaultValue;
+    switch (param.type) {
+        case 'number': return param.min ?? 0;
+        case 'boolean': return false;
+        case 'select': return param.options?.[0]?.value ?? '';
+        default: return '';
+    }
+};
+
+/*
+ * Coerces one incoming value to what the schema allows, or returns undefined
+ * to reject it. Numbers are clamped into [min, max]; selects must name a
+ * declared option; booleans and text must already have the right type.
+ */
+export const coerceFoliumParamValue = (param: FoliumParam, value: unknown): unknown => {
+    switch (param.type) {
+        case 'number': {
+            if (!isFiniteNumber(value)) return undefined;
+            let next = value;

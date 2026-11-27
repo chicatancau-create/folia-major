@@ -1,0 +1,61 @@
+        await expectPlain(`card:playlist:rec-${PROBE_PROVIDER_A}-0`);
+        // 私人 FM 是直接播放的电台流，不是集合；每日推荐是一张曲目表，是集合。
+        await expect(card(page, 'card:radio:personal_fm')).not.toHaveAttribute('data-bravais-form', /.*/);
+        await expect(card(page, 'card:daily_recommendations:daily_recommendations')).toHaveAttribute('data-bravais-form', 'stack');
+
+        await showTab(page, 'local');
+        await expectSpecial(`card:folder:${HOME_ALL_SONGS_ID}`, 'all-songs', 'Folder');
+        await expectPlain('card:folder:folder-Extra');
+        // 文件夹是集合：曲目数写进类型标签（副标题不再重复）。
+        const allSongs = card(page, `card:folder:${HOME_ALL_SONGS_ID}`);
+        await expect(allSongs).toHaveAttribute('data-bravais-form', 'stack');
+        await expect(allSongs.locator('.lattice-poster-badge')).toHaveText(`Folder · ${HOME_LOCAL_SONGS.length}`);
+        await expect(allSongs.locator('.lattice-poster-copy small')).not.toContainText('tracks');
+    });
+
+    test('online tabs offer jump-ins only for the special collections that exist', async ({ page }) => {
+        // 歌单页签：我喜欢的音乐、云盘；横排文字是种类的短名（fb11；2026-10-09 改横排），卡片全名在 aria-label / title；与二级切换不同，它们是一组普通按钮。
+        await expect(shortcutsGroup(page)).toHaveAttribute('role', 'group');
+        await expect(shortcutsGroup(page)).toHaveAccessibleName('Jump to');
+        expect(await shortcutKinds(page)).toEqual([
+            ['liked', 'Public Playlist', 'Public Playlist'],
+            ['cloud', 'Probe Cloud', 'Probe Cloud'],
+        ]);
+        await expect(shortcut(page, 'liked')).toHaveText('Liked Songs');
+        await expect(shortcut(page, 'cloud')).toHaveText('Cloud Drive');
+        await expect(shortcut(page, 'liked').locator('svg')).toHaveCount(0);
+        // 无描边、11px。
+        const look = await shortcut(page, 'liked').evaluate(node => {
+            const label = node.querySelector('.is-label')!;
+            const style = getComputedStyle(label);
+            return { writing: style.writingMode, border: getComputedStyle(node).borderTopWidth, size: style.fontSize };
+        });
+        // 横排（用户定，2026-10-09）。
+        expect(look).toEqual({ writing: 'horizontal-tb', border: '0px', size: '11px' });
+        const likedBox = (await shortcut(page, 'liked').boundingBox())!;
+        const cloudBox = (await shortcut(page, 'cloud').boundingBox())!;
+        // 一行一个、上下排列（同一列居中）。
+        expect(cloudBox.y).toBeGreaterThanOrEqual(likedBox.y + likedBox.height - 0.5);
+        expect(Math.abs((likedBox.x + likedBox.width / 2) - (cloudBox.x + cloudBox.width / 2))).toBeLessThan(1);
+        // 靠下：入口一块的底边贴着账户入口（一个段间距，18px），不在中段中间。
+        const jumpsBottom = await seam(page).locator('[data-bravais-home-jumps]').evaluate(node => node.getBoundingClientRect().bottom);
+        const accountTop = await seam(page).locator('[data-bravais-account-slot]').evaluate(node => node.getBoundingClientRect().top);
+        expect(accountTop - jumpsBottom).toBeGreaterThanOrEqual(17);
+        expect(accountTop - jumpsBottom).toBeLessThan(26);
+        await expect(seam(page).locator('[data-bravais-home-seam]')).toHaveAttribute('data-bravais-home-shortcuts', 'column');
+
+        // 电台页签：私人 FM、每日推荐。
+        await showTab(page, 'radio');
+        expect((await shortcutKinds(page)).map(([kind]) => kind)).toEqual(['personal-fm', 'daily']);
+        await expect(shortcut(page, 'personal-fm')).toHaveAttribute('aria-label', 'Personal FM');
+
+        // 收藏专辑页签：没有特殊集合，就没有入口。
+        await showTab(page, 'albums');
+        await expect(shortcutsGroup(page)).toHaveCount(0);
+        await expect(seam(page).locator('[data-bravais-home-seam]')).not.toHaveAttribute('data-bravais-home-shortcuts', /.*/);
+
+        // probe-b 没有「我喜欢的音乐」、没有云盘：歌单页签没有入口。
+        await showTab(page, 'playlist');
+        expect(await page.evaluate(id => window.__homeProbe!.switchProvider(id), PROBE_PROVIDER_B)).toBe(true);
+        await expect(page.locator('.bravais-tile[data-library-card="card:playlist:same"]').first()).toBeAttached();
+        await settled(page);

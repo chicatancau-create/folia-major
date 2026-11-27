@@ -1,0 +1,96 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion, type MotionValue, useMotionValueEvent, useTransform } from 'framer-motion';
+import type { Line, LyricBackgroundVocal, SubtitleContentMode, Theme, Word } from '../../types';
+import { resolveThemeFontStack, resolveThemeFontWeight, resolveThemeTranslationFontStack } from '../../utils/fontStacks';
+import { buildLineGraphemeTimeline } from '../../utils/lyrics/graphemeTiming';
+import { measureMonetGraphemeOffsets, resolveClampFontPx } from './monet/monetLyricsModel';
+import { colorWithAlpha } from './colorMix';
+import { resolveWordColor } from './wordColoring';
+import {
+    getLyricsBackgroundVocals,
+    resolveHarmonyAlternateText,
+    resolveHarmonySnapshotFromVocals,
+    type HarmonySnapshot,
+} from './harmonyRuntime';
+
+// src/components/visualizer/VisualizerHarmonyOverlay.tsx
+// Renders TTML background vocals in one shared top safe-area without changing mode-specific main lyrics.
+
+interface VisualizerHarmonyOverlayProps {
+    currentTime: MotionValue<number>;
+    lines: Line[];
+    showText: boolean;
+    theme: Theme;
+    subtitleTheme?: Theme;
+    isPlayerChromeHidden?: boolean;
+    hideTranslationSubtitle?: boolean;
+    showSubtitleTranslation?: boolean;
+    subtitleContentMode?: SubtitleContentMode;
+    showHarmonySubtitle?: boolean;
+    harmonySubtitleBackground?: boolean;
+    subtitleFontScale?: number;
+}
+
+const EMPTY_HARMONY_SNAPSHOT: HarmonySnapshot = { signature: '', lines: [] };
+
+interface HarmonyTextPart {
+    key: string;
+    text: string;
+    word?: Word;
+}
+
+// Preserves punctuation and whitespace while letting each timed word own its color and sweep.
+const buildHarmonyTextParts = (vocal: LyricBackgroundVocal): HarmonyTextPart[] => {
+    const parts: HarmonyTextPart[] = [];
+    let cursor = 0;
+
+    vocal.words.forEach((word, index) => {
+        const matchIndex = vocal.text.indexOf(word.text, cursor);
+        if (matchIndex < 0) {
+            return;
+        }
+        if (matchIndex > cursor) {
+            parts.push({ key: `static-${cursor}`, text: vocal.text.slice(cursor, matchIndex) });
+        }
+        parts.push({ key: `word-${index}-${word.startTime}`, text: word.text, word });
+        cursor = matchIndex + word.text.length;
+    });
+
+    if (cursor < vocal.text.length) {
+        parts.push({ key: `static-${cursor}`, text: vocal.text.slice(cursor) });
+    }
+
+    return parts.length > 0 ? parts : [{ key: 'full', text: vocal.text }];
+};
+
+const createHarmonyLine = (vocal: LyricBackgroundVocal): Line => ({
+    fullText: vocal.text,
+    startTime: vocal.startTime,
+    endTime: vocal.endTime,
+    words: vocal.words,
+});
+
+const HarmonyGlowText: React.FC<{
+    vocal: LyricBackgroundVocal;
+    currentTime: MotionValue<number>;
+    theme: Theme;
+    subtitleFontScale: number;
+}> = ({ vocal, currentTime, theme, subtitleFontScale }) => {
+    const fontPx = resolveClampFontPx(0.95, 1.8, 1.3) * subtitleFontScale;
+    const fontWeight = resolveThemeFontWeight(theme, 500);
+    const fontFamily = resolveThemeFontStack(theme);
+    const fontSpec = `${fontWeight} ${fontPx}px ${fontFamily}`;
+    const parts = useMemo(() => buildHarmonyTextParts(vocal), [vocal]);
+    const graphemeTimings = useMemo(() => buildLineGraphemeTimeline(createHarmonyLine(vocal)), [vocal]);
+    const graphemeOffsets = useMemo(
+        () => measureMonetGraphemeOffsets(vocal.text, fontPx, fontSpec),
+        [fontPx, fontSpec, vocal.text],
+    );
+    const fillWidth = useTransform(currentTime, latest => {
+        const fullWidth = graphemeOffsets[graphemeOffsets.length - 1] ?? 0;
+        if (latest <= vocal.startTime) return 0;
+        if (latest >= vocal.endTime) return fullWidth;
+
+        const timingCount = Math.min(graphemeTimings.length, graphemeOffsets.length - 1);
+        for (let index = 0; index < timingCount; index += 1) {
+            const timing = graphemeTimings[index];

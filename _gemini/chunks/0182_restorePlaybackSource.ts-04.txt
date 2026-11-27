@@ -1,0 +1,86 @@
+            if (!prev || !isSamePlaybackSong(prev, song)) return prev;
+            return { ...prev, onlineLyricsState };
+        });
+    }
+
+    if (!omni.canPlaySong(song)) {
+        reportFailure({ reason: 'unknown', stage: 'restore', providerId });
+        return 'failed';
+    }
+
+    const audioResult = await loadOnlineSongAudioSource(song, audioQuality, null, hasFallbackSource
+        ? { stage: 'restore' }
+        : { stage: 'restore', retry: { isCurrent } });
+    if (!isCurrent()) {
+        if (audioResult.kind === 'ok' && audioResult.blobUrl) {
+            URL.revokeObjectURL(audioResult.blobUrl);
+        }
+        return 'stale';
+    }
+    if (audioResult.kind === 'failed') {
+        reportFailure(audioResult.failure);
+        return 'failed';
+    }
+
+    if (audioResult.blobUrl) {
+        replaceBlobUrl(blobUrlRef, audioResult.blobUrl);
+        currentOnlineAudioUrlFetchedAtRef.current = null;
+    } else {
+        currentOnlineAudioUrlFetchedAtRef.current = Date.now();
+    }
+    setAudioSrc(audioResult.audioSrc);
+
+    const restoredSong = applyOnlineAudioSourceMetadata(song, audioResult.replayGain);
+    if (restoredSong.replayGain) {
+        setCurrentSong(prev => {
+            if (!prev || !isSamePlaybackSong(prev, song)) return prev;
+            return { ...prev, replayGain: restoredSong.replayGain };
+        });
+        const restoredQueue = replacePlaybackSongInQueue(queue || [restoredSong], restoredSong);
+        setPlayQueue?.(restoredQueue);
+        void persistLastPlaybackCache?.(restoredSong, restoredQueue);
+    }
+
+    // The source has landed, so a lyric failure from here on is not a failed restore: reported as one,
+    // session restore would withdraw autoplay and the window handoff would swap the snapshot's old URL
+    // back in over the fresh one. A throw that lands after the listener moved on is stale like any other.
+    try {
+        const cachedLyrics = await getSongCacheWithLegacyMigration<LyricData>('lyric', song, migrateLyricDataRenderHints);
+        if (!isCurrent()) return 'stale';
+        const restoredPreferredLyrics = resolveOnlineLyrics(onlineLyricsState, cachedLyrics);
+        if (restoredPreferredLyrics) {
+            const cachedText = restoredPreferredLyrics.lines.map(line => line.fullText).join('\n');
+            setCurrentSong(prev => {
+                if (!prev || !isSamePlaybackSong(prev, song)) return prev;
+                return {
+                    ...prev,
+                    isPureMusic: onlineLyricsState?.lyricsSource === 'online' && typeof onlineLyricsState.matchedIsPureMusic === 'boolean'
+                        ? onlineLyricsState.matchedIsPureMusic
+                        : isPureMusicLyricText(cachedText),
+                };
+            });
+            setLyrics(restoredPreferredLyrics);
+            return 'restored';
+        }
+
+        const songProviderId = song.sourceRef?.kind === 'online' ? song.sourceRef.providerId : null;
+        const effectiveUserId = songProviderId
+            ? (useOnlineProviderAccountStore.getState().accounts[songProviderId]?.user?.id ?? userId)
+            : userId;
+        const processed = await omni.getLyrics(song, { userId: effectiveUserId });
+        if (!isCurrent()) return 'stale';
+        const resolvedLyrics = resolveOnlineLyrics(onlineLyricsState, processed.lyrics);
+        setCurrentSong(prev => {
+            if (!prev || !isSamePlaybackSong(prev, song)) return prev;
+            return {
+                ...prev,
+                isPureMusic: onlineLyricsState?.lyricsSource === 'online' && typeof onlineLyricsState.matchedIsPureMusic === 'boolean'
+                    ? onlineLyricsState.matchedIsPureMusic
+                    : processed.isPureMusic,
+            };
+        });
+        setLyrics(resolvedLyrics);
+        return 'restored';
+    } catch (error) {
+        if (!isCurrent()) return 'stale';
+        console.warn('[restorePlaybackSourceForSong] Lyrics could not be restored after the source landed', error);

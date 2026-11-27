@@ -1,0 +1,84 @@
+        if (action.type === 'batch-toggle') {
+            // Insert：切换焦点那张的选中，焦点往下走一格（TUI 目录页的「切换并下移」）。
+            const current = focused ? itemAt(focused.key) : null;
+            if (!batch || !focused || !current) return false;
+            batch.toggle(current.key);
+            const next = findAdjacentSlot(focused, 'down', { drawn: drawnRect, hasContent });
+            if (next) focusSlot(next, { reveal: true });
+            return true;
+        }
+        switch (action.type) {
+            case 'move': {
+                const next = focused && hasContent(focused)
+                    ? findAdjacentSlot(focused, action.direction, { drawn: drawnRect, hasContent })
+                    : seedSlot();
+                if (!next) return false;
+                focusWall();
+                focusSlot(next, { reveal: true });
+                return true;
+            }
+            case 'first': {
+                // 有限拼贴（过滤中）：rank 0；无限拼贴：起点磁贴（第 1 项）。
+                const start = display.finite
+                    ? (display.layer.items.length > 0 ? display.finite.order[0] ?? null : null)
+                    : bravaisSlotFromKey(display.startSlotKey) ?? seedSlot();
+                if (!start) return false;
+                focusWall();
+                focusSlot(start, { reveal: true });
+                return true;
+            }
+            case 'last': {
+                // 只有有限拼贴有「最后一项」。
+                const last = display.finite ? display.finite.order[display.layer.items.length - 1] ?? null : null;
+                if (!last) return false;
+                focusWall();
+                focusSlot(last, { reveal: true });
+                return true;
+            }
+            case 'page': {
+                const { view, center } = frameRef.current;
+                if (!view) return false;
+                tweenTo({ x: center.x, y: center.y + action.direction * view.height * 0.85 / view.scale });
+                return true;
+            }
+            default: break;
+        }
+        const item = focusedKey ? itemAt(focusedKey) : null;
+        if (!focused || !item) return false;
+        if (action.type === 'enter') {
+            if (item.kind !== 'track') handlers.activate(focused.key);
+            else if (expandedRef.current === focused.key) handlers.play(focused.key);
+            else expand(focused);
+            return true;
+        }
+        if (item.kind !== 'track') return false;
+        if (action.type === 'enqueue') handlers.enqueue(focused.key);
+        else if (action.type === 'open-album') handlers.openAlbum(focused.key);
+        else if (action.type === 'open-artist') handlers.openArtist(focused.key, 0);
+        return true;
+    }, [collapse, displayRef, drawnRect, expand, expandedRef, focusSlot, focusWall, focusedRef, frameRef, handleTab, handlers, hasContent, isInSeam, itemAt, moveInSeam, seedSlot, tweenTo]);
+
+    /**
+     * 缝里的直达入口（特殊集合）：与点墙上那张卡同一条打开路径。先在墙上找这一项此刻屏内离缝最近的一份，找得到就把它记成
+     * 起点磁贴、走层描述的 onOpenItem（与点它一样）；找不到（别的 section、被过滤掉、在屏外）就不经墙打开，并明确记下
+     * 「这次没有起点」：新层不沿用它自己布局记忆里的起点（上次 Esc 离开时留下的），也不拿键盘焦点那张补，以缝为中心排序。
+     * 私人 FM 直接播放，不记起点。聚焦卡先收起（与点非歌曲磁贴一样）。
+     */
+    const openShortcut = useCallback((shortcut: BravaisHomeShortcut) => {
+        const display = displayRef.current;
+        const layer = display?.layer;
+        if (!layer) {
+            shortcut.open();
+            return;
+        }
+        collapse();
+        if (shortcut.direct) {
+            shortcut.open();
+            return;
+        }
+        const { view, center, anchorX } = frameRef.current;
+        const slot = findDisplayItemSlot(display, shortcut.itemKey, { x: anchorX ?? center.x, y: center.y });
+        const visible = view ? getViewWorldBounds(center, view) : null;
+        const onScreen = slot && visible
+            && slot.centerX >= visible.left && slot.centerX <= visible.right
+            && slot.centerY >= visible.top && slot.centerY <= visible.bottom;

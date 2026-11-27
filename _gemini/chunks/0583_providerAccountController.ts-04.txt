@@ -1,0 +1,82 @@
+        if (!current || current.request.id !== requestId) return { status: 'stale', requestId };
+        const { from, to } = current.request;
+        // 先收起确认框，再清理（与 App 的 handleConfirmProviderSwitch 相同的顺序）。
+        batch(() => { pending = null; });
+        try {
+            await switchCleanup.resetForProviderSwitch(to, from);
+        } catch (error) {
+            // 用户已经确认了：清理出错也照样切过去，只记日志（旧实现会让切换永远悬着）。
+            log('warn', 'switch:cleanup-error', { from, to, message: describeError(error) });
+        }
+        accounts.invalidateActiveRequests();
+        accounts.setActiveProviderId(to);
+        if (current.refreshAfterCommit) {
+            try {
+                await providerAccounts.refresh(to);
+            } catch (error) {
+                log('warn', 'switch:refresh-error', { providerId: to, ...describeLoginError(error) });
+            }
+        }
+        current.resolve({ status: 'switched', providerId: to, changed: true });
+        return { status: 'confirmed', requestId, providerId: to };
+    };
+
+    const cancelSwitch = (requestId: number): LibrarySwitchCancelResult => {
+        if (!pending || pending.request.id !== requestId) return { status: 'stale', requestId };
+        batch(() => settlePending({ status: 'declined', providerId: pending!.request.to, reason: 'cancelled' }));
+        return { status: 'cancelled', requestId };
+    };
+
+    // ─── 登录 ───────────────────────────────────────────────────────────
+
+    /** 在当前登录里开始要码：会话 start 不 await（进度都在快照里），settled 的意外拒绝只记日志。 */
+    const beginSession = (id: number, current: LoginState, methodId: string | null): number => {
+        batch(() => {
+            const ticket = session.start(current.providerId, methodId ?? undefined);
+            ticket.settled.catch(error => {
+                log('warn', 'login:start-rejected', { providerId: current.providerId, ...describeLoginError(error) });
+            });
+            login = { ...current, id, stage: 'session', selectedMethodId: methodId, sessionId: ticket.sessionId };
+        });
+        return id;
+    };
+
+    const startLogin = async (providerId: OnlineProviderId): Promise<LibraryStartLoginResult> => {
+        if (disposed) return { status: 'superseded', providerId };
+        const selection = resolveProviderSelection(findProvider(providerId));
+        if (selection.kind === 'unavailable') return { status: 'unavailable', providerId, reason: selection.reason };
+        const attempt = ++loginSeq;
+        batch(() => {
+            // 单一在途登录：先停旧会话（keyed 取消），旧会话不会再在后台替旧平台确认（A0 记下的潜在 bug）。
+            session.stop();
+            login = {
+                id: attempt,
+                providerId,
+                methods: NO_METHODS,
+                selectedMethodId: null,
+                stage: 'resolving-methods',
+                sessionId: null,
+            };
+        });
+        let methods: readonly QrLoginMethod[];
+        try {
+            methods = await auth.resolveQrLoginMethods(providerId);
+        } catch (error) {
+            // 方式发现失败时按单步流程要码：要码失败会落到 start-error，界面能看到失败与诊断。
+            log('warn', 'login:methods-error', { providerId, ...describeLoginError(error) });
+            methods = NO_METHODS;
+        }
+        // 解析期间有更新的 startLogin、关窗或 dispose：这一轮作废（对应 Grid3D 的 loginAttemptIdRef）。
+        if (attempt !== loginSeq || disposed || !login) return { status: 'superseded', providerId };
+        const resolved: LoginState = { ...login, methods: methods.length > 0 ? methods : NO_METHODS };
+        if (methods.length > 0) {
+            // 多种方式：停在第一步，选定之前不向后端要码。
+            batch(() => { login = { ...resolved, stage: 'choosing-method' }; });
+            return { status: 'started', providerId, sessionId: attempt, step: 'choosing-method' };
+        }
+        beginSession(attempt, resolved, null);
+        return { status: 'started', providerId, sessionId: attempt, step: 'qr' };
+    };
+
+    const currentBackend = (current: LoginState) => resolveLoginBackendState(current.providerId, neteaseBackend.getHealth());
+

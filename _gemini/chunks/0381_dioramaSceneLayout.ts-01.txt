@@ -1,0 +1,80 @@
+import { type DioramaGeometryVisibility, type Line } from '../../../types';
+import { type GraphemeTiming, splitLyricGraphemes } from '../../../utils/lyrics/graphemeTiming';
+import { buildFormation, type DioramaMotionParams, getDioramaShot, getDioramaTextPlacement } from './cameraPath';
+import { resolveGlobal, type SequencerState } from './dioramaSequencer';
+import { DIORAMA_CLUSTER_COLLISION_LINE_SPAN, selectVisibleDioramaClusters, type DioramaParticleClusterAnchor } from './dioramaGeometry';
+import { DIORAMA_RASTER_FONT_PX, measureDioramaText, rasterDioramaUnit } from './dioramaTextRaster';
+import { buildDioramaParticleCorridorWindow } from './dioramaParticleCorridor';
+import {
+    CORRIDOR_LINES_AHEAD,
+    CORRIDOR_LINES_BEHIND,
+    LINES_AHEAD,
+    LINES_BEHIND,
+    LINE_FONT_SIZE,
+    OUTGOING_LINES_AHEAD,
+    OUTGOING_LINES_BEHIND,
+} from './dioramaSceneConstants';
+import { frameQuaternion } from './dioramaSceneUnits';
+import { CJK_GRAPHEME_RE, type LyricUnit, type PlacedUnitRaster, type VisibleLineEntry } from './dioramaSceneTypes';
+
+// src/components/visualizer/diorama/dioramaSceneLayout.ts
+// 镜台场景的结构推导（纯函数，由 DioramaScene 的 useMemo 调用）：挂载哪些行、每行在路径上的位置，
+// 粒子隧道 / 点云的锚点，当前行拆成逐字 / 逐词单元并按整行测量排好位置。
+
+/** Which GLOBAL indices to mount: a forward-weighted window around the current line, plus one around the outgoing line during a transition. */
+export const resolveDioramaMountedIndices = (
+    globalIndex: number,
+    transitionOutgoingIndex: number | null,
+    total: number,
+): number[] => {
+    const indices = new Set<number>();
+    const addWindow = (center: number, behind: number, ahead: number) => {
+        const start = Math.max(center - behind, 0);
+        const end = Math.min(center + ahead, total - 1);
+        for (let i = start; i <= end; i += 1) indices.add(i);
+    };
+    addWindow(globalIndex, LINES_BEHIND, LINES_AHEAD);
+    if (transitionOutgoingIndex != null) addWindow(transitionOutgoingIndex, OUTGOING_LINES_BEHIND, OUTGOING_LINES_AHEAD);
+    return Array.from(indices).sort((a, b) => a - b);
+};
+
+/** Each mounted line staged on its path frame (offset, roll, yaw), tagged with which cluster it belongs to. */
+export const buildDioramaVisibleLines = (
+    sequencer: SequencerState,
+    mountedIndices: readonly number[],
+    globalIndex: number,
+    transitionOutgoingIndex: number | null,
+    weaveScale: number,
+): VisibleLineEntry[] => {
+    const result: VisibleLineEntry[] = [];
+    for (const i of mountedIndices) {
+        const resolved = resolveGlobal(sequencer, i);
+        if (!resolved || !resolved.line) continue;
+        const { frame } = resolved;
+        const placement = getDioramaTextPlacement(resolved.localIndex, resolved.segment.seed, weaveScale);
+        const position = {
+            x: frame.position.x + frame.right.x * placement.offsetR + frame.up.x * placement.offsetU,
+            y: frame.position.y + frame.right.y * placement.offsetR + frame.up.y * placement.offsetU,
+            z: frame.position.z + frame.right.z * placement.offsetR + frame.up.z * placement.offsetU,
+        };
+        result.push({
+            index: i,
+            line: resolved.line,
+            placement,
+            position: [position.x, position.y, position.z],
+            quaternion: frameQuaternion(frame, placement.roll, placement.yaw),
+            // A line belongs to the departing cluster if it sits nearer the outgoing centre than the
+            // current one (works whether that cluster is a different segment or this corridor's own end).
+            isOutgoing: transitionOutgoingIndex != null
+                && Math.abs(i - transitionOutgoingIndex) <= Math.abs(i - globalIndex),
+        });
+    }
+    return result;
+};
+
+/** Corridor mode only: the tunnel spans for the live window, plus the outgoing one during a song change. */
+export const buildDioramaCorridorSpans = (
+    sequencer: SequencerState,
+    globalIndex: number,
+    transitionOutgoingIndex: number | null,
+    geometryVisibility: DioramaGeometryVisibility,

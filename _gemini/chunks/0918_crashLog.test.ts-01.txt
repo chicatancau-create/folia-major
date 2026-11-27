@@ -1,0 +1,102 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { EventEmitter } from 'events';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+
+// test/unit/electron/crashLog.test.ts
+// The parts of crash reporting that decide something: where the file goes when the install
+// directory refuses it, what the file says, how many are kept, and when the user is interrupted.
+// Registering the process and app listeners is left to the app — it is four `on` calls.
+
+const { createCrashLog, installCrashHandlers, orderedCrashFiles, resolveCrashLogDir } = require('../../../electron/debug/crashLog.cjs');
+
+let workspace = '';
+
+/** An `app` shaped like Electron's, with the two paths this module reads. */
+const fakeApp = (paths: { exe: string; userData: string }, isReady = true) => ({
+    getPath: (name: string) => (name === 'exe' ? paths.exe : paths.userData),
+    getVersion: () => '9.9.9',
+    isPackaged: true,
+    isReady: () => isReady,
+});
+
+const locale = {
+    crashTitle: 'title',
+    crashMessage: 'message',
+    crashOpenFolder: 'open',
+    crashClose: 'close',
+};
+
+beforeEach(() => {
+    workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'folia-crash-'));
+});
+
+afterEach(() => {
+    fs.rmSync(workspace, { recursive: true, force: true });
+    vi.restoreAllMocks();
+});
+
+const build = (overrides: Record<string, unknown> = {}) => {
+    const exeDir = path.join(workspace, 'install');
+    fs.mkdirSync(exeDir, { recursive: true });
+    const userData = path.join(workspace, 'userData');
+    fs.mkdirSync(userData, { recursive: true });
+
+    const dialog = {
+        showMessageBoxSync: vi.fn(() => 1),
+        showMessageBox: vi.fn(async () => ({ response: 1 })),
+        showErrorBox: vi.fn(),
+    };
+    const shell = { showItemInFolder: vi.fn() };
+    const crashLog = createCrashLog({
+        app: fakeApp({ exe: path.join(exeDir, 'Folia'), userData }),
+        dialog,
+        shell,
+        getLocale: () => locale,
+        ...overrides,
+    });
+    return { crashLog, dialog, shell, exeDir, userData };
+};
+
+describe('where crash reports are written', () => {
+    it('puts them beside the executable when that directory takes a write', () => {
+        const { crashLog, exeDir } = build();
+        expect(crashLog.dir).toBe(path.join(exeDir, 'logs'));
+    });
+
+    it('falls back to userData when the install directory refuses one', () => {
+        const exeDir = path.join(workspace, 'readonly');
+        fs.mkdirSync(exeDir, { recursive: true });
+        const userData = path.join(workspace, 'userData');
+        // A `.deb` under root-owned /opt and a read-only AppImage mount both land here, so this is
+        // the ordinary case on Linux rather than an edge one.
+        vi.spyOn(fs, 'writeFileSync').mockImplementationOnce(() => { throw new Error('EACCES'); });
+
+        const dir = resolveCrashLogDir(fakeApp({ exe: path.join(exeDir, 'Folia'), userData }));
+
+        expect(dir).toBe(path.join(userData, 'logs'));
+    });
+
+    it('never writes into a macOS bundle, because that would break its signature', () => {
+        const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+        Object.defineProperty(process, 'platform', { value: 'darwin' });
+        try {
+            const exeDir = path.join(workspace, 'Folia.app', 'Contents', 'MacOS');
+            fs.mkdirSync(exeDir, { recursive: true });
+            const userData = path.join(workspace, 'userData');
+
+            const dir = resolveCrashLogDir(fakeApp({ exe: path.join(exeDir, 'Folia'), userData }));
+
+            expect(dir).toBe(path.join(userData, 'logs'));
+        } finally {
+            Object.defineProperty(process, 'platform', platform);
+        }
+    });
+});
+
+describe('what a report contains and does', () => {
+    it('writes the environment and the stack, and offers to open the folder', () => {
+        const { crashLog, dialog, shell } = build();
+        dialog.showMessageBoxSync.mockReturnValue(0);
+

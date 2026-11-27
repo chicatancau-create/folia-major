@@ -1,0 +1,76 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { HardDrive, Loader2, Square, WandSparkles } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import type { LocalSong } from '../../types';
+import type { LocalLibraryAssignment } from '../../types/localLibrary';
+import { batchAutoMatchLocalSongMetadata, useImportedSnapshotForLocalSong } from '../../services/localSongMetadataMatchService';
+import type { OnlineMetadataCandidate } from '../../services/onlineMetadataSearchService';
+import { FolderSongPicker } from './FolderSongPicker';
+
+// src/components/local-library-entity/FolderAutoMatchEditor.tsx
+// Runs and reports the metadata-and-cover folder batch while keeping manual song matching available.
+
+interface FolderAutoMatchEditorProps {
+    songs: LocalSong[];
+    assignments: LocalLibraryAssignment[];
+    isDaylight: boolean;
+    onManualMatch: (song: LocalSong) => void;
+    onChanged: () => Promise<void>;
+}
+
+const formatMatchCandidate = (candidate: OnlineMetadataCandidate) => [
+    candidate.title,
+    candidate.artists.map(artist => artist.name).join(', '),
+    candidate.album?.name,
+].filter(Boolean).join(' · ');
+
+export const FolderAutoMatchEditor = ({ songs, assignments, isDaylight, onManualMatch, onChanged }: FolderAutoMatchEditorProps) => {
+    const { t } = useTranslation();
+    const assignmentBySongId = useMemo(() => new Map(assignments.map(item => [item.songId, item])), [assignments]);
+    const [selectedSongIds, setSelectedSongIds] = useState(() => new Set(songs
+        .filter(song => {
+            const assignment = assignmentBySongId.get(song.id);
+            return !song.noAutoMatch && (!assignment?.artistEntityIds.length || !assignment.albumEntityId);
+        })
+        .map(song => song.id)));
+    const [running, setRunning] = useState(false);
+    const [restoringLocalInfo, setRestoringLocalInfo] = useState(false);
+    const [completed, setCompleted] = useState(0);
+    const [statusBySongId, setStatusBySongId] = useState(new Map<string, string>());
+    const abortControllerRef = useRef<AbortController | null>(null);
+    const selectAllRef = useRef<HTMLInputElement | null>(null);
+    const eligibleSongs = useMemo(() => songs.filter(song => !song.noAutoMatch), [songs]);
+    const selectedCount = eligibleSongs.reduce((count, song) => count + Number(selectedSongIds.has(song.id)), 0);
+    const allSelected = eligibleSongs.length > 0 && selectedCount === eligibleSongs.length;
+    const localInfoCount = songs.length - eligibleSongs.length;
+    const busy = running || restoringLocalInfo;
+
+    useEffect(() => {
+        if (selectAllRef.current) {
+            selectAllRef.current.indeterminate = selectedCount > 0 && !allSelected;
+        }
+    }, [allSelected, selectedCount]);
+
+    useEffect(() => {
+        const eligibleSongIds = new Set(eligibleSongs.map(song => song.id));
+        setSelectedSongIds(current => new Set([...current].filter(songId => eligibleSongIds.has(songId))));
+    }, [eligibleSongs]);
+
+    const run = async () => {
+        const selectedSongs = songs.filter(song => selectedSongIds.has(song.id));
+        if (selectedSongs.length === 0) return;
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+        setRunning(true);
+        setCompleted(0);
+        setStatusBySongId(new Map());
+        try {
+            await batchAutoMatchLocalSongMetadata(selectedSongs, {
+                signal: controller.signal,
+                concurrency: 2,
+                onUpdate: update => {
+                    setCompleted(value => value + 1);
+                    const statusText = t(`localMusic.autoMatchStatus.${update.status}`);
+                    const candidateText = update.candidate ? formatMatchCandidate(update.candidate) : '';
+                    const displayText = update.status === 'matched'
+                        ? candidateText || statusText

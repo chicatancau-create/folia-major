@@ -1,0 +1,80 @@
+    let [x, y, c, r] = REFLOWS[mod(slot.bx + 2 * slot.by, TEMPLATES.length)][focus.s][slot.s];
+    const o = hash2(slot.bx, slot.by) % 4;
+    if (o & 1) x = BCOLS - x - c;
+    if (o & 2) y = BROWS - y - r;
+    const wx = slot.bx * BW + x * P, wy = slot.by * BH + y * P, w = c * P - GAP, h = r * P - GAP;
+    return { x: wx, y: wy, w, h, cx: wx + w / 2, cy: wy + h / 2 };
+}
+function tileRect(slot, layer = cur()) {
+    const fr = focusRect(slot);
+    if (fr) return fr;
+    if (!squeezing(layer)) return slot;
+    const X = layer.anchor.x;
+    if (!(slot.x < X && slot.x + slot.w > X)) return slot;
+    if (slot.cx < X) return { x: slot.x, y: slot.y, w: X - GAP / 2 - slot.x, h: slot.h };
+    const nx = X + GAP / 2;
+    return { x: nx, y: slot.y, w: slot.x + slot.w - nx, h: slot.h };
+}
+// 把矩形变化写到两份 DOM 上；animate 时用接近 Lattice 展开弹簧的过渡
+function applyRect(rec, animate) {
+    const r = tileRect(rec.slot), key = [r.x, r.y, r.w, r.h].join(',');
+    if (rec.rectKey === key) return false;
+    const first = rec.rectKey === undefined;
+    rec.rectKey = key;
+    const ease = 'cubic-bezier(.2,.9,.25,1.08)';
+    const isFocused = !!focus && focus.key === rec.slot.key;
+    for (const el of [rec.elL, rec.elR]) {
+        el.style.transition = animate && !first ? ['left', 'top', 'width', 'height'].map(p => `${p} .5s ${ease}`).join(', ') : 'none';
+        el.style.left = r.x + 'px';
+        el.style.top = r.y + 'px';
+        el.style.width = r.w + 'px';
+        el.style.height = r.h + 'px';
+        el.style.zIndex = isFocused ? 20 : '';
+        el.style.setProperty('--hsx', ((r.w + 2 * GAP) / r.w).toFixed(4));
+        el.style.setProperty('--hsy', ((r.h + 2 * GAP) / r.h).toFixed(4));
+        el.classList.toggle('is-focused', isFocused);
+    }
+    return true;
+}
+// 切换聚焦：新旧两个块里的磁贴重新取矩形（带过渡）并按新尺寸重排内容；随后让相机最小平移，保证聚焦卡完整可见
+function setFocus(slot) {
+    const blocks = new Set();
+    if (focus) blocks.add(focus.bx + ',' + focus.by);
+    focus = slot ? { key: slot.key, bx: slot.bx, by: slot.by, s: slot.s } : null;
+    if (focus) blocks.add(focus.bx + ',' + focus.by);
+    for (const rec of tiles.values()) {
+        if (!blocks.has(rec.slot.bx + ',' + rec.slot.by)) continue;
+        applyRect(rec, true);
+        setContent(rec, rec.item);
+    }
+    if (focus) revealRect(focusRect(slot));
+}
+const clearFocus = () => { if (focus) setFocus(null); };
+// 相机最小平移让一个矩形完整可见，同时尽量让缝留在屏内（避免信息条被挤出屏自动收起）
+function revealRect(rect) {
+    const layer = cur(), s = state.scale, line = seamLineX(), pad = 24;
+    const a = layer.anchor || { x: state.cam.x };
+    const [offL, offR] = halfOffsets(), off = rect.cx < a.x ? offL : offR;
+    const w = seamGeom().w, need = w / 2 + SEAM_EDGE;
+    const fitLo = rect.x + rect.w - (state.vw - pad - line - off) / s, fitHi = rect.x - (pad - line - off) / s;
+    const seamLo = a.x - (state.vw - need - line) / s, seamHi = a.x + (line - need) / s;
+    const lo = w > 1 ? Math.max(fitLo, seamLo) : fitLo, hi = w > 1 ? Math.min(fitHi, seamHi) : fitHi;
+    const camX = lo <= hi ? clampToRange(state.cam.x, lo, hi) : clampToRange(state.cam.x, Math.min(fitLo, fitHi), Math.max(fitLo, fitHi));
+    const top = (opts.playerBar ? PLAYER_BAR_SAFE_PX : pad);
+    const yLo = rect.y + rect.h - (state.vh / 2 - top) / s, yHi = rect.y - (pad - state.vh / 2) / s;
+    const camY = yLo <= yHi ? clampToRange(state.cam.y, yLo, yHi) : rect.cy;
+    if (Math.abs(camX - state.cam.x) > .5 || Math.abs(camY - state.cam.y) > .5) return tweenCam({ x: camX, y: camY }, 420);
+    return Promise.resolve();
+}
+function createTile(slot) {
+    const make = world => {
+        const el = document.createElement('div');
+        el.className = 'tile';
+        el.dataset.key = slot.key;
+        el.style.cssText = `left:${slot.x}px;top:${slot.y}px;width:${slot.w}px;height:${slot.h}px`;
+        const inner = document.createElement('div');
+        inner.className = 'tile-inner';
+        el.appendChild(inner);
+        world.appendChild(el);
+        return [el, inner];
+    };

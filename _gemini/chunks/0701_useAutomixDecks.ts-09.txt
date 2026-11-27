@@ -1,0 +1,66 @@
+        // deck it runs on becomes the INCOMING deck the moment anything arms, and by then
+        // `resolveNextQueueSong` is answering about a song after the one being blended in. Recomputing the
+        // warm source from that answer takes the source away from the deck the listener is hearing, which
+        // is where "playback error, skipping" came from: the common case is a track whose bytes are in the
+        // media cache, the prefetcher reports 'CACHED_IN_DB', and the line below turns it into null. The
+        // warm slot belongs to the transition holding it until settle gives it back.
+        if (session.getPhase() !== 'idle') return;
+
+        const prefetched = getPrefetchedData(nextSong, audioQuality);
+        // Buffer ahead, well before anything arms. 'CACHED_IN_DB' is the prefetcher's sentinel for
+        // "the bytes are in the media cache", and there is nothing to warm with in that case -
+        // playSong mints a fresh blob URL for those, a different string every time, so handing the
+        // deck this one would only make it load the track twice. It is also the fast case.
+        const recoveredRepresentation = getPlaybackRepresentation(nextSong);
+        const navidromeCarrier = isNavidromePlaybackSong(nextSong)
+            ? resolveNavidromePlaybackCarrier(nextSong)
+            : null;
+        const recoveredWarmSrc = recoveredRepresentation
+            && navidromeCarrier
+            && recoveredRepresentation.sourceRevision === buildNavidromeSourceRevision(
+                nextSong,
+                navidromeCarrier.navidromeData.streamUrl,
+            )
+            ? recoveredRepresentation.url
+            : null;
+        const nextWarmSrc = recoveredWarmSrc || (prefetched?.audioUrl && prefetched.audioUrl !== 'CACHED_IN_DB'
+            ? prefetched.audioUrl
+            : null);
+        const idleDeck = activeDeck === 'A' ? 'B' : 'A';
+        deckSongRef.current[idleDeck] = nextWarmSrc ? nextSong : null;
+        setWarmSrc(nextWarmSrc);
+
+        const plan = session.requestTransition({
+            time,
+            audioSrc,
+            from: { duration, lines: lyrics?.lines ?? null, profile: getTrackProfile(currentSong) },
+            to: {
+                duration: nextSong.durationMs / 1000,
+                // Already in memory for online tracks: the queue prefetcher fetches the next few
+                // songs' lyrics on every song change. Local files have no such cache, so they get
+                // the planner's default-length blend instead of a vocal-placed one.
+                lines: prefetched?.lyrics?.lines ?? null,
+                profile: getTrackProfile(nextSong),
+            },
+            settings: transition,
+            nextKey: getPlaybackSongKey(nextSong),
+            fromKey: getPlaybackSongKey(currentSong),
+        });
+        if (!plan) return;
+
+        if (session.getPhase() === 'armed') {
+            report(`${audioSrc}:${modeTag}armed`, `blending ${plan.overlap}s - ${plan.reason}`);
+        } else if (plan.kind !== 'fade') {
+            report(`${audioSrc}:${modeTag}cut`, `plain cut - ${plan.reason}`);
+        } else if (time >= plan.outStart) {
+            report(`${audioSrc}:${modeTag}unwired`, `wanted a ${plan.overlap}s blend but the decks are not on the audio graph`);
+        }
+    }, [activeDeck, audioQuality, audioSrc, currentSong, duration, isEnabled, loopMode, lyrics, playQueue, report, session, transition]);
+
+    /**
+     * Reads the ref rather than the `currentSong` prop, and that is the whole correctness of it.
+     *
+     * The session checks this key against the one it planned for, to catch a queue that moved after
+     * planning - a manual skip, an auto-skip past an unavailable track. But `currentSong` is React state:
+     * playSong commits to the next track and only later does React render it. The incoming deck can fire
+     * `playing` inside that window - it does whenever the next track was already buffered - and then the

@@ -1,0 +1,67 @@
+import { describe, expect, it } from 'vitest';
+import en from '@/i18n/locales/en';
+import inLocale from '@/i18n/locales/in';
+import zh from '@/i18n/locales/zh-CN';
+import {
+    LOGIN_SELF_CHECK_COPY,
+    resolveLoginSelfCheckItemLabel,
+    resolveLoginSelfCheckProxyMessage,
+    resolveLoginSelfCheckVerdict,
+    resolveLoginSelfCheckVerdictMessage,
+    summarizeLoginSelfCheck,
+} from '@/library/core/model/loginSelfCheckRules';
+import type { LoginSelfCheckVerdictKind } from '@/library/core/contracts/account';
+import type { LoginSelfCheckHost, LoginSelfCheckResult } from '@/types/onlineMusic';
+
+// test/unit/library/core/loginSelfCheckRules.test.ts
+// 自检结论按「离用户最近、最确定」的顺序取第一个命中的；代理只作附加提示。
+
+const host = (name: string, overrides: Partial<LoginSelfCheckHost> = {}): LoginSelfCheckHost => ({
+    host: name,
+    dns: { addresses: [{ address: '59.111.181.35', family: 4 }], durationMs: 8, error: null, fakeIp: false },
+    connections: [{ address: '59.111.181.35', family: 4, tcpMs: 20, tlsMs: 60, error: null }],
+    https: { httpStatus: 200, durationMs: 90, remote: { address: '59.111.181.35', family: 4 }, error: null, clockSkewMs: 800 },
+    ...overrides,
+});
+
+const result = (overrides: Partial<LoginSelfCheckResult> = {}): LoginSelfCheckResult => ({
+    providerId: 'netease',
+    runtime: 'electron',
+    startedAt: 0,
+    durationMs: 1000,
+    backend: { status: 'running', port: 4100, error: null, probe: { ok: true, httpStatus: 200, durationMs: 4, error: null } },
+    proxy: { env: {}, system: 'DIRECT' },
+    hosts: [host('interfacepc.music.163.com'), host('interface.music.163.com')],
+    credentialStore: { encryptionAvailable: true, backend: null },
+    ...overrides,
+});
+
+const reset = { code: 'ECONNRESET', message: 'read ECONNRESET', phase: 'tls' as const };
+
+describe('login self-check verdict', () => {
+    it('finds nothing wrong when every layer answered', () => {
+        expect(resolveLoginSelfCheckVerdict(result())).toEqual({ kind: 'network-ok', detail: null, proxy: null });
+    });
+
+    it('blames the local backend first, whether it is not running or not answering', () => {
+        expect(resolveLoginSelfCheckVerdict(result({
+            backend: { status: 'error', port: null, error: 'xeapi-key: timed out', probe: null },
+            hosts: [host('interfacepc.music.163.com', { connections: [{ address: '59.111.181.35', family: 4, tcpMs: null, tlsMs: null, error: reset }] })],
+        }))).toMatchObject({ kind: 'backend-down', detail: 'xeapi-key: timed out' });
+        expect(resolveLoginSelfCheckVerdict(result({
+            backend: { status: 'running', port: 4100, error: null, probe: { ok: false, httpStatus: null, durationMs: 3000, error: { code: 'ETIMEDOUT', message: 'no response within 3000ms' } } },
+        }))).toMatchObject({ kind: 'backend-down', detail: 'no response within 3000ms' });
+        expect(resolveLoginSelfCheckVerdict(result({
+            runtime: 'web',
+            backend: { status: 'remote', port: null, error: null, url: 'https://api.example.test', probe: { ok: false, httpStatus: null, durationMs: 10, error: { code: null, message: 'Failed to fetch' } } },
+            hosts: [],
+            proxy: null,
+        }))).toMatchObject({ kind: 'remote-unreachable', detail: 'https://api.example.test Failed to fetch' });
+    });
+
+    it('points QQ users at the keyring when the session cannot be stored encrypted', () => {
+        expect(resolveLoginSelfCheckVerdict(result({ providerId: 'qq', credentialStore: { encryptionAvailable: true, backend: 'basic_text' } })))
+            .toMatchObject({ kind: 'credential-store', detail: 'basic_text' });
+        expect(resolveLoginSelfCheckVerdict(result({ providerId: 'qq', credentialStore: { encryptionAvailable: false, backend: null } })))
+            .toMatchObject({ kind: 'credential-store', detail: 'encryption unavailable' });
+        // 网易不用这个凭据仓库。

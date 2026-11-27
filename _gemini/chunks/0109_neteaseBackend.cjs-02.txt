@@ -1,0 +1,98 @@
+  // 先 require 再改缓存项：赋值左侧会先求值，写成一行时缓存项还不存在。
+  const requestPath = require.resolve(`${NCM_PACKAGE}/util/request`);
+  const upstreamRequest = require(requestPath);
+  require.cache[requestPath].exports = loginIdentity.wrapRequest(
+    withQrNetworkRetry(
+      withoutImplicitClientIp(loginDiagnostics.wrapRequest(upstreamRequest)),
+      { logger },
+    ),
+  );
+  const qrCheckPath = require.resolve(`${NCM_PACKAGE}/module/login_qr_check`);
+  require(qrCheckPath);
+  require.cache[qrCheckPath].exports = createLoginQrCheck(require(`${NCM_PACKAGE}/util/option`));
+
+  // ── 3. 加载上游 ────────────────────────────────────────────────────
+  const { register_anonimous: registerAnonymous } = require(`${NCM_PACKAGE}/main`);
+  const { getXeapiPublicKey } = require(`${NCM_PACKAGE}/util/xeapiKey`);
+  const { serveNcmApi } = require(`${NCM_PACKAGE}/server`);
+
+  const status = createBackendStatus({ channel: STATUS_CHANNEL, broadcast, now });
+  const startup = createStartupRecorder({ name: 'Netease API', now, logger });
+  let startPromise = null;
+
+  // 一次完整的拉起。失败时状态里的错误带上失败的那一步，界面上的故障原因一眼能看出卡在哪。
+  const startOnce = async () => {
+    status.update({ status: 'starting', port: null, error: null });
+    startup.begin();
+    let currentStep = '';
+    const step = (id, fn) => {
+      currentStep = id;
+      return startup.step(id, fn);
+    };
+    try {
+      const port = await step('port', async (note) => {
+        const freePort = await findFreePort();
+        note({ port: freePort });
+        return freePort;
+      });
+
+      await step('runtime', async (note) => {
+        global.cnIp = ncmUtil.generateRandomChineseIP();
+        const reused = Boolean(global.deviceId);
+        if (!reused) global.deviceId = ncmUtil.generateDeviceId();
+        note({ deviceId: global.deviceId, deviceIdReused: reused });
+      });
+
+      await step('xeapi-key', async (note) => {
+        const cached = readCachedXeapiKey(xeapiPublicKeyPath);
+        note({ cache: cached.cache });
+        const retries = [];
+        const { publicKey, refreshed } = await resolveXeapiPublicKey({
+          currentPublicKey: cached.key,
+          deviceId: global.deviceId,
+          getXeapiPublicKey,
+          logger,
+          retryOptions: { onRetry: (error) => retries.push(describeError(error)) },
+          onFailure: (error) => note({ refreshError: describeError(error) }),
+        });
+        if (refreshed) fs.writeFileSync(xeapiPublicKeyPath, JSON.stringify(publicKey), 'utf-8');
+        note({
+          source: refreshed ? 'network' : 'cache',
+          version: publicKey?.version ?? 'unknown',
+          ...(retries.length > 0 ? { retries } : {}),
+        });
+      });
+
+      await step('anonymous-token', async (note) => {
+        const retries = [];
+        const refreshed = await refreshAnonymousToken({
+          registerAnonymous,
+          cookieToJson: ncmUtil.cookieToJson,
+          persistToken: (token) => fs.writeFileSync(tokenPath, token, 'utf-8'),
+          logger,
+          retryOptions: { onRetry: (error) => retries.push(describeError(error)) },
+          onFailure: (error) => note({ error: describeError(error) }),
+        });
+        note({ refreshed, ...(retries.length > 0 ? { retries } : {}) });
+      });
+
+      await step('listen', async (note) => {
+        const app = await serveNcmApi({ port, host: LISTEN_HOST });
+        // serveNcmApi 调了 listen() 就返回，不等绑定结果；端口被抢时只会在 server 上发 'error'。
+        await waitUntilListening(app.server);
+        keepServerErrorsLogged(app.server, 'Netease API');
+        note({ host: LISTEN_HOST, port });
+      });
+
+      status.update({ status: 'running', port, error: null });
+      startup.finish('running');
+    } catch (error) {
+      status.update({ status: 'error', port: null, error: `${currentStep}: ${describeError(error)}` });
+      startup.finish('failed');
+    }
+    return status.get();
+  };
+
+  const start = () => {
+    if (status.get().status === 'running') return Promise.resolve(status.get());
+    if (!startPromise) {

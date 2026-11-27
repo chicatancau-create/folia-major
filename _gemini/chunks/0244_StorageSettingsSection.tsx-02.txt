@@ -1,0 +1,84 @@
+        : 'flex items-center justify-between bg-white/5 p-3 rounded-xl border border-white/5';
+    const iconClass = useInsetCacheRows && settingsIconClass
+        ? `p-2 rounded-lg opacity-60 ${settingsIconClass}`
+        : 'p-2 bg-white/5 rounded-lg opacity-60';
+    // Zero is "no ceiling", which is a real answer rather than a missing one, so it gets a label
+    // instead of an empty field.
+    const cacheLimitOptions = [1, 2, 5, 10, 20, 50, 0].map((gigabytes) => ({
+        value: String(gigabytes),
+        label: gigabytes === 0 ? (t('options.mediaCacheLimitNone') || 'No limit') : `${gigabytes} GB`,
+    }));
+    const cacheItems = [
+        { id: 'playlist' as const, label: t('options.playlistData') || 'Playlist Data', size: cacheSizes.playlist, icon: Layers },
+        { id: 'lyrics' as const, label: t('options.lyrics') || 'Lyrics', size: cacheSizes.lyrics, icon: Command },
+        { id: 'cover' as const, label: t('options.covers') || 'Covers', size: cacheSizes.cover, icon: Disc3 },
+        { id: 'media' as const, label: t('options.mediaFiles') || 'Media Files', size: cacheSizes.media, icon: PlayCircle },
+        { id: 'analysis' as const, label: t('options.analysisData') || 'Analysis Data', size: cacheSizes.analysis, icon: AudioWaveform },
+    ];
+    const syncConfigDirty = JSON.stringify(syncConfig) !== JSON.stringify(draftSyncConfig);
+    const syncConfigured = Boolean(draftSyncConfig.workerBaseUrl.trim() && draftSyncConfig.authToken.trim());
+    const syncStatusLabel = syncStatus.state === 'error'
+        ? (syncStatus.lastError || t('options.r2SyncStatusError') || 'Sync failed')
+        : syncStatus.lastSyncAt
+            ? `${t('options.r2SyncLastSync') || 'Last sync'}: ${new Date(syncStatus.lastSyncAt).toLocaleString()}`
+            : (t('options.r2SyncStatusIdle') || 'Not synced yet');
+
+    React.useEffect(() => {
+        const unsubscribeConfig = subscribeSyncConfig(() => {
+            const nextConfig = getSyncConfig();
+            setSyncConfig(nextConfig);
+            setDraftSyncConfig(nextConfig);
+        });
+        const unsubscribeStatus = subscribeSyncStatus(() => setSyncStatusState(getSyncStatus()));
+        return () => {
+            unsubscribeConfig();
+            unsubscribeStatus();
+        };
+    }, []);
+
+    const updateDraftSyncConfig = (patch: Partial<SyncProviderConfig>) => {
+        setDraftSyncConfig(prev => ({
+            ...prev,
+            ...patch,
+            provider: SYNC_PROVIDER,
+        }));
+    };
+
+    const handleSaveSyncConfig = () => {
+        saveSyncConfig(draftSyncConfig);
+        setSyncConfig(getSyncConfig());
+    };
+
+    const handleTestSync = async () => {
+        setSyncAction('testing');
+        setTestResult('idle');
+        setSyncSummaryMsg(null);
+        const nextConfig = {
+            ...draftSyncConfig,
+            workerBaseUrl: draftSyncConfig.workerBaseUrl.trim().replace(/\/+$/, ''),
+            authToken: draftSyncConfig.authToken.trim(),
+        };
+        try {
+            const ok = await testSyncProviderConnection(nextConfig);
+            if (ok) {
+                saveSyncConfig(nextConfig);
+                setSyncConfig(getSyncConfig());
+                setSyncStatus({ state: 'success', lastSyncAt: new Date().toISOString(), lastError: null });
+                setTestResult('success');
+                setSyncSummaryMsg(t('ui.storage.syncTestSuccess'));
+            } else {
+                setTestResult('error');
+                setSyncSummaryMsg(t('ui.storage.syncTestFailed'));
+            }
+        } catch (error) {
+            setTestResult('error');
+            setSyncSummaryMsg(error instanceof Error ? error.message : String(error));
+            setSyncStatus({ state: 'error', lastError: error instanceof Error ? error.message : String(error) });
+        } finally {
+            setSyncAction('idle');
+            setTimeout(() => setTestResult('idle'), 3000);
+        }
+    };
+
+    const handleSyncNow = async () => {
+        if (syncConfigDirty) {

@@ -1,0 +1,87 @@
+    const runImport = async (text: string) => {
+        if (!lyrics) return;
+        setError(null);
+        setIsImporting(true);
+        try {
+            const { lines } = parseSegmentationImport(text, lyrics);
+            await onSave(lines, 'manual');
+        } catch (importError) {
+            if (!isMountedRef.current) return;
+            setError(importError instanceof SegmentationImportError
+                ? t(
+                    `lyricSegmentation.importError.${importError.message}`,
+                    importError.row ? `Line ${importError.row} does not match the lyrics` : 'Could not read that segmentation',
+                ).replace('{{row}}', String(importError.row ?? ''))
+                : String(importError));
+        } finally {
+            if (isMountedRef.current) setIsImporting(false);
+        }
+    };
+
+    // One implementation behind both the buttons here and the palette input's flags/paste. Kept in
+    // a ref-free effect so a re-render never leaves a stale closure registered.
+    const copyPrompt = () => copy(
+        buildLyricSegmentationPrompt(segmentableLines.map(line => line.fullText)),
+        'lyricSegmentation.promptCopied',
+        'Prompt and lyrics copied',
+    );
+    const copySegmentation = () => (lyrics ? copy(
+        buildSegmentationExportText(lyrics),
+        'lyricSegmentation.currentCopied',
+        'Current segmentation copied',
+    ) : undefined);
+
+    const handleRef = useRef({ runAi, copyPrompt, copySegmentation, importText: runImport });
+    handleRef.current = { runAi, copyPrompt, copySegmentation, importText: runImport };
+    const hasSegmentableLyrics = segmentableLines.length > 0;
+    useEffect(() => {
+        // Before lyrics arrive, leave paste events to the input so their content is not swallowed.
+        if (!hasSegmentableLyrics) return;
+        return registerLyricSegmentationHandle({
+            runAi: () => handleRef.current.runAi(),
+            copyPrompt: () => { void handleRef.current.copyPrompt(); },
+            copySegmentation: () => { void handleRef.current.copySegmentation(); },
+            importText: (text: string) => { void handleRef.current.importText(text); },
+        });
+    }, [hasSegmentableLyrics]);
+
+    // All hooks also run in the empty state: lyrics can arrive after this surface mounts.
+    if (!lyrics || segmentableLines.length === 0) {
+        return (
+            <div className="flex h-full flex-col items-center justify-center gap-2 opacity-50">
+                <WholeWord size={26} />
+                <div className="text-sm">{t('lyricSegmentation.noLyrics', 'No lyrics to segment')}</div>
+            </div>
+        );
+    }
+
+    const statusText = record
+        ? `${t(
+            record.source === 'ai' ? 'lyricSegmentation.sourceAi' : 'lyricSegmentation.sourceManual',
+            record.source === 'ai' ? 'AI' : 'Manual',
+        )} · ${t('lyricSegmentation.appliedCount', '{{count}} lines').replace('{{count}}', String(appliedCount))}`
+        : t('lyricSegmentation.statusDefault', 'Default segmentation');
+
+    return (
+        <div className="flex h-full min-h-0 flex-col gap-2">
+            <LyricSegmentationActionBar
+                isDaylight={isDaylight}
+                t={t}
+                statusText={statusText}
+                isAiAvailable={isAiAvailable}
+                isRunningAi={isRunningAi}
+                aiRunningLabel={aiRunningLabel}
+                isImporting={isImporting}
+                hasRecord={Boolean(record)}
+                pendingAction={pendingAction ?? null}
+                onRunAi={runAi}
+                onCancelAi={cancelAi}
+                onCopyPrompt={copyPrompt}
+                onCopyCurrent={() => { void copySegmentation(); }}
+                onReset={() => { setError(null); void onReset(); }}
+            />
+
+            {error && (
+                <div role="alert" className="shrink-0 rounded-lg bg-red-500/15 px-2 py-1.5 text-[11px] text-red-400">{error}</div>
+            )}
+

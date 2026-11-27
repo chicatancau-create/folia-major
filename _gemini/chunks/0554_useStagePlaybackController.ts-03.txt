@@ -1,0 +1,73 @@
+    const lastNowPlayingPauseStateRef = useRef(nowPlayingPaused);
+    const currentLineIndexRef = useRef(currentLineIndex);
+
+    nowPlayingPausedRef.current = nowPlayingPaused;
+    currentLineIndexRef.current = currentLineIndex;
+
+    const stageActiveEntryKind = stageStatus?.activeEntryKind ?? null;
+    const stageLyricsSession = stageStatus?.lyricsSession ?? null;
+    const stageMediaSession = stageStatus?.mediaSession ?? null;
+    const stageSource: StageSource | null = isElectronWindow
+        ? (stageStatus?.modeEnabled ? (stageStatus?.source ?? 'stage-api') : null)
+        : (enablePlayerCapStage ? 'playercap' : (enableNowPlayingStage ? 'now-playing' : null));
+    const isNowPlayingStageActive = activePlaybackContext === 'stage' && stageSource === 'now-playing';
+    const shouldPublishNowPlayingState = isDev || isNowPlayingStageActive;
+    shouldPublishNowPlayingStateRef.current = shouldPublishNowPlayingState;
+
+    // === PlayerCap stage source (third source): reuses usePlayerCapSource, passively mirrored to the main playback pane; the OBS SSE source inherits it automatically, source-agnostic ===
+    const isPlayerCapStageActive = activePlaybackContext === 'stage' && stageSource === 'playercap';
+    const { state: playerCapState, players: playerCapPlayers, getCurrentTimeSec: getPlayerCapTimeSec } = usePlayerCapSource({
+        enabled: stageSource === 'playercap',
+        host: playerCapHost,
+        player: playerCapPlayer,
+        timeBasis: playerCapTimeBasis,
+        sticky: playerCapSticky,
+    });
+    const getPlayerCapDisplayTime = useCallback((nowMs = Date.now()) => getPlayerCapTimeSec(nowMs), [getPlayerCapTimeSec]);
+    const playerCapConnectionStatus = playerCapState.connectionStatus;
+    const playerCapSongIdRef = useRef(-1);
+    const playerCapSongKeyRef = useRef('');
+
+    const buildPlaybackSnapshot = useCallback((): PlaybackSnapshot => ({
+        currentSong,
+        lyrics,
+        cachedCoverUrl,
+        audioSrc,
+        playQueue,
+        isFmMode,
+        playerState,
+        currentTime: audioRef.current?.currentTime ?? currentTime.get(),
+        duration,
+        currentLineIndex,
+    }), [audioRef, audioSrc, cachedCoverUrl, currentLineIndex, currentSong, currentTime, duration, isFmMode, lyrics, playQueue, playerState]);
+
+    const applyPlaybackSnapshot = useCallback((snapshot: PlaybackSnapshot | null) => {
+        pendingResumeTimeRef.current = snapshot ? Math.max(0, snapshot.currentTime) : null;
+        shouldAutoPlayRef.current = snapshot?.playerState === PlayerState.PLAYING;
+        lastAudioRecoverySourceRef.current = null;
+        currentOnlineAudioUrlFetchedAtRef.current = null;
+        // Applying a snapshot commits to its song the way playSong does. Left on the Stage song's key,
+        // recovery and failure handling would read the restored song as already replaced and drop its
+        // refresh or failure message as stale.
+        currentSongRef.current = snapshot?.currentSong ? getPlaybackSongKey(snapshot.currentSong) : null;
+        // A new playback even when it is the song a refresh was started for before Stage opened: that refresh is now stale.
+        playbackGenerationRef.current += 1;
+        setCurrentSong(snapshot?.currentSong ?? null);
+        setLyrics(snapshot?.lyrics ?? null);
+        setCachedCoverUrl(snapshot?.cachedCoverUrl ?? null);
+        setAudioSrc(snapshot?.audioSrc ?? null);
+        setPlayQueue(snapshot?.playQueue ?? []);
+        setIsFmMode(snapshot?.isFmMode ?? false);
+        setIsLyricsLoading(false);
+        setPlayerState(snapshot?.playerState ?? PlayerState.IDLE);
+        setCurrentLineIndex(snapshot?.currentLineIndex ?? -1);
+        currentTime.set(snapshot?.currentTime ?? 0);
+        setDuration(snapshot?.duration ?? 0);
+    }, [
+        currentOnlineAudioUrlFetchedAtRef,
+        currentSongRef,
+        currentTime,
+        lastAudioRecoverySourceRef,
+        pendingResumeTimeRef,
+        playbackGenerationRef,
+        setAudioSrc,

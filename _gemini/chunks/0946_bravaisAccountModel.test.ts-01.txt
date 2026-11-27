@@ -1,0 +1,90 @@
+import type { TFunction } from 'i18next';
+import { describe, expect, it } from 'vitest';
+import type { LibraryLoginSessionSnapshot, LibraryProviderSwitchRequest } from '@/library/core/contracts/account';
+import { translateLoginSession, translateProviderSwitch } from '@/library/core/bindings/useLibraryAccount';
+import { resolveLoginBackendState, resolveLoginSessionCopy } from '@/library/core/model/accountRules';
+import type { ProviderAccountSummary } from '@/types/onlineMusic';
+import {
+    canRunLogout,
+    projectAccountSwitcherRows,
+    projectBravaisFailureHelp,
+    projectBravaisLoginForm,
+    projectBravaisSelfCheck,
+    resolveBravaisAccountForm,
+} from '@/library/suites/bravais/bravaisAccountModel';
+import { resolveSeamTarget, resolveStageSeamTarget, resolveVariantWidth } from '@/library/suites/bravais/bravaisSeamTarget';
+
+// test/unit/library/bravais/bravaisAccountModel.test.ts
+// B10 账户的纯投影：缝里的登录态（二维码位的四种形态、状态行与语气、选方式的两步、重试与冷却秒数、后端故障换成原因与
+// 重启、失败帮助按声明——简单办法、自检摘要、收起的诊断与反馈）、确认态与它对登录态的优先、登录界面不该显示的阶段；首页窄缝切换器的行（当前、账户状态、选它会做什么、
+// 只有当前且已登录的平台能登出、登出在途时禁用）；缝的开口（登录 / 确认压过层上的一切，拉到完整宽度）。
+
+const t = ((key: string, values?: Record<string, unknown>) => (
+    values ? `${key}${JSON.stringify(values)}` : key
+)) as unknown as TFunction;
+
+const FEATURES = { diagnostics: true, backendRestart: true };
+const NO_FEATURES = { diagnostics: false, backendRestart: false };
+const HEALTHY = { supported: true, status: 'running' as const, error: null, restarting: false };
+
+type SessionInput = Partial<Omit<LibraryLoginSessionSnapshot, 'copy' | 'backend'>> & {
+    backendHealth?: Parameters<typeof resolveLoginBackendState>[1];
+};
+
+const session = ({ backendHealth = HEALTHY, ...input }: SessionInput = {}): LibraryLoginSessionSnapshot => {
+    const providerId = input.providerId ?? 'gamma';
+    const base = {
+        id: 7,
+        providerId,
+        phase: 'waiting' as const,
+        methods: [],
+        selectedMethodId: null,
+        qrImageUrl: 'data:image/png;base64,key-1',
+        failure: null,
+        retryCooldownSeconds: null,
+        ...input,
+        selfCheck: input.selfCheck ?? null,
+        backend: resolveLoginBackendState(providerId, backendHealth),
+    };
+    return { ...base, copy: resolveLoginSessionCopy(base) };
+};
+
+const view = (input?: SessionInput) => translateLoginSession(t, session(input));
+
+const QQ_METHODS = [
+    { id: 'qq', labelKey: 'qq.method', iconKey: 'qq' },
+    { id: 'wechat', labelKey: 'wechat.method', iconKey: 'wechat' },
+];
+
+describe('projectBravaisLoginForm', () => {
+    it('shows the QR, the status line and no secondary buttons while waiting', () => {
+        const form = projectBravaisLoginForm(view(), FEATURES);
+        expect(form).toMatchObject({
+            kind: 'login',
+            providerId: 'gamma',
+            sessionId: 7,
+            phase: 'waiting',
+            title: 'home.loginTitle',
+            status: 'home.scanQr',
+            tone: 'normal',
+            qr: { kind: 'image', url: 'data:image/png;base64,key-1' },
+            methods: null,
+            retry: null,
+            restart: null,
+            failureHelp: null,
+            closeLabel: 'home.closeLogin',
+        });
+        expect(projectBravaisLoginForm(view({ phase: 'loading', qrImageUrl: '' }), FEATURES).qr).toEqual({ kind: 'loading' });
+        expect(projectBravaisLoginForm(view({ phase: 'scanned' }), FEATURES).status).toBe('home.qrScanned');
+    });
+
+    it('asks for a sign-in method first: a placeholder instead of a QR, no status, no retry', () => {
+        const form = projectBravaisLoginForm(view({ phase: 'choosing-method', methods: QQ_METHODS, qrImageUrl: '' }), FEATURES);
+        expect(form.qr).toEqual({ kind: 'choose-method', text: 'home.qqLoginMethodPending' });
+        expect(form.status).toBeNull();
+        expect(form.retry).toBeNull();
+        expect(form.methods).toEqual({
+            title: 'home.qqLoginMethodTitle',
+            hint: 'home.qqLoginMethodHint',
+            current: null,
+            options: [

@@ -1,0 +1,95 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useIsPresent } from 'framer-motion';
+import { List, useListRef } from 'react-window';
+import { useTranslation } from 'react-i18next';
+import type { SongResult } from '../../../types';
+import type { LibraryArtistSurfaceProps } from '../../core/contracts/suite';
+import type { LibraryArtistAlbum } from '../../core/contracts/artist';
+import { useArtistResourceState } from '../../core/bindings/useArtistResourceState';
+import { useArtistView } from '../../core/bindings/useArtistView';
+import { useLibraryArtistSurfaceRegistration } from '../../core/bindings/useLibraryArtistSurfaceRegistration';
+import { artistAlbumEntryKey, artistSongEntryKey } from '../../core/model/artistSurface';
+import { resolveTrackAlbumLink, resolveTrackArtistLinks, type TrackArtistLink } from '../../core/model/trackLinks';
+import { canResolveSongCatalogRef } from '../../../services/onlineMusic/catalogRefs';
+import { useGridCommandFilter } from '../../../hooks/useGridCommandFilter';
+import { setStatusMessage } from '../../../stores/useStatusMessageStore';
+import { colorWithAlpha } from '../../../components/visualizer/colorMix';
+import LibraryTuiArtistHeader from './LibraryTuiArtistHeader';
+import {
+    LIBRARY_TUI_ARTIST_ALBUM_COLUMNS,
+    LIBRARY_TUI_ARTIST_ROW_HEIGHT,
+    LIBRARY_TUI_ARTIST_SONG_COLUMNS,
+    LibraryTuiArtistAlbumRow,
+    LibraryTuiArtistSongRow,
+    type LibraryTuiArtistAlbumRowProps,
+} from './LibraryTuiArtistRows';
+import { useLibraryTuiArtistFocus } from './useLibraryTuiArtistFocus';
+import { useLibraryTuiArtistKeyboard } from './useLibraryTuiArtistKeyboard';
+
+// src/library/suites/tui/LibraryTuiArtist.tsx
+// 歌手页的 TUI renderer（P4.3）：状态栏（名字、可展开的简介、数量、状态与重试）、热门歌曲与专辑两栏（Tab 切换）。
+// 数据是宿主持有的歌手资源（与网格订阅同一个，换 suite 不重新请求）；筛选词与焦点在浏览会话里（与网格共用），
+// 能力与动作来自 core（useArtistView：声明 ∩ 能力），并向命令面板注册同一个 artist surface。
+// 编辑本地歌手打开宿主挂载的实体对话框（z-[120]/[140]，在 TUI 之上）。这里不引用网格、六边形视口或转场的任何实现。
+
+const NO_SONGS: SongResult[] = [];
+const NO_ALBUMS: LibraryArtistAlbum[] = [];
+
+/** 状态到文案：idle / loading → 加载中；ready 但没有详情 → 空态；error → 集合页同一句「加载失败」。 */
+const useArtistStatusText = (props: Pick<LibraryArtistSurfaceProps, 'collection'>, snapshot: ReturnType<typeof useArtistResourceState>['snapshot']) => {
+    const { t } = useTranslation();
+    const status = snapshot?.status ?? 'idle';
+    if (status === 'idle' || status === 'loading') return t('playlist.loading');
+    if (status === 'error') {
+        return t('playlist.loadFailed', {
+            error: snapshot?.error === 'source-unavailable' ? t('search.sourceNavidrome') : (props.collection.name || ''),
+        });
+    }
+    if (!snapshot?.detail) return t('home.loadingLibrary');
+    return null;
+};
+
+const LibraryTuiArtist: React.FC<LibraryArtistSurfaceProps> = ({
+    collection,
+    resource,
+    playback,
+    theme,
+    isDaylight,
+    isInteractive,
+    declaredActions,
+    onEditEntity,
+    onBack,
+    onDone,
+    onOpenAlbum,
+    onOpenArtist,
+}) => {
+    const { t } = useTranslation();
+    const isPresent = useIsPresent();
+    const isActive = isInteractive && isPresent;
+    const rootRef = useRef<HTMLDivElement>(null);
+    const albumsRegionRef = useRef<HTMLDivElement>(null);
+    const albumListRef = useListRef(null);
+    const [isBioExpanded, setIsBioExpanded] = useState(false);
+
+    const { snapshot } = useArtistResourceState(resource);
+    const view = useArtistView({
+        collection,
+        resource,
+        snapshot,
+        playback,
+        declaredActions,
+        onEditEntity,
+        onOpenAlbum,
+        setStatus: setStatusMessage,
+    });
+    const { actions, offers } = view;
+    const statusText = useArtistStatusText({ collection }, snapshot);
+    const showPanes = statusText === null;
+
+    // 筛选框贴在页面根上；会话里已有筛选时首次可交互就把它带出来（与网格一致）。
+    const isFiltering = useGridCommandFilter({
+        isInteractive: isActive,
+        port: view.queryPort,
+        anchorRef: rootRef,
+        reopenIfFiltered: true,
+    });

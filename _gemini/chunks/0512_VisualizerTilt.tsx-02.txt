@@ -1,0 +1,104 @@
+    const graphemes = [...GRAPHEME_SEGMENTER.segment(segmentText)];
+    if (!activeLine || graphemes.length === 0) return [];
+
+    const nonSpaceGraphemes = graphemes.filter(g => !/^\s+$/.test(g.segment));
+    if (nonSpaceGraphemes.length === 0) return [];
+
+    const totalDuration = Math.max(segmentEndTime - segmentStartTime, 0.3);
+    const { startWordIndex, endWordIndex } = findSegmentWordRange(charOffset, segmentText, activeLine.fullText, activeLine.words);
+    const segmentWords = activeLine.words.slice(startWordIndex, endWordIndex);
+
+    let currentCharIndex = 0;
+    const timings: CharTiming[] = [];
+
+    if (segmentWords.length > 0) {
+        for (const word of segmentWords) {
+            if (word.syllables?.length) {
+                const wordTimings = buildWordGraphemeTimings(word).filter(timing => !/^\s+$/.test(timing.char));
+                for (const timing of wordTimings) {
+                    if (currentCharIndex >= nonSpaceGraphemes.length) break;
+
+                    timings.push({
+                        charIndex: currentCharIndex,
+                        startTime: timing.startTime,
+                        endTime: timing.endTime,
+                    });
+
+                    currentCharIndex++;
+                }
+                continue;
+            }
+
+            const wordGraphemes = [...GRAPHEME_SEGMENTER.segment(word.text)];
+            const wordNonSpaceCount = wordGraphemes.filter(g => !/^\s+$/.test(g.segment)).length;
+            if (wordNonSpaceCount === 0) continue;
+
+            const wordDuration = Math.max(word.endTime - word.startTime, 0.05);
+            const charDuration = wordDuration / wordNonSpaceCount;
+            let nonSpaceCi = 0;
+
+            for (const grapheme of wordGraphemes) {
+                if (currentCharIndex >= nonSpaceGraphemes.length) break;
+                if (/^\s+$/.test(grapheme.segment)) continue;
+
+                timings.push({
+                    charIndex: currentCharIndex,
+                    startTime: word.startTime + nonSpaceCi * charDuration,
+                    endTime: word.startTime + (nonSpaceCi + 1) * charDuration,
+                });
+
+                currentCharIndex++;
+                nonSpaceCi++;
+            }
+        }
+    }
+
+    if (timings.length === 0 || timings.length !== nonSpaceGraphemes.length) {
+        const avgCharDuration = totalDuration / nonSpaceGraphemes.length;
+        timings.length = 0;
+        currentCharIndex = 0;
+
+        for (let i = 0; i < graphemes.length; i++) {
+            const isSpace = /^\s+$/.test(graphemes[i].segment);
+            if (isSpace) continue;
+
+            timings.push({
+                charIndex: currentCharIndex,
+                startTime: segmentStartTime + currentCharIndex * avgCharDuration,
+                endTime: segmentStartTime + (currentCharIndex + 1) * avgCharDuration,
+            });
+            currentCharIndex++;
+        }
+    }
+
+    return timings;
+};
+
+const getCharPulseIntensity = (currentTime: number, charTiming: CharTiming): number => {
+    const { startTime, endTime } = charTiming;
+    const rawDuration = Math.max(endTime - startTime, 0.05);
+    const duration = Math.min(Math.max(rawDuration, 0.2), 0.9);
+    const elapsed = currentTime - startTime;
+
+    if (elapsed < 0) return 0;
+
+    if (elapsed <= duration) {
+        const progress = elapsed / duration;
+        return Math.sin(progress * Math.PI);
+    }
+
+    const afterElapsed = elapsed - duration;
+    const afterglowRamp = duration * 1.2;
+    if (afterElapsed >= afterglowRamp) return 0.25;
+
+    return 0.25 * (afterElapsed / afterglowRamp);
+};
+
+const measureAtSize = (text: string, pxSize: number, fontSpec: string): number => {
+    const prepared = prepareWithSegments(text, fontSpec);
+    const layout = layoutWithLines(prepared, 99999, pxSize * 1.4);
+    return layout.lines[0]?.width ?? text.length * pxSize * 0.6;
+};
+
+const seededRandom = (seed: number, offset: number): number => {
+    const x = Math.sin(seed * 1000 + offset) * 10000;

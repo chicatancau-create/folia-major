@@ -1,0 +1,94 @@
+    expect(children).toHaveLength(1);
+  });
+
+  it('degrades after three consecutive failures and clears wallpaper_mode', () => {
+    const { controller, store, onDegrade } = createHarness();
+    controller.attach();
+    controller.handleHelperEvent({ event: 'error', message: 'boom 1' });
+    controller.handleHelperEvent({ event: 'error', message: 'boom 2' });
+    controller.handleHelperEvent({ event: 'error', message: 'boom 3' });
+    expect(store.get(WALLPAPER_MODE_SETTING_KEY)).toBe(false);
+    expect(onDegrade).toHaveBeenCalledTimes(1);
+    expect(controller.isDegraded()).toBe(true);
+  });
+
+  it('stops re-attaching once degraded', () => {
+    const { controller, children } = createHarness();
+    controller.attach();
+    controller.handleHelperEvent({ event: 'error', message: 'boom 1' });
+    controller.handleHelperEvent({ event: 'error', message: 'boom 2' });
+    controller.handleHelperEvent({ event: 'error', message: 'boom 3' });
+    const countAfterDegrade = children.length;
+    vi.advanceTimersByTime(60_000);
+    expect(children).toHaveLength(countAfterDegrade);
+  });
+
+  it('re-enabling after a degrade starts a fresh session instead of staying blocked', () => {
+    const { controller, children, store } = createHarness();
+    controller.attach();
+    controller.handleHelperEvent({ event: 'error', message: 'boom 1' });
+    controller.handleHelperEvent({ event: 'error', message: 'boom 2' });
+    controller.handleHelperEvent({ event: 'error', message: 'boom 3' });
+    expect(controller.isDegraded()).toBe(true);
+    // The user re-enables the mode (the Windows path never relaunches the process, so the
+    // degrade latch must clear on the next explicit attach or the mode could never come back).
+    store.set(WALLPAPER_MODE_SETTING_KEY, true);
+    expect(controller.attach()).toBe('spawned');
+    expect(controller.isDegraded()).toBe(false);
+    expect(children).toHaveLength(2);
+  });
+
+  it('a synchronously throwing spawn counts as a failure without wedging the attach latch', () => {
+    let throwNextSpawn = true;
+    const { controller, children, store, onDegrade } = createHarness({
+      spawnFn: (cmd, args, opts) => {
+        void cmd;
+        void args;
+        void opts;
+        if (throwNextSpawn) {
+          throwNextSpawn = false;
+          throw new Error('invalid arguments');
+        }
+        throwNextSpawn = false;
+        const child = createFakeChild();
+        children.push(child);
+        return child;
+      },
+    });
+    expect(controller.attach()).toBe('failed');
+    expect(children).toHaveLength(0);
+    // The latch was reset before the throw, so the scheduled re-attach can spawn normally.
+    vi.advanceTimersByTime(3000);
+    expect(children).toHaveLength(1);
+    // And the failed spawn went through the crash-loop accounting.
+    expect(store.get(WALLPAPER_WINDOWS_FAILURE_COUNT_KEY)).toBe(1);
+    expect(onDegrade).not.toHaveBeenCalled();
+  });
+});
+
+describe('helper mouse events', () => {
+  it('forwards mousemove/mousedown/mouseup/mousewheel to the onMouseInput callback', () => {
+    const onMouseInput = vi.fn();
+    const { controller } = createHarness({ onMouseInput });
+    controller.handleHelperEvent({ event: 'mousemove', x: 1920, y: 1080 });
+    controller.handleHelperEvent({ event: 'mousedown', x: 100, y: 50 });
+    controller.handleHelperEvent({ event: 'mouseup', x: 100, y: 50 });
+    controller.handleHelperEvent({ event: 'mousewheel', x: 40, y: 60, deltaX: 0, deltaY: -120 });
+    expect(onMouseInput.mock.calls.map((call) => (call[0] as HelperEvent).event)).toEqual([
+      'mousemove',
+      'mousedown',
+      'mouseup',
+      'mousewheel',
+    ]);
+    expect(onMouseInput.mock.calls[0][0]).toEqual({ event: 'mousemove', x: 1920, y: 1080 });
+    expect(onMouseInput.mock.calls[3][0]).toEqual({
+      event: 'mousewheel',
+      x: 40,
+      y: 60,
+      deltaX: 0,
+      deltaY: -120,
+    });
+  });
+
+  it('does not require onMouseInput (safe when unset)', () => {
+    const { controller } = createHarness();

@@ -1,0 +1,75 @@
+import { describe, expect, it } from 'vitest';
+import { collectWallSlots, getWallSlot } from '@/components/wall/wallSlots';
+import type { BravaisItem, BravaisLayer } from '@/library/suites/bravais/bravaisLayer';
+import { createBravaisDisplay, diffDisplays, resolveSlotItem, type BravaisDisplay } from '@/library/suites/bravais/bravaisDisplay';
+import { canReuseFinitePlan, planBravaisFinite, rubberBand } from '@/library/suites/bravais/bravaisFiniteWall';
+import { findDisplayItemSlot, findInfiniteItemSlot } from '@/library/suites/bravais/bravaisItemSlots';
+import { detectRemovedEntries, maskRemovedEntries } from '@/library/suites/bravais/bravaisRemoval';
+import { reduceBravaisForm, type BravaisFormState } from '@/library/suites/bravais/bravaisFormModel';
+import {
+    describeMutationResult,
+    projectCollectionStatus,
+    resolveWallPeriodCount,
+    type CollectionStatusInput,
+} from '@/library/suites/bravais/bravaisCollectionStatus';
+import { resolvePanelWidth, resolveSeamTarget } from '@/library/suites/bravais/bravaisSeamTarget';
+import { decideDataUpdate } from '@/library/suites/bravais/bravaisDisplayUpdate';
+import { resolveBravaisKey } from '@/library/suites/bravais/bravaisKeyboardModel';
+
+// test/unit/library/bravais/bravaisCollectionModels.test.ts
+// B7 集合页的纯规则：双模式（有限拼贴的严格 rank、清空后翻回无限拼贴且起点偏移保留）、补页期间的循环周期（新页只让
+// 新 slot 翻牌）、反查某一项在墙上的 slot、remove-entry 的两段翻牌（先翻成墙面、再 rank 前移）、表单态状态机、
+// 状态投影（错误与空分开）与缝的开口目标（表单 > 面板 > 过滤临时展开 > 等级）。
+
+const metrics = { cellSize: 128, gap: 8 };
+const view = { width: 1140, height: 1100, scale: 0.76 };
+const items = (prefix: string, count: number): BravaisItem[] => Array.from({ length: count }, (_, index) => ({
+    key: `${prefix}${index}`,
+    kind: 'track',
+    title: `${prefix}${index}`,
+    subtitle: '',
+    badge: String(index + 1),
+}));
+const layer = (entries: BravaisItem[], wall?: BravaisLayer['wall']): BravaisLayer => ({
+    key: 'c',
+    sessionKey: 'c',
+    surface: 'collection',
+    mode: 'infinite',
+    items: entries,
+    seam: { title: 'c', crumb: 'c', meta: '' },
+    isInteractive: true,
+    focusedEntryKey: null,
+    nowPlayingKey: null,
+    queuedKeys: new Set(),
+    wall,
+});
+const around = (center: { x: number; y: number }, radius = 1600) => collectWallSlots(
+    { left: center.x - radius, right: center.x + radius, top: center.y - radius, bottom: center.y + radius },
+    metrics,
+);
+const shownKeys = (display: BravaisDisplay, slots = around({ x: 0, y: 0 })) => slots.map(slot => resolveSlotItem(display, slot)?.key ?? null);
+
+describe('dual mode: finite (filtering) and infinite', () => {
+    const all = items('t', 60);
+    const anchorX = 0;
+    const center = { x: 0, y: 0 };
+    const finite = planBravaisFinite({ count: all.length, anchorX, center, view });
+
+    it('puts rank i on the i-th slot, never repeats, and leaves the rest as bare wall', () => {
+        const matches = all.filter((_, index) => index % 7 === 0);
+        const display = { ...createBravaisDisplay(layer(matches), null), finite };
+        matches.forEach((item, rank) => expect(resolveSlotItem(display, finite.order[rank])?.key).toBe(item.key));
+        expect(resolveSlotItem(display, finite.order[matches.length])).toBeNull();
+        const shown = shownKeys(display).filter(Boolean);
+        expect(new Set(shown).size).toBe(shown.length);
+    });
+
+    it('narrowing keeps the plan: only the count of ranks with content changes', () => {
+        expect(canReuseFinitePlan(finite, { anchorX, count: all.length })).toBe(true);
+        expect(canReuseFinitePlan(finite, { anchorX: anchorX + 1000, count: all.length })).toBe(false);
+        expect(canReuseFinitePlan(finite, { anchorX, count: finite.capacity + 1 })).toBe(false);
+        expect(canReuseFinitePlan(null, { anchorX, count: 1 })).toBe(false);
+    });
+
+    it('turns back into the infinite wall with the start tile still showing item 1', () => {
+        const start = getWallSlot(1, 0, 4, metrics)!;

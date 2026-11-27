@@ -1,0 +1,94 @@
+        interruptStagePlaybackForMainTransition,
+        onPlayLocalSong,
+        onPlayNavidromeSong,
+        onAddLocalSongToQueue: handleLocalQueueAdd,
+        onAddNavidromeSongsToQueue: addNavidromeSongsToQueue,
+        searchDeps: {
+            submitSearch,
+            loadMoreSearchResults,
+        },
+        audioRef,
+        blobUrlRef,
+        shouldAutoPlayRef: shouldAutoPlay,
+        currentSongRef,
+        playbackGenerationRef,
+        mainPlaybackSnapshotRef,
+        playbackAutoSkipCountRef,
+        pendingResumeTimeRef,
+        currentOnlineAudioUrlFetchedAtRef,
+        lastAudioRecoverySourceRef,
+        getDisplaySong,
+        endHeldTransition,
+    });
+    const handleSearchResultArtistOpen = useCallback(async (
+        track: UnifiedSong,
+        artistName: string,
+        artistId?: MediaId,
+        entityId?: string,
+    ) => {
+        try {
+            const collection = await createSearchArtistCollection(track, artistName, artistId, entityId);
+            if (collection) {
+                navigateToCollection(collection, 'search');
+                return;
+            }
+        } catch (error) {
+            console.warn('[CatalogNavigation] Failed to resolve artist:', error);
+        }
+        setStatusMsg({ type: 'error', text: t('search.catalogUnavailable') });
+    }, [navigateToCollection, setStatusMsg, t]);
+    const handleSearchResultAlbumOpen = useCallback(async (
+        track: UnifiedSong,
+        albumName: string,
+        albumId?: MediaId,
+        entityId?: string,
+    ) => {
+        try {
+            const collection = await createSearchAlbumCollection(track, albumName, albumId, entityId);
+            if (collection) {
+                navigateToCollection(collection, 'search');
+                return;
+            }
+        } catch (error) {
+            console.warn('[CatalogNavigation] Failed to resolve album:', error);
+        }
+        setStatusMsg({ type: 'error', text: t('search.catalogUnavailable') });
+    }, [navigateToCollection, setStatusMsg, t]);
+
+    usePlaybackUiEffects({
+        statusMsg,
+        updateCacheSize,
+        loadLocalSongs,
+        loadLocalPlaylists,
+        localMusicUpdatedEvent: LOCAL_MUSIC_UPDATED_EVENT,
+        blobUrlRef,
+        volumePreviewFrameRef,
+        onClearPendingUnavailableSkip: clearPendingUnavailableSkip,
+    });
+
+    // Bridges the automix hook (built here) to the media-cache writer (built a little further down in
+    // usePlaybackAudioBridge). A ref rather than a prop because the writer does not exist yet at this
+    // call - the same ordering the harvest/advance callbacks inside the hook solve the same way.
+    const cachePlayedOutRef = useRef<(song: SongResult, src: string | null) => void>(() => { });
+
+    // Reads a local track's bytes off its own file handle, so automix can separate a next-up local
+    // song whose head has no prefetch URL and never enters the online media cache. Resolved here
+    // because App owns the local library; the real LocalSong (with its handle) is looked up by id.
+    const getLocalStemBytes = useCallback(async (song: SongResult): Promise<ArrayBuffer | null> => {
+        if (!isLocalPlaybackSong(song)) return null;
+        const local = localSongs.find(candidate => candidate.id === song.localRef.songId);
+        return getLocalSongArrayBuffer((local ?? song) as unknown as LocalSong);
+    }, [localSongs]);
+
+    const automix = useAutomixDecks({
+        audioRef,
+        audioContextRef,
+        currentSongKeyRef: currentSongRef,
+        coverUrl,
+        loopMode: effectiveLoopMode,
+        isEnabled: automixEnabled && !isNowPlayingStageActive,
+        transition: transitionSettings,
+        onAdvanceTrack: () => {
+            // Same advance the end of a track would trigger, only early enough for the outgoing
+            // deck to still be sounding when the next one starts. `fromSong` because this IS the
+            // advance: it steps from the track the app is on, never from the held picture, and

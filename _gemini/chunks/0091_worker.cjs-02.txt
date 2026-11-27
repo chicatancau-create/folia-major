@@ -1,0 +1,64 @@
+ * separation is asked for the instant a track STARTS, exactly when the visualiser is running its
+ * song-change scene. The CPU path already satisfies its only requirement, and THREADS made it invisible;
+ * spending the card to make an unwatched job five times faster trades the requirement for a number.
+ *
+ * DirectML is in the table only to be ruled out. It is the fastest thing measured on beat_this and takes
+ * 212 SECONDS per call on htdemucs - warm and reproducible, on the same card WebGPU runs the same graph
+ * in half a second. A provider being accepted by a graph therefore says nothing about it running that
+ * graph, which is what GPU_ABANDON_MS below exists for. It is also Windows-only, so putting it here would
+ * turn a hardware question into an operating-system one.
+ *
+ * A provider that is not there throws at session creation - measured: `[cuda] backend not found` - so the
+ * fallback below is a catch, not a capability probe. There is nothing to detect.
+ */
+// htdemucs is not here: it no longer runs over onnxruntime-node at all. It moved to a Python sidecar
+// (sidecar.cjs / htdemucs_runner.py) for the one flag that halves its memory, and stayed on the CPU
+// for the reason this table gave - separation has minutes of lead and no deadline, so it must be
+// invisible, not fast. Only beat_this loads a session in this process now.
+const PROVIDERS = {
+    beat_this: ['webgpu'],
+};
+
+/**
+ * Set by the host when a previous worker had a GPU request killed for blowing its deadline. A fresh
+ * worker's `pinnedToCpu` starts empty, so without this the re-fork would choose the same provider that
+ * just hung and hang again; the flag carries that one bit of state across the kill. See host.cjs.
+ */
+const FORCE_CPU = process.env.FOLIA_ANALYSIS_FORCE_CPU === '1';
+
+/**
+ * How long one GPU call may take before its provider is abandoned for the rest of this process.
+ *
+ * Not a performance target - it is the line between "this GPU is slow" and "this GPU is not running the
+ * graph". The slowest legitimate call measured is the FIRST on htdemucs at 1.9s, which includes shader
+ * compilation; every warm call is 0.26s. The failure it exists for is the DirectML row above: the
+ * provider takes the graph, partitions it badly and never recovers, and without this the symptom is a
+ * subsystem that quietly never finishes in time.
+ */
+const GPU_ABANDON_MS = 60_000;
+
+/** Thrown out of a runner whose provider just proved unusable. Never leaves this file. */
+const DEMOTED = Symbol('demoted');
+
+/**
+ * How long each model is kept loaded after the last request that used it, or null to keep it until
+ * the host stops the process.
+ *
+ * Both models used to stay resident until the HOST killed this whole process, two minutes after the last
+ * request of ANY kind. For a four-minute track that is half a gigabyte held for most of the track with
+ * nothing being asked of it. Measured here, bare node, with the options this file uses, so both halves of
+ * the trade come from one measurement:
+ *
+ *   baseline (runtime required)     57MB
+ *   + beat_this                    174MB    release returns  96MB, reload costs 0.7s
+ *   + htdemucs                     563MB    release returns 395MB, reload costs 4-6s
+ *
+ * `release()` is what returns the bytes; dropping the handle is not enough. Hence a timer rather than a
+ * smaller cache.
+ *
+ * **Only htdemucs is on a timer, and the split is the same one PROVIDERS makes: what the model is FOR.**
+ * The reload is the entire cost, and a reload is only free where nothing is waiting. htdemucs is asked for
+ * the moment a track starts and not needed until that track ENDS, so four to six seconds inside minutes of
+ * lead time cannot move anything - and it is 395MB of the 491MB there is to give back. beat_this is the
+ * opposite on every count: its answer gates the transition plan and a late profile is the same as no
+ * profile (measured three seconds late), it runs on WebGPU where a reload re-compiles shaders, and it is

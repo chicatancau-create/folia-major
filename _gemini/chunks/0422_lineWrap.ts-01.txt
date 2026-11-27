@@ -1,0 +1,123 @@
+// Copyright (c) 2026 chthollyphile
+import { measureNaturalWidth, prepareWithSegments } from '@chenglou/pretext';
+import { measureRichInlineStats, prepareRichInline, walkRichInlineLineRanges, type RichInlineItem, type RichInlineLineRange } from '@chenglou/pretext/rich-inline';
+import { glyphFont } from './glyphLine';
+import type { WordSpan } from './wordStyle';
+
+// src/components/visualizer/lumiere/text/lineWrap.ts
+// 歌词窗口的折行：一行太长时先给它更大的地方（横排用画框内的整个宽度、竖排用画框内的整个高度），再允许
+// 轻微整体缩小（到 SINGLE_MIN_FIT），仍放不下才折成两行 / 两列（竖排右起），两行 / 两列之后才继续整体缩小。
+// 宽度全部用 pretext 量：每个词是一个原子行内盒（break: 'never'），带自己的字号与字距；断行走 pretext 的
+// rich-inline，行宽与词的位置直接取它给出的 gapBefore / occupiedWidth。这里只算数，不碰 Pixi。
+
+interface Point {
+    x: number;
+    y: number;
+}
+
+/** 画框（overlay 的四角括号）里放字的范围（高度单位，x 从左、y 从上）。 */
+export interface FrameBand {
+    left: number;
+    right: number;
+    top: number;
+    bottom: number;
+}
+
+/** 画框四角括号的边距（逻辑像素）：边缘可能被运镜推近、后处理的镜头畸变往外推，留足。overlay 也用它。 */
+export const frameInsets = (width: number, height: number) => ({
+    padX: Math.max(30, width * 0.065),
+    padY: Math.max(30, height * 0.085),
+});
+
+/** 字离左右对位十字、上沿对焦虚线再留的距离（高度单位）。 */
+const FRAME_CLEARANCE_X = 0.04;
+const FRAME_CLEARANCE_TOP = 0.035;
+/**
+ * 底部给共享字幕（翻译 / 下一句）让出的高度（高度单位）：folia 的字幕层 bottom 约 112px（基线 32 + 净空 80），
+ * 再加一行字高，900px 高的窗口里字幕上沿约在 0.83；再留 0.03 给行的漂移、绕行与运镜推近。
+ */
+const SUBTITLE_CLEARANCE = 0.2;
+
+export const frameBand = (width: number, height: number): FrameBand => {
+    const { padX, padY } = frameInsets(width, height);
+    const left = padX / height + FRAME_CLEARANCE_X;
+    return {
+        left,
+        right: width / height - left,
+        top: padY / height + FRAME_CLEARANCE_TOP,
+        bottom: Math.max(padY / height + FRAME_CLEARANCE_TOP + 0.2, 1 - SUBTITLE_CLEARANCE),
+    };
+};
+
+/** 单行（单列）最多整体缩小到这个比例；再小就折成两行（两列）。 */
+export const SINGLE_MIN_FIT = 0.8;
+/** 最多折成几行 / 几列。 */
+export const MAX_LINES = 2;
+/** 行距（横排两行的行心距）与列距（竖排两列的列心距），以字号为单位。 */
+export const ROW_PITCH = 1.6;
+export const COLUMN_PITCH = 1.6;
+
+/** pretext 测量：字体串与 glyphLine 画字时同一个格式；每次建场景一个，按（字号、文字）缓存。 */
+export interface TextMeasurer {
+    font: (px: number) => string;
+    /** 字距（逻辑像素）。 */
+    spacing: (px: number) => number;
+    /** 不折行的自然宽度（pretext 的算法：每个字后面都带字距，含最后一个字，与画布逐字宽度一致）。 */
+    natural: (text: string, px: number) => number;
+}
+
+export const createTextMeasurer = (family: string, weight: number, letterSpacing: number): TextMeasurer => {
+    const cache = new Map<string, number>();
+    const font = (px: number) => glyphFont(weight, px, family);
+    const spacing = (px: number) => letterSpacing * px;
+    return {
+        font,
+        spacing,
+        natural: (text, px) => {
+            const key = `${px}|${text}`;
+            let width = cache.get(key);
+            if (width === undefined) {
+                const ls = spacing(px);
+                width = measureNaturalWidth(prepareWithSegments(text, font(px), ls === 0 ? undefined : { letterSpacing: ls }));
+                cache.set(key, width);
+            }
+            return width;
+        },
+    };
+};
+
+export interface FlowGlyph {
+    char: string;
+    /** 所在词的字号倍率。 */
+    scale: number;
+    /** 画布量出的横向宽度（已按字号倍率缩放）：只用来在一个词里分摊 pretext 量出的词宽，给逐字定位。 */
+    advance: number;
+    /** 竖排时直立（中日韩字、全角符号），否则侧转 90°。 */
+    upright: boolean;
+    /** 词的错落（逻辑像素，横排上下、竖排左右）。 */
+    jag: number;
+}
+
+/** 一行在某种朝向、某种折法下的排版：每个字相对整块中心的位置，追字光斑走的路，整块的尺寸（逻辑像素，未缩放）。 */
+export interface LineVariant {
+    points: Point[];
+    /** 追字光斑沿着走的点：行心线（横排）或列心线（竖排）上，按阅读顺序。 */
+    spots: Point[];
+    /** 沿行方向的长度（最长一行 / 一列）与垂直于行方向的厚度。 */
+    along: number;
+    across: number;
+    /** 几行（几列）。 */
+    lines: number;
+    /**
+     * 字面实际占的宽高（以整块中心对称取，逻辑像素）：含词的字号差异与错落，比 along / across 大一点。
+     * 放进画框时按它算；邻行的间距仍按 across（单行时与原来的固定偏移一致）。
+     */
+    inkWidth: number;
+    inkHeight: number;
+}
+
+/** 一行的四种排版：[朝向 0 横 / 1 竖][0 单行 / 1 折行]。折不开（只有一个原子单位）时折行版与单行版相同。 */
+export type LineFlow = [[LineVariant, LineVariant], [LineVariant, LineVariant]];
+
+/** 断行的原子单位：一个词，带上黏着它的标点；太长的词拆成单字。 */
+interface Unit {

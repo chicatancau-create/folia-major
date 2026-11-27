@@ -1,0 +1,85 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, MotionValue } from 'framer-motion';
+import { type Theme, type AudioBands, type Line, type SubtitleContentMode } from '../../../types';
+import { resolveThemeFontWeight } from '../../../utils/fontStacks';
+import { SECONDARY_TRACK_FONT_WEIGHT_FALLBACK } from '../../../utils/lyrics/subtitleTrackStyle';
+import { useFontsEpoch } from '../../../hooks/useFontsEpoch';
+import { prepareWordColorMatchers } from '../wordColoring';
+import { MONET_RAIL_BASE_MAX_HEIGHT_PX, MONET_RAIL_BASE_MAX_WIDTH_PX, clearMonetMeasurementCaches, type MonetVisibleLineEntry } from './monetLyricsModel';
+import { MONET_RAIL_MIN_ROWS, MONET_RAIL_SCROLL_EVENT_OPTIONS, MONET_SCROLL_IDLE_RESET_MS, MONET_SCROLL_STEP_PX, MONET_TOUCH_STEP_PX, type MonetLayoutCache, buildPositionedEntries, buildScrollableRailEntries, clamp, clampScrollSteps, getScrollDirection } from './monetRailLayout';
+import { useMonetRailSize } from './useMonetRailSize';
+import { MonetRailLine } from './MonetRailLine';
+
+// src/components/visualizer/monet/MonetLyricsRail.tsx
+// Renders Monet lyrics on fixed transform tracks so scrolling stays smooth without layout reflow jumps.
+
+interface MonetLyricsRailProps {
+    entries: MonetVisibleLineEntry[];
+    lines: Line[];
+    currentLineIndex: number;
+    currentTime: MotionValue<number>;
+    theme: Theme;
+    lyricFontPx: number;
+    inactiveFontPx: number;
+    translationFontPx: number;
+    fontStack: string;
+    translationFontStack?: string;
+    subtitleTheme?: Theme;
+    keywordColoringEnabled: boolean;
+    emptyText: string;
+    /** Which subtitle rows sit under the active lyric; 'both' stacks romanization over translation. */
+    subtitleContentMode?: SubtitleContentMode;
+    audioPower?: MotionValue<number>;
+    audioBands?: AudioBands;
+    onLyricLineSeek?: (lyricTimeSec: number) => void;
+    seekDisabled?: boolean;
+    /** Shared large-screen factor. Owned by VisualizerMonet so the column and the font scale together. */
+    layoutScale?: number;
+}
+
+const MonetLyricsRail: React.FC<MonetLyricsRailProps> = ({
+    entries,
+    lines,
+    currentLineIndex,
+    currentTime,
+    theme,
+    lyricFontPx,
+    inactiveFontPx,
+    translationFontPx,
+    fontStack,
+    translationFontStack = fontStack,
+    subtitleTheme,
+    keywordColoringEnabled,
+    emptyText,
+    subtitleContentMode = 'translation',
+    audioPower,
+    audioBands,
+    onLyricLineSeek,
+    seekDisabled = false,
+    layoutScale = 1,
+}) => {
+    const railRef = useRef<HTMLDivElement | null>(null);
+    const layoutCacheRef = useRef<MonetLayoutCache>(new Map());
+    const manualScrollResetRef = useRef<number | null>(null);
+    const wheelAccumulatorRef = useRef(0);
+    const wheelDirectionRef = useRef(0);
+    const touchLastYRef = useRef<number | null>(null);
+    const touchAccumulatorRef = useRef(0);
+    const touchDirectionRef = useRef(0);
+    const [manualScrollAnchorIndex, setManualScrollAnchorIndex] = useState<number | null>(null);
+    const railSize = useMonetRailSize(railRef);
+    const fontsEpoch = useFontsEpoch();
+    const handledFontsEpochRef = useRef(0);
+    const glowBufferPx = Math.round(lyricFontPx * 1.2);
+    const vGlowBufferPx = Math.round(lyricFontPx * 1.2);
+    // Grows with the same factor as the font, so the column-to-font ratio — and the wrapping — holds.
+    const railMaxWidthPx = Math.round(MONET_RAIL_BASE_MAX_WIDTH_PX * layoutScale);
+    const railMaxHeightPx = Math.round(Math.max(
+        MONET_RAIL_BASE_MAX_HEIGHT_PX * layoutScale,
+        lyricFontPx * 1.18 * MONET_RAIL_MIN_ROWS,
+    ));
+    const canSeek = Boolean(onLyricLineSeek) && !seekDisabled;
+    const lyricFontWeight = resolveThemeFontWeight(theme, 600);
+    const translationFontWeight = resolveThemeFontWeight(subtitleTheme ?? theme, 500);
+    const secondaryTranslationFontWeight = resolveThemeFontWeight(subtitleTheme ?? theme, SECONDARY_TRACK_FONT_WEIGHT_FALLBACK);
+

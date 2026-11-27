@@ -1,0 +1,64 @@
+import { cubicBezier } from 'framer-motion';
+import { loadPixi } from '../../../visualizer/loadPixi';
+import { clearMonetMeasurementCaches, type MonetVisibleLineEntry } from '../../../visualizer/monet/monetLyricsModel';
+import { MONET_SCROLL_SPRING, MONET_SCALE_SPRING, resolveMonetTone } from '../../../visualizer/monet/monetLyricMotion';
+import { createLatticeRaster } from './latticeLyricRaster';
+import { layoutLatticeLine, resolveLatticeTypography, resolveLatticeLongLineOffset } from './latticeLyricLayout';
+import { createLatticeLineView, type LatticeLineView } from './latticeLyricScene';
+import { createLatticeEdgeFilter } from './latticeLyricFilters';
+import { createLatticeTimeline, stepLatticeSpring } from './latticeLyricTimeline';
+import { createLatticeLyricFrameLoop } from './latticeLyricFrameLoop';
+import type { LatticeLyricInput, LatticeLyricRuntime } from './types';
+import { resolveSingleTrackSubtitleMode } from '../../../../utils/lyrics/alternateText';
+
+// src/components/app/lattice/lyrics/createLatticeLyricRuntime.ts
+interface Track { view: LatticeLineView; y: number; vy: number; scale: number; vs: number;
+    alpha: number; blur: number; fromAlpha: number; fromBlur: number; elapsed: number;
+    status: MonetVisibleLineEntry['status']; offset: number; leaving: boolean; }
+const ease = cubicBezier(0.32, 0.72, 0, 1);
+let initialization: Promise<unknown> = Promise.resolve();
+
+/**
+ * Device pixels per CSS pixel the canvas, its filter passes and its glyph textures are rendered at.
+ *
+ * Tied to the screen rather than fixed at 2: on a 1x display a fixed 2 pushed four times the
+ * pixels the screen could show through every blur and edge pass per frame. Always a whole number:
+ * the card is composited at camera scale, so a fractional ratio (4K at 125-175%) leaves too little
+ * supersampling for that downscale and visibly softens glyph edges. Capped at 2 so a denser screen
+ * never costs more than before.
+ */
+export const latticeLyricResolution = (devicePixelRatio: number) =>
+    Math.min(2, Math.max(1, Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? Math.ceil(devicePixelRatio) : 1));
+
+// Passing boolean `true` makes Pixi release module-global pools shared with the Player renderer.
+const destroyApplication = (app: import('pixi.js').Application) => {
+    app.destroy({ removeView: true }, { children: true });
+};
+
+/** Serializes creation so a canceled async mount cannot temporarily allocate a second WebGL context. */
+export function createLatticeLyricRuntime(host: HTMLElement, initial: LatticeLyricInput,
+    signal: AbortSignal, onError: (error: unknown) => void): Promise<LatticeLyricRuntime | null> {
+    const pending = initialization.then(() => initialize(host, initial, signal, onError));
+    initialization = pending.catch(() => undefined);
+    return pending;
+}
+
+async function initialize(host: HTMLElement, initial: LatticeLyricInput, signal: AbortSignal,
+    onError: (error: unknown) => void): Promise<LatticeLyricRuntime | null> {
+    const pixi = await loadPixi();
+    if (signal.aborted) return null;
+    const app = new pixi.Application();
+    try { await app.init({ preference: 'webgl', backgroundAlpha: 0, antialias: true,
+        width: 1, height: 1, resolution: latticeLyricResolution(window.devicePixelRatio), autoDensity: true, autoStart: false, sharedTicker: false }); }
+    catch (error) {
+        if (app.renderer) destroyApplication(app);
+        else { app.ticker?.destroy(); app.stage.destroy({ children: true }); }
+        throw error;
+    }
+    if (signal.aborted) { destroyApplication(app); return null; }
+    try { return attachRuntime(pixi, app, host, initial, onError); }
+    catch (error) { destroyApplication(app); throw error; }
+}
+
+/** Attaches a successfully initialized renderer; failures above this boundary release the WebGL context. */
+function attachRuntime(pixi: typeof import('pixi.js'), app: import('pixi.js').Application, host: HTMLElement,

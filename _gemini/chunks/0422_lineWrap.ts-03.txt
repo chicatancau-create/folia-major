@@ -1,0 +1,87 @@
+    heroPx: number,
+    lines: number,
+) => {
+    const extentOf = (unit: Unit) => advances.slice(unit.start, unit.end).reduce((sum, advance) => sum + advance, 0);
+    const items: RichInlineItem[] = [];
+    const unitOfItem: Array<Unit | null> = [];
+    let widest = 0;
+    let widestGap = 0;
+    for (const piece of pieces) {
+        if (piece.kind === 'space') {
+            const px = heroPx * glyphs[piece.span.start]!.scale;
+            items.push({ text: textOf(glyphs, piece.span.start, piece.span.end), font: measurer.font(px), letterSpacing: measurer.spacing(px) });
+            unitOfItem.push(null);
+            // 词间距（收拢后的一个空格）：pretext 单独量空白是 0，用「a a」与「aa」之差。
+            widestGap = Math.max(widestGap, measurer.natural('a a', px) - measurer.natural('aa', px));
+            continue;
+        }
+        const { unit } = piece;
+        const extent = extentOf(unit);
+        items.push({
+            text: unit.text,
+            font: measurer.font(unit.px),
+            letterSpacing: measurer.spacing(unit.px),
+            break: 'never',
+            extraWidth: extent - measurer.natural(unit.text, unit.px),
+        });
+        unitOfItem.push(unit);
+        widest = Math.max(widest, extent);
+    }
+    const prepared = prepareRichInline(items);
+    const walk = (maxWidth: number) => {
+        const rows: RichInlineLineRange[] = [];
+        walkRichInlineLineRanges(prepared, maxWidth, line => { rows.push(line); });
+        return rows;
+    };
+    let rows = walk(Number.POSITIVE_INFINITY);
+    if (lines > 1 && rows.length === 1 && rows[0]!.fragments.length > 1) {
+        // 两行均衡：目标行宽 = (总宽 + 最宽的词) / 2 + 一个词间距——贪心填第一行时它不会比第二行长出一个词以上，
+        // 剩下的也一定放得进第二行；pretext 确认只有两行，否则放宽一次（词间距的算法差异）。
+        const total = rows[0]!.width;
+        let target = (total + widest) / 2 + widestGap;
+        if (measureRichInlineStats(prepared, target).lineCount > lines) target = total / 2 + widest + widestGap;
+        rows = walk(target);
+        if (rows.length > lines) {
+            // 兜底：多出来的行并进最后一行（不会发生在正常的词宽上）。
+            const kept = rows.slice(0, lines - 1);
+            const rest = rows.slice(lines - 1);
+            const fragments = rest.flatMap((row, index) => row.fragments.map((fragment, k) => (
+                index > 0 && k === 0 ? { ...fragment, gapBefore: widestGap } : fragment
+            )));
+            rows = [...kept, { fragments, width: fragments.reduce((sum, f) => sum + f.gapBefore + f.occupiedWidth, 0), end: rest[rest.length - 1]!.end }];
+        }
+    }
+
+    const row = new Array<number>(glyphs.length).fill(-1);
+    const offset = new Array<number>(glyphs.length).fill(0);
+    const lengths = rows.map(line => line.width);
+    rows.forEach((line, r) => {
+        let cursor = 0;
+        for (const fragment of line.fragments) {
+            const unit = unitOfItem[fragment.itemIndex];
+            const gapStart = cursor;
+            cursor += fragment.gapBefore;
+            if (!unit) continue;
+            // 词前面的空白字：落在词间距中间（行首则落在行首）。
+            for (let index = unit.start - 1; index >= 0 && row[index] === -1 && glyphs[index]!.char.trim().length === 0; index -= 1) {
+                row[index] = r;
+                offset[index] = gapStart + fragment.gapBefore / 2;
+            }
+            // 词宽按逐字宽度分摊，字心落在各自那一份的中间。
+            const extent = extentOf(unit);
+            const ratio = extent > 0 ? fragment.occupiedWidth / extent : 0;
+            let inner = cursor;
+            for (let index = unit.start; index < unit.end; index += 1) {
+                const advance = advances[index]! * ratio;
+                row[index] = r;
+                offset[index] = inner + advance / 2;
+                inner += advance;
+            }
+            cursor += fragment.occupiedWidth;
+        }
+    });
+    // 行尾、行首剩下的空白：跟着前一个字（没有就后一个）。
+    for (let index = 0; index < glyphs.length; index += 1) {
+        if (row[index] !== -1) continue;
+        const previous = index > 0 ? index - 1 : -1;
+        if (previous >= 0 && row[previous] !== -1) {

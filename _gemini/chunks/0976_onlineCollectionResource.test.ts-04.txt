@@ -1,0 +1,87 @@
+        expect(h.deps.readCache).toHaveBeenCalledTimes(1);
+    });
+
+    it('never brings back a removed song from a later page', async () => {
+        const all = songs(300);
+        const secondPage = deferred<OmniPage<SongResult>>();
+        const h = harness(all, {
+            getCollectionTracks: vi.fn(async (_c, page) => (page.offset === 0 ? pageOf(all, page.limit, 0) : secondPage.promise)),
+        });
+        const resource = createOnlineCollectionResource('k', h.deps);
+        resource.ensure(playlist(), {});
+        await settle();
+
+        const removedKey = getPlaybackSongKey(all[0]);
+        await resource.removeTracks(track => getPlaybackSongKey(track) === removedKey);
+        expect(h.writes.at(-1)?.snapshotTime).not.toBe(TARGET_TIME);
+        secondPage.resolve(pageOf(all, 1000, 150));
+        await settle();
+
+        expect(resource.getSnapshot().tracks).toHaveLength(299);
+        expect(resource.getSnapshot().tracks.map(getPlaybackSongKey)).not.toContain(removedKey);
+    });
+});
+
+describe('online collection resource: ownership', () => {
+    it('restarts the first load when the collection version changes meanwhile', async () => {
+        const firstPage = deferred<OmniPage<SongResult>>();
+        let calls = 0;
+        const h = harness(songs(10), {
+            getCollectionTracks: vi.fn(async (_c, page) => {
+                calls += 1;
+                return calls === 1 ? firstPage.promise : pageOf(songs(12, 'v2'), page.limit, page.offset);
+            }),
+        });
+        const resource = createOnlineCollectionResource('k', h.deps);
+        resource.ensure(playlist({ trackCount: 10 }), {});
+        await settle();
+        resource.ensure(playlist({ trackCount: 12, tracksUpdatedAt: 2000 }), {});
+        await settle();
+        firstPage.resolve(pageOf(songs(10, 'v1'), 150, 0));
+        await settle();
+
+        expect(ids(resource.getSnapshot().tracks)).toEqual(ids(songs(12, 'v2')));
+        expect(resource.getSnapshot().revision).toBe('2000||12');
+    });
+
+    it('ignores everything that arrives after dispose', async () => {
+        const firstPage = deferred<OmniPage<SongResult>>();
+        const h = harness([], { getCollectionTracks: vi.fn(() => firstPage.promise) });
+        const resource = createOnlineCollectionResource('k', h.deps);
+        const listener = vi.fn();
+        resource.subscribe(listener);
+        resource.ensure(playlist(), {});
+        await settle();
+        listener.mockClear();
+
+        resource.dispose();
+        firstPage.resolve(pageOf(songs(300), 150, 0));
+        await settle();
+        expect(listener).not.toHaveBeenCalled();
+        expect(h.writes).toEqual([]);
+        expect(h.deps.getCollectionTracks).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not request again for the same version, and reuses only a settled, cacheable load', async () => {
+        const h = harness(songs(10));
+        const resource = createOnlineCollectionResource('k', h.deps);
+        resource.ensure(playlist({ trackCount: 10 }), {});
+        resource.ensure(playlist({ trackCount: 10 }), {});
+        await settle();
+        expect(h.deps.getCollectionTracks).toHaveBeenCalledTimes(1);
+
+        expect(resource.canReuse(playlist({ trackCount: 10 }))).toBe(true);
+        expect(resource.canReuse(playlist({ trackCount: 11 }))).toBe(false);
+        expect(resource.canReuse(playlist({ trackCount: 10, tracksUpdatedAt: undefined }))).toBe(false);
+    });
+});
+
+describe('online collection resource: edit bridge', () => {
+    it('replaces a song in place only while that position still holds the expected song', async () => {
+        const h = harness(songs(5));
+        const resource = createOnlineCollectionResource('k', h.deps);
+        resource.ensure(playlist({ trackCount: 5 }), {});
+        await settle();
+
+        expect(resource.replaceTrackAt(1, getPlaybackSongKey(song(3)), song(99))).toBe(false);
+        expect(resource.replaceTrackAt(1, getPlaybackSongKey(song(1)), song(99))).toBe(true);

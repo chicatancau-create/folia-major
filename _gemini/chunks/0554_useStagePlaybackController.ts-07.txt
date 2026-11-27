@@ -1,0 +1,103 @@
+    const loadStageSessionIntoPlayback = useCallback(async (session: StageMediaSession | null, options: LoadPlaybackOptions = {}) => {
+        if (!session) {
+            currentSongRef.current = null;
+            resetStageLyricsClock();
+            clearPlaybackSurface();
+            return;
+        }
+
+        resetStageLyricsClock();
+        const stageSong = buildStagePlaybackSong(session);
+        currentSongRef.current = getPlaybackSongKey(stageSong);
+        setIsLyricsLoading(false);
+        let parsedLyrics: LyricData | null = null;
+        if (session.lyricsText?.trim()) {
+            try {
+                parsedLyrics = await LyricParserFactory.parse({
+                    type: 'local',
+                    lrcContent: session.lyricsText,
+                    formatHint: session.lyricsFormat || undefined,
+                });
+            } catch (error) {
+                console.warn('[Stage] Failed to parse stage lyrics', error);
+            }
+        }
+        setCurrentSong(stageSong);
+        setLyrics(parsedLyrics);
+        setCachedCoverUrl(session.coverArtUrl || session.coverUrl || null);
+        setAudioSrc(session.audioSrc);
+        setPlayQueue([]);
+        setIsFmMode(false);
+        pendingResumeTimeRef.current = typeof options.resumeTime === 'number'
+            ? Math.max(0, options.resumeTime)
+            : null;
+        shouldAutoPlayRef.current = options.playerState === PlayerState.PLAYING || (options.autoplay ?? true);
+        setPlayerState(options.playerState ?? PlayerState.IDLE);
+        setCurrentLineIndex(-1);
+        currentTime.set(typeof options.resumeTime === 'number' ? Math.max(0, options.resumeTime) : 0);
+        setDuration(Math.max(0, (session.durationMs || 0) / 1000));
+    }, [
+        buildStagePlaybackSong,
+        clearPlaybackSurface,
+        currentSongRef,
+        currentTime,
+        pendingResumeTimeRef,
+        resetStageLyricsClock,
+        setAudioSrc,
+        setCachedCoverUrl,
+        setCurrentLineIndex,
+        setCurrentSong,
+        setDuration,
+        setIsFmMode,
+        setIsLyricsLoading,
+        setLyrics,
+        setPlayQueue,
+        setPlayerState,
+        shouldAutoPlayRef,
+    ]);
+
+    const loadStageLyricsIntoPlayback = useCallback(async (
+        session: StageLyricsSession | null,
+        options: LoadPlaybackOptions = {},
+    ) => {
+        if (!session) {
+            currentSongRef.current = null;
+            resetStageLyricsClock();
+            clearPlaybackSurface();
+            return;
+        }
+
+        let parsedLyrics: LyricData | null = null;
+        try {
+            parsedLyrics = await LyricParserFactory.parse(session.lyricSource as never);
+        } catch (error) {
+            console.warn('[Stage] Failed to parse stage lyrics session', error);
+        }
+
+        if (!hasRenderableLyrics(parsedLyrics)) {
+            resetStageLyricsClock();
+            clearPlaybackSurface();
+            setStatusMsg({ type: 'error', text: t('status.playbackError') });
+            return;
+        }
+
+        const { startTimeSec, endTimeSec } = getStageLyricsTimelineBounds(parsedLyrics);
+        const nextPlayerState = options.playerState ?? ((options.autoplay ?? true) ? PlayerState.PLAYING : PlayerState.PAUSED);
+        const initialTime = options.resumeTime ?? startTimeSec;
+        const nextLineIndex = findLatestActiveLineIndex(parsedLyrics.lines, initialTime);
+        const stageSong = buildStageLyricsPlaybackSong(session, parsedLyrics);
+
+        clearPlaybackSurface();
+        shouldAutoPlayRef.current = false;
+        pendingResumeTimeRef.current = null;
+        currentSongRef.current = getPlaybackSongKey(stageSong);
+        setCurrentSong(stageSong);
+        setCachedCoverUrl(null);
+        setAudioSrc(null);
+        setPlayQueue([]);
+        setIsFmMode(false);
+        setIsLyricsLoading(false);
+        setLyrics(parsedLyrics);
+        currentTime.set(initialTime);
+        setCurrentLineIndex(nextLineIndex);
+        setDuration(endTimeSec);

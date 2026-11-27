@@ -1,0 +1,72 @@
+            const view = await artist(page);
+            return view ? `${view.status}:${view.albumIds.length}` : 'none';
+        }).toBe(`syncing:${ARTIST_ALBUM_PAGE_SIZE}`);
+        await settle(page);
+        // 分页中：元数据行显示已到 / 总数。
+        await expect(stageRoot(page).locator('[data-bravais-sync="syncing"]')).toContainText(`${ARTIST_ALBUM_PAGE_SIZE} / ${main.albumCount}`);
+        const before = await wallContent(page);
+        expect(Object.keys(before).length).toBeGreaterThan(0);
+
+        await page.evaluate(target => window.__libraryProbe!.releasePagesOf(target), mainTarget);
+        await waitForArtist(page, main.albumCount);
+        await settle(page);
+        const after = await wallContent(page);
+        for (const [slot, entry] of Object.entries(before)) {
+            if (slot in after) expect(after[slot], slot).toBe(entry);
+        }
+        // 确实有空着的 slot 被新页填上了。
+        expect(Object.keys(after).filter(slot => !(slot in before)).length).toBeGreaterThan(0);
+        await expect(stageRoot(page).locator('[data-bravais-sync]')).toHaveCount(0);
+    });
+
+    test('clicking an album tile opens it with that tile as the start tile; back flips once and restores the wall', async ({ mount, page }) => {
+        // Navidrome 歌手：它的专辑有曲目，起点磁贴能看出是专辑的第 1 首。
+        await mountProbe(mount, page, 'bravais');
+        await openArtist(page, 'navi-artist');
+        await waitForArtist(page, NAVIDROME_ARTIST_ALBUMS['navi-ar-1'].length);
+        await settle(page);
+        const naviLayer = (await layerKey(page))!;
+        const before = await wallContent(page);
+        const albumId = 'navi-al-3';
+        const tile = await focusBravaisArtistEntry(page, `album:${albumId}`);
+        const slot = (await tile.getAttribute('data-bravais-slot'))!;
+        await settle(page);
+
+        await watchStage(page);
+        await page.locator(`.bravais-tile[data-bravais-slot="${slot}"] article`).dispatchEvent('click');
+        await expect.poll(async () => (await topDescriptor(page))?.id).toBe(albumId);
+        await expect.poll(() => layerKey(page)).not.toBe(naviLayer);
+        await expect.poll(() => scopeCount(page)).toBe(NAVIDROME_ALBUM_TRACKS[albumId].length);
+        await settle(page);
+        expect((await stageWatch(page)).flips).toBe(1);
+        // 起点磁贴：被点的那张原地成为专辑的第 1 首（Home 回到起点磁贴，落在同一个 slot 上）。
+        await expect.poll(async () => (await wallContent(page))[slot]).toMatch(/-0$/);
+        await pressOnPage(page, 'Home');
+        await expect(page.locator('.bravais-tile[data-bravais-focused]')).toHaveAttribute('data-bravais-slot', slot);
+
+        await watchStage(page);
+        await back(page);
+        await expect.poll(() => layerKey(page)).toBe(naviLayer);
+        await waitForArtist(page, NAVIDROME_ARTIST_ALBUMS['navi-ar-1'].length);
+        await settle(page);
+        const watch = await stageWatch(page);
+        expect(watch.layers).toEqual([naviLayer]);
+        expect(watch.flips).toBe(1);
+        // 墙回到离开时的样子（相机、起点都从布局记忆恢复）。
+        const after = await wallContent(page);
+        for (const [key, entry] of Object.entries(before)) {
+            if (key in after) expect(after[key], key).toBe(entry);
+        }
+    });
+
+    test('artist ↔ album: push flips once from the clicked tile; back and the folded round trip both flip once in reverse', async ({ mount, page }) => {
+        await openMain(mount, page);
+        const artistWall = await wallContent(page);
+        const songLink22 = () => revealSongLink(page, 'bravais', onlineSongId(main.topSongPrefix, 22), PROBE_ALBUM.name);
+        /** 歌手（bravais）→ 专辑（热门歌曲聚焦卡上的专辑链接，bravais）。 */
+        const openAlbum = async () => {
+            await (await songLink22()).dispatchEvent('click');
+            await expect.poll(() => stack(page)).toEqual([main.name, PROBE_ALBUM.name]);
+            await expect.poll(() => layerKey(page)).not.toBe(mainSessionKey);
+            await expect.poll(() => scopeCount(page)).toBe(PROBE_ALBUM.rawIndexes.length);
+            await settle(page);

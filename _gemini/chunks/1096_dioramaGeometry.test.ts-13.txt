@@ -1,0 +1,71 @@
+        // TRANSITION_DISTANCE away. Resolving the outgoing window's indices GLOBALLY walked straight into
+        // that new corridor; every span of the departing tunnel must stay with the departing tunnel.
+        const state = createSequencerState();
+        appendSegment(state, { seed: 'old', lines: mkLines(6), round: 0, placementOrigin: { x: 0, y: 0, z: 0 } });
+        appendSegment(state, {
+            seed: 'new', lines: mkLines(6), round: 0, placementOrigin: { x: TRANSITION_DISTANCE, y: 0, z: 0 },
+        });
+        const outgoingIndex = 5; // the old segment's last line
+        const spans = buildDioramaParticleCorridorWindow(state, outgoingIndex, BEHIND, AHEAD);
+
+        const oldHead = state.segments[0].frames[5].position;
+        for (const span of spans) {
+            // Nothing in the departing window may land near the incoming corridor's origin.
+            expect(distance(span.start, { x: TRANSITION_DISTANCE, y: 0, z: 0 }))
+                .toBeGreaterThan(DIORAMA_STEP_DISTANCE);
+            expect(distance(span.start, oldHead)).toBeLessThan((BEHIND + AHEAD + 2) * DIORAMA_STEP_DISTANCE);
+        }
+    });
+});
+
+describe('Diorama lyric distance lifecycle', () => {
+    // The scene's fog reaches FOG_FAR = 30; the mounted text window is LINES_AHEAD = 3 lines ahead.
+    const FOG_FAR_REACH = 30;
+    const LYRIC_WINDOW_REACH = 3 * DIORAMA_STEP_DISTANCE;
+
+    it('drives a lyric to true zero once it is a corridor away', () => {
+        // The residue bug: text used to have only a NEAR dissolve, so a line kept full index-based opacity
+        // at ANY distance. A song change parks the previous corridor TRANSITION_DISTANCE away and leaves its
+        // last lines mounted as the new song's index-adjacent trail, so they rendered on forever. Fog cannot
+        // stand in for this - it recolours a fragment toward the background rather than removing it, and a
+        // background-coloured glyph over the corridor's points is still a legible ghost.
+        expect(resolveTextLife(TRANSITION_DISTANCE)).toBe(0);
+        expect(resolveTextLife(FOG_FAR_REACH + 12)).toBe(0);
+    });
+
+    it('leaves every distance the scene actually stages a lyric at untouched', () => {
+        // The far band has to sit past the mounted window's own reach, or it would dim lines the scene
+        // means to show. LINES_AHEAD (3) * DIORAMA_STEP_DISTANCE, plus room for a wide shot's pull-back.
+        for (const distance of [3, 5.2, 12, 24, LYRIC_WINDOW_REACH]) {
+            expect(resolveTextLife(distance)).toBe(1);
+        }
+    });
+
+    it('still melts a lyric passing the lens', () => {
+        expect(resolveTextLife(0.5)).toBe(0);
+        expect(resolveTextLife(1.45)).toBeGreaterThan(0);
+        expect(resolveTextLife(1.45)).toBeLessThan(1);
+    });
+});
+
+describe('渐变跟唱 unit energy', () => {
+    // A LONG line - the case the backflow bug needed to show itself: 12s, 8 units of 1.5s.
+    const units = Array.from({ length: 8 }, (_, i) => ({ startTime: i * 1.5, endTime: (i + 1) * 1.5 }));
+    const sample = (unit: { startTime: number; endTime: number }, from: number, to: number) => {
+        const out: { now: number; energy: number }[] = [];
+        for (let f = 0; f * (1 / 60) <= to; f += 1) {
+            const now = f * (1 / 60);
+            if (now >= from) out.push({ now, energy: resolveGradientEnergy(now, unit) });
+        }
+        return out;
+    };
+
+    it('never re-tints a finished unit while the rest of the line is still being sung', () => {
+        // THE bug: energy summed a `0.25 * lineProgress` term, so the line's first word decayed to 0.42
+        // and then climbed back to 0.60 as the remaining 8s of the line were sung - visible colour
+        // flowing backwards into words that had already settled.
+        const trace = sample(units[0], units[0].endTime, 14);
+        let minSoFar = Infinity;
+        let worstRise = 0;
+        for (const { energy } of trace) {
+            minSoFar = Math.min(minSoFar, energy);

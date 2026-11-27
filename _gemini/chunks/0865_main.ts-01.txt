@@ -1,0 +1,117 @@
+import {
+    PUBLIC_PLAYLIST_CONTROL_ID,
+    probeQqPlaylistDetail,
+    probeQqPlaylists,
+    type QqPlaylistDetailProbe,
+    type QqPlaylistProbeEntry,
+} from '../../../src/services/onlineMusic/qqPlaylistDiagnostics';
+
+// test/manual/qq-diag/main.ts
+
+/**
+ * 手动诊断台：定位「QQ 自建歌单全部加载为空」。
+ *
+ * 之所以做成独立页面而不是主应用里的面板：需要看的是原始标识字段和上游状态码，正常 UI 刻意
+ * 把这些都正规化掉了；而且这条链路坏掉时主应用恰好什么都不显示，没有可依附的入口。
+ */
+
+const root = document.getElementById('root')!;
+const collected: Record<string, unknown> = {};
+
+const el = <K extends keyof HTMLElementTagNameMap>(
+    tag: K,
+    className?: string,
+    text?: string,
+): HTMLElementTagNameMap[K] => {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+};
+
+const card = (title: string): HTMLDivElement => {
+    const box = el('div', 'card');
+    box.appendChild(el('h2', undefined, title));
+    root.appendChild(box);
+    return box;
+};
+
+const dump = (parent: HTMLElement, value: unknown): HTMLPreElement => {
+    const pre = el('pre', undefined, JSON.stringify(value, null, 2));
+    parent.appendChild(pre);
+    return pre;
+};
+
+const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+/** 把一次详情探测渲染成一行结论，避免用户自己读 JSON 判断成败。 */
+const verdict = (probe: QqPlaylistDetailProbe): { text: string; className: string } => {
+    if (probe.error && !probe.ok) return { text: `请求失败：${probe.error}`, className: 'bad' };
+    if (!probe.ok) return { text: '上游没有返回歌单本体（cdlist 为空）', className: 'bad' };
+    // 🔴 只有 1 是公开：不公开实测是 2，truthy 判断会把它显示成公开。
+    const visibility = probe.dirShow === undefined ? '' : `（dir_show=${probe.dirShow}${probe.dirShow === 1 ? ' 公开' : ' 不公开'}）`;
+    if (probe.songlistLength === 0) {
+        return { text: `返回了歌单，但 songlist 是空的${visibility}`, className: 'warn' };
+    }
+    return { text: `返回 ${probe.songlistLength} 首${visibility}`, className: 'ok' };
+};
+
+const renderDetail = (parent: HTMLElement, probe: QqPlaylistDetailProbe): void => {
+    const line = verdict(probe);
+    parent.appendChild(el('div', `meta ${line.className}`, `→ ${line.text}`));
+    dump(parent, probe);
+};
+
+const sessionCard = (): void => {
+    const box = card('1. 会话');
+    const hasToken = Boolean(localStorage.getItem('online_provider:qq:cookie'));
+    box.appendChild(el(
+        'div',
+        `meta ${hasToken ? 'ok' : 'bad'}`,
+        hasToken ? '已检测到 QQ 登录态' : '没有登录态：请先回主站登录 QQ 音乐，再刷新本页',
+    ));
+};
+
+const playlistCard = (): void => {
+    const box = card('2. 歌单列表（带鉴权）');
+    const run = el('button', 'primary', '读取我的歌单');
+    box.appendChild(run);
+    const output = el('div');
+    box.appendChild(output);
+
+    run.onclick = async () => {
+        run.disabled = true;
+        output.replaceChildren();
+        try {
+            const entries = await probeQqPlaylists();
+            collected.playlists = entries;
+            output.appendChild(el('div', 'meta', `共 ${entries.length} 个集合。`));
+            entries.forEach(entry => output.appendChild(playlistRow(entry)));
+        } catch (error) {
+            output.appendChild(el('div', 'meta bad', errorText(error)));
+        } finally {
+            run.disabled = false;
+        }
+    };
+};
+
+const playlistRow = (entry: QqPlaylistProbeEntry): HTMLElement => {
+    const row = el('div', 'row');
+    row.appendChild(el('div', 'name', entry.name || '(无名)'));
+    row.appendChild(el(
+        'div',
+        'meta',
+        `归一化 id=${entry.normalizedId}`
+        + `${entry.trackCount === undefined ? '' : ` · 卡片显示 ${entry.trackCount} 首`}`,
+    ));
+    row.appendChild(el('div', 'meta', `身份字段 ${JSON.stringify(entry.identity)}`));
+    row.appendChild(el('div', 'meta', `上游键名 ${entry.rawKeys.join(', ')}`));
+
+    const test = el('button', undefined, '测这个歌单的详情');
+    row.appendChild(test);
+    const output = el('div');
+    row.appendChild(output);
+
+    test.onclick = async () => {
+        test.disabled = true;
+        output.replaceChildren();

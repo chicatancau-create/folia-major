@@ -1,0 +1,98 @@
+        import('../../../src/utils/lyrics/searchQuery'),
+        import('../../../src/utils/lyrics/matchScore'),
+        import('../../../src/utils/lyrics/formatDetection'),
+        import('../../../src/utils/lyrics/parserCore'),
+        import('../../../src/utils/lyrics/neteaseProcessing'),
+        import('../../../src/utils/lyrics/filtering'),
+        import('../../../src/utils/lyrics/chorusEffects'),
+    ]);
+
+    const detailResponse = await neteaseApi.getSongDetail(options.songId);
+    const song = detailResponse?.songs?.[0];
+    if (!song) {
+        throw new Error(`Could not load song detail for ${options.songId}.`);
+    }
+
+    const title = song.name;
+    const artist = formatArtists(song.ar || song.artists);
+    const album = song.al?.name || song.album?.name || '';
+    const durationMs = song.dt || song.duration || 0;
+    const searchQuery = buildLyricSearchQuery(title, artist, album);
+
+    const neteaseRaw = await neteaseApi.getLyric(options.songId);
+    const neteaseProcessed = await parseNeteaseLyricsSynchronously({
+        neteaseApi,
+        detectTimedLyricFormat,
+        parseLyricsByFormat,
+        extractNeteaseLyricPayload,
+        resolveLyricProcessingOptions,
+        applyDetectedChorusEffects,
+        applyNeteaseChorusByTime,
+        source: neteaseApi.getProcessedLyricPayload(neteaseRaw),
+        songId: options.songId,
+    });
+
+    const qqResults = await searchQQLyrics(searchQuery, 1, MAX_SEARCH_RESULTS);
+    const kugouResults = await searchKugouLyrics(searchQuery, 1, MAX_SEARCH_RESULTS);
+
+    const targetSong = { title, artist, album, durationMs };
+    const decorateCandidate = (candidate: typeof song) => {
+        const details = calculateMatchScoreDetails(targetSong, candidate);
+        return {
+            candidate,
+            details,
+            identityOk: details.titleMatched && (details.artistMatched || details.albumMatched === true),
+        };
+    };
+
+    const qqDecorated = qqResults.map(decorateCandidate);
+    const kugouDecorated = kugouResults.map(decorateCandidate);
+
+    const qqPicked = pickSong(
+        qqDecorated,
+        entry => entry.details.score,
+        entry => entry.identityOk && entry.details.score >= AUTO_MATCH_MIN_SCORE,
+    );
+    const kugouPicked = pickSong(
+        kugouDecorated,
+        entry => entry.details.score,
+        entry => entry.identityOk && entry.details.score >= AUTO_MATCH_MIN_SCORE,
+    );
+
+    if (!qqPicked) {
+        throw new Error('QQ search returned no usable candidates.');
+    }
+    if (!kugouPicked) {
+        throw new Error('Kugou search returned no usable candidates.');
+    }
+
+    const rawQqLyrics = await fetchQQLyrics(qqPicked.candidate, { chorusRanges: neteaseProcessed.chorusRanges ?? [] });
+    const rawKugouLyrics = await fetchKugouLyrics(kugouPicked.candidate, { chorusRanges: neteaseProcessed.chorusRanges ?? [] });
+
+    const qqLyrics = trimMetadataLines(neteaseProcessed.lyrics, rawQqLyrics, normalizeLyricMatchText);
+    const kugouLyrics = trimMetadataLines(neteaseProcessed.lyrics, rawKugouLyrics, normalizeLyricMatchText);
+
+    const sourceAudits: SourceAudit[] = [
+        {
+            source: 'netease',
+            candidate: {
+                id: options.songId,
+                title,
+                artist,
+                album,
+                durationMs,
+                score: 100,
+                titleMatched: true,
+                artistMatched: true,
+                albumMatched: true,
+                durationMatched: true,
+            },
+            lyrics: ((summary) => ({
+                available: summary.available,
+                isWordByWord: summary.isWordByWord,
+                lineCount: summary.lineCount,
+                matchedLineCount: summary.matchedLineCount,
+                wordCount: summary.wordCount,
+                firstLineStartSec: summary.firstLineStartSec,
+                lastLineEndSec: summary.lastLineEndSec,
+                timelineSpanSec: summary.timelineSpanSec,

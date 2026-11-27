@@ -1,0 +1,104 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { PlayerState } from '@/types';
+import { createFakeFadeGraph, type FakeFadeGraph } from '../services/fakeFadeGraph';
+
+// test/unit/hooks/usePlaybackTransportFade.test.ts
+// pausePlayback / resumePlayback wired to the real fade controller: what the transport does with the
+// element, the player state and the pending pause across quick toggles, track changes and blends.
+// Keep refs scoped to each transport instance; lifecycle cleanup is covered by the mounted-hook tests.
+
+vi.mock('react', () => ({
+    useCallback: (callback: unknown) => callback,
+    useRef: (value: unknown) => ({ current: value }),
+    useEffect: () => {},
+}));
+vi.mock('react-i18next', async importOriginal => ({
+    ...(await importOriginal<typeof import('react-i18next')>()),
+    useTranslation: () => ({ t: (key: string) => key }),
+}));
+
+const storeMock = vi.hoisted(() => ({
+    state: {
+        activePlaybackContext: 'main',
+        audioSrc: 'blob:song-a',
+        duration: 180,
+        currentSong: { id: 1, sourceRef: { kind: 'local', mediaId: 'a' } } as unknown,
+    },
+    setPlayerState: vi.fn(),
+}));
+vi.mock('@/stores/usePlaybackStore', () => ({
+    usePlaybackStore: Object.assign(
+        (selector: (state: typeof storeMock.state) => unknown) => selector(storeMock.state),
+        { getState: () => storeMock.state },
+    ),
+    setPlayerState: storeMock.setPlayerState,
+}));
+vi.mock('@/stores/useStatusMessageStore', () => ({ setStatusMessage: vi.fn() }));
+vi.mock('@/stores/motionSignals', () => ({ currentTime: { set: vi.fn(), get: () => 0 } }));
+
+const { usePlaybackTransportController } = await import('@/hooks/usePlaybackTransportController');
+const {
+    consumeProgrammaticPause,
+    playbackFade,
+    registerPlaybackFadeGraph,
+    PAUSE_DRAIN_MS,
+    PLAYBACK_FADE_SECONDS,
+} = await import('@/services/playbackFade');
+
+const D = PLAYBACK_FADE_SECONDS;
+/** The paused element's drain, plus the short ramp back to unity after it. */
+const DRAIN_AND_RESTORE = PAUSE_DRAIN_MS / 1000 + 0.05;
+
+type FakeAudio = {
+    paused: boolean;
+    ended: boolean;
+    currentSrc: string;
+    currentTime: number;
+    pause: ReturnType<typeof vi.fn>;
+    play: ReturnType<typeof vi.fn>;
+};
+
+let graph: FakeFadeGraph;
+let audio: FakeAudio;
+let pauseDuringTransition: ReturnType<typeof vi.fn>;
+let isTransitionAudible: ReturnType<typeof vi.fn>;
+let syncOutputGain: ReturnType<typeof vi.fn>;
+
+const advance = (seconds: number) => {
+    // In 1ms steps, so a timer that schedules a ramp sees the audio clock at its own firing time.
+    let remainingMs = Math.round(seconds * 1000);
+    while (remainingMs > 0) {
+        const stepMs = Math.min(1, remainingMs);
+        graph.clock.now += stepMs / 1000;
+        vi.advanceTimersByTime(stepMs);
+        remainingMs -= stepMs;
+    }
+};
+
+const buildTransport = () => usePlaybackTransportController({
+    stageActiveEntryKind: null,
+    isNowPlayingStageActive: false,
+    audioRef: { current: audio as unknown as HTMLAudioElement },
+    audioContextRef: { current: graph.context },
+    stageLyricsClockRef: { current: { startTimeSec: 0, endTimeSec: 0, baseTimeSec: 0, startedAtMs: null } },
+    setupAudioAnalyzer: vi.fn(),
+    syncOutputGain: syncOutputGain as (targetVolume: number, smoothing?: number) => void,
+    getTargetPlaybackVolume: () => 0.8,
+    shouldRefreshCurrentOnlineAudioSource: () => false,
+    recoverOnlinePlaybackSource: vi.fn(async () => ({ status: 'not-attempted' as const })),
+    getSyntheticStageLyricsTime: () => 0,
+    syncStageLyricsClock: vi.fn(),
+    pauseDuringTransition: pauseDuringTransition as () => boolean,
+    isTransitionAudible: isTransitionAudible as () => boolean,
+});
+
+beforeEach(() => {
+    vi.useFakeTimers();
+    graph = createFakeFadeGraph();
+    registerPlaybackFadeGraph(graph);
+    playbackFade.cancel();
+    audio = {
+        paused: false,
+        ended: false,
+        currentSrc: 'blob:song-a',
+        currentTime: 12,

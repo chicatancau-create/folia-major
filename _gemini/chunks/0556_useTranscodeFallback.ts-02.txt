@@ -1,0 +1,77 @@
+        if (activeRequestsRef.current.has(bindingKey)) return true;
+
+        // A remembered failure still owns the error - it clears the warm slot or skips the track,
+        // the same way the first attempt did - it just does not start another transcode or toast.
+        const failureKey = `${getPlaybackSongKey(song)}:${song.playbackSourceRevision ?? ''}:${failedSource}`;
+        if (failedRepresentationsRef.current.has(failureKey)) {
+            if (target.role === 'warm') {
+                clearFailedWarmSource(element, failedSource);
+            } else {
+                abortTransition();
+                skipAfterPlaybackFailure();
+            }
+            return true;
+        }
+
+        const generation = generationRef.current;
+        const resumeAt = Math.max(0, element.currentTime || currentTime.get());
+        const wantsPlayback = target.role === 'active' && (
+            (!element.paused && !element.ended)
+            || usePlaybackStore.getState().playerState === PlayerState.PLAYING
+            || shouldAutoPlayRef.current
+        );
+
+        if (target.role === 'active') abortTransition();
+        setStatusMessage({ type: 'info', text: i18n.t('status.transcodeFallbackStarting') });
+
+        void (async () => {
+            const request = startPlayableTranscode(song, failedSource, localSongs, target.role === 'warm' ? 'warm' : 'playback');
+            const requestId = request.requestId;
+            activeRequestsRef.current.set(bindingKey, requestId);
+            console.info('[TranscodeFallback] recovery-start', {
+                requestId,
+                deck: target.deck,
+                role: target.role,
+                songKey: getPlaybackSongKey(song),
+            });
+            try {
+                const result = await request.result;
+                const representation = result.representation;
+                if (!result.ok || !representation) throw Object.assign(
+                    new Error(result.message || 'Transcode failed'),
+                    { code: result.errorCode },
+                );
+                if (generationRef.current !== generation) return;
+                registerPlaybackRepresentation(representation);
+
+                if (target.role === 'active') {
+                    const latestTime = currentTime.get();
+                    pendingResumeTimeRef.current = Number.isFinite(latestTime) ? Math.max(0, latestTime) : resumeAt;
+                    shouldAutoPlayRef.current = wantsPlayback
+                        && usePlaybackStore.getState().playerState !== PlayerState.PAUSED;
+                }
+                if (!replaceRecoverySource(element, failedSource, representation.url)) return;
+                console.info('[TranscodeFallback] source-replaced', {
+                    requestId,
+                    deck: target.deck,
+                    role: target.role,
+                    representationId: representation.representationId,
+                });
+                setStatusMessage({ type: 'success', text: i18n.t('status.transcodeFallbackReady') });
+            } catch (error) {
+                if (generationRef.current !== generation) return;
+                const code = (error as { code?: string }).code || 'TRANSCODE_FAILED';
+                // A cancellation is this hook's own doing, not a verdict on the source.
+                if (code !== 'CANCELLED') {
+                    if (failedRepresentationsRef.current.size >= MAX_REMEMBERED_FAILURES) {
+                        failedRepresentationsRef.current.clear();
+                    }
+                    failedRepresentationsRef.current.add(failureKey);
+                }
+                console.warn('[TranscodeFallback] recovery-failed', {
+                    requestId,
+                    deck: target.deck,
+                    role: target.role,
+                    code,
+                });
+                setStatusMessage({ type: 'error', text: i18n.t('status.transcodeFallbackFailed') });

@@ -1,0 +1,88 @@
+ * Everything here is serialised through one queue, so this is 0 or 1.
+ */
+let running = 0;
+
+/**
+ * Releases models nobody has asked for in a while. One interval, no per-request bookkeeping.
+ *
+ * Ten seconds against a thirty-second budget: the granularity costs at most a third of the budget
+ * and buys a timer that cannot get out of step with the queue.
+ */
+const sweep = () => {
+    if (running) return;
+    const now = Date.now();
+    for (const [name, entry] of sessions) {
+        const budget = IDLE_RELEASE_MS[name];
+        if (!budget || now - entry.usedAt < budget) continue;
+        // Dropped before the release resolves, so a request arriving in between loads a fresh
+        // session rather than running on one that is being torn down.
+        sessions.delete(name);
+        const idleSec = Math.round((now - entry.usedAt) / 1000);
+        const before = Math.round(process.memoryUsage().rss / 1048576);
+        entry.session.release().then(() => {
+            const after = Math.round(process.memoryUsage().rss / 1048576);
+            console.log(`[${name}] released after ${idleSec}s idle, rss ${before}MB -> ${after}MB`);
+        }, (error) => console.warn(`[${name}] release failed`, error));
+    }
+};
+setInterval(sweep, 10_000).unref?.();
+
+const load = async (name) => {
+    const live = sessions.get(name);
+    if (live) {
+        live.usedAt = Date.now();
+        return live;
+    }
+    if (unavailable.has(name)) return null;
+
+    const file = resolveModelFile(MODEL_DIRS, name);
+    if (!file) {
+        // NOT latched in `unavailable`: the weights are a download now, so this heals, and the host
+        // restarts this process when one arrives. Latching it here is how a finished download went
+        // on being ignored until the app was relaunched.
+        console.warn(`[${name}] no weights in ${MODEL_DIRS.join(', ') || '(no directories given)'}`
+            + ' - the renderer falls back to its estimators');
+        return null;
+    }
+
+    const ort = require('onnxruntime-node');
+    const order = (FORCE_CPU || pinnedToCpu.has(name)) ? ['cpu'] : [...(PROVIDERS[name] ?? []), 'cpu'];
+    let last = '';
+    for (const provider of order) {
+        try {
+            const session = await ort.InferenceSession.create(file, optionsFor(provider));
+            // `session` is carried alongside the runner because releasing it is what returns the
+            // memory - see IDLE_RELEASE_MS. The runner deliberately does not expose it.
+            const entry = { ...makeRunner(name, session, provider), session, usedAt: Date.now() };
+            sessions.set(name, entry);
+            console.log(
+                `[${name}] weights loaded on ${provider === 'cpu' ? `cpu (${THREADS} threads)` : provider}`
+                + `, rss ${Math.round(process.memoryUsage().rss / 1048576)}MB`,
+            );
+            return entry;
+        } catch (error) {
+            last = error?.message || String(error);
+            // Logged, not warned, for a GPU provider: "this machine has no WebGPU" is the expected
+            // answer on plenty of machines, and the line above says which provider actually won.
+            if (provider === 'cpu') break;
+            console.log(`[${name}] ${provider} unavailable: ${last}`);
+        }
+    }
+    unavailable.set(name, last);
+    console.warn(`[${name}] could not start: ${last}`);
+    return null;
+};
+
+// ---------------------------------------------------------------------------- Beat This!
+//
+// Everything that can be reasoned about without a model - the spectrogram, the chunking, the peak
+// picking - lives in src/services/automix/beatThis.ts where the unit tests can reach it. What is
+// here is what needs a native runtime and an 83MB file, and nothing else.
+
+/** Frames the export accepts in one call; a longer tensor fails inside the attention block. */
+const MAX_CHUNK_FRAMES = 1500;
+const MEL_BANDS = 128;
+
+/**
+ * A request this worker will not run, said out loud.
+ *

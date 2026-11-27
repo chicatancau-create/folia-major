@@ -1,0 +1,78 @@
+            useCollectionMorphStore.getState().commitPlan({ kind: 'morph' });
+            useCollectionMorphStore.getState().ackPending();
+
+            // 观察窗口已经过去（discard 会调 consume 清掉 plan），但还没到 plan 自己的 TTL。
+            vi.advanceTimersByTime(COLLECTION_MORPH_OBSERVATION_WINDOW_MS + 100);
+            expect(useCollectionMorphStore.getState().plan).toEqual({ kind: 'morph' });
+        });
+    });
+
+    describe('plan lifetime', () => {
+        it('expires on its TTL so a stale plan cannot re-trigger a later mount', () => {
+            useCollectionMorphStore.getState().commitPlan({ kind: 'cascade' });
+            vi.advanceTimersByTime(COLLECTION_MORPH_PLAN_TTL_MS - 1);
+            expect(useCollectionMorphStore.getState().plan).toEqual({ kind: 'cascade' });
+
+            vi.advanceTimersByTime(1);
+            expect(useCollectionMorphStore.getState().plan).toBeNull();
+        });
+
+        it('restarts the TTL on a fresh plan', () => {
+            useCollectionMorphStore.getState().commitPlan({ kind: 'cascade' });
+            vi.advanceTimersByTime(COLLECTION_MORPH_PLAN_TTL_MS - 100);
+            useCollectionMorphStore.getState().commitPlan({ kind: 'morph' });
+            vi.advanceTimersByTime(COLLECTION_MORPH_PLAN_TTL_MS - 100);
+            expect(useCollectionMorphStore.getState().plan).toEqual({ kind: 'morph' });
+        });
+    });
+
+    describe('armExit', () => {
+        it('does nothing without a remembered home card', () => {
+            useCollectionMorphStore.getState().armExit(hero(), []);
+            expect(useCollectionMorphStore.getState().exit).toBeNull();
+        });
+
+        it('keeps the click-time rectangles when the home card cannot be re-measured', () => {
+            const home = { ...capture(), navAtGestureStart: { wasOpen: false, depth: 0 }, capturedAt: 1 } as CollectionMorphPending;
+            useCollectionMorphStore.setState({ lastHome: home, plan: { kind: 'morph' } });
+
+            useCollectionMorphStore.getState().armExit(hero(), []);
+
+            const exit = useCollectionMorphStore.getState().exit;
+            expect(exit?.to?.frame).toEqual(home.frame);
+            expect(exit?.nested).toBe(false);
+            // 退出时 plan 必须让位，否则网格会一直等着一个不会发生的入场。
+            expect(useCollectionMorphStore.getState().plan).toBeNull();
+            expect(useCollectionMorphStore.getState().hero).toBeNull();
+        });
+    });
+
+    describe('armNestedExit', () => {
+        it('lands on the source card captured for the current nesting level', () => {
+            openAtDepth(2);
+            useCollectionMorphStore.getState().setLastSource(
+                { ...capture('item:7'), navAtGestureStart: { wasOpen: true, depth: 1 }, capturedAt: 1 } as CollectionMorphPending,
+                2,
+            );
+
+            useCollectionMorphStore.getState().armNestedExit(hero(), []);
+
+            expect(useCollectionMorphStore.getState().exit?.sourceKey).toBe('item:7');
+            expect(useCollectionMorphStore.getState().exit?.nested).toBe(true);
+        });
+
+        it.each([false, true])('rejects a later push at the same depth (same collection: %s)', (sameCollection) => {
+            openAtDepth(2);
+            const previous = useCollectionNavigationStore.getState().snapshot!;
+            const store = useCollectionMorphStore.getState();
+            store.setLastSource(
+                { ...capture('item:7'), navAtGestureStart: { wasOpen: true, depth: 1 }, capturedAt: 1 },
+                2,
+            );
+            store.consume();
+            // Browser back bypasses armNestedExit. Even reopening the same collection
+            // must not inherit the previous navigation's source after capture expiry.
+            useCollectionNavigationStore.getState().restore({ ...previous, stack: previous.stack.slice(0, 1) });
+            reportMorphCapture(capture('item:8'));
+            vi.advanceTimersByTime(COLLECTION_MORPH_OBSERVATION_WINDOW_MS);
+            useCollectionNavigationStore.getState().push(

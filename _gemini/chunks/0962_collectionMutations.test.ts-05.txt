@@ -1,0 +1,70 @@
+        expect(port.navidrome.removePlaylistSongs).toHaveBeenCalledWith('np', [2]);
+        expect(ids(resource.getSnapshot().tracks)).toEqual(['a', 'b', 'c']);
+        expect(resource.getSnapshot().tracks[0]).toBe(firstA);
+    });
+
+    it('uses the index in the current list after an earlier removal', async () => {
+        const resource = await navidromeResource([naviSong('a'), naviSong('b'), naviSong('c'), naviSong('d')]);
+        const { controller, port } = setup({ descriptor: naviPlaylist, resource });
+
+        await controller.removeEntry(entryIn(resource, 1));
+        const d = entryOf(resource.getSnapshot().tracks, 2);
+        expect(d.track.id).toBe('d');
+        expect(await controller.removeEntry(d)).toEqual({ ok: true });
+        expect(vi.mocked(port.navidrome.removePlaylistSongs).mock.calls.map(call => call[1])).toEqual([[1], [2]]);
+        expect(ids(resource.getSnapshot().tracks)).toEqual(['a', 'c']);
+    });
+
+    it('refuses an entry that is no longer in the list without sending anything', async () => {
+        const resource = await navidromeResource([naviSong('a'), naviSong('b')]);
+        const { controller, port } = setup({ descriptor: naviPlaylist, resource });
+
+        expect(await controller.removeEntry({ entryKey: 'navidrome:gone-0', track: naviSong('gone') })).toEqual({ ok: false, reason: 'stale' });
+        // 第二个 a 并不存在：重复序号对不上也算过期。
+        expect(await controller.removeEntry({ entryKey: 'navidrome:a-1', track: naviSong('a') })).toEqual({ ok: false, reason: 'stale' });
+        expect(port.navidrome.removePlaylistSongs).not.toHaveBeenCalled();
+    });
+
+    it('does not touch the list when it changed while the request was out', async () => {
+        const resource = await navidromeResource([naviSong('a'), naviSong('b'), naviSong('c')]);
+        const upstream = deferred<void>();
+        const port = fakePort();
+        port.navidrome.removePlaylistSongs = vi.fn(() => upstream.promise);
+        const { controller } = setup({ descriptor: naviPlaylist, resource, port });
+
+        const pending = controller.removeEntry(entryIn(resource, 2));
+        await resource.replaceAll(async () => [naviSong('x'), naviSong('y'), naviSong('z')]);
+        upstream.resolve();
+
+        expect(await pending).toEqual({ ok: false, reason: 'stale' });
+        expect(ids(resource.getSnapshot().tracks)).toEqual(['x', 'y', 'z']);
+    });
+
+    it('runs one removal at a time: a second index would already be off upstream', async () => {
+        const resource = await navidromeResource([naviSong('a'), naviSong('b'), naviSong('c')]);
+        const upstream = deferred<void>();
+        const port = fakePort();
+        port.navidrome.removePlaylistSongs = vi.fn(() => upstream.promise);
+        const { controller } = setup({ descriptor: naviPlaylist, resource, port });
+
+        const first = controller.removeEntry(entryIn(resource, 0));
+        expect(controller.getSnapshot().capabilities.removeEntry).toMatchObject({ enabled: false, reason: 'pending' });
+        expect(await controller.removeEntry(entryIn(resource, 2))).toEqual({ ok: false, reason: 'busy' });
+        upstream.resolve();
+        expect(await first).toEqual({ ok: true });
+        expect(port.navidrome.removePlaylistSongs).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('disliking a daily recommendation', () => {
+    const dailyTracks = () => [onlineSong('d0'), onlineSong('d1'), onlineSong('d2')];
+
+    it('replaces the disliked song in place', async () => {
+        const { resource } = await onlineResource(daily, dailyTracks());
+        const omni = fakeOmni({ dislikeSong: vi.fn(async () => ({ replacement: onlineSong('r') })) });
+        const { controller } = setup({ descriptor: daily, resource, omni });
+
+        expect(await controller.removeEntry(entryIn(resource, 1))).toEqual({ ok: true });
+        expect(omni.dislikeSong).toHaveBeenCalledWith(expect.objectContaining({ id: 'd1' }));
+        expect(ids(resource.getSnapshot().tracks)).toEqual(['d0', 'r', 'd2']);
+    });

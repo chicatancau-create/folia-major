@@ -1,0 +1,82 @@
+        expect(controller.getSnapshot().login).toMatchObject({ phase: 'error', failure: 'account-refresh-failed' });
+        expect(controller.getSnapshot().lastLoginCompletion?.outcome).toBe('refresh-failed');
+        expect(controller.getSnapshot().pendingSwitch).toBeNull();
+        expect(log).toHaveBeenCalledWith('warn', 'login:refresh-error', expect.objectContaining({ message: 'refresh exploded' }));
+    });
+
+    it('[txn] reports a declined activation separately and keeps the provider signed in', async () => {
+        const controller = createController();
+        await controller.startLogin('gamma');
+        await confirmNextPoll();
+
+        controller.cancelSwitch(controller.getSnapshot().pendingSwitch!.id);
+        await manual.flush();
+
+        const snapshot = controller.getSnapshot();
+        expect(snapshot.lastLoginCompletion).toMatchObject({ providerId: 'gamma', outcome: 'activation-declined' });
+        expect(snapshot.activeProviderId).toBe('alpha');
+        expect(snapshot.login).toBeNull();
+        expect(snapshot.providers.find(p => p.providerId === 'gamma')?.status).toBe('authenticated');
+        expect(opsOf('cleanup', 'set-active')).toEqual([]);
+    });
+
+    it('drops the post-confirmation steps when the login is closed while the account refreshes', async () => {
+        const refreshing = deferred<unknown>();
+        refresh.mockImplementationOnce(() => refreshing.promise);
+        const controller = createController();
+        await controller.startLogin('gamma');
+        await confirmNextPoll();
+
+        controller.closeLogin();
+        refreshing.resolve(true);
+        await manual.flush();
+
+        expect(controller.getSnapshot().pendingSwitch).toBeNull();
+        expect(controller.getSnapshot().lastLoginCompletion).toBeNull();
+        // 确认后的会话已经换成凭据，关窗不再取消它。
+        expect(auth.cancelQrLogin).not.toHaveBeenCalled();
+    });
+});
+
+// ─── 登录流程 ───────────────────────────────────────────────────────────
+
+describe('providerAccountController · login flow', () => {
+    it('requests a QR at once for a single-method provider and derives the copy', async () => {
+        const controller = createController();
+
+        const result = await controller.startLogin('gamma');
+
+        expect(result).toEqual({ status: 'started', providerId: 'gamma', sessionId: expect.any(Number), step: 'qr' });
+        await manual.flush();
+        const login = controller.getSnapshot().login!;
+        expect(login).toMatchObject({
+            id: (result as { sessionId: number }).sessionId,
+            providerId: 'gamma',
+            phase: 'waiting',
+            methods: [],
+            selectedMethodId: null,
+            qrImageUrl: 'gamma-key-1.png',
+            failure: null,
+            backend: { failed: false, detail: null, restarting: false, canRestart: false },
+        });
+        expect(login.copy).toEqual({
+            title: { key: 'home.loginTitle' },
+            note: { key: 'home.loginNote' },
+            status: { key: 'home.scanQr' },
+        });
+    });
+
+    it('stops at choosing-method for a multi-method provider and keeps the chosen method on retry', async () => {
+        const controller = createController();
+
+        await expect(controller.startLogin('quill')).resolves.toMatchObject({ status: 'started', step: 'choosing-method' });
+
+        const choosing = controller.getSnapshot().login!;
+        expect(choosing).toMatchObject({ phase: 'choosing-method', methods: QUILL_METHODS, selectedMethodId: null });
+        expect(choosing.copy.status).toBeNull();
+        expect(auth.createQrLogin).not.toHaveBeenCalled();
+        await expect(controller.retryLogin()).resolves.toEqual({ status: 'rejected', reason: 'method-required' });
+        await expect(controller.selectLoginMethod('fax')).resolves.toEqual({ status: 'rejected', reason: 'unknown-method' });
+
+        const selected = await controller.selectLoginMethod('wechat');
+        expect(selected).toMatchObject({ status: 'requested' });

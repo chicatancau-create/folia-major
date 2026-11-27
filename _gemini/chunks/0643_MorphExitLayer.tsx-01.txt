@@ -1,0 +1,98 @@
+import React from 'react';
+import { motion } from 'framer-motion';
+
+// src/library/suites/grid/transitions/MorphExitLayer.tsx
+// 反向飞行的合成层：hero 的三件套飞回来源卡片，其余卡片作为「幽灵」沿各自径向四散。
+// 纯展示组件 —— 它只知道「飞回哪里」「要不要原地等待落点」，不知道导航和定时器。
+//
+// 和正向飞行一样，三件套动画的是盒子而不是非等比 scale：封面用的是 object-cover，按布局
+// 盒子裁图，scaleX/scaleY 会把内容拉变形（歌手页方形头像飞回纵向卡片时会被压窄）。
+// 幽灵块是等比缩放（scale 0.84），不受这条限制。
+
+import {
+    boxOf,
+    COLLECTION_MORPH_Z_INDEX,
+    collectionMorphScatterTravel,
+    collectionMorphRectSeed,
+    MORPH_ANIMATED_BOX_PROPERTIES,
+    MORPH_CARD_COVER_RADIUS_PX,
+    MORPH_CARD_FRAME_RADIUS_PX,
+    MORPH_CIRCLE_RADIUS,
+    radiusPercent,
+    type CollectionMorphExit,
+    type CollectionMorphGeometry,
+    type CollectionMorphRect,
+} from './morphGeometry';
+
+// Exit 弹簧同样用 Apple 的签名，但稍微「有生气」一点（bounce 0.2）：返回的落点是用户刚刚
+// 离开的那张卡，多一点点收势能让人看出「它回到原位了」。宽高同参数，过冲成比例。
+const EXIT_SPRING = { type: 'spring', visualDuration: 0.36, bounce: 0.2 } as const;
+// Apple-style exit curve for dissolves (opacity/backdrop still breathe on this).
+const EXIT_EASE = [0.32, 0.72, 0, 1] as const;
+const EXIT_DURATION_SECONDS = 0.5;
+const EXIT_BACKDROP_SECONDS = 0.62;
+
+interface MorphExitLayerProps {
+    exit: CollectionMorphExit;
+    /**
+     * Where the hero lands: the original home card, or (nested back) the card
+     * this level was pushed from. Null while a nested back still waits for that
+     * card to render, or when no trustworthy source exists. Its `title` may be
+     * null (a click capture with no title line): the title layer then holds the
+     * hero's own title rect instead of flying to a box it never occupied.
+     */
+    landing: CollectionMorphGeometry | null;
+    /** Nested back that has not found its landing card yet: hold in place. */
+    holding: boolean;
+    /** No landing at all: the hero shrinks away in place. */
+    isNested: boolean;
+    /** 点击封锁层 = 跳过转场（不然第一次点击只会被无声吞掉）。 */
+    onSkip: () => void;
+    onExitComplete: () => void;
+}
+
+const MorphExitLayer: React.FC<MorphExitLayerProps> = ({
+    exit,
+    landing,
+    holding,
+    isNested,
+    onSkip,
+    onExitComplete,
+}) => {
+    const heroRect = exit.from;
+    // Nested backs land on the pushed-from card once the remounted grid renders
+    // it (hunted by the overlay's poll) — until then the hero HOLDS in place
+    // over the incoming cascade; if the poll gave up it shrinks away in place.
+    const homeRect: CollectionMorphRect = landing?.frame ?? heroRect.frame;
+    const homeCover: CollectionMorphRect = landing?.cover ?? heroRect.cover;
+    const homeTitle: CollectionMorphRect = landing?.title ?? heroRect.title;
+    const key = `exit-${exit.armedAt}`;
+    const cx = window.innerWidth / 2;
+    const cy = window.innerHeight / 2;
+    // 四散的距离刻意比原来的「飞到屏幕外」短得多：读作「散开并淡出」，而不是炸出去；
+    // 顺带少掉一大截位移，返回时同时要喂的动画也轻。
+    const reach = collectionMorphScatterTravel({ width: window.innerWidth, height: window.innerHeight });
+    const squadMaxDist = Math.max(
+        1,
+        ...exit.squad.map((ghost) => Math.hypot(
+            ghost.rect.x + ghost.rect.width / 2 - cx,
+            ghost.rect.y + ghost.rect.height / 2 - cy,
+        )),
+    );
+    // 圆角两端都用百分比：起点是圆形头像（`50%` 就在 hero 的方形盒子上），飞回卡片时换成
+    // 卡片角半径的等值百分比 —— 混用 px 与 % framer 插不出来，会跳。
+    const frameStartRadius = heroRect.round ? MORPH_CIRCLE_RADIUS : undefined;
+    const coverStartRadius = heroRect.round ? MORPH_CIRCLE_RADIUS : undefined;
+    const frameEndRadius = heroRect.round
+        ? (isNested ? MORPH_CIRCLE_RADIUS : radiusPercent(MORPH_CARD_FRAME_RADIUS_PX, homeRect.width))
+        : undefined;
+    const coverEndRadius = heroRect.round
+        ? (isNested ? MORPH_CIRCLE_RADIUS : radiusPercent(MORPH_CARD_COVER_RADIUS_PX, homeCover.width))
+        : undefined;
+
+    return (
+        <>
+            {/* Same input blockade as the forward flight — the exit is short, and
+                a stray click mid-flight must not re-trigger navigation
+                underneath the scattering cards. Hidden from AT: no content. */}
+            <div

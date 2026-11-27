@@ -1,0 +1,93 @@
+        signatureVerified: (key) => `Tanda tangan: terverifikasi resmi (${key})`,
+        signatureUnsigned: 'Tanda tangan: tidak ada (mod pihak ketiga yang belum ditinjau Folium)',
+        signatureInvalid: (reason) => `Tanda tangan: tidak cocok (${reason}). Mod diubah setelah ditandatangani, atau tanda tangannya tidak valid; mod ini bukan lagi mod terverifikasi resmi.`,
+        rebind: 'Konfirmasi ini hanya berlaku untuk berkas saat ini; mod harus dikonfirmasi ulang setelah kodenya berubah.',
+        devSource: 'Mode pengembangan: mod ini ada di direktori mods/ pada kode sumber, jadi mengubah berkasnya setelah konfirmasi ini tidak membatalkannya. Build terpasang dan direktori mod pengguna tidak mendapat pengecualian ini.',
+        enable: 'Tetap aktifkan',
+        cancel: 'Batal',
+    },
+};
+
+const IPC = {
+    list: 'folia-mods:list',
+    setEnabled: 'folia-mods:set-enabled',
+    reload: 'folia-mods:reload',
+    rpc: 'folia-mods:rpc',
+    storage: 'folia-mods:storage',
+    netFetch: 'folia-mods:net-fetch',
+    pickFile: 'folia-mods:pick-file',
+    restoreFile: 'folia-mods:restore-file',
+    releaseFile: 'folia-mods:release-file',
+    pushRuntimeSnapshot: 'folia-mods:push-runtime-snapshot',
+    exportCancel: 'folia-mods:export-cancel',
+    ffmpegStatus: 'folia-mods:ffmpeg-status',
+    openDirectory: 'folia-mods:open-directory',
+    installZip: 'folia-mods:install-zip',
+    fStateChanged: 'folia-mods:state-changed',
+    fExportProgress: 'folia-mods:export-progress',
+    fLog: 'folia-mods:log',
+};
+
+const cloneJson = (value) => JSON.parse(JSON.stringify(value));
+
+/*
+ * Drops every cached module that lives inside a mod directory, not just its
+ * entry file. Clearing only the entry left a mod's own helper modules cached,
+ * so editing them and hitting "reload" kept running the previous code — the
+ * Node-side twin of the ES module map problem the client URLs solve with a
+ * digest. Windows paths are compared case-insensitively because require.cache
+ * keys and readdir paths can disagree on case.
+ */
+const purgeModuleCache = (dirPath) => {
+    const prefix = path.resolve(dirPath) + path.sep;
+    const normalize = (value) => (process.platform === 'win32' ? value.toLowerCase() : value);
+    const normalizedPrefix = normalize(prefix);
+    Object.keys(require.cache).forEach((cached) => {
+        if (normalize(cached).startsWith(normalizedPrefix)) {
+            delete require.cache[cached];
+        }
+    });
+};
+
+const serializeError = (error) => {
+    if (!error) {
+        return 'unknown error';
+    }
+    return error && error.message ? error.message : String(error);
+};
+
+/*
+ * The renderer-facing signature state: plain JSON, with unknown or missing
+ * values as null. A mod the loader never checked (a broken manifest) reads as
+ * unsigned.
+ */
+const publicSignatureState = (signature) => ({
+    status: signature?.status ?? 'unsigned',
+    reason: signature?.reason ?? null,
+    keyId: signature?.keyId ?? null,
+    keyLabel: signature?.keyLabel ?? null,
+    signedAt: signature?.signedAt ?? null,
+});
+
+const createModSystem = ({ app, BrowserWindow, getMainWindow, getLocaleKey, isFeatureEnabled }) => {
+    let store = null;
+    try {
+        store = new Store({ name: 'mod-system' });
+    } catch {
+        // electron-store may fail in odd environments; degrade to a no-op store
+        // so the loader itself can still run in-memory.
+        const memory = new Map();
+        store = {
+            get: (key) => memory.get(key),
+            set: (key, value) => { memory.set(key, value); },
+        };
+    }
+
+    const enabledKey = (modId) => `${SETTINGS_NAMESPACE}.enabled.${modId}`;
+    const fileGrantsKey = (modId) => `${SETTINGS_NAMESPACE}.fileGrants.${modId}`;
+    const fileGrants = createFileGrantStore({
+        readGrants: (modId) => store.get(fileGrantsKey(modId)),
+        writeGrants: (modId, grants) => store.set(fileGrantsKey(modId), grants),
+    });
+
+    const mods = new Map();       // modId -> runtime entry

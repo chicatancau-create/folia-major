@@ -1,0 +1,76 @@
+        ['network', 'status.songNetworkFailed'],
+        ['timeout', 'status.songRequestTimedOut'],
+        ['service-unavailable', 'status.songServiceUnavailable'],
+        ['rate-limited', 'status.songRateLimitedNoWait'],
+        ['invalid-response', 'status.songTemporarilyUnavailable'],
+        ['unknown', 'status.songTemporarilyUnavailable'],
+    ] as const)('pauses and never schedules queue skipping for %s', async (reason, text) => {
+        loader.mockResolvedValue(failed(reason));
+        const queue = controller();
+        await queue.playSong(songs[1], songs);
+        expect(queue.pause).toHaveBeenCalledOnce();
+        expect(queue.shouldAutoPlayRef.current).toBe(false);
+        expect(usePlaybackStore.getState().playerState).toBe(PlayerState.IDLE);
+        expect(message()).toMatchObject({ type: 'error', text, persistent: true });
+        expect(window.setTimeout).not.toHaveBeenCalled();
+        expect(loader).toHaveBeenCalledOnce();
+        expect(getSongReplacement).not.toHaveBeenCalled();
+    });
+
+    it('offers a retry instead of a scheduled skip when the cause is unknown', async () => {
+        loader.mockResolvedValue(failed('unknown'));
+        const queue = controller();
+        await queue.playSong(songs[1], songs);
+        expect(window.setTimeout).not.toHaveBeenCalled();
+        expect(message()?.onAction).toBeTypeOf('function');
+        expect(message()).toMatchObject({ actionLabel: 'ui.retry', cancelLabel: 'status.skipUnavailableAction' });
+    });
+
+    it('keeps the queue and the current song untouched after a network failure', async () => {
+        const before = structuredClone(songs);
+        loader.mockResolvedValue(failed('network'));
+        const queue = controller();
+        await queue.playSong(songs[1], songs);
+        expect(message()).toMatchObject({ persistent: true, actionLabel: 'ui.retry', cancelLabel: 'status.skipUnavailableAction' });
+        expect(usePlaybackStore.getState().playQueue).toBe(songs);
+        expect(usePlaybackStore.getState().currentSong).toBe(songs[0]);
+        expect(songs).toEqual(before);
+        expect(queue.persistLastPlaybackCache).not.toHaveBeenCalled();
+        expect(queue.currentSongRef.current).toBe(getPlaybackSongKey(songs[0]));
+    });
+
+    it('asks the loader to retry while the request is current and shows the retrying notice', async () => {
+        let retrying: StatusMessage | null = null;
+        loader.mockImplementation(async (_song, _quality, _prefetched, options) => {
+            expect(options?.retry?.isCurrent()).toBe(true);
+            options?.retry?.onRetrying?.({ reason: 'network', stage: 'resolve-url' }, 1);
+            retrying = message();
+            return failed('network');
+        });
+        const queue = controller();
+        await queue.playSong(songs[1], songs);
+        expect(retrying).toMatchObject({ type: 'info', text: 'status.songRetrying' });
+    });
+
+    it('retries the same song when the retry action is pressed', async () => {
+        loader.mockResolvedValue(failed('network'));
+        const queue = controller();
+        await queue.playSong(songs[1], songs);
+        message()?.onAction?.();
+        await vi.waitFor(() => expect(loader).toHaveBeenCalledTimes(2));
+        expect(loader.mock.calls[1][0]).toBe(songs[1]);
+    });
+
+    it('skips to the next song in the latest queue when the request used the store queue', async () => {
+        const extra = makeSong('9');
+        loader.mockResolvedValue(failed('network'));
+        const queue = controller();
+        await queue.playSong(songs[1]);
+        usePlaybackStore.setState({ playQueue: [songs[0], songs[1], extra] });
+        message()?.onCancel?.();
+        await vi.waitFor(() => expect(loader).toHaveBeenCalledTimes(2));
+        expect(loader.mock.calls[1][0]).toBe(extra);
+        expect(queue.playbackAutoSkipCountRef.current).toBe(0);
+    });
+
+    it('retries against the queue as it is when the button is pressed, keeping edits made meanwhile', async () => {

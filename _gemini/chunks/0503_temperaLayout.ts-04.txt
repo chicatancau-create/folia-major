@@ -1,0 +1,74 @@
+    let fontSize = Math.max(14, baseFontSize * region.fontScale);
+    let rows: LayoutRow[] = [];
+    let blockHeight = 0;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+        rows = packRows(buildWordUnits(ctx, lines, fontSize, seed), region.width, seed);
+        rows.forEach((row, rowIndex) => {
+            const tallest = Math.max(...row.words.map(word => word.scale));
+            // Tight leading: the block should read as one mass, not as spaced-out lines.
+            row.height = fontSize * tallest * (1.02 + temperaHash01(seed, rowIndex, 113) * 0.1);
+        });
+        blockHeight = rows.reduce((sum, row) => sum + row.height, 0);
+        const maxRowWidth = Math.max(1, ...rows.map(row => row.width));
+        const fit = Math.min(
+            1,
+            blockHeight > region.height ? region.height / blockHeight : 1,
+            maxRowWidth > region.width ? region.width / maxRowWidth : 1,
+        );
+        if (fit >= 0.999) break;
+        fontSize *= fit;
+    }
+
+    const base = resolveEnterVector(shotKind, fontSize);
+    const baseAngle = Math.atan2(base.y, base.x);
+    const baseMagnitude = Math.hypot(base.x, base.y);
+    const placements: TemperaGlyphPlacement[] = [];
+    let cursorY = region.centerY - blockHeight / 2;
+
+    rows.forEach((row, rowIndex) => {
+        const rowCenterY = cursorY + row.height / 2;
+        cursorY += row.height;
+        // Rows stagger horizontally and tilt slightly; that is the layered collage read.
+        const drift = (temperaHash01(seed, rowIndex, 127) - 0.5) * region.width * 0.06;
+        const rowRotation = (temperaHash01(seed, rowIndex, 131) - 0.5) * 0.06;
+        const rowLeft = region.align === 'center'
+            ? region.centerX - row.width / 2 + drift
+            : region.align === 'left'
+                ? region.centerX - region.width / 2 + Math.abs(drift) * 0.6
+                : region.centerX + region.width / 2 - row.width - Math.abs(drift) * 0.6;
+        const rowCenterX = rowLeft + row.width / 2;
+
+        let cursorX = rowLeft;
+        row.words.forEach((word, wordIndex) => {
+            const salt = rowIndex * 37 + wordIndex;
+            // One entrance style per word: neighbouring words arrive differently, but a word
+            // never breaks apart into several different gestures.
+            const enterStyle = TEMPERA_ENTER_STYLES[
+                Math.floor(temperaHash01(seed, salt, 193) * TEMPERA_ENTER_STYLES.length)
+                % TEMPERA_ENTER_STYLES.length
+            ];
+            const wordRotation = (temperaHash01(seed, salt, 137) - 0.5) * 0.07;
+            const wordShiftY = (temperaHash01(seed, salt, 139) - 0.5) * fontSize * 0.09;
+            const wordLeft = cursorX + (wordIndex === 0 ? 0 : word.leadingGap);
+            cursorX = wordLeft + word.width;
+            const wordCenterX = wordLeft + word.width / 2;
+            const wordCenterY = rowCenterY + wordShiftY;
+            const glyphSize = fontSize * word.scale;
+
+            word.glyphs.forEach((glyph, glyphIndex) => {
+                if (glyph.char.trim().length === 0) return;
+                const localX = wordLeft + glyph.offset + glyph.width / 2;
+                const rotatedWord = rotateAbout(localX, wordCenterY, wordCenterX, wordCenterY, wordRotation);
+                const rotatedRow = rotateAbout(rotatedWord.x, rotatedWord.y, rowCenterX, rowCenterY, rowRotation);
+                const finalPoint = rotateAbout(
+                    rotatedRow.x,
+                    rotatedRow.y,
+                    region.centerX,
+                    region.centerY,
+                    region.rotation,
+                );
+
+                // Per-glyph entrance: the shot's base direction fanned out and re-scaled, so
+                // no two glyphs in a row arrive on exactly the same vector.
+                const glyphSalt = salt * 53 + glyphIndex;
+                const spread = (temperaHash01(seed, glyphSalt, 149) - 0.5) * 1.7;

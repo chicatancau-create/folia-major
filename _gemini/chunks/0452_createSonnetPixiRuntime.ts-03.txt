@@ -1,0 +1,102 @@
+        // passes carry fixed resolutions, so only the canvas has to follow.
+        this.app.renderer.resize(
+            width,
+            height,
+            snapResolutionToTexturePool(width, height, this.options.tuning.textureResolution),
+        );
+        // Staged against the old viewport, so its layout no longer fits.
+        if (this.songSwap?.staged) {
+            this.destroyScene(this.songSwap.staged.scene);
+            this.songSwap.staged = null;
+        }
+        this.clearScenes();
+        this.drawCredits(width, height);
+        this.drawOverlay(width, height);
+        return true;
+    }
+
+    private drawCredits(width: number, height: number) {
+        destroySonnetContainerChildren(this.creditsContainer);
+        if (this.options.tuning.showOnlyText) return;
+        const metadata = {
+            title: this.options.songTitle,
+            artist: this.options.songArtist,
+            album: this.options.songAlbum,
+        };
+        if (!hasSonnetCreditsMetadata(metadata)) return;
+        this.creditsContainer.addChild(buildSonnetCreditsPoster(
+            this.pixi,
+            this.options.theme,
+            metadata,
+            width,
+            height,
+            this.options.lyricsFontScale,
+        ));
+        this.creditsContainer.pivot.set(width / 2, height / 2);
+        this.creditsContainer.position.set(width / 2, height / 2);
+        this.creditsContainer.visible = false;
+    }
+
+    setSongMetadata(metadata: SonnetSongMetadata) {
+        if (this.destroyed) return;
+        const changed = this.options.songTitle !== metadata.title
+            || this.options.songArtist !== metadata.artist
+            || this.options.songAlbum !== metadata.album;
+        if (!changed) return;
+
+        this.options.songTitle = metadata.title;
+        this.options.songArtist = metadata.artist;
+        this.options.songAlbum = metadata.album;
+        if (this.lastWidth > 0 && this.lastHeight > 0) {
+            this.drawCredits(this.lastWidth, this.lastHeight);
+            if (this.options.paused) this.renderOnce();
+        }
+    }
+
+    private drawOverlay(width: number, height: number) {
+        drawSonnetFrameOverlay(this.pixi, this.overlayContainer, width, height, this.options.tuning, this.options.theme);
+    }
+
+    private async loadIconTextures(theme: Theme): Promise<SonnetIconTextures> {
+        return loadSonnetIconTextures(this.pixi, theme, this.options.tuning);
+    }
+
+    private releaseIconUrls(urls: Set<string>) {
+        releaseSonnetIconUrls(this.pixi, urls);
+    }
+
+    private async preloadIcons() {
+        const loaded = await this.loadIconTextures(this.options.theme);
+        loaded.textures.forEach((texture, key) => this.iconTextures.set(key, texture));
+        loaded.urls.forEach(url => this.iconUrls.add(url));
+    }
+
+    private clearScenes() {
+        this.outroBlur.clear();
+        this.sceneCache.clear();
+        this.activeParagraphIndex = -1;
+    }
+    private destroyScene(scene: SceneView) {
+        if (this.outroBlur.isOn(scene)) this.outroBlur.clear();
+        this.sceneContainer.removeChild(scene.container);
+        unloadSonnetDisplayTree(scene.container);
+        scene.container.filters = null;
+        scene.shots.forEach(shot => {
+            shot.haloLayer.filters = null;
+        });
+        scene.postProcessFilters.forEach(filter => filter.destroy());
+        // 逐节点销毁：destroy({ children: true }) 会留下每个 Graphics 自建的 GraphicsContext 与它的 GPU 缓冲。
+        destroySonnetDisplayTree(scene.container);
+    }
+
+    /**
+     * Builds one paragraph scene. This is the expensive call in the whole runtime: it runs the
+     * typography layout over every grapheme and then creates a `pixi.Text` per glyph. Nothing
+     * here should ever run more than once per frame.
+     */
+    private buildScene(
+        song: SonnetSongContext,
+        iconTextures: Map<string, import('pixi.js').Texture>,
+        index: number,
+    ) {
+        return buildSonnetScene(this.pixi, {

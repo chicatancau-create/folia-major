@@ -1,0 +1,66 @@
+        // opposite branches under two different bands. The dip is only 20dB down on its own terms,
+        // which is not a rest under a quiet mix and comfortably one under a loud mix.
+        const vocals = withRest(8, 0.1, 3, 4, 0.01);
+        expect(planVocalExit(vocals, flat(8, 1), 6).kind).toBe('rest');
+        expect(planVocalExit(vocals, flat(8, 0.1), 6).kind).toBe('recede');
+    });
+
+    it('finds a rest that no beat grid would have landed on', () => {
+        // Round eleven tried snapping the cut to the grid and measured it losing 16dB on a track
+        // whose rest is barely half a second long. The search has to stay free, so a rest at an
+        // arbitrary offset must still be found exactly.
+        const exit = planVocalExit(withRest(8, 1, 2.35, 2.9, 1e-6), flat(8, 1), 6);
+        expect(exit.kind).toBe('rest');
+        // The LAST half-second that fits inside the 0.55s hole, which is 2.40s - an offset no beat
+        // grid has a line on, which is the property under test.
+        expect(exit.from).toBeCloseTo(2.40, 2);
+        expect(exit.to).toBeLessThanOrEqual(2.9 + 1e-9);
+    });
+
+    it('takes the loudest moment in the half second, not the average', () => {
+        // A syllable inside a pause makes that half second unusable. An average would hide it and
+        // the cut would land on the one word the listener notices being taken away.
+        const vocals = withRest(8, 1, 3, 4, 1e-6);
+        vocals[Math.round(3.3 / CELL_SEC)] = 1;          // one loud cell inside the hole
+        const exit = planVocalExit(vocals, flat(8, 1), 6);
+        expect(exit.kind).toBe('rest');
+        // The chosen half second must not contain that cell - on either side of it is fine.
+        expect(exit.from > 3.3 || exit.to <= 3.3 + 1e-9).toBe(true);
+    });
+
+    it('will not cut in an early rest the singer comes back from', () => {
+        // The swallowed-vocal case, at the shape it was reported in: a long window, a real hole
+        // near the front, and the voice still going at the back. Quietest wins the search and
+        // quietest is the wrong question - taking that rest ends the outgoing vocal fourteen
+        // seconds before anything is due to replace it.
+        const vocals = withRest(24, 1, 5.35, 6.35, 1e-6);
+        const exit = planVocalExit(vocals, flat(24, 1), 20.65, 16.65);
+        expect(exit.from).toBeGreaterThanOrEqual(16.65);
+    });
+
+    it('rides a note that is still sounding at the deadline out to its release', () => {
+        // The 14.4s blend the listener reported: a 10.60s note released at 13.45s, and a fade that
+        // began at 0.83s - two seconds before the note it was fading had even started. Both other
+        // branches end the voice inside the note; only its release is free.
+        const exit = planVocalExit(heldTail(14.4, 2.85, 13.45), flat(14.4, 1), 8.03, 5.37);
+        expect(exit.kind).toBe('release');
+        expect(exit.from).toBeCloseTo(13.45, 2);
+        expect(exit.to - exit.from).toBeCloseTo(0.5, 6);
+    });
+
+    it('does not ride a note that never lets go inside the window', () => {
+        // No release means nothing to ride to, and riding anyway would hand the decision to the
+        // moment the deck stops rather than to the music. The ordinary deadline stands.
+        const exit = planVocalExit(heldTail(14.4, 2.85, 14.4), flat(14.4, 1), 8.03, 5.37);
+        expect(exit.kind).not.toBe('release');
+        expect(exit.to).toBeCloseTo(8.03, 6);
+    });
+
+    it('does not ride a note the voice only takes up after it was due to leave', () => {
+        // `findSustain` reports the LAST hold in the window, which is not always the one the exit
+        // collides with. This note starts after the deadline: the voice is already gone, and
+        // bringing it back to sing over the incoming one is the defect, not the fix.
+        const exit = planVocalExit(heldTail(8.64, 5.5, 7.0), flat(8.64, 1), 5.11, 2.61);
+        expect(exit.kind).not.toBe('release');
+    });
+

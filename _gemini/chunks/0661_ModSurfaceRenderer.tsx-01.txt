@@ -1,0 +1,71 @@
+import React, { useMemo, useState } from 'react';
+import { motion } from 'framer-motion';
+import { Loader2, TriangleAlert, CircleCheck, Play } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import { useModsStore } from './useModsStore';
+import type { FoliumParam } from './folium/contract';
+import { FoliumParamFields, type FoliumParamFieldToken } from './folium/FoliumParamFields';
+import { mergeFoliumParamValues, resolveFoliumLabel } from './folium/params';
+import { useFoliumRegistryEntries, type FoliumRegistryEntry } from './folium/registry';
+import { commandsRegistry, runFoliumCommand, useFoliumCommandState, type StoredFoliumCommand } from './folium/registries/commands';
+import { useFoliumStatusStore } from './folium/status';
+import { FoliumSettingsSections, settingsSectionsRegistry } from './folium/registries/settingsSections';
+import type { Theme } from '@/types';
+
+// src/mods/ModSurfaceRenderer.tsx
+// A mod's surface inside the mods panel: the runtime problems its client ran
+// into, its settings sections, and the commands it registered (each a card
+// built from its param schema). Everything here reads Folium registries; the
+// loader state only decides whether the mod is running at all.
+
+interface ModSurfaceRendererProps {
+    modId: string;
+    theme: Theme;
+    isDaylight: boolean;
+}
+
+/*
+ * The mod manager now sits in the settings page as well as the palette, so its field token follows
+ * the daylight theme instead of assuming dark chrome.
+ */
+const MOD_PANEL_FIELD_TOKENS: Record<'day' | 'night', FoliumParamFieldToken> = {
+    day: {
+        label: 'text-[11px] opacity-60 truncate',
+        readonlyLabel: 'text-[10px] opacity-50',
+        input: 'w-full bg-black/[0.04] border border-black/10 rounded-lg px-2.5 py-1.5 text-xs outline-none focus:border-black/25 disabled:opacity-50 min-w-0',
+        rangeClass: 'w-full h-1.5 appearance-none rounded-full bg-black/10 cursor-pointer disabled:opacity-40 min-w-0',
+        rangeStyle: { accentColor: 'var(--text-primary, #27272a)' } as React.CSSProperties,
+        toggleOn: 'bg-black/15 text-zinc-900',
+        toggleOff: 'bg-black/[0.05] text-zinc-500',
+        dotOn: 'bg-emerald-500',
+        dotOff: 'bg-black/20',
+    },
+    night: {
+        label: 'text-[11px] opacity-60 truncate',
+        readonlyLabel: 'text-[10px] opacity-50',
+        input: 'w-full bg-black/25 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs outline-none focus:border-white/30 disabled:opacity-50 min-w-0',
+        rangeClass: 'w-full h-1.5 appearance-none rounded-full bg-white/10 cursor-pointer disabled:opacity-40 min-w-0',
+        rangeStyle: { accentColor: 'var(--text-primary, #e8e8ec)' } as React.CSSProperties,
+        toggleOn: 'bg-white/20 text-white',
+        toggleOff: 'bg-black/20 text-white/50',
+        dotOn: 'bg-emerald-400',
+        dotOff: 'bg-white/20',
+    },
+};
+
+const ModCommandCard: React.FC<{ modId: string; entry: FoliumRegistryEntry<StoredFoliumCommand>; isDaylight: boolean }> = ({ modId, entry, isDaylight }) => {
+    const { t, i18n } = useTranslation();
+    const exportedProgress = useModsStore((state) => state.exportProgress);
+    const cancelActiveExport = useModsStore((state) => state.cancelActiveExport);
+    const runState = useFoliumCommandState((state) => state.byId[entry.id]);
+    const params: FoliumParam[] = entry.def.params;
+    const [values, setValues] = useState<Record<string, unknown>>(() => mergeFoliumParamValues(params, undefined));
+
+    const title = useMemo(
+        () => resolveFoliumLabel(entry.def.def.label, i18n.language, entry.name),
+        [entry.def.def.label, i18n.language, entry.name],
+    );
+    const description = resolveFoliumLabel(entry.def.def.description, i18n.language, '');
+    const showProgress = exportedProgress !== null && exportedProgress.modId === modId;
+    const isRunning = Boolean(runState?.running) || (showProgress && exportedProgress?.phase === 'rendering');
+

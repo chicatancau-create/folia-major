@@ -1,0 +1,100 @@
+    useEffect(() => {
+        const syncWheelTarget = () => {
+            wheelTargetRef.current = { x: dragX.get(), y: dragY.get() };
+        };
+        const unsubX = dragX.on('change', syncWheelTarget);
+        const unsubY = dragY.on('change', syncWheelTarget);
+        return () => {
+            unsubX();
+            unsubY();
+        };
+    }, [dragX, dragY]);
+
+    const handleViewportWheel = useCallback((event: WheelEvent) => {
+        if (gridItems.length === 0 || event.ctrlKey) return;
+
+        event.preventDefault();
+        const deltaScale = (event.deltaMode === 1
+            ? 32
+            : event.deltaMode === 2
+                ? Math.max(containerSize.height, 1)
+                : 1) * 2.8;
+
+        const targetX = wheelTargetRef.current.x - event.deltaX * deltaScale;
+        const targetY = wheelTargetRef.current.y - event.deltaY * deltaScale;
+        const clampedX = Math.max(dragBounds.left, Math.min(dragBounds.right, targetX));
+        const clampedY = Math.max(dragBounds.top, Math.min(dragBounds.bottom, targetY));
+        wheelTargetRef.current = { x: clampedX, y: clampedY };
+
+        animate(dragX, clampedX, { type: 'spring', stiffness: 560, damping: 48, mass: 0.65 });
+        animate(dragY, clampedY, { type: 'spring', stiffness: 560, damping: 48, mass: 0.65 });
+    }, [containerSize.height, dragX, dragY, gridItems.length, dragBounds]);
+
+    useEffect(() => {
+        const element = containerRef.current;
+        if (!element) return;
+
+        element.addEventListener('wheel', handleViewportWheel, { passive: false });
+        return () => element.removeEventListener('wheel', handleViewportWheel);
+    }, [handleViewportWheel]);
+
+    // direct style manipulation using single centralized rAF loop
+    const cardWrapperRefs = useRef<(HTMLDivElement | null)[]>([]);
+
+    useEffect(() => {
+        let rafId: number | null = null;
+
+        const updateFocusedIndexThrottled = (newIndex: number) => {
+            if (pendingTimeoutRef.current) {
+                clearTimeout(pendingTimeoutRef.current);
+                pendingTimeoutRef.current = null;
+            }
+
+            const now = performance.now();
+            const timeSinceLast = now - lastUpdateRef.current;
+
+            if (timeSinceLast >= 200) {
+                setFocusedIndex(newIndex);
+                focusedIndexRef.current = newIndex;
+                lastUpdateRef.current = now;
+            } else {
+                const remaining = 200 - timeSinceLast;
+                pendingTimeoutRef.current = setTimeout(() => {
+                    setFocusedIndex(newIndex);
+                    focusedIndexRef.current = newIndex;
+                    lastUpdateRef.current = performance.now();
+                }, remaining);
+            }
+        };
+
+        const update = () => {
+            if (rafId !== null) return;
+            rafId = requestAnimationFrame(() => {
+                rafId = null;
+                const dx = dragX.get();
+                const dy = dragY.get();
+                updateRenderedIndexesForViewport(dx, dy);
+
+                let closestIdx = focusedIndexRef.current;
+                let minDistSq = Infinity;
+                const activeIndexes = renderedIndexesRef.current;
+
+                for (let activeIndex = 0; activeIndex < activeIndexes.length; activeIndex++) {
+                    const i = activeIndexes[activeIndex];
+                    const coord = baseCoords[i];
+                    if (!coord) continue;
+                    const cx = coord.baseX + dx;
+                    const cy = coord.baseY + dy;
+                    const distSq = cx * cx + cy * cy;
+
+                    if (distSq < minDistSq) {
+                        minDistSq = distSq;
+                        closestIdx = i;
+                    }
+
+                    const el = cardWrapperRefs.current[i];
+                    if (!el) continue;
+
+                    const dist = Math.sqrt(distSq);
+
+                    if (dist > clipRadius) {

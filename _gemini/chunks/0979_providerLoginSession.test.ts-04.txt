@@ -1,0 +1,84 @@
+        expect(report).toContain('provider: netease');
+        expect(report).toContain('failure: check-error');
+        expect(report).toMatch(/ state state=error polls=1 message="code 404: Not Found" elapsedMs=2000/);
+        expect(report).toContain('  runtime: test');
+        expect(auth.getQrLoginDiagnostics).toHaveBeenCalledWith('netease');
+
+        auth.checkQrLogin.mockResolvedValue({ state: 'waiting' });
+        await session.start('netease').settled;
+        expect(session.getSnapshot().failure).toBeNull();
+        expect(await session.buildDiagnosticReport()).not.toContain('state=error');
+    });
+
+    // ─── 服务独有的行为 ──────────────────────────────────────────────────
+
+    it('issues a new session id on every start and exposes the raw snapshot from loading on', async () => {
+        const session = createSession();
+        expect(session.getSnapshot()).toEqual({
+            sessionId: 0, providerId: null, methodId: null, phase: 'idle', qrImageUrl: '', failure: null, retryCooldownSeconds: null, selfCheck: null,
+        });
+
+        const first = session.start('qq', 'qq');
+        expect(session.getSnapshot()).toEqual({
+            sessionId: first.sessionId, providerId: 'qq', methodId: 'qq', phase: 'loading', qrImageUrl: '', failure: null,
+            retryCooldownSeconds: null, selfCheck: null,
+        });
+        await first.settled;
+        expect(session.getSnapshot()).toMatchObject({ phase: 'waiting', qrImageUrl: 'qr-1.png' });
+
+        const second = session.start('qq');
+        expect(second.sessionId).toBeGreaterThan(first.sessionId);
+        expect(session.getSnapshot()).toMatchObject({ sessionId: second.sessionId, methodId: null, qrImageUrl: '' });
+    });
+
+    it('keeps the snapshot identity while nothing changes and notifies subscribers only on change', async () => {
+        const session = createSession();
+        const listener = vi.fn();
+        const unsubscribe = session.subscribe(listener);
+        await session.start('qq').settled;
+        const waiting = session.getSnapshot();
+        const notified = listener.mock.calls.length;
+        expect(notified).toBe(2); // loading → waiting
+
+        // 后端一直报 waiting：快照不换身份，也不通知。
+        await manual.advance(5 * QR_POLL_INTERVAL_MS);
+        expect(auth.checkQrLogin).toHaveBeenCalledTimes(5);
+        expect(session.getSnapshot()).toBe(waiting);
+        expect(listener).toHaveBeenCalledTimes(notified);
+
+        // stop 不改快照（与旧 hook 一致：清快照是 controller 的事）。
+        session.stop();
+        expect(session.getSnapshot()).toBe(waiting);
+
+        unsubscribe();
+        session.start('qq');
+        expect(listener).toHaveBeenCalledTimes(notified);
+    });
+
+    it('polls serially: the next check is scheduled only after the previous one settles', async () => {
+        const slow = deferred<QrLoginState>();
+        auth.checkQrLogin.mockImplementationOnce(() => slow.promise);
+        const session = createSession();
+        await session.start('qq').settled;
+
+        await manual.advance(QR_POLL_INTERVAL_MS);
+        expect(auth.checkQrLogin).toHaveBeenCalledTimes(1);
+        await manual.advance(5 * QR_POLL_INTERVAL_MS);
+        expect(auth.checkQrLogin).toHaveBeenCalledTimes(1);
+
+        slow.resolve({ state: 'scanned' });
+        await manual.flush();
+        expect(session.getSnapshot().phase).toBe('scanned');
+        await manual.advance(QR_POLL_INTERVAL_MS - 1);
+        expect(auth.checkQrLogin).toHaveBeenCalledTimes(1);
+        await manual.advance(1);
+        expect(auth.checkQrLogin).toHaveBeenCalledTimes(2);
+        expect(auth.checkQrLogin).toHaveBeenLastCalledWith('qq', 'qr-key-1');
+    });
+
+    it('errors straight away without asking for a QR when the provider has no auth capability', async () => {
+        auth.getProviderCapabilities.mockReturnValue({ auth: false });
+        const session = createSession();
+
+        const ticket = session.start('mod-source');
+        // 能力判定在 start 返回前就跑完。

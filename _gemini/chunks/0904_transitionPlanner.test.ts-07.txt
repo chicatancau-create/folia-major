@@ -1,0 +1,88 @@
+            // 150s the vocal floor was doing that work and this assertion passed whether the clamp
+            // fired or not - it could never have reached the eighty its own comment names.
+            duration: 200,
+            lines: null,
+            profile: makeProfile({ duration: 200, leadOut: 0, bodyOut: 120 }),
+        };
+        // Ten seconds back from the end, which is where the clamp puts it - not eighty, which is
+        // where a two-minute decay would put it if it were taken at its word.
+        expect(planTransition(from, track(100, null, 6), 120).outStart).toBeCloseTo(190, 6);
+    });
+
+    it('places a cut before the silence too', () => {
+        // A track that stops dead and is then padded is genuinely `endsHot` - the measurement runs
+        // over the sounding part - so this is the cut path, which computes its own outStart.
+        const from: TransitionTrack = {
+            duration: 200,
+            lines: null,
+            profile: makeProfile({ endsHot: true, leadOut: 4 }),
+        };
+        const to: TransitionTrack = {
+            duration: 200,
+            lines: null,
+            profile: makeProfile({ startsHot: true, leadIn: 0.8 }),
+        };
+        const plan = planTransition(from, to, 120);
+        expect(plan.style).toBe('beatCut');
+        expect(plan.outStart + plan.overlap).toBeCloseTo(196, 6);
+    });
+});
+
+/**
+ * The handoff between deciding a join and performing it.
+ *
+ * Both halves read correctly on their own and still disagreed between them: the planner asked for
+ * a second and a half of room, and the shaper refuses to wait longer than the incoming track's own
+ * leading silence, which on a commercial master is a fraction of that. So the planner asks for
+ * what can actually be waited out, and these check the two ends still agree.
+ */
+describe('a join has to survive the step that performs it', () => {
+    const runTogether = (leadIn: number) => ({
+        from: {
+            duration: 200,
+            lines: null,
+            profile: makeProfile({ endsHot: true }),
+        },
+        to: {
+            duration: 200,
+            lines: null,
+            profile: makeProfile({ startsHot: true, leadIn }),
+        },
+    });
+
+    /** What automixSession does at the instant the incoming deck starts. */
+    const perform = (
+        plan: ReturnType<typeof planTransition>,
+        incomingLeadIn: number,
+        grid: { nextBeatIn: number | null; periodSec: number | null } = { nextBeatIn: null, periodSec: null },
+    ) => shapeBlend({
+        style: plan.style,
+        room: plan.overlap,
+        overlap: plan.overlap,
+        crossover: 0.5,
+        ...grid,
+        incomingLeadIn,
+    });
+
+    it('gives two tracks that run into each other something the listener can hear', () => {
+        // These used to get a six-millisecond splice, on the grounds that the record already joins
+        // them. It does - and a listener who switched blending on heard nothing happen, on two
+        // thirds of the song changes of a continuous album. Every style left is an audible one.
+        const { from, to } = runTogether(0.3);
+        const plan = planTransition(from, to, 120);
+
+        expect(plan.overlap).toBeGreaterThanOrEqual(AUTOMIX_MIN_OVERLAP_SEC);
+        expect(perform(plan, 0.3).overlap).toBe(plan.overlap);
+    });
+
+    it('places a cut on a beat the incoming track can afford to wait for', () => {
+        // 120 BPM is half a second a beat, and the wait comes out of the next track's own silence.
+        const { from, to } = runTogether(0.8);
+        const plan = planTransition(from, to, 120);
+        expect(plan.style).toBe('beatCut');
+        // Not CUT_LEAD_SEC: the room asked for is what the wait can actually be paid for.
+        expect(plan.overlap).toBeLessThanOrEqual(0.85);
+
+        const shaped = perform(plan, 0.8, { nextBeatIn: 0.2, periodSec: 0.5 });
+        expect(shaped.style).toBe('beatCut');
+        expect(shaped.hold).toBeCloseTo(0.7, 6);

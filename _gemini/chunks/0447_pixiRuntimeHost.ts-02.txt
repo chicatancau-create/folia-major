@@ -1,0 +1,61 @@
+                // it was built against the current song already.
+                if (runtimeRef.current !== runtime || signal.aborted) break;
+                appliedSongRef.current = next;
+            }
+        } catch (error) {
+            if (!isAbort(error)) {
+                // A failed handover leaves the previous song on screen, which reads far better
+                // than punching a hole in the frame.
+                console.error(`[${label}] song handover failed`, error);
+            }
+        } finally {
+            drainingRef.current = false;
+        }
+    }, [label]);
+
+    useEffect(() => {
+        const host = hostRef.current;
+        if (!host) return undefined;
+        let disposed = false;
+        let createdRuntime: TRuntime | null = null;
+        const abortController = new AbortController();
+        signalRef.current = abortController.signal;
+        onFailedRef.current?.(false);
+        // Read now, but reconciled against the newest value below: the song can move on while
+        // Pixi is importing or initializing.
+        const initialSong = songRef.current;
+        void createRef.current(host, initialSong, abortController.signal)
+            .then(runtime => {
+                if (disposed) {
+                    destroyRef.current(runtime);
+                    return;
+                }
+                createdRuntime = runtime;
+                runtimeRef.current = runtime;
+                appliedSongRef.current = initialSong;
+                void drainSong();
+            })
+            .catch(error => {
+                if (isAbort(error)) return;
+                console.error(`[${label}] Pixi runtime initialization failed`, error);
+                if (!disposed) onFailedRef.current?.(true);
+            });
+        return () => {
+            disposed = true;
+            abortController.abort();
+            if (signalRef.current === abortController.signal) signalRef.current = null;
+            appliedSongRef.current = null;
+            const runtime = createdRuntime ?? runtimeRef.current;
+            if (runtime) destroyRef.current(runtime);
+            runtimeRef.current = null;
+            host.replaceChildren();
+        };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [drainSong, hostRef, label, ...rebuildKey]);
+
+    useEffect(() => {
+        void drainSong();
+    }, [drainSong, song]);
+
+    return runtimeRef;
+};

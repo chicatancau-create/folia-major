@@ -1,0 +1,80 @@
+        expect(load).toHaveBeenCalledTimes(2);
+        expect(error).toHaveBeenCalledTimes(1);
+        error.mockRestore();
+    });
+
+    it('an aborted read (omni rejecting the previous provider) is not logged as an error', async () => {
+        const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const resource = createHomeFeedResource<string[]>({
+            label: 'test',
+            empty: [],
+            load: async () => {
+                throw new DOMException('Active online provider changed', 'AbortError');
+            },
+        });
+        resource.setOwner({ providerId: 'a', userId: 1 });
+        await resource.ensure();
+        expect(resource.getSnapshot().status).toBe('error');
+        expect(error).not.toHaveBeenCalled();
+        error.mockRestore();
+    });
+});
+
+describe('online home feeds', () => {
+    it('the favorite albums feed pages through the owner\'s albums', async () => {
+        const getUserAlbums = pagedAlbums('a', 60);
+        const feed = createFavoriteAlbumsFeed({ getUserAlbums });
+        feed.setOwner({ providerId: 'a', userId: 'user-a' });
+        await feed.ensure();
+        expect(feed.getSnapshot().data).toHaveLength(60);
+        expect(getUserAlbums.mock.calls.every(call => call[0] === 'user-a')).toBe(true);
+    });
+
+    it('a slow first page from the previous provider stops paging and never lands', async () => {
+        const firstPage = deferred<ProviderPage<ProviderCollection>>();
+        const getUserAlbums = vi.fn(async (userId: unknown, page: { limit: number; offset: number }) => {
+            if (userId === 'user-a') return firstPage.promise;
+            return pagedAlbums('b', 3)(userId, page);
+        });
+        const feed = createFavoriteAlbumsFeed({ getUserAlbums });
+        feed.setOwner({ providerId: 'a', userId: 'user-a' });
+        const loadA = feed.ensure();
+        feed.setOwner({ providerId: 'b', userId: 'user-b' });
+        await feed.ensure();
+        firstPage.resolve({ items: [album('a', 0)], hasMore: true, nextOffset: 50 });
+        await loadA;
+        await flush();
+
+        expect(feed.getSnapshot().data.map(item => item.id)).toEqual(['b-album-0', 'b-album-1', 'b-album-2']);
+        expect(getUserAlbums.mock.calls.filter(call => call[0] === 'user-a')).toHaveLength(1);
+    });
+
+    it('the radio feed resolves covers for the owner\'s provider and counts the daily songs', async () => {
+        const songs = (prefix: string, count: number) => Array.from({ length: count }, (_, index) => ({ id: `${prefix}-${index}` }) as unknown as SongResult);
+        const recommended = [album('a', 9)];
+        const getHomeFeed = vi.fn(async () => ({ personalFm: songs('fm', 2), dailySongs: songs('daily', 4), recommendedCollections: recommended }));
+        const songCoverUrl = vi.fn((song: SongResult | undefined, providerId: string) => (song ? `${providerId}:${String(song.id)}` : undefined));
+        const feed = createRadioFeed({ getHomeFeed, songCoverUrl });
+        feed.setOwner({ providerId: 'a', userId: 1 });
+        await feed.ensure();
+
+        expect(getHomeFeed).toHaveBeenCalledWith(HOME_FEED_RECOMMENDATION_LIMIT);
+        expect(feed.getSnapshot().data).toEqual({
+            personalFmCoverUrl: 'a:fm-0',
+            dailyCoverUrl: 'a:daily-0',
+            dailyCount: 4,
+            supportsDailySongs: true,
+            recommended,
+        });
+    });
+
+    it('an empty daily list gives an empty daily cover rather than undefined', async () => {
+        const feed = createRadioFeed({
+            getHomeFeed: async () => ({ personalFm: [], dailySongs: [], recommendedCollections: [] }),
+            songCoverUrl: () => undefined,
+        });
+        feed.setOwner({ providerId: 'a', userId: 1 });
+        await feed.ensure();
+        expect(feed.getSnapshot().data).toEqual({ personalFmCoverUrl: undefined, dailyCoverUrl: '', dailyCount: 0, recommended: [], supportsDailySongs: true });
+    });
+});

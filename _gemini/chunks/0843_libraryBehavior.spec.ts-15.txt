@@ -1,0 +1,68 @@
+        await page.waitForTimeout(400);
+        await clearLog(page);
+        await playFocused(page, renderer);
+        await expect.poll(() => calls(page, 'playSong')).toHaveLength(1);
+        return (await lastCall(page, 'playSong'))!.ids[0];
+    };
+    /** 返回上一层并确认焦点回到了那一项：Enter 播放的就是它。 */
+    const backToFocus = async (page: Page, rootName: string, scope: number, focusedKey: string) => {
+        await back(page);
+        await expect.poll(() => stack(page)).toEqual([rootName]);
+        await waitForRenderer(page, renderer);
+        await waitForScope(page, scope);
+        await page.waitForTimeout(400);
+        await clearLog(page);
+        await playFocused(page, renderer);
+        await expect.poll(() => calls(page, 'playSong')).toHaveLength(1);
+        expect((await lastCall(page, 'playSong'))?.ids).toEqual([focusedKey]);
+    };
+
+    test('an online track opens its provider album and artist, and going back restores the focus', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await open(page, 'online-public');
+        const scope = expectedPlayableIndexes(fixture['online-public'].rawIndexes).length;
+        await waitForScope(page, scope);
+        const focusedKey = await focusAwayFromFirst(page);
+        const index = Number(focusedKey.split('-').at(-1));
+        const album = hasSecondAlbum(index) ? PROBE_SECOND_ALBUM : PROBE_ALBUM;
+
+        await entryLink(page, focusedKey, album.name).dispatchEvent('click');
+        await expect.poll(() => stack(page)).toEqual(['Public Playlist', album.name]);
+        expect(await topDescriptor(page)).toEqual({ source: 'online', providerId: PROBE_PROVIDER_A, type: 'album', id: album.id, name: album.name });
+        await backToFocus(page, 'Public Playlist', scope, focusedKey);
+
+        await entryLink(page, focusedKey, 'Probe Artist').dispatchEvent('click');
+        await expect.poll(() => stack(page)).toEqual(['Public Playlist', 'Probe Artist']);
+        expect(await topDescriptor(page)).toEqual({ source: 'online', providerId: PROBE_PROVIDER_A, type: 'artist', id: 'ar-1', name: 'Probe Artist' });
+        // B8 起 bravais 自己渲染歌手页（之前回退给网格）。
+        await expect(page.locator(`[data-library-surface="artist"][data-library-renderer="${renderer}"]`)).toHaveCount(1);
+        await backToFocus(page, 'Public Playlist', scope, focusedKey);
+    });
+
+    test('a local track opens its album and artist entities', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await open(page, 'local-all');
+        await waitForScope(page, 8);
+        const focusedKey = await focusAwayFromFirst(page);
+        const index = Number(focusedKey.split('-').at(-1));
+        const albumName = index <= 4 ? LOCAL_ALBUM_NAMES[0] : LOCAL_ALBUM_NAMES[1];
+
+        await entryLink(page, focusedKey, albumName).dispatchEvent('click');
+        await expect.poll(async () => (await topDescriptor(page))?.type).toBe('album');
+        expect(await topDescriptor(page)).toMatchObject({ source: 'local', type: 'album', name: albumName, entityId: expect.any(String) });
+        await expect.poll(() => scopeCount(page)).toBe(4);
+        await backToFocus(page, 'All Songs', 8, focusedKey);
+
+        await entryLink(page, focusedKey, LOCAL_ARTIST_NAME).dispatchEvent('click');
+        await expect.poll(async () => (await topDescriptor(page))?.type).toBe('artist');
+        expect(await topDescriptor(page)).toMatchObject({ source: 'local', type: 'artist', name: LOCAL_ARTIST_NAME, entityId: expect.any(String) });
+        await backToFocus(page, 'All Songs', 8, focusedKey);
+    });
+
+    test('a Navidrome track opens the Navidrome album and artist', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await open(page, 'navi-playlist');
+        await waitForScope(page, 5);
+        const focusedKey = await focusAwayFromFirst(page);
+
+        await entryLink(page, focusedKey, 'Navi Mixed').dispatchEvent('click');

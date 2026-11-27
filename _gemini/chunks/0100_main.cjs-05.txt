@@ -1,0 +1,87 @@
+let wallpaperWindowsAttachMode = store.get(WALLPAPER_WINDOWS_ATTACH_MODE_KEY) === 'raised' ? 'raised' : 'classic';
+
+function isWindowsWallpaperTransparentSupported() {
+  return wallpaperWindowsAttachMode === 'raised';
+}
+
+// The user preference (TRANSPARENT_PLAYER_BACKGROUND) is independent of what the current
+// window can render: wallpaper mode on the classic desktop derives an opaque window. After an
+// attach reports a different architecture than the window was built for, bring them back in
+// sync with one rebuild.
+function reconcileWindowsWallpaperWindowTransparency() {
+  if (process.platform !== 'win32' || !isWindowsWallpaperMode() || !mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+  const desiredTransparent = isTransparentPlayerBackgroundEnabled() && isWindowsWallpaperTransparentSupported();
+  if (mainWindow.__wallpaperWindowTransparent === desiredTransparent) {
+    return;
+  }
+  recreateMainWindowWithTransparencyMode(isTransparentPlayerBackgroundEnabled(), null);
+}
+
+// The helper ships as resources/folia-wallpaper-helper.exe (built by
+// packaging/windows/build-wallpaper-helper.mjs). FOLIA_WALLPAPER_HELPER_PATH overrides it for
+// non-packaged (dev) runs, mirroring FOLIA_WINDOWTOLAYER_PATH. A missing binary just disables
+// wallpaper mode (attach reports 'missing' and the renderer learns via wallpaper-mode-changed).
+function resolveWallpaperHelperPath() {
+  const override = process.env.FOLIA_WALLPAPER_HELPER_PATH;
+  if (override) {
+    return fs.existsSync(override) ? override : null;
+  }
+  const candidate = path.join(process.resourcesPath, 'folia-wallpaper-helper.exe');
+  return fs.existsSync(candidate) ? candidate : null;
+}
+function refreshWindowsDesktopWallpaper() {
+  if (process.platform !== 'win32') {
+    return;
+  }
+  const helperPath = resolveWallpaperHelperPath();
+  if (!helperPath) {
+    return;
+  }
+  try {
+    const child = spawn(helperPath, ['refresh'], { stdio: 'ignore', detached: true });
+    child.on('error', (err) => {
+      console.warn('[WallpaperWin] desktop wallpaper refresh failed:', err.message);
+    });
+    child.unref();
+  } catch (err) {
+    console.warn('[WallpaperWin] desktop wallpaper refresh could not be spawned:', err?.message);
+  }
+}
+
+function getMainWindowNativeHwnd() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return null;
+  }
+  try {
+    const handle = mainWindow.getNativeWindowHandle();
+    return handle.length >= 8 ? Number(handle.readBigUInt64LE(0)) : handle.readUInt32LE(0);
+  } catch {
+    return null;
+  }
+}
+
+// Target display of the wallpaper session: the monitor the wallpaper window fills. Resolution
+// order (live ordinary window → session target → WINDOW_BOUNDS → primary) lives in
+// electron/windowsWallpaperTarget.cjs.
+const windowsWallpaperTarget = createWindowsWallpaperTargetResolver({
+  screen,
+  getStoredBounds: () => getStoredWindowState().bounds,
+  getMainWindow: () => mainWindow,
+});
+
+// Bounds of the display the wallpaper fills. The primary display is the last resort so a window is
+// never created with an unusable geometry.
+function getWallpaperTargetBounds() {
+  return (windowsWallpaperTarget.resolve() ?? screen.getPrimaryDisplay()).bounds;
+}
+
+// --- Windows wallpaper mode mouse injection (sendInputEvent) ---
+// The helper reports desktop mouse input (move + left button) as JSONL events in *physical* screen
+// pixels (it is per-monitor DPI aware, see the helper's main.rs); the injector converts them into
+// Chromium's DIP space with screen.screenToDipPoint, makes them window-relative and injects them at
+// the Chromium input-pipeline level. Posting WM_MOUSEMOVE/WM_LBUTTONDOWN to the window directly is
+// not an option: Chromium arms TrackMouseEvent on the first processed WM_MOUSEMOVE, but the real
+// cursor physically sits on the desktop icon layer above the wallpaper window, so the system
+// instantly answers WM_MOUSELEAVE and hover is torn down between every forwarded move (measured

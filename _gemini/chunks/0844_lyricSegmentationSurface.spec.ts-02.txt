@@ -1,0 +1,53 @@
+test('无效的单行粘贴显示错误并保留已有分词', async ({ mount }) => {
+    const component = await mount('lyricSegmentationSurface');
+    await expect(component.getByRole('button', { name: 'Copy prompt' })).toBeVisible();
+    const saved = await component.locator('[data-probe-record]').getAttribute('data-probe-record');
+
+    const input = component.getByRole('textbox', { name: 'Segmentation input' });
+    for (const [text, error] of [
+        ['{"lines":', 'That is not valid JSON'],
+        ['unrecognised response', 'The number of lines does not match these lyrics'],
+    ]) {
+        await input.evaluate((node, pasted) => {
+            const clipboardData = new DataTransfer();
+            clipboardData.setData('text/plain', pasted);
+            node.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData }));
+        }, text);
+        await expect(component.getByRole('alert')).toHaveText(error);
+        await expect(input).toHaveValue('');
+        await expect(component.locator('[data-probe-saved-count]')).toHaveAttribute('data-probe-saved-count', '0');
+        await expect(component.locator('[data-probe-record]')).toHaveAttribute('data-probe-record', saved!);
+    }
+});
+
+test('歌词尚未加载时不会拦截并吞掉粘贴', async ({ mount }) => {
+    const component = await mount('lyricSegmentationSurface', { lyricDelayMs: 1500 });
+    await expect(component.getByText('No lyrics to segment')).toBeVisible();
+    const input = component.getByRole('textbox', { name: 'Segmentation input' });
+    await input.fill('pending');
+    const allowed = await input.evaluate(node => {
+        const clipboardData = new DataTransfer();
+        clipboardData.setData('text/plain', '{"lines":[]}');
+        return node.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData }));
+    });
+    expect(allowed, '未就绪的输入应允许浏览器正常粘贴').toBe(true);
+    await expect(input).toHaveValue('pending');
+    await expect(component.locator('[data-probe-saved-count]')).toHaveAttribute('data-probe-saved-count', '0');
+    await expect(component.getByRole('button', { name: 'Copy prompt' })).toBeVisible();
+});
+
+test('动作行始终留在视野里，滚动只发生在预览区', async ({ mount, page }) => {
+    const component = await mount('lyricSegmentationSurface');
+    await expect(component.getByRole('button', { name: 'Segment with AI' })).toBeVisible();
+
+    const preview = page.locator(`${body} .overflow-y-auto`).last();
+    const scrolled = await preview.evaluate(node => {
+        node.scrollTop = node.scrollHeight;
+        return { top: node.scrollTop, overflowing: node.scrollHeight > node.clientHeight };
+    });
+
+    expect(scrolled.overflowing, '探针有 60 行，预览区必须溢出才谈得上滚动').toBe(true);
+    expect(scrolled.top).toBeGreaterThan(0);
+    await expect(component.getByRole('button', { name: 'Segment with AI' })).toBeVisible();
+    await expect(component.getByRole('button', { name: 'Restore default' })).toBeVisible();
+});

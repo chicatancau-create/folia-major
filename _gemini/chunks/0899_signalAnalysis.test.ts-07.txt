@@ -1,0 +1,75 @@
+        expect(shared / points).toBeLessThan(0.2);
+    });
+
+    it('hands the low end over at the crossover, not in the middle', () => {
+        const { out } = buildBandCurves({ ...base, crossover: 0.25 });
+        const swapped = out[0].findIndex(value => value < -12);
+        expect(swapped / (out[0].length - 1)).toBeCloseTo(0.25, 1);
+    });
+});
+
+describe('buildCrossfadeCurves', () => {
+    it('sums to constant power wherever the handover is put', () => {
+        for (const crossover of [0.2, 0.35, 0.5, 0.8]) {
+            const { out, in: incoming } = buildCrossfadeCurves(crossover);
+            for (let index = 0; index < out.length; index += 1) {
+                // Both curves carry the same anti-clipping dip, so it cancels out of the ratio
+                // between them - which is what constant power is a claim about.
+                const headroom = dbToGain(
+                    -BLEND_HEADROOM_DB * Math.sin((index / (out.length - 1)) * Math.PI),
+                );
+                expect(out[index] ** 2 + incoming[index] ** 2).toBeCloseTo(headroom ** 2, 5);
+            }
+        }
+    });
+
+    it('starts and ends on a complete handover', () => {
+        const { out, in: incoming } = buildCrossfadeCurves(0.3);
+        expect(out[0]).toBeCloseTo(1, 6);
+        expect(out.at(-1)).toBeCloseTo(0, 6);
+        expect(incoming[0]).toBeCloseTo(0, 6);
+        expect(incoming.at(-1)).toBeCloseTo(1, 6);
+    });
+
+    it('makes the incoming track climb faster than the outgoing one falls when asked to', () => {
+        const early = buildCrossfadeCurves(0.3);
+        const even = buildCrossfadeCurves(0.5);
+        const quarter = Math.floor((early.in.length - 1) / 4);
+
+        expect(early.in[quarter]).toBeGreaterThan(even.in[quarter]);
+    });
+
+    it('refuses a handover so lopsided that one side barely moves', () => {
+        const { out } = buildCrossfadeCurves(0.001);
+        // Clamped, so the first quarter still descends rather than dropping to nothing at once.
+        expect(out[Math.floor((out.length - 1) / 4)]).toBeGreaterThan(0.3);
+    });
+
+    it('holds both tracks flat through the middle when asked, instead of sliding', () => {
+        // The difference between a mix and a fade, and the reason three rounds of making blends
+        // LONGER did not fix "it still sounds like a crossfade": a fade is heard as the outgoing
+        // track receding continuously, so what had to change was the shape, not the span.
+        const { out, in: incoming } = buildCrossfadeCurves(0.35, 0.55);
+        const at = (fraction: number) => Math.round(fraction * (out.length - 1));
+
+        // Across the held middle neither track moves against the other - which is what "held"
+        // means to the ear. Asserted as the ratio, because the anti-clipping bell rides on both
+        // curves and is a claim about the pair's total, not about the balance between them.
+        const plateau = [0.25, 0.35, 0.45, 0.55].map(at);
+        for (const index of plateau) {
+            expect(out[index] / incoming[index]).toBeCloseTo(1, 6);
+        }
+        // And the outgoing track is genuinely present there, not a ghost under the new one.
+        expect(out[at(0.4)]).toBeGreaterThan(0.6);
+        // The plateau is flat in absolute terms too, to within the headroom dip - a quarter of a
+        // decibel across half the blend, against a full cosine descent before this change.
+        const levels = plateau.map(index => out[index]);
+        expect(Math.max(...levels) / Math.min(...levels)).toBeLessThan(dbToGain(0.5));
+    });
+
+    it('pays no headroom for holding them together', () => {
+        // The plateau sits where cos and sin are equal, so the summed power across it is the same
+        // one it is everywhere else. A different shape at identical energy, not a louder one.
+        const { out, in: incoming } = buildCrossfadeCurves(0.35, 0.55);
+        for (let index = 0; index < out.length; index += 1) {
+            const headroom = dbToGain(

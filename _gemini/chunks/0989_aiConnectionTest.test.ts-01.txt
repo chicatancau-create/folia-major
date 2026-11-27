@@ -1,0 +1,89 @@
+import { createRequire } from 'node:module';
+import { describe, expect, it } from 'vitest';
+
+// test/unit/lyrics/aiConnectionTest.test.ts
+// The AI settings "test connection" button sends one "hello" with the unsaved form values. These
+// tests drive runAiConnectionTest with an injected fetch (no network) and pin the request shape,
+// the result mapping and the input validation.
+
+const client = createRequire(import.meta.url)('../../../electron/aiTextClient.cjs');
+
+type Call = { url: string; init: any; body: any };
+
+const makeFetch = (respond: (call: Call) => Response | Promise<Response>) => {
+    const calls: Call[] = [];
+    const customFetch = async (url: string, init: any) => {
+        const call = { url, init, body: init?.body ? JSON.parse(init.body) : undefined };
+        calls.push(call);
+        return respond(call);
+    };
+    return { calls, customFetch };
+};
+
+const json = (data: unknown, status = 200) =>
+    new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } });
+
+const sse = (...frames: unknown[]) =>
+    new Response(
+        frames.map((f) => `data: ${typeof f === 'string' ? f : JSON.stringify(f)}\n\n`).join(''),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+    );
+
+const openai = (extra: Record<string, unknown> = {}) => ({
+    provider: 'openai',
+    apiKey: 'sk-secret',
+    apiUrl: 'https://relay.example.com/v1',
+    model: 'my-model',
+    ...extra,
+});
+
+describe('runAiConnectionTest (OpenAI compatible)', () => {
+    it('sends only a hello user message and reports the reply', async () => {
+        const { calls, customFetch } = makeFetch(() => json({
+            model: 'my-model-2026',
+            choices: [{ message: { content: 'Hi there!\nSecond line' }, finish_reason: 'stop' }],
+        }));
+        const result = await client.runAiConnectionTest(openai(), { customFetch });
+
+        expect(calls).toHaveLength(1);
+        expect(calls[0].url).toBe('https://relay.example.com/v1/chat/completions');
+        expect(calls[0].init.headers.Authorization).toBe('Bearer sk-secret');
+        expect(calls[0].body).toEqual({
+            model: 'my-model',
+            messages: [{ role: 'user', content: 'hello' }],
+            max_tokens: 512,
+        });
+        expect(result).toMatchObject({ ok: true, status: 200, model: 'my-model-2026', text: 'Hi there!\nSecond line' });
+        expect(typeof result.durationMs).toBe('number');
+    });
+
+    it('redacts the key from a successful reply that echoes it', async () => {
+        const { customFetch } = makeFetch(() => json({
+            choices: [{ message: { content: 'You sent Bearer sk-secret, key sk-secret' }, finish_reason: 'stop' }],
+        }));
+        const result = await client.runAiConnectionTest(openai(), { customFetch });
+
+        expect(result.ok).toBe(true);
+        expect(result.text).not.toContain('sk-secret');
+    });
+
+    it('uses max_completion_tokens on the official OpenAI host', async () => {
+        const { calls, customFetch } = makeFetch(() => json({ choices: [{ message: { content: 'hi' } }] }));
+        const result = await client.runAiConnectionTest(
+            openai({ apiUrl: 'https://api.openai.com/v1' }),
+            { customFetch },
+        );
+        expect(calls[0].body.max_completion_tokens).toBe(512);
+        expect(calls[0].body.max_tokens).toBeUndefined();
+        expect(result.model).toBe('my-model');
+    });
+
+    it('reads a streamed reply when the stream flag is on', async () => {
+        const { calls, customFetch } = makeFetch(() => sse(
+            { model: 'streamed-model', choices: [{ delta: { content: 'Hel' } }] },
+            { choices: [{ delta: { content: 'lo' }, finish_reason: 'stop' }] },
+            '[DONE]',
+        ));
+        const result = await client.runAiConnectionTest(openai({ stream: true }), { customFetch });
+        expect(calls[0].body.stream).toBe(true);
+        expect(result).toMatchObject({ ok: true, text: 'Hello', model: 'streamed-model' });

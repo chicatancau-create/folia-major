@@ -1,0 +1,70 @@
+import React, { useCallback, useMemo, useRef } from 'react';
+import { useIsPresent } from 'framer-motion';
+import { useTranslation } from 'react-i18next';
+import type { SongResult } from '../../../types';
+import type { LibraryActionId, LibraryCollectionSurfaceProps } from '../../core/contracts/suite';
+import { collectionKey } from '../../core/model/collectionIdentity';
+import { buildCoreSurfaceParams, buildGridSurfaceState, runGridSurfaceAction } from '../../core/model/collectionSurface';
+import { resolveDeclaredMutationActions } from '../../core/model/librarySuites';
+import { resolveTrackAlbumLink, resolveTrackArtistLinks } from '../../core/model/trackLinks';
+import { useCollectionResourceState } from '../../core/bindings/useCollectionResourceState';
+import { useCollectionView } from '../../core/bindings/useCollectionView';
+import { useCollectionActions } from '../../core/bindings/useCollectionActions';
+import { useCollectionMutationSnapshot } from '../../core/bindings/useCollectionMutations';
+import { useLocalTrackSortStore } from '../../core/state/useLocalTrackSortStore';
+import { useGridSurfaceRegistration } from '../../../hooks/useGridSurfaceRegistration';
+import { canResolveSongCatalogRef } from '../../../services/onlineMusic/catalogRefs';
+import type { BravaisItem, BravaisLayer, BravaisSeamModel } from './bravaisLayer';
+import { collectQueuedKeys, findNowPlayingKey, projectCollectionTracks } from './bravaisProjection';
+import { describeBravaisTrack } from './describeBravaisTrack';
+import type { BravaisPlaylistScope } from './bravaisFormModel';
+import { useBravaisCollectionFilter } from './useBravaisCollectionFilter';
+import { useBravaisCollectionForms } from './useBravaisCollectionForms';
+import { useBravaisCollectionSeam } from './useBravaisCollectionSeam';
+import { useBravaisLayerRegistration } from './useBravaisLayerRegistration';
+import { useBravaisPopTo } from './useBravaisPopTo';
+import { useBravaisMutationNotice } from './useBravaisMutationNotice';
+import { useBravaisPlaybackMarks } from './useBravaisPlaybackMarks';
+import { useBravaisSessionFocus } from './useBravaisSessionFocus';
+
+// src/library/suites/bravais/BravaisCollection.tsx
+// 集合 surface（B7：全部 23 个动作）。它不画墙：订阅 core binding，把曲目投影成层描述推进 stage store，再向命令面板注册
+// 集合动作（useGridSurfaceRegistration + buildCoreSurfaceParams，按 entry 的声明过滤）。画面上只有一个不可见、铺满的
+// 锚点（页面教程的 none 标记与探针要的语义属性）。
+// 双模式（设计稿 §4）：没有过滤时层是无限拼贴（全部条目），过滤时退化为有限拼贴（只放匹配项，严格 rank），清空后翻回
+// 无限拼贴、起点偏移保留——这两种层只差 mode / items / wall.filterKey，stage 按它们翻牌。缝里的集合块、列表面板、
+// 表单态与结果提示的投影在 useBravaisCollectionSeam，过滤在 useBravaisCollectionFilter。
+
+const NO_KEYS: ReadonlySet<string> = new Set();
+
+const BravaisCollection: React.FC<LibraryCollectionSurfaceProps> = ({
+    collection,
+    resource,
+    playback,
+    mutations,
+    localSongs,
+    isInteractive,
+    onBack,
+    onDone,
+    onOpenAlbum,
+    onOpenArtist,
+    declaredActions,
+    onPopTo,
+}) => {
+    const { t } = useTranslation();
+    const isPresent = useIsPresent();
+    const isActive = isInteractive && isPresent;
+    const sessionKey = collectionKey(collection);
+    const popTo = useBravaisPopTo(onPopTo);
+
+    const { snapshot } = useCollectionResourceState(resource);
+    const tracks = useMemo(() => snapshot?.tracks ?? [], [snapshot?.tracks]);
+    const filter = useBravaisCollectionFilter({ sessionKey, isActive });
+    // 与网格、TUI 同一条规则：只有本地文件夹（含「全部歌曲」）按本地排序。
+    const supportsLocalTrackSorting = collection.source === 'local' && collection.type === 'folder';
+    const sortField = useLocalTrackSortStore(state => state.field);
+    const sortDirection = useLocalTrackSortStore(state => state.direction);
+    const setSortField = useLocalTrackSortStore(state => state.setField);
+    const setSortDirection = useLocalTrackSortStore(state => state.setDirection);
+    const localSongsById = useMemo(() => new Map(localSongs?.map(song => [song.id, song])), [localSongs]);
+    const localSort = useMemo(() => (

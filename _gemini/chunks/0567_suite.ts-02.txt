@@ -1,0 +1,98 @@
+ * | directory-select | select-all、clear-selection（以及 suite 自己的选择入口） |
+ * | directory-play-selection / directory-enqueue-selection | play-selection / enqueue-selection |
+ * | directory-create-playlist | create-playlist |
+ * | directory-remove-selection | remove-selection |
+ * | directory-rescan-root / directory-remove-root / directory-clear-ignore | rescan-root / remove-root / clear-ignore |
+ * | directory-manage-hidden / directory-toggle-hidden | manage-hidden / toggle-hidden |
+ * | home-import-folder / home-refresh-folders / home-import-playlist | 本地列表的 import-folder / refresh-folders / import-playlist |
+ * | home-refresh-navidrome | Navidrome 列表的 refresh |
+ */
+export type LibraryHomeActionId =
+    | 'directory-filter'
+    | 'directory-select'
+    | 'directory-play-selection'
+    | 'directory-enqueue-selection'
+    | 'directory-create-playlist'
+    | 'directory-remove-selection'
+    | 'directory-rescan-root'
+    | 'directory-remove-root'
+    | 'directory-clear-ignore'
+    | 'directory-manage-hidden'
+    | 'directory-toggle-hidden'
+    | 'home-import-folder'
+    | 'home-refresh-folders'
+    | 'home-import-playlist'
+    | 'home-refresh-navidrome';
+
+/**
+ * 歌手页 surface 的语义动作（P4.2）。能力由 core/model/artistSurface 从歌手资源的快照判定（纯规则），
+ * suite 在 entry 的 artist 声明里列出自己实现了哪些，两者取交集才出现在那套 UI 与命令面板里。
+ *
+ * | LibraryArtistActionId | core 能力 | 命令面板（LibraryArtistSurfaceActionId） |
+ * | --- | --- | --- |
+ * | play / enqueue | 有可播放的热门歌曲（单曲，卡片 / 行上的动作） | — |
+ * | play-scope | 可播放的热门歌曲 > 0（以它们为队列从第一首播） | play-top-songs |
+ * | enqueue-scope | 可入队的热门歌曲 > 0（静默整批入队，歌手页报实际收下的条数） | enqueue-top-songs |
+ * | filter | 总是可用（浏览会话的 query，只筛专辑名） | —（命令面板的筛选框） |
+ * | reload | 在线 / Navidrome 歌手（或任何加载失败的歌手）不在加载中 | reload |
+ * | resume-sync | 专辑分页失败中断 | retry-albums |
+ * | edit-entity | 本地歌手且描述带实体 id | edit-entity |
+ * | open-album / open-artist | 有专辑 / 有热门歌曲（专辑卡、歌曲上的歌手 / 专辑链接） | — |
+ */
+export type LibraryArtistActionId =
+    | 'play'
+    | 'enqueue'
+    | 'play-scope'
+    | 'enqueue-scope'
+    | 'filter'
+    | 'reload'
+    | 'resume-sync'
+    | 'edit-entity'
+    | 'open-album'
+    | 'open-artist';
+
+/**
+ * 某个 surface 上实际渲染它的那套 suite 声明的动作：core 动作与 suite 自己的局部动作
+ * （网格的 toggle-info-panel、toggle-track-list、toggle-edit-mode……）。宿主按 registry 解析后传给 surface，
+ * surface 向命令面板发布时只发布这里有的（再与 core 能力取交集）。
+ */
+export type LibraryDeclaredActions = {
+    /**
+     * 集合 surface 是 LibraryActionId，首页 surface 是 LibraryHomeActionId，歌手 surface 是 LibraryArtistActionId，
+     * 账户 surface 是 LibraryAccountActionId（它的 props 里收窄成 LibraryAccountDeclaredActions）。
+     */
+    readonly actions: readonly (LibraryActionId | LibraryHomeActionId | LibraryArtistActionId | LibraryAccountActionId)[];
+    readonly extraActions: readonly string[];
+};
+
+/**
+ * 最小的组件类型：能被当成 `(props) => 节点` 调用即可。React 的函数组件、memo / lazy 组件都满足它；
+ * registry 把它还原成 React 组件类型再交给宿主渲染。
+ */
+export type LibrarySurfaceComponent<Props> = (props: Props) => unknown;
+
+/**
+ * 集合层的导航动作：宿主实现（压栈、返回、解析目录引用）。
+ *
+ * 返回分两种，同一个手势在每套 suite 里含义相同（P4.5，由宿主执行，suite 只按手势选一个调用）：
+ * - onDone：显式的返回按钮 = 看完了。宿主清掉这一层的浏览会话（筛选、焦点），并让每套 suite 忘掉这一层的布局记录
+ *   （manifest 的 layout.forget），然后返回；下次打开从头开始。
+ * - onBack：离开但保留（Escape 阶梯的最后一步、删掉集合之后、宿主自己的自动返回）。浏览器后退同样保留，
+ *   它不经过 suite，由宿主在 popstate 弹栈前跑 suite 的 beforeBack。
+ */
+export type LibraryCollectionNavigation = {
+    onBack: () => void;
+    onDone: () => void;
+    /** album 是界面上已有的专辑摘要（名字、封面、目录引用），track 是触发它的那首歌（在线集合按它解析目录）。 */
+    onOpenAlbum: (albumId: number | string, album?: LibraryCatalogLinkHint, track?: SongResult) => void;
+    onOpenArtist: (artistId: number | string, artist?: LibraryCatalogLinkHint, track?: SongResult) => void;
+    /**
+     * 跳到导航栈的第 depth 层（面包屑点击）：depth 是保留的层数，与 LibraryNavigationContext.depth 同一种量，
+     * 0 表示整个关掉；不比当前浅时什么都不做；栈里有重复的集合时按位置算。宿主经浏览器历史退回（与浏览器后退同路），
+     * beforeBack 由宿主在弹栈前跑一次，suite 不要自己再跑。打开的专辑 / 歌手（onOpenAlbum / onOpenArtist）正好是上一层时
+     * 同样是一次返回（N1 折叠紧邻往返），更早的层照常压栈。
+     */
+    onPopTo?: (depth: number) => void;
+};
+
+/** 打开专辑 / 歌手时界面上已有的摘要；在线集合的条目原样带着 provider 的字段。 */

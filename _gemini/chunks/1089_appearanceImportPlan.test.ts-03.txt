@@ -1,0 +1,92 @@
+    it('reports no font change when the incoming family is the one already shown', () => {
+        const p = buildImportPlan({
+            incoming: { lyricsCustomFontFamily: 'DFGKaiSho-XB' },
+            current: { lyricsCustomFontFamily: null },
+            switches: unpinned,
+            customFontLabel: 'DFGKaiSho-XB',
+        });
+        expect(p.changes.some(c => c.key === 'lyricsCustomFontFamily')).toBe(false);
+    });
+
+    it('flags an incoming font this machine cannot render', () => {
+        const unavailable = buildImportPlan({
+            incoming: { lyricsCustomFontFamily: 'Comic Sans MS' },
+            current: {},
+            switches: unpinned,
+            incomingFontAvailable: false,
+        });
+        expect(unavailable.changes.find(c => c.key === 'lyricsCustomFontFamily')?.note).toBe('fontUnavailable');
+
+        // Available, and not measured at all, both stay quiet.
+        for (const incomingFontAvailable of [true, undefined]) {
+            const p = buildImportPlan({
+                incoming: { lyricsCustomFontFamily: 'Comic Sans MS' },
+                current: {},
+                switches: unpinned,
+                incomingFontAvailable,
+            });
+            expect(p.changes.find(c => c.key === 'lyricsCustomFontFamily')?.note).toBeUndefined();
+        }
+    });
+
+    // Only a system family is portable, so the config can never carry the uploaded font it evicts.
+    it('warns that accepting a font family discards an uploaded one', () => {
+        const p = buildImportPlan({
+            incoming: { lyricsCustomFontFamily: 'Comic Sans MS' },
+            current: {},
+            switches: unpinned,
+            customFontSource: 'uploaded',
+        });
+        expect(p.changes).toContainEqual({
+            group: 'fonts',
+            key: 'uploadedLyricsFont',
+            from: true,
+            to: false,
+            derived: true,
+            causedBy: ['lyricsCustomFontFamily'],
+        });
+    });
+
+    it('does not warn about an uploaded font when there is none', () => {
+        for (const customFontSource of ['system', null, undefined] as const) {
+            const p = buildImportPlan({
+                incoming: { lyricsCustomFontFamily: 'Comic Sans MS' },
+                current: {},
+                switches: unpinned,
+                customFontSource,
+            });
+            expect(p.changes.some(c => c.key === 'uploadedLyricsFont')).toBe(false);
+        }
+    });
+
+    it('surfaces the unpinning that accepting auto-switch implies', () => {
+        const p = plan({ songThemeAutoSwitchEnabled: true, songThemeAutoGenerateEnabled: false }, {}, pinned);
+        const derived = p.changes.find(c => c.derived);
+        expect(derived).toMatchObject({
+            group: 'songTheme',
+            key: 'isCustomThemePreferred',
+            from: true,
+            to: false,
+        });
+    });
+
+    // The pin only survives when the config asks for both switches off.
+    it('reports no derived change when the config turns the automation off', () => {
+        const p = plan({ songThemeAutoSwitchEnabled: false, songThemeAutoGenerateEnabled: false }, {}, pinned);
+        expect(p.changes.some(c => c.derived)).toBe(false);
+    });
+
+    it('reports no derived change when nothing was pinned to begin with', () => {
+        const p = plan({ songThemeAutoSwitchEnabled: true, songThemeAutoGenerateEnabled: true }, {}, unpinned);
+        expect(p.changes.some(c => c.derived)).toBe(false);
+    });
+
+    // Threading matters: auto-generate on force-enables auto-switch, so the pin goes even when the
+    // config's own auto-switch value is what the user already has.
+    it('threads the resolvers so auto-generate can unpin on its own', () => {
+        const p = plan({ songThemeAutoGenerateEnabled: true }, {}, pinned);
+        expect(p.changes.find(c => c.derived)).toMatchObject({ key: 'isCustomThemePreferred', to: false });
+    });
+
+    const side = (accentColor: string) => ({
+        backgroundColor: '#000000',

@@ -1,0 +1,73 @@
+                const glyphAlpha = lineAlpha * passedDim * dissolve * (0.35 + 0.65 * local.gather) * shield;
+
+                glyph.glyph.visible = true;
+                // 没唱到的字也会被光柱照出来（冷色、半亮），唱到之后才是暖金色并带辉光；飞行中的字像带电粒子一样发亮。
+                const revealed = Math.min(1, unlitAlpha + illumination * 0.45 + local.flying * 0.4);
+                glyph.glyph.alpha = glyphAlpha * (revealed * (1 - lit) + lit * Math.min(1, 0.55 + 0.4 * heat + 0.3 * local.flying));
+                // 关键字：点亮后的字身、光晕、闪点换成关键字光色（未唱时仍是冷色）。
+                const tints = glyph.tints;
+                const hot = mixRgb(tints ? tints.glyph : litColor, WHITE, clamp01(0.08 * illumination + 0.1 * flash + 0.25 * local.flying));
+                const cold = mixRgb(unlitColor, litColor, illumination * 0.35);
+                glyph.glyph.tint = hexOf(mixRgb(cold, hot, lit));
+
+                // bloom 已经很强，光晕与闪点只做「局部更亮」的那一点，不能叠成一团白。
+                const haloAlpha = glyphAlpha * lit * (0.03 + 0.14 * illumination + 0.08 * flash) * (tints ? KEYWORD_HALO_GAIN : 1);
+                glyph.halo.visible = haloAlpha > 0.003;
+                if (glyph.halo.visible) {
+                    glyph.halo.position.set(gx, gy);
+                    const size = fontPx * (2.2 + 0.8 * illumination);
+                    glyph.halo.width = size;
+                    glyph.halo.height = size * 0.9;
+                    glyph.halo.alpha = haloAlpha;
+                    glyph.halo.tint = tints ? tints.halo : litHex;
+                }
+
+                const starAlpha = lineAlpha * flash * 0.55 * shield;
+                glyph.star.visible = starAlpha > 0.003;
+                if (glyph.star.visible) {
+                    // 亮点避开笔画中心，按种子上下错落；闪的过程中略微转动。
+                    const star = glyph.starShape;
+                    glyph.star.position.set(gx + fontPx * star.dx, gy + fontPx * star.dy);
+                    glyph.star.rotation = star.rotation * (1 + (1 - flash) * 0.6);
+                    const size = fontPx * star.size * (0.8 + 0.5 * flash);
+                    glyph.star.width = size;
+                    glyph.star.height = size;
+                    glyph.star.alpha = starAlpha;
+                    glyph.star.tint = tints ? tints.star : starHex;
+                }
+            }
+
+            // 追字光斑：沿行内连续移动，并对过去 SPOT_WINDOW 秒的位置取平均（仍只由 t 决定），
+            // 字与字之间的停顿、快慢变化都被抹平；唱前 0.3s 淡入，唱完 0.6s 淡出。
+            const spotAlpha = visible
+                ? lineAlpha * smooth((time - view.singStart + 0.3) / 0.3) * (1 - smooth((time - view.singEnd) / 0.6))
+                : 0;
+            view.spot.visible = spotAlpha > 0.003;
+            if (view.spot.visible) {
+                // 光斑沿行心线（横排）或列心线（竖排）按阅读顺序走：折行时走完一行（一列）跳到下一行（下一列）的开头，
+                // 两个坐标用同一套插值，跳的那一下也被时间平均抹平。
+                const vertical = transform.toOrient >= 0.5;
+                const spotOf = (wrap: 0 | 1): Point => {
+                    const path = view.flow[vertical ? 1 : 0][wrap].spots;
+                    return {
+                        x: resolveSpotX(view.glyphs.map(glyph => ({ timing: glyph.timing, center: path[glyph.index]!.x })), time),
+                        y: resolveSpotX(view.glyphs.map(glyph => ({ timing: glyph.timing, center: path[glyph.index]!.y })), time),
+                    };
+                };
+                const local = transform.wrap <= 0 ? spotOf(0) : transform.wrap >= 1 ? spotOf(1) : lerpPoint(spotOf(0), spotOf(1), transform.wrap);
+                const position = toWorld(transform, local);
+                const size = lineFontPx * 5;
+                view.spot.position.set(position.x, position.y);
+                view.spot.rotation = transform.rotation;
+                view.spot.width = size * (vertical ? 1 : 1.6);
+                view.spot.height = size * (vertical ? 1.6 : 1);
+                view.spot.alpha = 0.07 * spotAlpha;
+                view.spot.tint = litHex;
+            }
+        }
+        lines.prebuild(high);
+    };
+
+    return {
+        view,
+        update,

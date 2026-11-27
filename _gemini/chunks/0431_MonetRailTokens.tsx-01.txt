@@ -1,0 +1,83 @@
+import React, { useMemo } from 'react';
+import { motion, motionValue, useTransform, MotionValue } from 'framer-motion';
+import { type GraphemeTiming } from '../../../utils/lyrics/graphemeTiming';
+import { getLineRenderEndTime } from '../../../utils/lyrics/renderHints';
+import { colorWithAlpha, mixColors } from '../colorMix';
+import { resolveMonetFillWidth, resolveMonetGlow } from './monetLyricMotion';
+import { buildWordColorRangesFromMatchers, resolveTokenColorMap, type WordColorMatcher } from '../wordColoring';
+import { buildMonetDisplayTokens, measureMonetGraphemeOffsets, resolveMonetSweepEdgeSoftness, resolveMonetSweepEnd, resolveMonetWordStatus, type MonetLineStatus } from './monetLyricsModel';
+import type { PositionedMonetLineEntry } from './monetRailLayout';
+
+// src/components/visualizer/monet/MonetRailTokens.tsx
+// 行内的逐词渲染：按时间着色的 token 与当前行的扫字遮罩 / 填充 / glow。
+
+/** A clock that never moves, for words whose look does not depend on the time. */
+const STILL_TIME = motionValue(0);
+
+export const MonetTimedTokenSpan: React.FC<{
+    entry: PositionedMonetLineEntry;
+    currentTime: MotionValue<number>;
+    accentColor: string;
+    fontPx: number;
+    fontStack: string;
+    fontsEpoch: number;
+    wordColorMatchers: WordColorMatcher[];
+    isChorus?: boolean;
+    chorusAccentColor?: string;
+    audioPower?: MotionValue<number>;
+    renderStaticPassed?: boolean;
+}> = ({ entry, currentTime, accentColor, fontPx, fontStack, fontsEpoch, wordColorMatchers, isChorus, chorusAccentColor, audioPower, renderStaticPassed = false }) => {
+    const lineRenderEndTime = useMemo(() => getLineRenderEndTime(entry.line), [entry.line]);
+    const tokens = useMemo(() => buildMonetDisplayTokens(entry.line), [entry.line]);
+    const wordColorRanges = useMemo(
+        () => buildWordColorRangesFromMatchers(entry.line.fullText, wordColorMatchers),
+        [entry.line.fullText, wordColorMatchers],
+    );
+    const tokenColors = useMemo(
+        () => resolveTokenColorMap(tokens, wordColorRanges),
+        [tokens, wordColorRanges],
+    );
+    const fontSpec = useMemo(
+        () => `${entry.tone.fontWeight} ${fontPx}px ${fontStack}`,
+        [entry.tone.fontWeight, fontPx, fontStack],
+    );
+
+    const resolvedAccentColor = isChorus && chorusAccentColor
+        ? mixColors(accentColor, chorusAccentColor, 0.48)
+        : accentColor;
+
+    return (
+        <span className="block w-full min-w-0 max-w-full whitespace-pre-wrap break-words">
+            {tokens.map(token => (
+                renderStaticPassed ? (
+                    <span
+                        key={token.key}
+                        style={{
+                            color: token.timed
+                                ? tokenColors.get(token.key) ?? resolvedAccentColor
+                                : entry.tone.baseColor,
+                        }}
+                    >
+                        {token.text}
+                    </span>
+                ) : token.timed && token.startTime !== null && token.endTime !== null ? (
+                    <MonetWordSweep
+                        key={token.key}
+                        text={token.text}
+                        startTime={token.startTime}
+                        endTime={token.endTime}
+                        graphemeTimings={token.graphemeTimings}
+                        lineRenderEndTime={lineRenderEndTime}
+                        currentTime={currentTime}
+                        lineStatus={entry.status}
+                        wordColor={tokenColors.get(token.key) ?? resolvedAccentColor}
+                        baseColor={entry.tone.baseColor}
+                        fontPx={fontPx}
+                        fontSpec={fontSpec}
+                        fontsEpoch={fontsEpoch}
+                        isChorus={isChorus}
+                        audioPower={audioPower}
+                    />
+                ) : (
+                    <span key={token.key} style={{ color: entry.tone.baseColor }}>
+                        {token.text}

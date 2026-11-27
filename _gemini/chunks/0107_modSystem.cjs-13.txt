@@ -1,0 +1,96 @@
+    const listMods = () => Array.from(mods.values())
+        .map((runtime) => publicModState(runtime))
+        .filter(Boolean)
+        .sort((left, right) => left.id.localeCompare(right.id));
+
+    // The per-user writable mod directory (the packaged app's own tree is read-only).
+    const getUserModsDirectory = () => path.join(app.getPath('userData'), 'mods');
+
+    /*
+     * Clears leftovers from an install that was interrupted (a crash or a kill
+     * between extraction and the swap). Called once at startup, when no install
+     * can be in flight, so it never races a live staging directory.
+     */
+    const pruneStagingDirectory = () => {
+        try {
+            fs.rmSync(path.join(getUserModsDirectory(), STAGING_DIRECTORY), { recursive: true, force: true });
+        } catch {
+            // Leftovers are inert (discovery skips dot-directories); ignore.
+        }
+    };
+
+    const openModsDirectory = async () => {
+        try {
+            const target = getUserModsDirectory();
+            fs.mkdirSync(target, { recursive: true });
+            const error = await shell.openPath(target);
+            if (error) {
+                return { ok: false, error: `open-directory-failed:${error}` };
+            }
+            return { ok: true, directory: target };
+        } catch (error) {
+            return { ok: false, error: serializeError(error) };
+        }
+    };
+
+    /*
+     * Reads a .zip into memory under the install limits. The archive size is
+     * checked before the file is read, and each entry is checked against its
+     * declared uncompressed size (and the running total) inside fflate's filter
+     * — before that entry is inflated — so a zip bomb is refused rather than
+     * expanded. The inflated bytes are then re-checked, because the declared
+     * sizes come from the archive itself and are not trustworthy.
+     */
+    const readZipEntries = (zipPath) => {
+        let archiveBytes = null;
+        try {
+            const stat = fs.statSync(zipPath);
+            if (stat.size > INSTALL_LIMITS.maxArchiveBytes) {
+                return { ok: false, error: 'install-too-large' };
+            }
+            archiveBytes = fs.readFileSync(zipPath);
+        } catch {
+            return { ok: false, error: 'install-corrupt-zip' };
+        }
+
+        let limitError = null;
+        let declaredTotal = 0;
+        let entryCount = 0;
+        let archive;
+        try {
+            archive = unzipSync(archiveBytes, {
+                filter: (file) => {
+                    if (limitError) {
+                        return false;
+                    }
+                    entryCount += 1;
+                    if (entryCount > INSTALL_LIMITS.maxEntries) {
+                        limitError = 'install-too-many-files';
+                        return false;
+                    }
+                    if (file.originalSize > INSTALL_LIMITS.maxFileBytes) {
+                        limitError = 'install-too-large';
+                        return false;
+                    }
+                    declaredTotal += file.originalSize;
+                    if (declaredTotal > INSTALL_LIMITS.maxTotalBytes) {
+                        limitError = 'install-too-large';
+                        return false;
+                    }
+                    return true;
+                },
+            });
+        } catch {
+            return { ok: false, error: limitError ?? 'install-corrupt-zip' };
+        }
+        if (limitError) {
+            return { ok: false, error: limitError };
+        }
+
+        // Normalize + sanitize entry paths (reject traversal and absolute paths).
+        const entries = [];
+        let inflatedTotal = 0;
+        for (const [rawPath, bytes] of Object.entries(archive)) {
+            if (rawPath.endsWith('/')) continue; // directory marker
+            const segments = rawPath.split('/').filter((segment) => segment !== '' && segment !== '.');
+            if (segments.some((segment) => segment === '..' || segment.includes('\\'))) {

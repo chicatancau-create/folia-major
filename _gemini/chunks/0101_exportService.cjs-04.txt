@@ -1,0 +1,84 @@
+                // below so it stays invisible while still rendering normally.
+                show: true,
+                frame: false,
+                transparent: renderSpec.transparent,
+                backgroundColor: renderSpec.transparent
+                    ? '#00000000'
+                    : (renderSpec.theme && renderSpec.theme.backgroundColor) || '#09090b',
+                x: -32000,
+                y: -32000,
+                width: renderSpec.width,
+                height: renderSpec.height,
+                useContentSize: true,
+                resizable: false,
+                minimizable: false,
+                maximizable: false,
+                skipTaskbar: true,
+                focusable: false,
+                webPreferences: {
+                    nodeIntegration: false,
+                    contextIsolation: true,
+                    sandbox: true,
+                    backgroundThrottling: false,
+                },
+            });
+            // No setFrameRate here: capping the compositor also caps RAF, which
+            // used to stretch the per-frame settle wait far beyond a frame.
+
+            const exportPageUrl = getModExportPageUrl();
+            if (isElectronDevRuntime()) {
+                await exportWindow.loadURL(exportPageUrl);
+            } else {
+                await exportWindow.loadFile(exportPageUrl);
+            }
+
+            const pageReady = await waitForPageReady(exportWindow);
+            if (!pageReady || cancelled) {
+                throw new Error(cancelled ? 'cancelled' : 'export-page-not-ready');
+            }
+
+            // The export window deliberately has no preload, so it cannot
+            // query the mod bridge. Client descriptors and Folium parameter
+            // values ride along in the render config instead: the page
+            // activates the clients in its 'export' context, which is what
+            // makes a mod visualizerMode resolve here at all, and renders
+            // with the same settings/tunings the user sees.
+            const injected = JSON.stringify({
+                lyricData: renderSpec.lyricData,
+                visualizerMode: renderSpec.visualizerMode,
+                visualizerTunings: renderSpec.visualizerTunings,
+                theme: renderSpec.theme,
+                songMeta: renderSpec.songMeta,
+                startSec: renderSpec.startSec,
+                backgroundMode: renderSpec.backgroundMode,
+                transparent: renderSpec.transparent,
+                modClients: safeModClients(),
+                foliumParams: renderSpec.foliumParams,
+            });
+            // configure() returns a promise (it imports the mod visualizer
+            // modules); executeJavaScript resolves it, so the first frame is
+            // only rendered once the requested mode is actually registered.
+            await exportWindow.webContents.executeJavaScript(
+                `window.__foliaModExport.configure(${injected})`,
+                true
+            );
+
+            let lastPercent = -1;
+            let alphaProbeDone = false;
+            const runtimeWarnings = [];
+            // Render the first frame up front so the loop below can overlap
+            // each frame's settle RAF with the previous frame's pipe write:
+            // the two slow steps (compositor settle, stdin drain) then run in
+            // parallel instead of stacking.
+            await renderFrame(exportWindow, renderSpec.startSec);
+            let writeTail = Promise.resolve();
+            for (let frame = 0; frame < totalFrames; frame += 1) {
+                if (cancelled) {
+                    break;
+                }
+                const tSec = renderSpec.startSec + frame / renderSpec.fps;
+                let image = await exportWindow.webContents.capturePage();
+                if (!image || image.isEmpty()) {
+                    throw new Error('export-capture-empty');
+                }
+                const capturedSize = image.getSize();

@@ -1,0 +1,86 @@
+const KUGOU_TIMEOUT_DETAIL = /^(?:ECONNABORTED|ETIMEDOUT)\b/;
+
+export type KugouFailureDetails = {
+    operation?: string;
+    status?: number;
+    errorCode?: number;
+    detail?: string;
+};
+
+const toFiniteNumber = (value: unknown): number | undefined => {
+    if (value === undefined || value === null || value === '') return undefined;
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : undefined;
+};
+
+/**
+ * Reads operation/status/error_code from whatever an Electron `kugouRequest` rejection looks like:
+ * the bridge's `KuGouApi[operation=.. status=.. error_code=..]` error message (the only part of an
+ * Error that survives IPC), or a raw `{ status, body }` answer object from an unpatched main process.
+ */
+export const extractKugouFailureDetails = (error: unknown): KugouFailureDetails => {
+    if (error && typeof error === 'object' && !(error instanceof Error)) {
+        const answer = error as { status?: unknown; body?: { error_code?: unknown; errcode?: unknown } | null };
+        return {
+            status: toFiniteNumber(answer.status),
+            errorCode: toFiniteNumber(answer.body?.error_code ?? answer.body?.errcode),
+        };
+    }
+
+    const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+    const match = BRIDGE_FIELDS.exec(message);
+    if (!match) {
+        const detail = message.replace(BRIDGE_ERROR_PREFIX, '').trim();
+        return { detail: detail && detail !== '[object Object]' ? detail : undefined };
+    }
+    const fields = new Map(
+        match[1].split(/\s+/).filter(Boolean).map(entry => {
+            const separator = entry.indexOf('=');
+            return [entry.slice(0, separator), entry.slice(separator + 1)] as const;
+        }),
+    );
+    return {
+        operation: fields.get('operation'),
+        status: toFiniteNumber(fields.get('status')),
+        errorCode: toFiniteNumber(fields.get('error_code')),
+        detail: match[2]?.trim() || undefined,
+    };
+};
+
+/** Whether a KuGou failure means the session is really rejected, as opposed to a transient/unknown error. */
+export const isKugouAuthFailure = (details: Pick<KugouFailureDetails, 'status' | 'errorCode'>): boolean => (
+    (details.status !== undefined && KUGOU_AUTH_FAILURE_STATUSES.has(details.status))
+    || (details.errorCode !== undefined && KUGOU_AUTH_FAILURE_ERROR_CODES.has(details.errorCode))
+);
+
+/**
+ * Wraps an Electron IPC rejection into an OnlineProviderError so callers can tell a rejected login
+ * (`auth-required`) from everything else (`network`) instead of seeing "[object Object]".
+ */
+export const toKugouProviderError = (operation: KugouOperation, error: unknown): OnlineProviderError => {
+    if (error instanceof OnlineProviderError) return error;
+    const details = extractKugouFailureDetails(error);
+    const summary = [
+        `operation=${details.operation ?? operation}`,
+        details.status !== undefined ? `status=${details.status}` : '',
+        details.errorCode !== undefined ? `error_code=${details.errorCode}` : '',
+    ].filter(Boolean).join(' ');
+    const suffix = details.detail ? `: ${details.detail}` : '';
+    const authFailure = isKugouAuthFailure(details);
+    if (authFailure) {
+        return new OnlineProviderError('auth-required', `KuGou login required (${summary})${suffix}`, 'kugou', error);
+    }
+    // A non-auth error_code means KuGou answered with a business refusal (e.g. 20028 device verification).
+    // Keep the network code and carry the upstream code only as diagnostic evidence.
+    if (details.errorCode !== undefined) {
+        return new OnlineProviderError(
+            'network',
+            `KuGou request failed (${summary})${suffix}`,
+            'kugou',
+            error,
+            undefined,
+            undefined,
+            { stage: 'upstream', upstreamCode: details.errorCode },
+        );
+    }
+    const timedOut = details.detail !== undefined && KUGOU_TIMEOUT_DETAIL.test(details.detail);

@@ -1,0 +1,84 @@
+    // a beat per beat becomes a full beat of drift, so the two rhythms end in opposition rather than
+    // merely unaligned - and no gain curve, band split or stretch inside the honest range fixes that.
+    // The answer is to not overlap them: cut on a beat, so each track is only heard against itself.
+    // Needs a beat of the incoming track's own silence to wait in, like every cut.
+    if (tempo.relation === 'far' && from?.bpm && to && to.leadIn >= 60 / from.bpm) {
+        return decide('beatCut', `the two tempos are ${Math.round(Math.abs(tempo.ratio - 1) * 100)}% apart, so this one is cut`);
+    }
+
+    // A produced fade-out. Fading a fade doubles it; overlap earlier and swap the low end instead.
+    if (from?.outroSlope !== null && from?.outroSlope !== undefined
+        && from.outroSlope <= FADE_OUT_SLOPE_DB_PER_SEC) {
+        return decide('bassSwap', 'this track fades out on its own');
+    }
+
+    // A tail that decays rather than stops, and a next track with an intro to rise through it.
+    if (from?.endsHot === false && to && (to.leadIn > INTRO_SILENCE_SEC || to.startsHot === false)) {
+        return decide('tailRide', 'a decaying tail with an intro to come up underneath it');
+    }
+
+    if (from || to) return decide('bassSwap', 'overlapped, with the low end handed over');
+    return decide('plainBlend', 'nothing measured about either track');
+};
+
+export interface BlendShapeRequest {
+    style: TransitionStyle;
+    /** Room in the outgoing track this transition has to work in, already clamped to what is left. */
+    room: number;
+    /** Handover length and position a fading style would use. */
+    overlap: number;
+    crossover: number;
+    /** Seconds to the outgoing track's next beat, and its period. Null without a usable grid. */
+    nextBeatIn: number | null;
+    periodSec: number | null;
+    /** Leading silence on the incoming track, which is what a wait can be spent on for free. */
+    incomingLeadIn: number | null;
+}
+
+export interface StyledBlend {
+    style: TransitionStyle;
+    /** Seconds the incoming deck stays silent before the handover starts. */
+    hold: number;
+    /** Length of the handover itself. */
+    overlap: number;
+    crossover: number;
+    /** The three regions get their own seams rather than sharing one gain curve. */
+    shapeBands: boolean;
+    /** The outgoing track is filtered out of the way as it goes, not only turned down. */
+    sweepOut: boolean;
+    /**
+     * Fraction of the blend both tracks are held at one level instead of sliding past each other.
+     *
+     * The one number that decides whether a join reads as a mix or as a fade. See
+     * `buildCrossfadeCurves` for why it is a shape and not a length, and why it is free.
+     */
+    together: number;
+}
+
+/**
+ * How much of each style is spent with both tracks held, rather than sliding.
+ *
+ * A crossfade is zero by definition - it is the thing being named. Everything else is a mix, and the
+ * differences are how much they trust the other mechanisms:
+ *
+ * - `bassSwap` trusts the low-end handover most, so it holds longest. Both tracks at equal strength
+ *   with one low end between them is the move this style exists to perform, and it cannot be
+ *   performed while both are sliding.
+ * - `tailRide` holds nearly as long but for the opposite reason: the outgoing track is decaying on
+ *   its own, so any level curve we impose is a second fade on top of the first. Holding flat lets the
+ *   track's own ending BE the fade, which is what riding a tail means.
+ */
+const TOGETHER: Record<TransitionStyle, number> = {
+    beatCut: 0,
+    bassSwap: 0.55,
+    tailRide: 0.5,
+    plainBlend: 0,
+};
+
+/**
+ * Turns a chosen style into the schedule that realises it.
+ *
+ * All four come out as the same three numbers - wait this long, hand over for that long, cross at
+ * this point - which is why there is one scheduling path in the session rather than four.
+ */
+export const shapeBlend = (request: BlendShapeRequest): StyledBlend => {

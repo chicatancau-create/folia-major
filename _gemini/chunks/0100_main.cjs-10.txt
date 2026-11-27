@@ -1,0 +1,85 @@
+        applyMacWallpaperFrame(); // no-op when the frame already matches
+        applyMacAmbientLevel(); // the presentation change rewrites the level
+        scheduleMacWallpaperFrameSettleVerify();
+      }
+    } catch (error) {
+      // ignore
+    }
+  }, MAC_WALLPAPER_FRAME_SETTLE_DELAY_MS);
+}
+
+// The wallpaper posture part of the entry: window locks, vibrancy drop, ambient level +
+// full-bleed frame, Dock auto-hide, interaction tap, stored flag + renderer notify. Runs
+// inline for an already-normal window, or exactly once after a full-screen exit has landed
+// (see enterMacWallpaperMode / deferMacWallpaperEnterUntilFullScreenExit) — never while the
+// exit animation is still in flight.
+function applyMacWallpaperPosture(controller) {
+  if (!controller || !isMacWallpaperActive || !mainWindow || mainWindow.isDestroyed()) {
+    return false;
+  }
+  try {
+    if (mainWindow.isFullScreen() || isMacSimpleFullScreen(mainWindow)) {
+      return false; // the full-screen exit has not landed yet; the caller retries later
+    }
+    if (!macWallpaperSavedState) {
+      // Deferred entry: capture the true normal state only now, once the full-screen exit
+      // restored the window's own frame (capturing earlier, while native-fullscreen, records
+      // the full-screen Space frame that exitMacWallpaperMode would then restore).
+      macWallpaperSavedState = {
+        bounds: mainWindow.getBounds(),
+        resizable: mainWindow.isResizable(),
+        movable: mainWindow.isMovable(),
+        maximizable: mainWindow.isMaximizable(),
+        nativeBlurEnabled: store.get('enable_player_page_native_blur') === true,
+      };
+    }
+    if (mainWindow.isMaximized()) {
+      mainWindow.unmaximize();
+    }
+    mainWindow.setResizable(false);
+    mainWindow.setMovable(false);
+    // Wallpaper geometry is dictated by the display; stop persisting window bounds while it
+    // spans the screen (same guard the Windows/X11 geometry windows use).
+    mainWindow.__wallpaperGeometry = true;
+    // vibrancy at the desktop layer renders behind the icons (the "wallpaper stuck" AppKit trap);
+    // drop it for the session and restore it on exit if the user had native blur on.
+    if (macWallpaperSavedState.nativeBlurEnabled) {
+      try {
+        mainWindow.setVibrancy(null);
+      } catch (error) {
+        // ignore
+      }
+    }
+    // Enter the full-bleed simple-full-screen frame BEFORE sinking the window: the
+    // all-spaces + FullScreenAuxiliary collection behavior applied by applyMacAmbientLevel
+    // makes macOS treat the window as a full-screen auxiliary surface whose content the
+    // system insets below the menu bar (measured: an empty menu-bar strip on top of the
+    // wallpaper) when it is set while the window is already in simple full screen.
+    applyMacWallpaperFrame();
+    applyMacAmbientLevel();
+    // Hide the Dock while the wallpaper is up when the decision says so (default: only a bottom
+    // Dock, overridable by an explicit user on/off). The window already spans the full display and
+    // a visible Dock draws above it either way.
+    if (shouldMacWallpaperAutohideDock(controller)) {
+      void controller.setDockAutohide(true);
+    }
+    isMacWallpaperInteractionEnabled = store.get(WALLPAPER_FORWARD_MOUSE_SETTING_KEY) !== false;
+    startMacWallpaperInteraction();
+    store.set(WALLPAPER_MODE_SETTING_KEY, true);
+    notifyMacWallpaperModeChanged();
+    scheduleMacWallpaperFrameSettleVerify();
+    return true;
+  } catch (error) {
+    console.warn('[WallpaperMac] enter wallpaper mode failed:', error && error.message);
+    try {
+      exitMacWallpaperMode();
+    } catch (exitError) {
+      // ignore
+    }
+    return false;
+  }
+}
+
+// Entering wallpaper mode while the window is in native (Space-based) full screen used to
+// sink the window while the exit animation was still in flight; Electron's simple-full-screen
+// frame then gets overridden by the tail of the native exit, leaving the window stuck at the

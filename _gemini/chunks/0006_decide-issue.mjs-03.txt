@@ -1,0 +1,79 @@
+            plan.comments.push(renderCloseComment(chosen.reason, { at: nowIso, target: chosen.target, topicDescription: topic?.description, causes: chosen.causes }));
+            plan.close = { reason: chosen.reason, stateReason: chosen.stateReason };
+            return finalizePlan(plan, issue.labels, config);
+        }
+    }
+
+    if (llm?.duplicateOf && candidateNumbers.includes(llm.duplicateOf) && llm.duplicateConfidence >= config.thresholds.relatedConfidence) {
+        related.push(llm.duplicateOf);
+    }
+
+    // ---- 追问 ----
+    const needsErrorLog = llm ? llm.needsErrorLog : previous?.needsErrorLog ?? null;
+    const missing = [];
+    if (isQr) {
+        if (!facts.qr.hasDiagnostics) missing.push('qrDiagnostics');
+    } else if (isBugLike && !providerRequest) {
+        if (facts.effectivelyEmpty) missing.push('description');
+        if (!facts.version) missing.push('version');
+        if (!facts.deployment) missing.push('deployment');
+        if (needsErrorLog === true && !facts.hasErrorLog) missing.push('errorLog');
+    }
+    if (missing.length) plan.labelsAdd.push('needs-info');
+    else plan.labelsRemove.push('needs-info');
+    const infoReceived = !missing.length && Boolean(previous?.missing?.length);
+    const askedAt = missing.length
+        ? (FOLLOWUP_TRIGGERS.has(trigger) || !previous?.askedAt ? nowIso : previous.askedAt)
+        : null;
+
+    // ---- TL;DR ----
+    let tldr = null;
+    if (facts.proseLength >= config.llm.tldrMinChars) {
+        tldr = llm?.tldr ?? (previous?.bodyHash === bodyHash ? previous?.tldr ?? null : null);
+    }
+
+    const reason = llm?.reason ?? previous?.reason ?? null;
+    const relatedUnique = [...new Set(related)].filter(number => number !== issue.number);
+    const state = {
+        kind: 'triage',
+        module,
+        askedAt,
+        missing,
+        needsErrorLog,
+        providerRequest,
+        bodyHash,
+        tldr,
+        diagnosis,
+        reason,
+        manualRuns,
+        updatedAt: nowIso,
+    };
+
+    const hasContent = module || tldr || diagnosis || providerRequest || missing.length || infoReceived || relatedUnique.length;
+    if (hasContent) {
+        plan.upsert = {
+            kind: 'triage',
+            body: renderTriageComment({
+                state,
+                module,
+                moduleDescription: config.modules[module] ?? '',
+                tldr,
+                diagnosis,
+                playbook: config.loginPlaybook,
+                providerRequest,
+                missing,
+                infoReceived,
+                related: relatedUnique,
+                reason,
+                rateLimited,
+            }),
+        };
+    }
+    // 作者后来补了新的诊断报告：triage 评论是原地更新的，不会通知，单独回一条诊断。
+    if (diagnosis && previous && FOLLOWUP_TRIGGERS.has(trigger) && diagnosis.reportHash !== previous.diagnosis?.reportHash) {
+        const section = renderDiagnosisSection(diagnosis, config.loginPlaybook);
+        if (section) plan.comments.push(renderDiagnosisComment({ at: nowIso, reportHash: diagnosis.reportHash, section }));
+    }
+    if (breaker?.tripped) plan.notes.push(`熔断：${breaker.reasons.join('；')}`);
+    return finalizePlan(plan, issue.labels, config);
+}

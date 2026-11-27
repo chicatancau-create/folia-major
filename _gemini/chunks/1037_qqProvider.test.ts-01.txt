@@ -1,0 +1,106 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+// test/unit/onlineMusic/qqProvider.test.ts
+
+const requestMock = vi.hoisted(() => vi.fn());
+const clearSessionMock = vi.hoisted(() => vi.fn());
+const writeSessionValueMock = vi.hoisted(() => vi.fn());
+const searchQQLyricsMock = vi.hoisted(() => vi.fn());
+const fetchQQLyricsMock = vi.hoisted(() => vi.fn());
+const transportState = vi.hoisted(() => ({ hasSession: true }));
+
+vi.mock('@/services/onlineMusic/qqTransport', () => ({
+    getQqTransportAvailability: () => ({ configured: true }),
+    getQqRemoteApiBase: () => 'https://qq.example.test',
+    hasQqSession: () => transportState.hasSession,
+    clearQqSession: clearSessionMock,
+    requestQq: requestMock,
+}));
+
+vi.mock('@/services/onlineMusic/providerStorage', () => ({
+    writeProviderSessionValue: writeSessionValueMock,
+}));
+
+vi.mock('@/utils/lyrics/providers/qqLyricProvider', () => ({
+    searchQQLyrics: searchQQLyricsMock,
+    fetchQQLyrics: fetchQQLyricsMock,
+}));
+
+import { qqProvider, resetQqProviderRuntimeCache } from '@/services/onlineMusic/qqProvider';
+import { normalizeQqCollection, normalizeQqSong, normalizeQqUser } from '@/services/onlineMusic/qqNormalize';
+import { OnlineProviderError } from '@/types/onlineMusic';
+
+// Field shape of the verified `music.search.SearchCgiService` item consumed by the existing QQ search;
+// the identifiers are the public ones documented by the qq-music-api routes.
+const SEARCH_ITEM = {
+    id: 5105918,
+    mid: '003rJSwm3TechU',
+    title: '海阔天空',
+    singer: [{ id: 4558, mid: '0025NhlN2yWrP4', name: 'Beyond' }],
+    album: { id: 8112, mid: '0016l2F430zMux', name: '乐与怒' },
+    file: { media_mid: '001MediaMidFixture' },
+    interval: 326,
+};
+
+// Sanitized GetPlaylistByUin shape captured during account acceptance testing.
+const PLAYLIST_ITEM = {
+    tid: 7,
+    dirId: 201,
+    dirName: '我喜欢',
+    songNum: 2,
+    picUrl: 'https://img.example.test/small.jpg',
+    bigpicUrl: 'https://img.example.test/big.jpg',
+};
+
+// 脱敏后的 `/login/status`（`GetLoginUserInfo`）响应，形状取自真实账号：
+// 账号字段全在 `data.profile.info` 里，顶层只有 errMsg 与几个运营位（挂件、横幅、动态头像入口）。
+// 🔴 整个响应里**没有 musicid / uin**，所以 `id` 只能是空串 —— 那不是映射漏了，是上游这条路由不给。
+const LOGIN_STATUS_RESPONSE = {
+    code: 200,
+    data: {
+        profile: {
+            errMsg: 'OK',
+            identify: 0,
+            info: {
+                nick: '多多绿🍵',
+                logo: 'https://pic6.y.qq.com/qqmusic/avatar/6f4b366b-1739203735/140',
+                hasUnuditLogo: 0,
+                gender: 0,
+                birthday: 0,
+                city: '',
+                singerID: 0,
+                logos: null,
+                isAiLogo: false,
+                bgPic: '',
+            },
+            celebrityInfo: { uin: 0, name: '', pic: '', singerid: 0 },
+            pendantInfo: {
+                staticImg: 'http://y.gtimg.cn/music/common/upload/t_music_pendant_conf/6535071.png',
+                dynamicImg: 'http://y.gtimg.cn/music/common/upload/t_music_pendant_conf/6535071.png',
+                status: 1,
+                id: 478,
+            },
+            aiLogoPortal: { isShow: true, icon: 'https://music-file6.y.qq.com/ocs/ai.png', text: '设置魔法百变头像' },
+            banner: { isShow: true, picOfBanner: 'https://music-file6.y.qq.com/ocs/banner.png' },
+        },
+    },
+};
+
+// 脱敏后的 `/getAlbumInfo`（`fcg_v8_album_info_cp.fcg`）响应：一次同时给出专辑详情与完整曲目表。
+const ALBUM_INFO_RESPONSE = {
+    response: {
+        code: 0,
+        data: {
+            mid: '0016l2F430zMux',
+            id: 8112,
+            name: '乐与怒',
+            aDate: '1993-05-01',
+            company: '华纳音乐',
+            desc: '专辑简介',
+            singerid: 4558,
+            singermid: '0025NhlN2yWrP4',
+            singername: 'Beyond',
+            total: 3,
+            total_song_num: 3,
+            list: [
+                { songid: 1, songmid: 'album-song-1', songname: '海阔天空', albummid: '0016l2F430zMux', interval: 326 },

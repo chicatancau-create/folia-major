@@ -1,0 +1,93 @@
+// Copyright (c) 2026 chthollyphile
+import type { IconNode } from 'lucide-react';
+import { resolveLucideIcon } from '../../../../services/lucideIconResolver';
+import type { Point } from './lineArt';
+
+// src/components/visualizer/lumiere/lineart/iconPaths.ts
+// Lucide 图标 → 折线：取图标的 SVG 节点（path / circle / ellipse / line / rect / polyline / polygon），
+// 弧与贝塞尔按角度 / 分段展平成折线，坐标留在图标自己的 24×24 viewBox 里，交给描线引擎再缩放摆放。
+// 每个图标名只展平一次（模块级缓存），场景构建时直接取。
+
+/** lucide 的 viewBox 边长。 */
+export const ICON_VIEWBOX = 24;
+
+export interface IconPolyline {
+    points: Point[];
+    closed: boolean;
+}
+
+/** 曲线展平的精度：整圆 48 段，贝塞尔每段 12 段。 */
+const CIRCLE_STEPS = 48;
+const CURVE_STEPS = 12;
+
+const num = (value: unknown, fallback = 0) => {
+    const parsed = typeof value === 'number' ? value : Number.parseFloat(String(value ?? ''));
+    return Number.isFinite(parsed) ? parsed : fallback;
+};
+
+const ellipsePoints = (cx: number, cy: number, rx: number, ry: number, steps = CIRCLE_STEPS): Point[] => (
+    Array.from({ length: steps + 1 }, (_, i) => {
+        const a = (i / steps) * Math.PI * 2;
+        return [cx + Math.cos(a) * rx, cy + Math.sin(a) * ry] as Point;
+    })
+);
+
+/** 圆角矩形：四条边 + 四个四分之一圆弧，顺时针闭合。 */
+const rectPoints = (x: number, y: number, w: number, h: number, rxIn: number, ryIn: number): Point[] => {
+    const rx = Math.min(Math.max(0, rxIn), w / 2);
+    const ry = Math.min(Math.max(0, ryIn), h / 2);
+    if (rx <= 0 || ry <= 0) return [[x, y], [x + w, y], [x + w, y + h], [x, y + h], [x, y]];
+    const corner = (cx: number, cy: number, from: number): Point[] => Array.from({ length: 7 }, (_, i) => {
+        const a = from + (i / 6) * (Math.PI / 2);
+        return [cx + Math.cos(a) * rx, cy + Math.sin(a) * ry] as Point;
+    });
+    const points = [
+        ...corner(x + w - rx, y + ry, -Math.PI / 2),
+        ...corner(x + w - rx, y + h - ry, 0),
+        ...corner(x + rx, y + h - ry, Math.PI / 2),
+        ...corner(x + rx, y + ry, Math.PI),
+    ];
+    points.push(points[0]!);
+    return points;
+};
+
+const pointList = (value: unknown): Point[] => {
+    const numbers = String(value ?? '').trim().split(/[\s,]+/).map(Number).filter(Number.isFinite);
+    const points: Point[] = [];
+    for (let i = 0; i + 1 < numbers.length; i += 2) points.push([numbers[i]!, numbers[i + 1]!]);
+    return points;
+};
+
+/** SVG 椭圆弧（端点参数化）→ 折线（不含起点）。按 SVG 规范换成圆心参数化，半径不够时等比放大。 */
+const arcToPoints = (
+    from: Point, rxIn: number, ryIn: number, angleDeg: number, largeArc: boolean, sweep: boolean, to: Point,
+): Point[] => {
+    let rx = Math.abs(rxIn);
+    let ry = Math.abs(ryIn);
+    if (rx === 0 || ry === 0 || (from[0] === to[0] && from[1] === to[1])) return [to];
+    const phi = (angleDeg * Math.PI) / 180;
+    const cos = Math.cos(phi);
+    const sin = Math.sin(phi);
+    const dx = (from[0] - to[0]) / 2;
+    const dy = (from[1] - to[1]) / 2;
+    const x1 = cos * dx + sin * dy;
+    const y1 = -sin * dx + cos * dy;
+    const lambda = (x1 * x1) / (rx * rx) + (y1 * y1) / (ry * ry);
+    if (lambda > 1) {
+        rx *= Math.sqrt(lambda);
+        ry *= Math.sqrt(lambda);
+    }
+    const numerator = rx * rx * ry * ry - rx * rx * y1 * y1 - ry * ry * x1 * x1;
+    const denominator = rx * rx * y1 * y1 + ry * ry * x1 * x1;
+    const factor = (largeArc === sweep ? -1 : 1) * Math.sqrt(Math.max(0, numerator / Math.max(denominator, 1e-12)));
+    const cx1 = (factor * rx * y1) / ry;
+    const cy1 = (-factor * ry * x1) / rx;
+    const cx = cos * cx1 - sin * cy1 + (from[0] + to[0]) / 2;
+    const cy = sin * cx1 + cos * cy1 + (from[1] + to[1]) / 2;
+    const angleOf = (ux: number, uy: number) => Math.atan2(uy, ux);
+    const start = angleOf((x1 - cx1) / rx, (y1 - cy1) / ry);
+    let delta = angleOf((-x1 - cx1) / rx, (-y1 - cy1) / ry) - start;
+    if (sweep && delta < 0) delta += Math.PI * 2;
+    if (!sweep && delta > 0) delta -= Math.PI * 2;
+    const steps = Math.max(2, Math.ceil((Math.abs(delta) / (Math.PI * 2)) * CIRCLE_STEPS));
+    const points: Point[] = [];

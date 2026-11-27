@@ -1,0 +1,75 @@
+    const deviceId = readCookieField(cookie, 'deviceId') || getDefaultDeviceId() || '';
+    const tag = `netease-login#${++seq}`;
+    const entry = {
+      at: startedAt,
+      uri,
+      crypto: options.crypto || '',
+      ipHeader: describeIpHeader(options),
+      deviceIdTail: deviceId ? deviceId.slice(-DEVICE_ID_TAIL_LENGTH) : '',
+      hasMusicU: Boolean(readCookieField(cookie, 'MUSIC_U')),
+      hasMusicA: Boolean(readCookieField(cookie, 'MUSIC_A')),
+      durationMs: null,
+      outcome: { settled: 'pending', status: null, code: null, message: '' },
+      connections: [],
+    };
+    record(entry);
+
+    const finish = (settled, value) => {
+      entry.durationMs = now() - startedAt;
+      entry.outcome = describeOutcome(settled, value);
+      entry.connections = networkRecorder ? networkRecorder.entriesForTag(tag).map(compactConnection) : [];
+      const last = entry.connections[entry.connections.length - 1];
+      logger[settled === 'rejected' ? 'warn' : 'info']('[Netease API] login request', {
+        uri,
+        settled,
+        status: entry.outcome.status,
+        code: entry.outcome.code,
+        message: entry.outcome.message,
+        durationMs: entry.durationMs,
+        ipHeader: entry.ipHeader,
+        deviceIdTail: entry.deviceIdTail,
+        ...(last ? {
+          remote: last.remote ? `${last.remote.address} (IPv${last.remote.family ?? '?'})` : null,
+          connectMs: last.connectMs,
+          tlsMs: last.tlsMs,
+          networkError: last.error,
+        } : {}),
+      });
+    };
+
+    const run = () => Promise.resolve(request(uri, data, options));
+    return (networkRecorder ? networkRecorder.run(tag, run) : run()).then(
+      (result) => {
+        finish('resolved', result);
+        return result;
+      },
+      (error) => {
+        finish('rejected', error);
+        throw error;
+      },
+    );
+  };
+
+  const noteStartup = (patch) => {
+    Object.assign(startup, patch);
+  };
+
+  const snapshot = () => ({
+    capturedAt: now(),
+    startup: { ...startup },
+    network: describeNetwork(networkInterfaces),
+    requests: entries.map(entry => ({
+      ...entry,
+      outcome: { ...entry.outcome },
+      connections: entry.connections.map(connection => ({ ...connection })),
+    })),
+  });
+
+  return { wrapRequest, noteStartup, snapshot };
+}
+
+module.exports = {
+  createNeteaseLoginDiagnostics,
+  describeNetwork,
+  readCookieField,
+};

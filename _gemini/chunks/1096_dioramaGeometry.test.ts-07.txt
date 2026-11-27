@@ -1,0 +1,62 @@
+        const clusters = kinds.map((kind, index) => makeCluster(kind, index));
+        const data = buildDioramaCloudGeometryData(clusters, 512);
+        const worst = Math.max(...kinds.map((kind) => buildDioramaStructuredSurface(kind, 512, 1).spacing));
+
+        // One buffer, one uniform: a fine sphere must not be allowed to alias the tetrahedron beside it.
+        expect(data.spacing).toBeCloseTo(worst, 6);
+    });
+});
+
+describe('Diorama corridor tunnel', () => {
+    it('lays every point on a fixed-radius cylinder centred exactly on the path', () => {
+        const data = buildDioramaCorridorGeometryData([straightSpan(0), straightSpan(8)], 384);
+
+        expect(data.pointCount).toBeGreaterThan(0);
+        for (let i = 0; i < data.pointCount; i += 1) {
+            const offset = i * 3;
+            // Local offset sits on the ring plane at the constant radius.
+            const radius = Math.hypot(data.positions[offset], data.positions[offset + 1], data.positions[offset + 2]);
+            expect(radius).toBeCloseTo(DIORAMA_PARTICLE_CORRIDOR_RADIUS, 4);
+            // Normal is the unit radial (outward tunnel-wall direction).
+            const normalLength = Math.hypot(data.normals[offset], data.normals[offset + 1], data.normals[offset + 2]);
+            expect(normalLength).toBeCloseTo(1, 4);
+            // The tunnel's own radius rides along, so its swell is the same fraction-of-size the clouds
+            // get rather than a world-constant nudge that reads as nothing on a 7.4-unit cylinder.
+            expect(data.scales[i * 3 + 2]).toBeCloseTo(DIORAMA_PARTICLE_CORRIDOR_RADIUS, 4);
+            // Anchor rides the straight path centre (x=y=0) within the mounted span range.
+            expect(data.anchors[offset]).toBeCloseTo(0, 4);
+            expect(data.anchors[offset + 1]).toBeCloseTo(0, 4);
+            expect(data.anchors[offset + 2]).toBeGreaterThanOrEqual(-0.0001);
+            expect(data.anchors[offset + 2]).toBeLessThanOrEqual(16.0001);
+        }
+    });
+
+    /**
+     * THE SEAM. The tunnel's angular coordinate runs 0..2*PI and wraps back to 0. Anything baked per-point
+     * off that raw angle is discontinuous there by construction, and no amount of amplitude tuning hides
+     * it - it is a seam at rest, with the audio muted. aPhase used to be `longitudinal * 1.7 + angle *
+     * 0.35`, which stepped by 2.2 radians across the wrap and drove the whole-body sway, tearing the ring
+     * open at exactly one line down its length. A ring must sway as ONE rigid ring.
+     */
+    it('gives every point on a ring the same phase, so nothing steps across the seam', () => {
+        const data = buildDioramaCorridorGeometryData([straightSpan(0), straightSpan(8)], 384);
+        const byAnchor = new Map<string, Set<number>>();
+        for (let i = 0; i < data.pointCount; i += 1) {
+            const key = data.anchors[i * 3 + 2].toFixed(4);
+            if (!byAnchor.has(key)) byAnchor.set(key, new Set());
+            byAnchor.get(key)!.add(Math.round(data.phases[i] * 1e6));
+        }
+        expect(byAnchor.size).toBeGreaterThan(1);
+        // One distinct phase per ring - i.e. the phase does not vary with the angle at all.
+        byAnchor.forEach((phases) => expect(phases.size).toBe(1));
+    });
+
+    it('measures along the tunnel in the same radius units the clouds field uses', () => {
+        const data = buildDioramaCorridorGeometryData([straightSpan(0), straightSpan(8)], 384);
+        const alongs = new Set<number>();
+        for (let i = 0; i < data.pointCount; i += 1) alongs.add(Math.round(data.waves[i * 2] * 1e4));
+        const sorted = [...alongs].sort((a, b) => a - b).map((v) => v / 1e4);
+
+        // One line of path = DIORAMA_STEP_DISTANCE world units = that many tunnel radii. Sharing the unit
+        // space with the clouds is what lets one set of ripple parameters drive both modes. Two spans
+        // cover two lines, and the coordinate is absolute (pathStart-keyed), so they run 0 -> 2 lines.

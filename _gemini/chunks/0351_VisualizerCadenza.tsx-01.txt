@@ -1,0 +1,102 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { motion, AnimatePresence } from 'framer-motion';
+import { useTranslation } from 'react-i18next';
+import { DEFAULT_CADENZA_TUNING, Line } from '../../../types';
+import { getLineRenderEndTime } from '../../../utils/lyrics/renderHints';
+import { colorWithAlpha, mixColors } from '../colorMix';
+import { isGlowBlurQuantized } from '../../../utils/glowBlurQuantize';
+import { prepareActiveAndUpcoming, useVisualizerRuntime } from '../runtime';
+import { type VisualizerSharedProps } from '../definition';
+import VisualizerShell from '../VisualizerShell';
+import VisualizerSubtitleOverlay from '../VisualizerSubtitleOverlay';
+import { resolveSubtitleFontSizes } from '../subtitleFontSizes';
+import type {
+    AnimatedPlacementState,
+    OverlayWordNodes,
+    PreparedState,
+    PreparedStateCacheContext,
+    WordPlacement,
+} from './cadenzaTypes';
+import {
+    clearOverlayWordNodes,
+    createOverlayWordNodes,
+    syncOverlayGlyphSpans,
+    writeOverlayGlyphShadow,
+    writeOverlayWord,
+} from './cadenzaOverlayNodes';
+import {
+    ACTIVE_PULSE_FREQUENCY,
+    buildDomTextShadow,
+    clamp,
+    getClassicBodyMix,
+    getClassicCharGlow,
+    getClassicGlowEnvelope,
+    getClassicLineEnvelope,
+    getClassicPassedDrift,
+    getWordProgress,
+    getWordStatus,
+    isCJK,
+    mix,
+    resolveLineRenderTiming,
+    splitGraphemes,
+} from './cadenzaEnvelopes';
+import { buildPreparedState } from './cadenzaPreparedState';
+
+// This is the heavy layout mode.
+// The line does not just show up and animate; we first prebuild the active/upcoming lines,
+// run them through pretext, split them into fragments/placements, then mirror those placements into DOM + canvas layers.
+// So when something looks weird here, the bug is usually either in the prepare step or in the placement-to-render sync step.
+//
+// For a single lyric line, the state flow is:
+// waiting -> placements are ready, but keep them dim / offset so the line still feels "not entered".
+// active -> this is the main event, drive beam, glow, emphasis, and body color here.
+// passed -> line already sang, keep some drift and residue so it fades out gracefully instead of snapping away.
+type VisualizerProps = VisualizerSharedProps;
+
+/** Words are drawn waiting first and active last, so the word being sung sits on top. */
+const STATUS_DRAW_ORDER = ['waiting', 'passed', 'active'] as const;
+
+const VisualizerCadenza: React.FC<VisualizerProps> = (props) => {
+    const {
+        currentTime,
+        currentLineIndex,
+        lines,
+        theme,
+        subtitleTheme,
+        audioPower,
+        audioBands,
+        showText = true,
+        cadenzaTuning = DEFAULT_CADENZA_TUNING,
+        lyricsFontScale = 1,
+        subtitleFontScale = 1,
+        subtitleOverlayOpacity,
+        subtitleOverlayBackground,
+        subtitleUpcomingLyricsBlur,
+        isPlayerChromeHidden = false,
+        hideTranslationSubtitle = false,
+        showSubtitleTranslation = true,
+        subtitleContentMode,
+    } = props;
+    const { t } = useTranslation();
+    const [viewport, setViewport] = useState({ width: 0, height: 0 });
+    const containerRef = useRef<HTMLDivElement>(null);
+    const lineLayerRef = useRef<HTMLDivElement>(null);
+    const overlayRef = useRef<HTMLDivElement>(null);
+    const overlayNodesRef = useRef<Map<string, OverlayWordNodes>>(new Map());
+    const textCanvasRef = useRef<HTMLCanvasElement>(null);
+    const animatedPlacementRef = useRef<Map<string, AnimatedPlacementState>>(new Map());
+    const preparedStateCacheRef = useRef<Map<string, PreparedState>>(new Map());
+    const preparedStateCacheContextKeyRef = useRef<string>('');
+    const lastFrameTimeRef = useRef<number | null>(null);
+
+    const {
+        activeLine,
+        recentCompletedLine,
+        upcomingLine,
+        nextLines,
+    } = useVisualizerRuntime({
+        currentTime,
+        currentLineIndex,
+        lines,
+        getLineEndTime: getLineRenderEndTime,
+    });

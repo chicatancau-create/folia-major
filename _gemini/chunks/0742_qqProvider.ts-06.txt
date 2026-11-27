@@ -1,0 +1,95 @@
+        });
+    return channelProbe;
+};
+
+// 前端只显示该 runtime 真正支持的通道：serverless 只有微信，不该显示点进去必定失败的 QQ。
+// 后端只宣告一个通道时回空数组 —— Grid3D 的既有逻辑会直接进单步流程，
+// serverless 用户连选择器都看不到，比多一次无意义的点击更好，且一行 UI 都不用改。
+const getQrLoginMethods = (): QrLoginMethod[] => {
+    void refreshDeclaredChannels();
+    if (!declaredChannels) return QQ_LOGIN_METHODS;
+    const supported = QQ_LOGIN_METHODS.filter(method => declaredChannels?.includes(method.id));
+    return supported.length > 1 ? supported : [];
+};
+
+/** 登录动作必须等能力发现完成，避免启动的二维码通道与弹窗显示的选项来自两个时刻。 */
+const resolveQrLoginMethods = async (): Promise<QrLoginMethod[]> => {
+    await refreshDeclaredChannels(true);
+    return getQrLoginMethods();
+};
+
+const resolveQrLoginMethodId = (methodId?: string): string => {
+    if (methodId) return methodId;
+    const supported = declaredChannels
+        ? QQ_LOGIN_METHODS.filter(method => declaredChannels?.includes(method.id))
+        : [];
+    return supported.length === 1 ? supported[0].id : DEFAULT_QQ_LOGIN_METHOD_ID;
+};
+
+/** 测试用：通道缓存是模块级单例，跨用例必须能清掉。 */
+export const resetQqLoginChannelCache = (): void => {
+    declaredChannels = null;
+    channelProbe = null;
+    channelProbeRetryAt = 0;
+};
+
+// provider 摘要在应用启动时就会被读到，把探测挂在这里，等用户真的打开登录弹窗时结果早已落地，
+// UI 不会先显示两个通道再缩成一个。
+const getAvailability = (): ReturnType<typeof getQqTransportAvailability> => {
+    const availability = getQqTransportAvailability();
+    if (availability.configured) void refreshDeclaredChannels();
+    return availability;
+};
+
+// 后端的会话寿命是 180 秒（qq-music-api 的 `QR_TTL_MS`），前端早 5 秒收手：
+// 二维码失效时用户看到的是可重试的「已过期」，而不是一个还在轮询的死码。
+const QQ_QR_TTL_MS = 175_000;
+
+// qq-music-api 在扫码失败时附带的结构化字段：失败阶段与原因、上游的 HTTP 状态与返回码、退避时长、上一次失败。
+const QR_FAILURE_FIELDS = [
+    'failureStage', 'failureReason', 'upstreamHttpStatus', 'upstreamCode', 'upstreamGlobalCode', 'upstreamSubCode',
+    'retryAfterMs', 'lastFailure',
+] as const;
+
+/** 失败响应的原始字段（原样进诊断时间线）。 */
+const qrFailureDetail = (response: any): Record<string, unknown> => {
+    const detail: Record<string, unknown> = { code: response?.code ?? null };
+    if (typeof response?.message === 'string' && response.message) detail.message = response.message;
+    for (const field of QR_FAILURE_FIELDS) {
+        if (response?.[field] !== undefined) detail[field] = response[field];
+    }
+    return detail;
+};
+
+// 自然过期只认结构化字段：3.1.3 的 failureReason=qr-timeout，或会话已被清掉（过期、取消）时后端回的、
+// 不带任何失败字段的 800。不比对后端文案。
+const isQrNaturalExpiry = (response: any): boolean => (
+    response?.failureReason === 'qr-timeout'
+    || ['failureStage', 'failureReason', 'upstreamCode', 'retryAfterMs'].every(field => response?.[field] === undefined)
+);
+
+// QQ 音乐账号的登录设备数已达上限时凭据交换返回的上游码（与 .github/triage/login-playbook.json 的 qq-device-limit 同一条判定）。
+const QQ_DEVICE_LIMIT_UPSTREAM_CODE = 20279;
+
+// 最近一次要码的时刻：只认这之后的凭据交换记录，主进程环形记录里上一轮的结果不算。
+let qrKeyRequestedAt = 0;
+
+// 登录设备超限的判定。微信通道的凭据交换没有回退，20279 直接出现在响应的 upstreamCode 上。QQ 通道交换失败后
+// 后端会拿 MQTT 凭据再验一次，验证也被拒（code 1000）才失败在 credential-validation，响应里只剩后一次的码；
+// 20279 只在主进程钩子记下的 qq-auth.upstream-result 里，桌面版去那里找本轮最后一次凭据交换。网页版拿不到，按普通失败处理。
+const isQqDeviceLimit = async (response: any): Promise<boolean> => {
+    if (Number(response?.upstreamCode) === QQ_DEVICE_LIMIT_UPSTREAM_CODE) return true;
+    if (response?.failureStage !== 'credential-validation') return false;
+    const getSnapshot = typeof window === 'undefined' ? undefined : window.electron?.getLoginDiagnostics;
+    if (!getSnapshot) return false;
+    try {
+        const snapshot = await getSnapshot('qq');
+        if (snapshot?.providerId !== 'qq') return false;
+        const exchanges = snapshot.authEvents.filter(event => (
+            event.at >= qrKeyRequestedAt
+            && event.event === 'qq-auth.upstream-result'
+            && (event.details as { phase?: unknown } | null)?.phase === 'credential-exchange'
+        ));
+        const last = exchanges[exchanges.length - 1]?.details as { upstreamCode?: unknown } | undefined;
+        return Number(last?.upstreamCode) === QQ_DEVICE_LIMIT_UPSTREAM_CODE;
+    } catch {

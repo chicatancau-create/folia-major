@@ -1,0 +1,116 @@
+      schedule[togen][Math.floor(j / 8)] |= bitnum_intr(d, key_compression[j] - 27, 7 - (j % 8));
+    }
+  }
+
+  return schedule;
+}
+
+/**
+ * 3DES Key Setup. Builds 3 schedules from the 24-byte key.
+ */
+function tripledes_key_setup(key: Uint8Array, mode: number): number[][][] {
+  const key0 = key.subarray(0, 8);
+  const key8 = key.subarray(8, 16);
+  const key16 = key.subarray(16, 24);
+
+  if (mode === 1) { // ENCRYPT
+    return [
+      key_schedule(key0, 1),
+      key_schedule(key8, 0),
+      key_schedule(key16, 1)
+    ];
+  } else { // DECRYPT
+    return [
+      key_schedule(key16, 0),
+      key_schedule(key8, 1),
+      key_schedule(key0, 0)
+    ];
+  }
+}
+
+/**
+ * Encrypts/Decrypts 8-byte block using 3DES.
+ */
+function tripledes_crypt(data: Uint8Array, keySchedule: number[][][]): Uint8Array {
+  let temp = data;
+  for (let i = 0; i < 3; i++) {
+    temp = crypt(temp, keySchedule[i]);
+  }
+  return temp;
+}
+
+/**
+ * Helper to decompress raw deflate data using browser's DecompressionStream.
+ */
+async function decompressDeflate(bytes: Uint8Array): Promise<string> {
+  const ds = new DecompressionStream('deflate');
+  const writer = ds.writable.getWriter();
+  writer.write(new Uint8Array(bytes)).catch(() => {});
+  writer.close().catch(() => {});
+  
+  const reader = ds.readable.getReader();
+  const chunks: Uint8Array[] = [];
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (value) {
+        chunks.push(value);
+      }
+      if (done) {
+        break;
+      }
+    }
+  } catch (error) {
+    if (chunks.length === 0) {
+      throw error;
+    }
+    console.warn('DecompressionStream warning (ignored):', error);
+  } finally {
+    reader.releaseLock();
+  }
+  
+  const totalLength = chunks.reduce((acc, chunk) => acc + chunk.length, 0);
+  const result = new Uint8Array(totalLength);
+  let offset = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return new TextDecoder('utf-8').decode(result);
+}
+
+/**
+ * Decrypts QQ Music QRC lyrics string.
+ * Supports Hex-encoded strings or raw Uint8Array.
+ * Returns plain text XML-formatted QRC string.
+ */
+export async function qrcDecrypt(encryptedHexOrBytes: string | Uint8Array): Promise<string> {
+  let encryptedBytes: Uint8Array;
+  if (typeof encryptedHexOrBytes === 'string') {
+    const hex = encryptedHexOrBytes.trim();
+    encryptedBytes = new Uint8Array(hex.match(/.{1,2}/g)!.map(byte => parseInt(byte, 16)));
+  } else {
+    encryptedBytes = encryptedHexOrBytes;
+  }
+
+  if (encryptedBytes.length === 0) {
+    throw new Error('No data to decrypt');
+  }
+
+  const QRC_KEY = new TextEncoder().encode('!@#)(*$%123ZXC!@!@#)(NHL');
+  const schedule = tripledes_key_setup(QRC_KEY, 0); // 0 = DECRYPT
+
+  const decryptedBytes = new Uint8Array(encryptedBytes.length);
+  for (let i = 0; i < encryptedBytes.length; i += 8) {
+    const block = encryptedBytes.subarray(i, Math.min(i + 8, encryptedBytes.length));
+    let paddedBlock = block;
+    if (block.length < 8) {
+      paddedBlock = new Uint8Array(8);
+      paddedBlock.set(block);
+    }
+    const decryptedBlock = tripledes_crypt(paddedBlock, schedule);
+    decryptedBytes.set(decryptedBlock.subarray(0, block.length), i);
+  }
+
+  return await decompressDeflate(decryptedBytes);
+}

@@ -1,0 +1,91 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+// test/unit/navidrome/navidromeServerPreset.test.ts
+// Docker 预置凭据的优先级：手动配置 > 预置；清除过就不再自动套用；预置配置跟随服务端更新。
+
+const PRESET = { configured: true, serverUrl: 'http://nas:4533/', username: 'family', password: 'pw1' };
+
+const createStorage = () => {
+    const data = new Map<string, string>();
+    return {
+        getItem: (key: string) => data.get(key) ?? null,
+        setItem: (key: string, value: string) => { data.set(key, String(value)); },
+        removeItem: (key: string) => { data.delete(key); },
+        clear: () => data.clear(),
+    };
+};
+
+const loadModules = async () => {
+    vi.resetModules();
+    const service = await import('@/services/navidromeService');
+    const preset = await import('@/services/navidromeServerPreset');
+    return { service, preset };
+};
+
+const stubPresetResponse = (body: unknown) => {
+    const fetchMock = vi.fn(async () => ({ ok: true, json: async () => body }));
+    vi.stubGlobal('fetch', fetchMock);
+    return fetchMock;
+};
+
+describe('navidromeServerPreset', () => {
+    beforeEach(() => {
+        vi.stubGlobal('localStorage', createStorage());
+        vi.stubGlobal('window', { __FOLIA_RUNTIME_CONFIG__: { deployment: 'docker' } });
+    });
+
+    afterEach(() => {
+        vi.useRealTimers();
+        vi.restoreAllMocks();
+        vi.unstubAllGlobals();
+    });
+
+    it('writes the preset into an empty browser and marks it as server-owned', async () => {
+        stubPresetResponse(PRESET);
+        const { service, preset } = await loadModules();
+
+        await expect(preset.applyNavidromeServerPreset()).resolves.toBe('applied');
+        expect(service.getNavidromeConfig()).toEqual({ serverUrl: 'http://nas:4533', username: 'family', passwordHash: 'pw1' });
+        expect(service.getNavidromeConfigOrigin()).toBe('server');
+    });
+
+    it('never overrides a config the user entered by hand', async () => {
+        stubPresetResponse(PRESET);
+        const { service, preset } = await loadModules();
+        service.saveNavidromeConfig({ serverUrl: 'http://other:4533', username: 'me', passwordHash: 'mine' });
+
+        await expect(preset.applyNavidromeServerPreset()).resolves.toBe('skipped');
+        expect(service.getNavidromeConfig()?.serverUrl).toBe('http://other:4533');
+    });
+
+    it('does not hit the network when the preset cannot apply', async () => {
+        const fetchMock = stubPresetResponse(PRESET);
+        const { service, preset } = await loadModules();
+        service.saveNavidromeConfig({ serverUrl: 'http://other:4533', username: 'me', passwordHash: 'mine' });
+        await expect(preset.applyNavidromeServerPreset()).resolves.toBe('skipped');
+
+        service.clearNavidromeConfig();
+        service.dismissNavidromeServerPreset();
+        await expect(preset.applyNavidromeServerPreset()).resolves.toBe('skipped');
+        expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('treats a 403 from the gateway source restriction as no preset', async () => {
+        vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 403, json: async () => ({}) })));
+        const { service, preset } = await loadModules();
+
+        await expect(preset.applyNavidromeServerPreset()).resolves.toBe('skipped');
+        expect(service.getNavidromeConfig()).toBeNull();
+    });
+
+    it('follows the server when a preset-owned config changes', async () => {
+        stubPresetResponse(PRESET);
+        const { service, preset } = await loadModules();
+        service.saveNavidromeConfig({ serverUrl: 'http://nas:4533', username: 'family', passwordHash: 'old' }, 'server');
+
+        await expect(preset.applyNavidromeServerPreset()).resolves.toBe('updated');
+        expect(service.getNavidromeConfig()?.passwordHash).toBe('pw1');
+        await expect(preset.applyNavidromeServerPreset()).resolves.toBe('skipped');
+    });
+
+    it('stays logged out after the user clears the config, until they restore the preset', async () => {

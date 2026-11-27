@@ -1,0 +1,83 @@
+        arrange();
+
+        const result = await loadOnlineSongAudioSource(song, 'high', null);
+
+        expect(result).toMatchObject({ kind: 'failed', failure: { reason, stage: 'resolve-url', providerId: 'kugou' } });
+        expect(updatePrefetchedAudioUrlMock).not.toHaveBeenCalled();
+    });
+
+    it('passes the requested stage through', async () => {
+        sourceMock.mockResolvedValueOnce(null);
+        await expect(loadOnlineSongAudioSource(song, 'high', null, { stage: 'refresh' })).resolves.toMatchObject({
+            kind: 'failed',
+            failure: { stage: 'refresh' },
+        });
+    });
+
+    describe('quiet retries', () => {
+        const networkError = () => new OnlineProviderError('network', 'offline', 'kugou');
+
+        it('retries a network failure and returns the source that follows', async () => {
+            sourceMock.mockRejectedValueOnce(networkError()).mockResolvedValueOnce(okSource);
+            const sleep = vi.fn(async (_ms: number) => { });
+            const onRetrying = vi.fn();
+
+            const result = await loadOnlineSongAudioSource(song, 'high', null, { retry: { isCurrent: () => true, onRetrying, sleep } });
+
+            expect(result).toMatchObject({ kind: 'ok', audioSrc: okSource.url });
+            expect(sourceMock).toHaveBeenCalledTimes(2);
+            expect(sleep.mock.calls).toEqual([[1000]]);
+            expect(onRetrying).toHaveBeenCalledWith(expect.objectContaining({ reason: 'network' }), 1);
+            expect(updatePrefetchedAudioUrlMock).toHaveBeenCalledTimes(1);
+        });
+
+        it('gives up after the policy delays run out', async () => {
+            sourceMock.mockRejectedValue(networkError());
+            const sleep = vi.fn(async (_ms: number) => { });
+
+            const result = await loadOnlineSongAudioSource(song, 'high', null, { retry: { isCurrent: () => true, sleep } });
+
+            expect(result).toMatchObject({ kind: 'failed', failure: { reason: 'network' } });
+            expect(sourceMock).toHaveBeenCalledTimes(3);
+            expect(sleep.mock.calls).toEqual([[1000], [3000]]);
+        });
+
+        it('retries a timeout once', async () => {
+            sourceMock.mockRejectedValue(new OnlineProviderError('timeout', 'slow', 'kugou'));
+            const sleep = vi.fn(async (_ms: number) => { });
+
+            await loadOnlineSongAudioSource(song, 'high', null, { retry: { isCurrent: () => true, sleep } });
+
+            expect(sourceMock).toHaveBeenCalledTimes(2);
+            expect(sleep.mock.calls).toEqual([[2000]]);
+        });
+
+        it('stops as soon as the request is no longer current', async () => {
+            sourceMock.mockRejectedValue(networkError());
+            let current = true;
+            const sleep = vi.fn(async (_ms: number) => { current = false; });
+
+            const result = await loadOnlineSongAudioSource(song, 'high', null, { retry: { isCurrent: () => current, sleep } });
+
+            expect(result).toMatchObject({ kind: 'failed', failure: { reason: 'network' } });
+            expect(sourceMock).toHaveBeenCalledTimes(1);
+            expect(sleep).toHaveBeenCalledTimes(1);
+        });
+
+        it('does not retry a stale request at all', async () => {
+            sourceMock.mockRejectedValue(networkError());
+            const sleep = vi.fn(async (_ms: number) => { });
+            const onRetrying = vi.fn();
+
+            await loadOnlineSongAudioSource(song, 'high', null, { retry: { isCurrent: () => false, onRetrying, sleep } });
+
+            expect(sourceMock).toHaveBeenCalledTimes(1);
+            expect(sleep).not.toHaveBeenCalled();
+            expect(onRetrying).not.toHaveBeenCalled();
+        });
+
+        it.each([
+            ['unknown', () => sourceMock.mockResolvedValue(null)],
+            ['auth', () => sourceMock.mockRejectedValue(new OnlineProviderError('auth-required', 'no', 'kugou'))],
+        ] as const)('does not retry %s', async (_label, arrange) => {
+            arrange();

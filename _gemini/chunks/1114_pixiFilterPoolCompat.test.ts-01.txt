@@ -1,0 +1,98 @@
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { MockInstance } from 'vitest';
+import * as pixi from 'pixi.js';
+import { installPixiFilterPoolCompat } from '@/components/visualizer/pixiFilterPoolCompat';
+
+// test/unit/visualizer/pixiFilterPoolCompat.test.ts
+// Exercise real Pixi pools and bind groups without needing a WebGL context.
+type FilterSystem = pixi.FilterSystem & { init: () => void };
+const SCREEN = 991001;
+const OTHER_SCREEN = 991002;
+let systems: FilterSystem[];
+let warn: MockInstance<typeof console.warn>;
+
+/** Simulates the last filter pass with the actual texture and sampler change listeners. */
+const createSystem = () => {
+    const system = new pixi.FilterSystem({} as pixi.WebGLRenderer) as FilterSystem;
+    system.init();
+    systems.push(system);
+    const group = (system as unknown as { _globalFilterBindGroup: pixi.BindGroup })._globalFilterBindGroup;
+    const bind = (texture: pixi.Texture) => {
+        group.setResource(texture.source, 1);
+        group.setResource(texture.source.style, 2);
+        group.setResource(texture.source, 3);
+    };
+    return { system, group, bind };
+};
+
+interface FilterStackCompat {
+    _filterStack: { inputTexture: pixi.Texture }[];
+    _filterStackIndex: number;
+}
+
+/**
+ * A filter system with just enough renderer for push() to claim pooled input textures. pop()
+ * stands in for the real one minus the draw: it releases the entry and returns its input.
+ */
+const createPushSystem = () => {
+    const viewport = { width: 0, height: 0 };
+    const renderer = {
+        type: pixi.RendererType.WEBGL,
+        renderTarget: {
+            renderSurface: {},
+            renderTarget: { colorTexture: { source: { resolution: 1, antialias: false, ...viewport } } },
+            rootViewPort: viewport,
+            bind: () => {},
+            finishRenderPass: () => {},
+        },
+        globalUniforms: { push: () => {}, pop: () => {} },
+    };
+    const system = new pixi.FilterSystem(renderer as unknown as pixi.WebGLRenderer) as FilterSystem;
+    system.init();
+    systems.push(system);
+    const stack = system as unknown as FilterStackCompat;
+    // Only the fields push() reads; a real Filter would compile its program against a canvas.
+    const filter = {
+        enabled: true,
+        resolution: 1,
+        padding: 0,
+        antialias: 'off',
+        clipToViewport: true,
+        blendRequired: false,
+        compatibleRenderers: pixi.RendererType.WEBGL,
+    };
+    const frame = (width: number, height: number) => {
+        Object.assign(viewport, { width, height });
+        Object.assign(renderer.renderTarget.renderTarget.colorTexture.source, viewport);
+        return {
+            filterEffect: { filters: [filter], filterArea: new pixi.Rectangle(0, 0, width, height) },
+            container: { worldTransform: new pixi.Matrix(), renderGroup: { cacheToLocalTransform: null } },
+        } as unknown as pixi.FilterInstruction;
+    };
+    const pop = () => {
+        stack._filterStackIndex -= 1;
+        const texture = stack._filterStack[stack._filterStackIndex]!.inputTexture;
+        pixi.TexturePool.returnTexture(texture);
+        return texture;
+    };
+    return { system, frame, pop };
+};
+
+const expectUnbound = (group: pixi.BindGroup) => {
+    expect(group.getResource(1)).toBe(pixi.Texture.EMPTY.source);
+    expect(group.getResource(2)).toBe(pixi.Texture.EMPTY.source.style);
+    expect(group.getResource(3)).toBe(pixi.Texture.EMPTY.source);
+};
+
+describe('Pixi 8.21.0 filter pool compatibility', () => {
+    beforeAll(() => installPixiFilterPoolCompat(pixi));
+    beforeEach(() => {
+        systems = [];
+        pixi.TexturePool.clear();
+        pixi.TexturePool.setScreenSize(SCREEN, 301, 201);
+        warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    });
+    afterEach(() => {
+        systems.forEach(system => system.destroy());
+        pixi.TexturePool.removeScreen(SCREEN);
+        pixi.TexturePool.removeScreen(OTHER_SCREEN);

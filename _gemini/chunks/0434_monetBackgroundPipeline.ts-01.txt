@@ -1,0 +1,118 @@
+import { colorWithAlpha, parseColorChannels } from '../colorMix';
+import type { MonetBackgroundImage, MonetBackgroundTuning, Theme } from '../../../types';
+
+// src/components/visualizer/monet/monetBackgroundPipeline.ts
+// Builds and caches the static Monet poster background so the visualizer only recomputes when inputs change.
+const MONET_BACKGROUND_WIDTH = 1920;
+const MONET_BACKGROUND_HEIGHT = 1080;
+const monetBackgroundCache = new Map<string, Promise<string | null>>();
+
+interface BuildMonetBackgroundOptions {
+    coverUrl?: string | null;
+    monetBackgroundImage?: MonetBackgroundImage | null;
+    theme: Theme;
+    tuning: MonetBackgroundTuning;
+}
+
+interface RgbChannels {
+    r: number;
+    g: number;
+    b: number;
+}
+
+const FALLBACK_DARK: RgbChannels = { r: 10, g: 10, b: 12 };
+const FALLBACK_LIGHT: RgbChannels = { r: 245, g: 245, b: 245 };
+
+const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
+const mix = (from: number, to: number, amount: number) => from + (to - from) * amount;
+const luminanceOf = (r: number, g: number, b: number) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
+
+export const resolveWashEndpoints = (
+    background: RgbChannels,
+    primary: RgbChannels,
+) => {
+    const backgroundLuminance = luminanceOf(background.r, background.g, background.b);
+    const primaryLuminance = luminanceOf(primary.r, primary.g, primary.b);
+
+    return backgroundLuminance <= primaryLuminance
+        ? { shadow: background, highlight: primary }
+        : { shadow: primary, highlight: background };
+};
+
+const resolveSourceUrl = ({
+    coverUrl,
+    monetBackgroundImage,
+    tuning,
+}: Pick<BuildMonetBackgroundOptions, 'coverUrl' | 'monetBackgroundImage' | 'tuning'>) => (
+    tuning.backgroundSource === 'uploaded-global'
+        ? monetBackgroundImage?.url ?? coverUrl ?? null
+        : coverUrl ?? monetBackgroundImage?.url ?? null
+);
+
+const loadImage = async (src: string): Promise<HTMLImageElement> => {
+    const image = new Image();
+    if (src.startsWith('http://') || src.startsWith('https://')) {
+        image.crossOrigin = 'anonymous';
+    }
+    image.decoding = 'async';
+    
+    // Create a promise for the fallback load event
+    const loadPromise = new Promise<void>((resolve, reject) => {
+        image.onload = () => resolve();
+        image.onerror = () => reject(new Error(`Failed to load image: ${src}`));
+    });
+
+    image.src = src;
+
+    try {
+        await image.decode();
+    } catch (e) {
+        // Fallback to waiting for onload if decode() fails or is unsupported
+        await loadPromise;
+    }
+    
+    return image;
+};
+
+const resolveCanvasImageDimension = (
+    image: CanvasImageSource,
+    dimension: 'width' | 'height',
+    fallback: number,
+) => {
+    const dimensions = image as CanvasImageSource & Partial<Record<'width' | 'height', unknown>>;
+    const value = dimensions[dimension];
+    return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+};
+
+const drawCoverCropped = (
+    context: CanvasRenderingContext2D,
+    image: CanvasImageSource,
+    width: number,
+    height: number,
+) => {
+    const imageWidth = resolveCanvasImageDimension(image, 'width', width);
+    const imageHeight = resolveCanvasImageDimension(image, 'height', height);
+    if (!imageWidth || !imageHeight) {
+        return;
+    }
+
+    const scale = Math.max(width / imageWidth, height / imageHeight);
+    const drawWidth = imageWidth * scale;
+    const drawHeight = imageHeight * scale;
+    const offsetX = (width - drawWidth) / 2;
+    const offsetY = (height - drawHeight) / 2;
+    context.drawImage(image, offsetX, offsetY, drawWidth, drawHeight);
+};
+
+const resolveThemeChannel = (color: string, fallback: RgbChannels): RgbChannels => {
+    const parsed = parseColorChannels(color);
+    return parsed
+        ? {
+            r: clamp(parsed.r, 0, 255),
+            g: clamp(parsed.g, 0, 255),
+            b: clamp(parsed.b, 0, 255),
+        }
+        : fallback;
+};
+
+export const resolveWashColor = (

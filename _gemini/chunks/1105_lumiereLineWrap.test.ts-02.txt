@@ -1,0 +1,85 @@
+            const xs = wrapped.points.filter((_, index) => rows[index] === r).map(point => point.x);
+            const half = (HERO * (1 + SPACING)) / 2;
+            expect(Math.min(...xs) - half).toBeCloseTo(-(Math.max(...xs) + half), 1);
+        }
+    });
+
+    it('标点黏着：逗号跟着前一个词，前引号跟着后一个词，都不会落到另一行', () => {
+        for (const text of ['我们慢慢走回去，星河与风一起', '他说「风会带走名字」然后离开']) {
+            const { flow: [[, wrapped]] } = flow(text);
+            const rows = linesOf(wrapped, 0);
+            const chars = Array.from(text);
+            chars.forEach((char, index) => {
+                if (char === '，' || char === '」') expect(rows[index], `${text} ${char}`).toBe(rows[index - 1]);
+                if (char === '「') expect(rows[index], `${text} ${char}`).toBe(rows[index + 1]);
+            });
+        }
+    });
+
+    it('竖排两列：右起（第一列在右），列距固定', () => {
+        const { flow: [, [, wrapped]] } = flow(TEXT, ['迷失在', '无边际', '这幽深的', '森林']);
+        expect(wrapped.lines).toBe(2);
+        const columns = linesOf(wrapped, 1);
+        const xs = [0, 1].map(c => wrapped.spots.find((_, index) => columns[index] === c)!.x);
+        expect(xs[0]).toBeGreaterThan(xs[1]!);
+        expect(xs[0]! - xs[1]!).toBeCloseTo(COLUMN_PITCH * HERO);
+        expect(columns[0]).toBe(0);
+        expect(columns[11]).toBe(1);
+    });
+
+    it('折开后中心对齐：竖排各列的中心在同一条横线上，横排各行的中心在同一条竖线上', () => {
+        // 词长 3 / 3 / 4 / 4，均衡断开是 6 + 8：两段不一样长，才看得出是顶端对齐还是居中。
+        const text = '迷失在无边际这幽深的森林啊呀';
+        const segments = ['迷失在', '无边际', '这幽深的', '森林啊呀'];
+        const { flow: [[, rows], [, columns]] } = flow(text, segments);
+        const centers = (variant: LineVariant, orient: 0 | 1) => {
+            const lineOf = linesOf(variant, orient);
+            return [0, 1].map(line => {
+                const along = variant.points.filter((_, index) => lineOf[index] === line).map(point => (orient === 0 ? point.x : point.y));
+                return { count: along.length, center: (Math.min(...along) + Math.max(...along)) / 2 };
+            });
+        };
+        for (const [variant, orient] of [[columns, 1], [rows, 0]] as const) {
+            expect(variant.lines).toBe(2);
+            const [first, second] = centers(variant, orient);
+            expect(first!.count).not.toBe(second!.count);
+            expect(first!.center).toBeCloseTo(0, 3);
+            expect(second!.center).toBeCloseTo(0, 3);
+        }
+    });
+
+    it('最多两行：再长也只折成两行（之后由窗口整体缩小）', () => {
+        const text = '我听见远方的海潮一遍一遍拍打着沉默的礁石和灯塔我听见远方的海潮一遍一遍拍打着沉默的礁石和灯塔';
+        const { flow: [[, wrapped], [, column]] } = flow(text);
+        expect(wrapped.lines).toBe(2);
+        expect(column.lines).toBe(2);
+    });
+
+    it('只有一个词折不开：折行版与单行版相同', () => {
+        const { flow: [[single, wrapped]] } = flow('森林', ['森林']);
+        expect(wrapped.lines).toBe(1);
+        expect(wrapped.along).toBeCloseTo(single.along);
+    });
+
+    it('单个词比行长上限还长时才拆字', () => {
+        const text = 'supercalifragilistic love';
+        const whole = flow(text, undefined, LIMITS).flow[0][1];
+        const rowsWhole = linesOf(whole, 0);
+        // 不拆：长词整个在第一行，love 在第二行。
+        expect(new Set(rowsWhole.slice(0, 20)).size).toBe(1);
+        const limit = HERO * 6;
+        const split = flow(text, undefined, { horizontal: limit, vertical: limit }).flow[0][1];
+        const rowsSplit = linesOf(split, 0);
+        expect(new Set(rowsSplit.slice(0, 20)).size).toBe(2);
+    });
+});
+
+describe('折行的判断与放进画框', () => {
+    it('单行先缩到 SINGLE_MIN_FIT，还放不下才折；邻行本来就小，很少需要折', () => {
+        const { flow: [horizontal] } = flow('我们慢慢走回去，星河与风一起落在很远很远的地方');
+        const natural = horizontal[0].along;
+        expect(shouldWrap(horizontal, natural * SINGLE_MIN_FIT * 1.01, 1)).toBe(false);
+        expect(shouldWrap(horizontal, natural * SINGLE_MIN_FIT * 0.99, 1)).toBe(true);
+        expect(shouldWrap(horizontal, natural * SINGLE_MIN_FIT * 0.99, 0.52)).toBe(false);
+        expect(fitScale(natural, natural * 0.9)).toBeCloseTo(0.9);
+        expect(fitScale(natural, natural * 2)).toBe(1);

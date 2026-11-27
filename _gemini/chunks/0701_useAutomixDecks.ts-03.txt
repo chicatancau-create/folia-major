@@ -1,0 +1,74 @@
+    audioRef: MutableRefObject<HTMLAudioElement | null>;
+    audioContextRef: MutableRefObject<AudioContext | null>;
+    /**
+     * Playback key of the track the app has committed to, updated synchronously by playSong.
+     *
+     * Separate from `currentSong` on purpose. See handleActiveDeckPlaying: the state and the ref
+     * disagree for exactly as long as it takes React to commit, and the deck can start playing
+     * inside that window.
+     */
+    currentSongKeyRef: MutableRefObject<string | number | null>;
+    /** Only ever read to freeze the picture across a transition - see `transitionDisplay`. */
+    coverUrl: string | null;
+    loopMode: StageLoopMode;
+    /** False when blending is switched off, or while another subsystem owns playback. */
+    isEnabled: boolean;
+    /** Which strategy plans each song change, and the crossfade mode's length setting. */
+    transition: TransitionSettings;
+    /** Runs the queue's normal advance, exactly as the end of a track would. */
+    onAdvanceTrack: () => void;
+    /**
+     * A deck finished playing a whole track out - the blended equivalent of an `ended` event, which a
+     * faded track never fires. Given the track pinned to that deck and the deck's own source, so the
+     * media cache is written for the song that just left rather than the one arriving. See the settle
+     * branch in `onTailSrcChange`.
+     */
+    onDeckPlayedOut?: (song: SongResult, audioSrc: string | null) => void;
+    /**
+     * Reads a local track's raw bytes from its own file, for separating a next-up local song whose
+     * head has no prefetch URL and never enters the online media cache. Null for online tracks or an
+     * unreachable local file. Resolved by App, which owns the local library.
+     */
+    getLocalStemBytes?: (song: SongResult) => Promise<ArrayBuffer | null>;
+};
+
+export function useAutomixDecks({
+    audioRef,
+    audioContextRef,
+    currentSongKeyRef,
+    coverUrl,
+    loopMode,
+    isEnabled,
+    transition,
+    onAdvanceTrack,
+    onDeckPlayedOut,
+    getLocalStemBytes,
+}: UseAutomixDecksParams) {
+    // Read here rather than passed in. Plain reads of the same store App.tsx was reading from, so
+    // the values are identical within a render - this does not touch the advance ordering the note
+    // further down describes.
+    const audioSrc = usePlaybackStore(state => state.audioSrc);
+    const currentSong = usePlaybackStore(state => state.currentSong);
+    const lyrics = usePlaybackStore(state => state.lyrics);
+    const duration = usePlaybackStore(state => state.duration);
+    const playQueue = usePlaybackStore(state => state.playQueue);
+    const playerState = usePlaybackStore(state => state.playerState);
+    const audioQuality = useAudioSettingsStore(state => state.audioQuality);
+
+    const [activeDeck, setActiveDeck] = useState<AutomixDeckId>('A');
+    const [tailSrc, setTailSrc] = useState<string | null>(null);
+    /**
+     * What the app should still be SHOWING, while internally it has already moved on.
+     *
+     * A transition starts by advancing the queue, because that is what loads and starts the next track -
+     * so from the arm onwards `currentSong`, the lyrics and the progress bar all belong to the arriving
+     * track, seconds before anybody hears it arrive. The listener is still hearing the old song and
+     * reading the new one's title.
+     *
+     * Held rather than deferred. Moving the advance itself is the obvious fix and does not work: for
+     * anything already in the media cache `playSong` mints a fresh blob URL, so `warmSrc` is null for
+     * those tracks and the advance is the ONLY thing that ever gives the incoming deck a source. Deferring
+     * it would leave that deck silent for the whole blend. What is safe to defer is the picture, which is
+     * this.
+     */
+    // Lives in usePlaybackStore so the display layer can be derived anywhere, not just where this

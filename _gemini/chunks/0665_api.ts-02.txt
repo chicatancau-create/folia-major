@@ -1,0 +1,79 @@
+        throw new Error(settled.error ?? 'folium-call-failed');
+    }
+    return settled.result as T;
+};
+
+const createStorage = (modId: string, context: FoliumContextKind): FoliumStorage => {
+    if (context !== 'main') {
+        return Object.freeze({
+            get: () => unavailable('storage', context),
+            set: () => unavailable('storage', context),
+            has: () => unavailable('storage', context),
+            delete: () => unavailable('storage', context),
+            keys: () => unavailable('storage', context),
+        }) as FoliumStorage;
+    }
+    return Object.freeze({
+        get: <T>(key: string) => unwrap<T | null>(invokeModStorage(modId, 'get', key)).then((value) => value ?? undefined),
+        set: (key: string, value: unknown) => unwrap<void>(invokeModStorage(modId, 'set', key, value)).then(() => undefined),
+        has: (key: string) => unwrap<boolean>(invokeModStorage(modId, 'has', key)),
+        delete: (key: string) => unwrap<void>(invokeModStorage(modId, 'delete', key)).then(() => undefined),
+        keys: () => unwrap<string[]>(invokeModStorage(modId, 'keys')),
+    }) as FoliumStorage;
+};
+
+/*
+ * A namespace whose properties exist only for mods that opted in. Reading a
+ * name the mod did not declare throws a pointed error instead of returning
+ * undefined, so a missing manifest entry is found on first use.
+ */
+const gatedNamespace = (
+    label: string,
+    available: Record<string, unknown>,
+    allowed: (name: string) => boolean,
+    denial: (name: string) => string,
+): Readonly<Record<string, unknown>> => new Proxy(Object.freeze({ ...available }), {
+    get: (target, property) => {
+        if (typeof property !== 'string') return undefined;
+        if (!allowed(property)) throw new Error(denial(property));
+        if (!(property in target)) throw new Error(`${label}-unknown:${property}`);
+        return (target as Record<string, unknown>)[property];
+    },
+});
+
+export interface FoliumClientApiOptions {
+    context: FoliumContextKind;
+    /** Host internals, present only in the main window (loaded lazily there). */
+    internals: Record<string, unknown> | null;
+    /** Experimental surfaces by opt-in name. Empty in Folium 1.0. */
+    experimental?: Record<string, unknown>;
+}
+
+export const createFoliumClientApi = (mod: ModRuntimeInfo, options: FoliumClientApiOptions): FoliumClientApi => {
+    const { context } = options;
+    const modId = mod.id;
+    const optedIn = new Set(mod.experimental ?? []);
+
+    const inert = (name: keyof FoliumRegistries) => context !== 'main' && UI_ONLY_REGISTRIES.has(name);
+    const registries = Object.freeze({
+        visualizers: bindRegistry(visualizersRegistry, modId, inert('visualizers')),
+        tunings: bindRegistry(tuningsRegistry, modId, inert('tunings')),
+        commands: bindRegistry(commandsRegistry, modId, inert('commands')),
+        backgrounds: bindRegistry(backgroundsRegistry, modId, inert('backgrounds')),
+        // Painting over the player page is declared up front (trust dialog lists it).
+        stageLayers: Object.freeze({
+            register: (def: Parameters<typeof stageLayersRegistry.register>[1]) => {
+                if (!mod.permissions.includes('ui.stage')) {
+                    throw new Error('permission-denied:ui.stage');
+                }
+                return inert('stageLayers') ? noopHandle(modId, def?.id) : stageLayersRegistry.register(modId, def);
+            },
+        }),
+        // The handle carries the section's values so the mod can read what the user set.
+        settingsSections: Object.freeze({
+            register: (def: FoliumSettingsSectionDef): FoliumSettingsSectionHandle => {
+                const handle = settingsSectionsRegistry.register(modId, def);
+                const stored = settingsSectionsRegistry.get(handle.id);
+                return Object.freeze({ ...handle, params: stored!.def.access });
+            },
+        }),

@@ -1,0 +1,133 @@
+// src/components/visualizer/sonnet/sonnetPosterBlocksLayout.ts
+// PV-style zone flow: emphasis words (hero / semi-hero) own fixed zones, and the
+// remaining supports fill the space between zones in strict reading order, so the
+// composition looks chaotic in size but never folds the reader's eye back.
+export interface SonnetPosterBlockBox {
+    isHero: boolean;
+    isSemiHero: boolean;
+    displayText: string;
+    verticalDisplayText?: string;
+    verticalMeasuredWidth?: number;
+    verticalMeasuredHeight?: number;
+    verticalFontScale?: number;
+    fontScale: number;
+    measuredWidth: number;
+    measuredHeight: number;
+    x: number;
+    y: number;
+    rotation: number;
+    vertical: boolean;
+    layoutDirection: 'horizontal' | 'vertical';
+    enterX: number;
+    enterY: number;
+}
+
+export interface SonnetPosterBlocksPlan<T extends SonnetPosterBlockBox> {
+    placements: T[];
+    width: number;
+    height: number;
+    gap: number;
+}
+
+type FlowOrientation = 'horizontal' | 'vertical';
+
+interface FlowItem<T extends SonnetPosterBlockBox> {
+    kind: 'zone' | 'group';
+    zone?: T;
+    group?: T[];
+}
+
+interface FlowRect {
+    u: number;
+    v: number;
+    uSize: number;
+    vSize: number;
+}
+
+interface FlowPlacement<T extends SonnetPosterBlockBox> {
+    box: T;
+    rect: FlowRect;
+    scale: number;
+    vertical: boolean;
+}
+
+// A zone followed by a support group reserves the flow-start side of the lines it
+// spans, so following supports wrap beside it while keeping scan order.
+interface ZoneFloat {
+    extent: number;
+    vBottom: number;
+}
+
+const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
+
+// Splits the reading sequence into emphasis zones and runs of supports.
+const partitionFlowItems = <T extends SonnetPosterBlockBox>(boxes: T[]): FlowItem<T>[] => {
+    const items: FlowItem<T>[] = [];
+    let group: T[] = [];
+    boxes.forEach(box => {
+        if (box.isHero || box.isSemiHero) {
+            if (group.length > 0) items.push({ kind: 'group', group });
+            group = [];
+            items.push({ kind: 'zone', zone: box });
+        } else {
+            group.push(box);
+        }
+    });
+    if (group.length > 0) items.push({ kind: 'group', group });
+    return items;
+};
+
+interface FlowSpace {
+    orientation: FlowOrientation;
+    u: number;
+    v: number;
+}
+
+// Maps a flow-space rect to screen coordinates. In the vertical variant columns
+// progress right-to-left, matching traditional Japanese typesetting.
+const flowToScreen = (
+    space: FlowSpace,
+    rect: FlowRect,
+    canvas: { x: number; y: number; width: number; height: number },
+) => {
+    if (space.orientation === 'horizontal') {
+        return {
+            x: canvas.x + rect.u,
+            y: canvas.y + rect.v,
+            width: rect.uSize,
+            height: rect.vSize,
+        };
+    }
+    return {
+        x: canvas.x + canvas.width - rect.v - rect.vSize,
+        y: canvas.y + rect.u,
+        width: rect.vSize,
+        height: rect.uSize,
+    };
+};
+
+interface FlowAttempt<T extends SonnetPosterBlockBox> {
+    placements: FlowPlacement<T>[];
+    vTotal: number;
+}
+
+// Lays out the whole shot once at a given global scale. Always returns the
+// attempt (even when the stack overflows the canvas) so the caller can pick the
+// first fitting scale or emergency-fit the last one — boxes must never be left
+// unplaced at the origin.
+const attemptFlowLayout = <T extends SonnetPosterBlockBox>(
+    boxes: T[],
+    space: FlowSpace,
+    globalScale: number,
+    chipGap: number,
+    lineGap: number,
+    seed: number,
+): FlowAttempt<T> => {
+    const items = partitionFlowItems(boxes);
+    const placements: FlowPlacement<T>[] = [];
+    const floats: ZoneFloat[] = [];
+    let vCursor = 0;
+    let ownBandOnEndSide = ((seed >> 1) & 1) === 1;
+
+    // Screen dims at the current scale, choosing the vertical column orientation
+    // only when the shot is vertical and precise column measurements exist.

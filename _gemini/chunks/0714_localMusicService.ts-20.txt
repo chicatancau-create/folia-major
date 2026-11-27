@@ -1,0 +1,85 @@
+    // Only root imports have persisted directory handles. Derived child folders
+    // should resync through their imported root folder handle.
+    const rootFolderName = folderName.split('/')[0] || folderName;
+    const importedSongs = await importFolder(rootFolderName);
+
+    // If user cancelled (empty array), return null to indicate cancellation
+    if (importedSongs.length === 0) {
+        return null;
+    }
+
+    return importedSongs;
+}
+
+function getLocalSongRootFolderName(song: LocalSong): string | null {
+    const sourcePath = song.folderName || song.filePath;
+    const rootFolderName = sourcePath.split('/')[0]?.trim();
+    return rootFolderName || null;
+}
+
+// Resyncs all imported local roots once, even when the song list contains nested folders.
+export async function resyncAllFolders(): Promise<LocalSong[] | null> {
+    const allSongs = await getLocalSongs();
+    const handles = await getDirHandles();
+    const rootFolderNames = Array.from(new Set(
+        [...Object.keys(handles), ...allSongs
+            .map(getLocalSongRootFolderName)
+            .filter((rootFolderName): rootFolderName is string => Boolean(rootFolderName))]
+    ));
+
+    if (rootFolderNames.length === 0) {
+        return null;
+    }
+
+    const importedSongs: LocalSong[] = [];
+    for (const rootFolderName of rootFolderNames) {
+        const rootSongs = await importFolder(rootFolderName);
+        importedSongs.push(...rootSongs);
+    }
+
+    return importedSongs;
+}
+
+// Clear the app's ignore flag and rescan immediately; disk ignore rules still apply.
+export async function clearFolderIgnore(folderName: string): Promise<void> {
+    const rootFolderName = normalizeLocalFolderPath(folderName).split('/')[0];
+    const dirHandle = await getImportDirectoryHandle(rootFolderName);
+    if (!dirHandle) return;
+    return runLocalFolderMutation(async () => {
+        await setLocalFolderIgnored(folderName, false);
+        await importFolderContents(dirHandle, rootFolderName);
+    });
+}
+
+// Delete all songs from a specific folder (and its nested children)
+export function deleteFolderSongs(folderName: string): Promise<void> {
+    return runLocalFolderMutation(() => deleteFolderContents(folderName));
+}
+
+async function deleteFolderContents(folderName: string): Promise<void> {
+    folderName = normalizeLocalFolderPath(folderName);
+    if (!folderName.includes('/')) return removeImportedRootContents(folderName);
+    await setLocalFolderIgnored(folderName, true);
+    // Get all local songs
+    const allSongs = await getLocalSongs();
+
+    // Filter songs that belong to this folder OR are nested under it
+    const songsToDelete = allSongs.filter(song =>
+        song.folderName === folderName || (song.folderName && song.folderName.startsWith(`${folderName}/`))
+    );
+
+    const songIdsToDelete = songsToDelete.map(song => song.id);
+    songIdsToDelete.forEach(id => {
+        fileHandleMap.delete(id);
+        localCoverAssetRequestMap.delete(id);
+        songsWithoutEmbeddedCover.delete(id);
+    });
+    await Promise.all([
+        dbDeleteLocalSongs(songIdsToDelete),
+        ...songIdsToDelete.map(id => removeCachedCover(`cover_local_${id}`)),
+    ]);
+    await removeDeletedSongIdsFromPlaylists(songIdsToDelete);
+
+    notifyLocalMusicUpdated();
+    console.log(`[LocalMusic] Deleted ${songsToDelete.length} songs from folder tree: ${folderName}`);
+}

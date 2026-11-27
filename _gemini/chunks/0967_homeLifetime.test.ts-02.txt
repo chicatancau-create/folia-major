@@ -1,0 +1,84 @@
+    it('leaving the home releases everything: coming back reads again', async () => {
+        const { resources, getUserAlbums, navidromeAlbums, loadTrees } = createResources();
+        mountSurface(resources, 'albums');
+        await flush();
+        const navidromeCalls = navidromeAlbums.mock.calls.length;
+
+        releaseLibraryHomeResources(resources);
+        expect(resources.favoriteAlbums.getSnapshot()).toMatchObject({ owner: null, loaded: false, data: [] });
+        mountSurface(resources, 'albums');
+        await flush();
+        expect(getUserAlbums).toHaveBeenCalledTimes(2);
+        expect(navidromeAlbums.mock.calls.length).toBeGreaterThan(navidromeCalls);
+        expect(loadTrees).toHaveBeenCalledTimes(2);
+    });
+
+    it('leaving the Navidrome or local tab makes that tab read again next time; online tabs stay', async () => {
+        const { resources, getUserAlbums, navidromeAlbums, loadTrees } = createResources();
+        mountSurface(resources, 'albums');
+        await flush();
+        const navidromeCalls = navidromeAlbums.mock.calls.length;
+
+        invalidateLeftHomeTab(resources, 'albums', 'playlist');
+        mountSurface(resources, 'albums');
+        await flush();
+        expect(getUserAlbums).toHaveBeenCalledTimes(1);
+        expect(navidromeAlbums).toHaveBeenCalledTimes(navidromeCalls);
+
+        invalidateLeftHomeTab(resources, 'navidrome', 'local');
+        invalidateLeftHomeTab(resources, 'local', 'local');
+        await resources.navidromeOverview.ensure();
+        await resources.localDirectoryTrees.ensure(songs);
+        expect(navidromeAlbums.mock.calls.length).toBeGreaterThan(navidromeCalls);
+        expect(loadTrees).toHaveBeenCalledTimes(1);
+
+        invalidateLeftHomeTab(resources, 'local', 'radio');
+        await resources.localDirectoryTrees.ensure(songs);
+        expect(loadTrees).toHaveBeenCalledTimes(2);
+    });
+});
+
+describe('ensure on the page-scoped resources', () => {
+    it('the Navidrome overview reads once until invalidated, and an explicit load always reads', async () => {
+        const deps = navidromeDeps();
+        const overview = createNavidromeHomeLibrary(deps);
+        const calls = () => (deps.getPlaylists as ReturnType<typeof vi.fn>).mock.calls.length;
+        await Promise.all([overview.ensure(), overview.ensure()]);
+        expect(calls()).toBe(1);
+        await overview.load();
+        expect(calls()).toBe(2);
+        await overview.ensure();
+        expect(calls()).toBe(2);
+        overview.invalidate();
+        await overview.ensure();
+        expect(calls()).toBe(3);
+    });
+
+    it('the folder trees read again only for a new library array or after invalidation', async () => {
+        const loadTrees = vi.fn(async () => []);
+        const trees = createLocalDirectoryTrees({ loadTrees });
+        await Promise.all([trees.ensure(songs), trees.ensure(songs)]);
+        expect(loadTrees).toHaveBeenCalledTimes(1);
+        // 服务自己读曲库的重读（恢复忽略目录之后）不改变「按哪份曲库读过」。
+        await trees.load();
+        await trees.ensure(songs);
+        expect(loadTrees).toHaveBeenCalledTimes(2);
+        await trees.ensure([...songs]);
+        expect(loadTrees).toHaveBeenCalledTimes(3);
+        trees.invalidate();
+        await trees.ensure(songs);
+        expect(loadTrees).toHaveBeenCalledTimes(4);
+    });
+});
+
+describe('directory open / close', () => {
+    const store = () => useLibraryDirectorySessionStore.getState();
+    beforeEach(() => useLibraryDirectorySessionStore.setState({ sessions: {}, openDirectoryKey: null }));
+
+    it('opening the directory that is already open keeps its session (another suite takes over)', () => {
+        store().openDirectory('home:local:folders');
+        store().setQuery('home:local:folders', 'alpha');
+        store().setSelected('home:local:folders', ['a', 'b'], true);
+        store().setVisibilityMode('home:local:folders', 'manage');
+
+        store().openDirectory('home:local:folders');

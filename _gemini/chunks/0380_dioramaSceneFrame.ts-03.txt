@@ -1,0 +1,59 @@
+        + Math.abs(damped.accent.b - damped.primary.b);
+    _sungTint.copy(damped.accent);
+    if (tintSeparation < 0.4) {
+        const deficit = 1 - tintSeparation / 0.4;
+        const primaryLum = (damped.primary.r + damped.primary.g + damped.primary.b) / 3;
+        const accentLum = (damped.accent.r + damped.accent.g + damped.accent.b) / 3;
+        const targetLum = primaryLum > 0.5 ? accentLum * (1 - 0.5 * deficit) : accentLum + (1 - accentLum) * 0.55 * deficit;
+        _neutral.setRGB(targetLum, targetLum, targetLum);
+        _sungTint.lerp(_neutral, deficit);
+    }
+    // The gradient's DEEP anchor: a darker, hue-PRESERVING (multiply, not HSL - HSL would
+    // amplify channel noise into a fake hue) version of the sung-tint. The sung glyphs are
+    // dyed from the plain primary toward this, so the wave carries a deep, saturated,
+    // same-family colour that no palette washes out. The 强 tier makes the anchor deeper.
+    const gradHot01 = Math.min(1, Math.max(0, (gradientStrength - 0.1) / 1.4));
+    _gradDeep.copy(_sungTint).multiplyScalar(0.8 - 0.18 * gradHot01);
+
+    activeLineUnits.forEach((unit, i) => {
+        const baseMat = planes.baseMats[i];
+        if (!baseMat || !lightVals || !soulVals) return;
+        const isCurrent = now >= unit.startTime && now < unit.endTime;
+        const sung = now >= unit.endTime;
+        const span = Math.max(unit.endTime - unit.startTime, 0.001);
+        const sungMix = sung ? 1 : isCurrent ? clamp01((now - unit.startTime) / span) : 0;
+
+        // Shared sung-state envelope: swells fast while this unit is sung, trails off after.
+        // It TIMES all three effects, but colour is written exactly once below.
+        lightVals[i] = stepEnvelope(lightVals[i], isCurrent ? 1 : 0, 14, 4.5, delta);
+
+        // 渐变跟唱 energy for this unit (its OWN follow-sing computation, alive with the other
+        // two effects off): a bounded wake that peaks as the unit is sung and relaxes to zero
+        // behind the singing - a wave travelling through the line, leaving each word back at its
+        // base colour. Unsung glyphs are untouched (energy 0).
+        const gradientEnergy = resolveGradientEnergy(now, unit) * gradientStrength;
+
+        // BASE REVEAL (always on): dim while unsung, sweeping to full as the unit is sung.
+        // The gradient effect adds a small opacity lift on top.
+        baseMat.opacity = Math.min(
+            1,
+            (UNSUNG_UNIT_OPACITY + (ACTIVE_LINE_OPACITY - UNSUNG_UNIT_OPACITY) * sungMix + 0.08 * Math.min(1, gradientEnergy)) * life
+        );
+
+        // ---- UNIFIED sung-colour state: the fill colour is computed exactly ONCE ----
+        // Glow and soul only READ this colour below (never re-dye), so stacking never double-
+        // deepens or over-saturates - and it is what makes them follow a keyword's own colour
+        // instead of glowing in the ordinary sung tint around AI-coloured glyphs.
+        //
+        // ONE base, ONE target, ONE interpolation driven by this unit's own sung progress:
+        //   unsung -> exactly damped.primary       sung -> target       after -> back to primary
+        // 关键字着色 changes only the TARGET. An AI keyword is a HIDDEN colour: it is not a
+        // resting colour and must never appear before the singing arrives, or a line shows its
+        // own answers ahead of itself. It emerges only as the unit is sung, everything else
+        // dyes toward the same colour, and it decays back to the plain lyric colour behind the
+        // singing. Ordinary units keep the shared sung tint as their target, exactly as before.
+        const unitTarget = keywordUnitColors.get(i)
+            ?? (gradientIntensity > 0 ? _gradDeep : _sungTint);
+        // 渐变跟唱 times the dye when it is on (a pure, one-way function of this unit's own
+        // start/end - so a keyword emerges, peaks and decays with the word itself, and a seek
+        // or a loop recomputes it from the clock). Otherwise the shared baseline envelope does.

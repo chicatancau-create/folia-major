@@ -1,0 +1,87 @@
+const localAlbum: LocalGridViewCollectionDescriptor = { source: 'local', id: 'al', name: 'Album', type: 'album', songIds: [], entityId: 'e-al' };
+const naviPlaylist: NavidromeGridViewCollectionDescriptor = { source: 'navidrome', id: 'np', name: 'Navi', type: 'playlist', editable: true };
+const naviAlbum: NavidromeGridViewCollectionDescriptor = { source: 'navidrome', id: 'na', name: 'Navi Album', type: 'album' };
+
+const fakeOmni = (overrides: Partial<CollectionMutationOmni> = {}) => ({
+    canEditCollectionTracks: vi.fn(() => true),
+    canSubscribeCollection: vi.fn(() => true),
+    getSubscriptionStatus: vi.fn(async () => false),
+    subscribe: vi.fn(async () => {}),
+    likeSong: vi.fn(async () => {}),
+    updateCollectionTracks: vi.fn(async () => {}),
+    dislikeSong: vi.fn(async (): Promise<{ replacement?: SongResult; limitReached?: boolean }> => ({})),
+    getRecommendationHistoryDates: vi.fn(async () => ['2024-01-02']),
+    getRecommendationHistorySongs: vi.fn(async () => [onlineSong('h-0'), onlineSong('h-1')]),
+    getDailySongs: vi.fn(async () => [onlineSong('fresh-0')]),
+    ...overrides,
+});
+
+const fakePort = () => {
+    const port = {
+        local: {
+            removePlaylistSongs: vi.fn(async () => {}),
+            refresh: vi.fn(async () => {}),
+            renamePlaylist: vi.fn(async () => {}),
+            deletePlaylist: vi.fn(async () => {}),
+            deleteFolder: vi.fn(async () => {}),
+            resyncFolder: vi.fn(async () => {}),
+            resyncAllFolders: vi.fn(async () => {}),
+            exportPlaylist: vi.fn(async () => {}),
+            editEntity: vi.fn(),
+            organizeFolder: vi.fn(),
+            matchSong: vi.fn(),
+        },
+        navidrome: {
+            availablePlaylists: [{ id: 'np', name: 'Navi' }],
+            removePlaylistSongs: vi.fn(async (_playlistId: string, _rawIndexes: number[]) => {}),
+            renamePlaylist: vi.fn(async () => {}),
+            deletePlaylist: vi.fn(async () => {}),
+            addToPlaylist: vi.fn(async () => {}),
+            createPlaylist: vi.fn(async () => {}),
+        },
+        onCollectionMutated: vi.fn(async () => {}),
+        notifyFavoriteAlbumsChanged: vi.fn(),
+    };
+    return port satisfies LibraryMutationPort;
+};
+
+/** 一次取完的在线资源（首页里允许重复条目，与上游一致）；缓存写入记账。 */
+const onlineResource = async (descriptor: OnlineGridViewCollectionDescriptor, tracks: SongResult[]) => {
+    const writes: Array<{ tracks: SongResult[]; snapshotTime: number }> = [];
+    const page: OmniPage<SongResult> = { items: tracks, total: tracks.length, hasMore: false, nextOffset: tracks.length };
+    const resource = createOnlineCollectionResource('k', {
+        getCollectionTracks: vi.fn(async () => page),
+        getCollectionDetail: vi.fn(async () => null),
+        getPersonalFm: vi.fn(async () => []),
+        getDailySongs: vi.fn(async () => tracks),
+        readCache: vi.fn(async () => ({ tracks: [], snapshotTime: 0, schemaVersion: 0 })),
+        writeCache: vi.fn(async (_key, written, snapshotTime) => { writes.push({ tracks: written, snapshotTime }); }),
+        wait: async () => {},
+    });
+    resource.ensure(descriptor, {});
+    await settle();
+    return { resource, writes };
+};
+
+const navidromeResource = async (tracks: SongResult[]) => {
+    const resource = createNavidromeCollectionResource('k', vi.fn(async () => tracks));
+    resource.ensure(naviPlaylist, {});
+    await settle();
+    return resource;
+};
+
+const setup = ({
+    descriptor,
+    resource,
+    omni = fakeOmni(),
+    port = fakePort(),
+    currentUserId = 'u1',
+}: {
+    descriptor: LibraryCollectionDescriptor;
+    resource: CollectionResource | null;
+    omni?: ReturnType<typeof fakeOmni>;
+    port?: ReturnType<typeof fakePort>;
+    currentUserId?: string | null;
+}) => {
+    const removeCacheEntry = vi.fn(async (_key: string) => {});
+    const controller = createCollectionMutationController({ descriptor, resource, port, currentUserId, omni, removeCacheEntry });

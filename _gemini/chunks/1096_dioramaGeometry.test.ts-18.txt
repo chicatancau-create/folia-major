@@ -1,0 +1,74 @@
+        const points = moteOf(writeOne(2), 2);
+        const radii = points.map(([x, y]) => Math.hypot(x, y / 0.64));
+        const depths = points.map(([, , z]) => z);
+        const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
+        const rBar = mean(radii);
+        const dBar = mean(depths);
+        const cov = mean(radii.map((r, i) => (r - rBar) * (depths[i] - dBar)));
+        const correlation = cov / (
+            Math.sqrt(mean(radii.map((r) => (r - rBar) ** 2)))
+            * Math.sqrt(mean(depths.map((d) => (d - dBar) ** 2)))
+        );
+        expect(Math.abs(correlation)).toBeLessThan(0.3);
+    });
+
+    it('keeps every resident mote within a bounded distance of the read head', () => {
+        // The regression this layer exists for: the field it replaced laid the WHOLE song out at once, so
+        // motes hundreds of units away stacked up behind perspective into one bright far knot while the
+        // camera had almost nothing near it. A window that cannot reach past its own line count cannot
+        // do that, whatever the song's length.
+        const frames = buildDioramaPath(60, 'mote-window');
+        const circ = 8;
+        const rad = 4;
+        const buffer = new Float32Array(DIORAMA_MOTE_WINDOW_LINES * circ * rad * 3);
+        const head = 20;
+        for (let line = head - DIORAMA_MOTE_LINES_BEHIND; line <= head + DIORAMA_MOTE_LINES_AHEAD; line += 1) {
+            writeDioramaMoteLine(buffer, frames[line], line, circ, rad, 'mote-window');
+        }
+        const anchor = frames[head].position;
+        let farthest = 0;
+        let near = 0;
+        for (let i = 0; i < buffer.length; i += 3) {
+            const distance = Math.hypot(buffer[i] - anchor.x, buffer[i + 1] - anchor.y, buffer[i + 2] - anchor.z);
+            farthest = Math.max(farthest, distance);
+            if (distance <= 15) near += 1;
+        }
+        // Window reach + the shell radius, and nothing beyond it.
+        expect(farthest).toBeLessThan((DIORAMA_MOTE_LINES_AHEAD + 1) * DIORAMA_STEP_DISTANCE + 8);
+        // ...and the near band is where the motes actually are, which is the other half of the bug.
+        expect(near).toBeGreaterThan(circ * rad * 2);
+    });
+});
+
+describe('Diorama tuning migration', () => {
+    it('fills geometry defaults (including the new mode) for legacy saved tuning', () => {
+        expect(resolveStoredDioramaTuning({ showParticles: false }).geometryVisibility)
+            .toEqual(DEFAULT_DIORAMA_GEOMETRY_VISIBILITY);
+        expect(resolveStoredDioramaTuning({
+            geometryVisibility: { ...DEFAULT_DIORAMA_GEOMETRY_VISIBILITY, rings: false },
+        })).toEqual({
+            ...DEFAULT_DIORAMA_TUNING,
+            geometryVisibility: { ...DEFAULT_DIORAMA_GEOMETRY_VISIBILITY, rings: false },
+        });
+        expect(resolveStoredDioramaTuning({
+            geometryVisibility: { ...DEFAULT_DIORAMA_GEOMETRY_VISIBILITY, mode: 'corridor' },
+        }).geometryVisibility.mode).toBe('corridor');
+    });
+
+    it('fills and clamps the point-cloud density for older or invalid settings', () => {
+        expect(resolveStoredDioramaTuning({}).particleDensity).toBe(DEFAULT_DIORAMA_TUNING.particleDensity);
+        expect(resolveStoredDioramaTuning({ particleDensity: 64 }).particleDensity)
+            .toBe(DIORAMA_PARTICLE_DENSITY_MIN);
+        expect(resolveStoredDioramaTuning({ particleDensity: DIORAMA_PARTICLE_DENSITY_MAX + 100 }).particleDensity)
+            .toBe(DIORAMA_PARTICLE_DENSITY_MAX);
+    });
+
+    it('fills and clamps whole-cloud scale and glow settings', () => {
+        const defaults = resolveStoredDioramaTuning({});
+        const clamped = resolveStoredDioramaTuning({
+            particleScale: DIORAMA_PARTICLE_SCALE_MAX + 2,
+            particleGlowEnabled: false,
+            particleGlowIntensity: DIORAMA_PARTICLE_GLOW_INTENSITY_MAX + 2,
+        });
+
+        expect(defaults.particleScale).toBe(DEFAULT_DIORAMA_TUNING.particleScale);

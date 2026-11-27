@@ -1,0 +1,80 @@
+    await expect(tui(page)).toHaveCount(1);
+    await expect(tui(page).locator('[data-tui-title]')).toHaveText('All Songs');
+    await expect(tui(page).locator('[data-tui-row="0"]')).toContainText('Midnight Train');
+    await expect(rendererSwitch(page)).toHaveAttribute('data-placement', 'collection');
+
+    // 返回点页头的 [← Back]：集合视图顶上让出了桌面版标题栏的拖拽区（h-8），按钮中心处命中的是按钮自己，
+    // 而不是盖在窗口最上面的拖拽区（P3.4 时它被盖住，只能用 Esc；Esc 返回由行为探针覆盖）。
+    const back = tui(page).locator('[data-tui-back]');
+    await expect(back).toBeVisible();
+    expect(await back.evaluate(button => {
+        const rect = button.getBoundingClientRect();
+        const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+        return Boolean(hit && button.contains(hit));
+    })).toBe(true);
+    await back.click();
+    await expect(tui(page)).toHaveCount(0);
+    await expect(home).toBeVisible();
+    await expect(focusedRow).toHaveCount(1);
+    await expect(focusedRow).toContainText('All Songs');
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    await page.keyboard.press('ArrowDown');
+    await expect(rows.nth(1)).toHaveAttribute('aria-selected', 'true');
+});
+
+test('typing filters the TUI through the command palette, and --play reaches the real player', async ({ page }) => {
+    await openAllSongs(page);
+    await switchTo(page, 'tui');
+    await expect(tui(page)).toHaveCount(1);
+
+    await typeUntilFilterOpens(page, 'm');
+    await filterInput(page).fill('midnight --play');
+    await expect(tui(page).locator('[data-tui-filter]')).toContainText('midnight');
+    await page.keyboard.press('Enter');
+
+    await expect.poll(async () => (await playbackSnapshot(page)).currentSongName).toBe('Midnight Train');
+    expect((await playbackSnapshot(page)).queueLength).toBe(1);
+});
+
+test('Ctrl+Enter in the TUI plays the whole scope through the real playback port', async ({ page }) => {
+    await openAllSongs(page);
+    await switchTo(page, 'tui');
+    await expect(tui(page).locator('[data-tui-row="0"]')).toHaveAttribute('aria-selected', 'true');
+
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    await page.keyboard.press('Control+Enter');
+
+    await expect.poll(async () => (await playbackSnapshot(page)).currentSongName).toBe('Midnight Train');
+    expect((await playbackSnapshot(page)).queueLength).toBe(1);
+});
+
+// 真实应用里 TUI 的变更：Navidrome 歌单里按 Delete，经真实的变更端口（navidromeApi.updatePlaylist）
+// 发出按原始下标的删除，TUI 立即少一行、焦点落到下一行。歌单内容与删除由这里的路由应答（其余端点仍走 mockNavidromeApi）。
+test('Delete in the TUI removes a Navidrome playlist entry through the real mutation port', async ({ page }) => {
+    await installBaseState(page, { neteaseMode: 'logged-in', navidromeEnabled: true });
+    await mockNeteaseApi(page, 'logged-in');
+    await mockNavidromeApi(page);
+    let entries = ['tui-song-1', 'tui-song-2', 'tui-song-3'];
+    const removals: string[][] = [];
+    await page.route(`${NAVIDROME_SERVER}/rest/**`, async route => {
+        const url = new URL(route.request().url());
+        const endpoint = url.pathname.replace('/rest/', '');
+        const respond = (body: object) => route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ 'subsonic-response': { status: 'ok', ...body } }),
+        });
+        if (endpoint === 'getPlaylist') {
+            await respond({
+                playlist: {
+                    id: 'playlist-main',
+                    name: 'Workspace Rotation',
+                    owner: navidromeFixtures.config.username,
+                    songCount: entries.length,
+                    duration: 600,
+                    entry: entries.map((id, index) => ({
+                        id,
+                        isDir: false,
+                        title: `TUI Track ${id.slice(-1)}`,
+                        album: 'Aurora Echoes',
+                        albumId: 'album-aurora',

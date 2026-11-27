@@ -1,0 +1,82 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+    detectOpenAICompatibleProvider,
+    rejectsOpenAICompatibleParameter,
+    resetOpenAICompatibleCapabilities,
+    sendOpenAICompatibleRequest,
+} from '../../../shared/openAICompatibleRequest.mjs';
+import { segmentLyricLines } from '../../../shared/lyricSegmentationService.mjs';
+import { handleGenerateOpenAITheme } from '../../../worker/generate-theme_openai';
+
+// Compatibility negotiation is transport-only; feature-specific reasoning policy stays at callers.
+
+const send = (body: Record<string, unknown>, fetchImpl: typeof fetch, provider = 'generic') => (
+    sendOpenAICompatibleRequest({
+        apiUrl: 'https://endpoint.example.test/v1',
+        provider,
+        body,
+        init: { method: 'POST' },
+        fetchImpl,
+    })
+);
+
+beforeEach(() => resetOpenAICompatibleCapabilities());
+afterEach(() => vi.unstubAllGlobals());
+
+describe('provider detection', () => {
+    it('uses the endpoint hostname rather than the configured model name', () => {
+        expect(detectOpenAICompatibleProvider('https://proxy.example.test/v1')).toBe('generic');
+        expect(detectOpenAICompatibleProvider('https://api.openai.com/v1')).toBe('openai');
+        expect(detectOpenAICompatibleProvider('https://api.deepseek.com/v1')).toBe('deepseek');
+    });
+});
+
+describe('parameter rejection evidence', () => {
+    it('accepts structured OpenAI and Pydantic parameter locations', () => {
+        expect(rejectsOpenAICompatibleParameter(400, JSON.stringify({
+            error: { message: 'Unsupported parameter', param: 'response_format', code: 'unsupported_parameter' },
+        }), 'response_format')).toBe(true);
+        expect(rejectsOpenAICompatibleParameter(422, JSON.stringify({ detail: [{
+            type: 'extra_forbidden', loc: ['body', 'thinking'], msg: 'Extra inputs are not permitted',
+        }] }), 'thinking')).toBe(true);
+        expect(rejectsOpenAICompatibleParameter(
+            422, 'type=extra_forbidden loc=response_format', 'response_format',
+        )).toBe(true);
+    });
+
+    it('does not mistake an echoed request body for the rejected parameter', () => {
+        const text = 'Invalid parameter: temperature. Request body: '
+            + '{"response_format":{"type":"json_object"},"max_tokens":8192}';
+        expect(rejectsOpenAICompatibleParameter(400, text, 'response_format')).toBe(false);
+        expect(rejectsOpenAICompatibleParameter(400, text, 'max_tokens')).toBe(false);
+    });
+});
+
+describe('bounded capability negotiation', () => {
+    it('remembers the successful token field after one explicit fallback', async () => {
+        const bodies: any[] = [];
+        const fetchImpl = vi.fn(async (_url, init) => {
+            const body = JSON.parse(String(init?.body));
+            bodies.push(body);
+            return body.max_tokens !== undefined
+                ? Response.json({ error: { message: 'Unsupported parameter', param: 'max_tokens', code: 'unsupported_parameter' } }, { status: 400 })
+                : Response.json({ choices: [] });
+        });
+        const body = { model: 'model', max_tokens: 8192 };
+
+        await send(body, fetchImpl as typeof fetch);
+        await send(body, fetchImpl as typeof fetch);
+
+        expect(bodies.map((item) => item.max_tokens !== undefined ? 'max_tokens' : 'max_completion_tokens'))
+            .toEqual(['max_tokens', 'max_completion_tokens', 'max_completion_tokens']);
+    });
+
+    it('caches explicit response-format rejection but never retries rate limits', async () => {
+        const bodies: any[] = [];
+        const fetchImpl = vi.fn(async (_url, init) => {
+            const body = JSON.parse(String(init?.body));
+            bodies.push(body);
+            return body.response_format
+                ? Response.json({ error: { message: 'response_format is not supported' } }, { status: 400 })
+                : Response.json({ choices: [] });
+        });

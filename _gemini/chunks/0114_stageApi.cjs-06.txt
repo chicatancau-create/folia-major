@@ -1,0 +1,119 @@
+      offset = currentIndex >= 0 ? Math.max(0, currentIndex - Math.floor(limit / 2)) : 0;
+    }
+
+    if (length <= 0) {
+      offset = 0;
+    } else if (around === 'current') {
+      offset = Math.min(offset, Math.max(0, length - limit));
+    } else {
+      offset = Math.min(offset, length);
+    }
+
+    return { offset, limit };
+  };
+
+  const getStagePlayerPlaybackKey = (snapshot) => {
+    if (!snapshot) {
+      return '';
+    }
+
+    return JSON.stringify({
+      playbackContext: snapshot.playbackContext,
+      playerState: snapshot.playerState,
+      positionMs: snapshot.playerState === 'PAUSED' ? snapshot.positionMs : null,
+    });
+  };
+
+  const broadcastStageEvent = (channel) => {
+    const mainWindow = getMainWindow();
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      return;
+    }
+
+    mainWindow.webContents.send(channel, buildStageStatus());
+  };
+
+  const sendStagePlayerWebSocketEvent = (socket, event, payload = buildStagePlayerStatus()) => {
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+
+    socket.send(JSON.stringify({
+      event,
+      ...payload,
+    }));
+    return true;
+  };
+
+  const broadcastStagePlayerWebSocketEvent = (event, payload = buildStagePlayerStatus()) => {
+    for (const socket of stagePlayerWebSockets) {
+      sendStagePlayerWebSocketEvent(socket, event, payload);
+    }
+  };
+
+  const closeStagePlayerWebSockets = (code = 1001, reason = 'Stage player socket closed.') => {
+    for (const socket of stagePlayerWebSockets) {
+      try {
+        socket.close(code, reason);
+      } catch (error) {
+        logStage('warn', 'Failed to close a Stage player WebSocket.', error);
+      }
+    }
+    stagePlayerWebSockets.clear();
+
+    if (stagePlayerWebSocketServer) {
+      try {
+        stagePlayerWebSocketServer.close();
+      } catch (error) {
+        logStage('warn', 'Failed to close Stage player WebSocket server.', error);
+      }
+      stagePlayerWebSocketServer = null;
+    }
+  };
+
+  const publishStagePlayerSnapshot = (snapshot, options = {}) => {
+    const previousSnapshot = stagePlayerSnapshot;
+    stagePlayerSnapshot = normalizeStagePlayerSnapshot(snapshot);
+    const nextTrackKey = getStagePlayerTrackKey(stagePlayerSnapshot);
+    const nextQueueKey = getStagePlayerQueueKey(stagePlayerSnapshot);
+    const nextPlaybackKey = getStagePlayerPlaybackKey(stagePlayerSnapshot);
+    const status = buildStagePlayerStatus();
+    const forcePlaybackEvent = options && options.forcePlaybackEvent === true;
+
+    if (stagePlayerTrackKey !== null && stagePlayerTrackKey !== nextTrackKey) {
+      broadcastStagePlayerWebSocketEvent('TRACK_CHANGED', buildStagePlayerTrackEvent());
+    } else if (stagePlayerQueueKey !== null && stagePlayerQueueKey !== nextQueueKey) {
+      broadcastStagePlayerWebSocketEvent('QUEUE_UPDATED', buildStagePlayerQueueEvent(previousSnapshot));
+    } else if (forcePlaybackEvent || (stagePlayerPlaybackKey !== null && stagePlayerPlaybackKey !== nextPlaybackKey)) {
+      broadcastStagePlayerWebSocketEvent('PLAYBACK_UPDATED', buildStagePlayerTime());
+    }
+
+    stagePlayerTrackKey = nextTrackKey;
+    stagePlayerQueueKey = nextQueueKey;
+    stagePlayerPlaybackKey = nextPlaybackKey;
+    return status;
+  };
+
+  const rejectStageWebSocketUpgrade = (socket, statusCode, message) => {
+    socket.write(`HTTP/1.1 ${statusCode} ${message}\r\nConnection: close\r\n\r\n`);
+    socket.destroy();
+  };
+
+  const handleStageWebSocketUpgrade = (req, socket, head) => {
+    const requestUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    if (requestUrl.pathname !== '/stage/player/ws') {
+      rejectStageWebSocketUpgrade(socket, 404, 'Not Found');
+      return;
+    }
+
+    if (!isStageEnabled()) {
+      rejectStageWebSocketUpgrade(socket, 503, 'Service Unavailable');
+      return;
+    }
+
+    if (!matchesStageBearerToken(req, requestUrl)) {
+      rejectStageWebSocketUpgrade(socket, 401, 'Unauthorized');
+      return;
+    }
+
+    if (!stagePlayerWebSocketServer) {

@@ -1,0 +1,81 @@
+        if (!path.resolve(out).startsWith(path.resolve(staging) + path.sep)) {
+            throw new Error(`refusing zip entry outside staging: ${name}`);
+        }
+        await fsp.mkdir(path.dirname(out), { recursive: true });
+        await fsp.writeFile(out, body);
+    }
+    if (process.platform !== 'win32') await fsp.chmod(path.join(staging, ...RUNTIME_BIN), 0o755);
+
+    await fsp.rm(home, { recursive: true, force: true });
+    await fsp.rename(staging, home);
+};
+
+const createModelStore = ({ getModelsDirs, getDownloadDir, onProgress, onChanged }) => {
+    const dirs = () => (getModelsDirs?.() ?? []).filter(Boolean);
+
+    /**
+     * The manifest as it applies to this machine - see `downloadables`.
+     *
+     * Read when the store is BUILT rather than when this module is imported. At module scope it is
+     * evaluated the moment anything requires this file, which in production is indistinguishable
+     * and under test is a whole class of silent wrongness: a suite that rewrites the manifest to
+     * describe stand-in weights got the real hashes anyway, because the fold had already happened.
+     * The app builds one store, so this costs one pass over three objects.
+     */
+    const ENTRIES = downloadables(manifest);
+
+    /** Only ever something this machine can install, so no caller has to check `supported`. */
+    const modelBy = (name) => ENTRIES.find(entry => entry.name === name && entry.supported) ?? null;
+
+    /** Where this entry is installed, or null. A model is a file; the runtime is a directory. */
+    const installedPath = (entry) => (entry.unpack
+        ? resolveRuntimeDir(dirs())
+        : resolveModelFile(dirs(), entry.name));
+
+    /** name -> AbortController, so a download in flight can be called off. */
+    const running = new Map();
+
+    const report = (event) => {
+        try { onProgress?.(event); } catch { /* a closed window is not news */ }
+    };
+
+    /**
+     * Streams one model in, hashing as it goes, and only then puts it where the worker looks.
+     *
+     * Written to a `.part` file and renamed, because the alternative is a half-file sitting under
+     * the real name: resolveModelFile would find it, the settings page would call the model
+     * installed, and onnxruntime would be handed a truncated graph.
+     */
+    const downloadTo = async (model, url, target, signal) => {
+        const host = new URL(url).host;
+        const controller = new AbortController();
+        const abort = () => controller.abort(new Error('canceled'));
+        signal?.addEventListener('abort', abort, { once: true });
+        // Covers the headers only. A mirror doing a cold pull of 166MB from its origin is slow, not
+        // dead, and a budget spanning the transfer judged exactly that case wrong once already.
+        let deadline = setTimeout(() => controller.abort(new Error('no response')), RESPOND_TIMEOUT_MS);
+
+        const part = `${target}.part`;
+        try {
+            const response = await fetch(url, { redirect: 'follow', signal: controller.signal });
+            clearTimeout(deadline);
+            deadline = null;
+            if (!response.ok) return `${host}: ${response.status} ${response.statusText}`;
+
+            const total = Number(response.headers.get('content-length')) || model.bytes;
+            const hash = createHash('sha256');
+            const handle = await fsp.open(part, 'w');
+            let received = 0;
+            let announced = 0;
+            try {
+                for await (const chunk of response.body) {
+                    hash.update(chunk);
+                    await handle.write(chunk);
+                    received += chunk.length;
+                    const now = Date.now();
+                    if (now - announced >= PROGRESS_INTERVAL_MS) {
+                        announced = now;
+                        report({ name: model.name, status: 'downloading', received, total, host });
+                    }
+                }
+            } finally {

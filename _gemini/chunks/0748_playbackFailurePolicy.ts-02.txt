@@ -1,0 +1,97 @@
+    const base = PLAYBACK_FAILURE_POLICY[failure.reason];
+    const message = getPlaybackFailureMessage(failure);
+    let policy: PlaybackFailurePolicy = {
+        ...base,
+        messageKey: message.key,
+        ...(message.params ? { messageParams: message.params } : {}),
+    };
+
+    // 未配置 / 需要桌面版：重试不会变好，只留“跳过”。
+    if (failure.reason === 'service-unavailable' && failure.transient === false) {
+        policy = { ...policy, actions: ['skip'] };
+    }
+
+    if (context === 'restore') {
+        policy = { ...policy, autoSkip: 'none', actions: [] };
+        delete policy.countdownKey;
+    }
+
+    return policy;
+};
+
+export const PLAYBACK_RETRYING_MESSAGE_KEY = 'status.songRetrying';
+
+// 用对象字面量登记全部文案 key：漏掉 PlaybackFailureMessageKey 的任何成员 tsc 都会报错。
+const MESSAGE_KEY_REGISTRY: Record<PlaybackFailureMessageKey, true> = {
+    'status.songLoginRequired': true,
+    'status.loginExpired': true,
+    'status.songMembershipRequired': true,
+    'status.songPurchaseRequired': true,
+    'status.songEntitlementRequired': true,
+    'status.songPreviewOnly': true,
+    'status.songRegionRestricted': true,
+    'status.songUnavailable': true,
+    'status.songNetworkFailed': true,
+    'status.songRequestTimedOut': true,
+    'status.songServiceUnavailable': true,
+    'status.songServiceNotConfigured': true,
+    'status.songRateLimited': true,
+    'status.songRateLimitedNoWait': true,
+    'status.songTemporarilyUnavailable': true,
+    'status.songTemporarilyUnavailableSignInHint': true,
+};
+
+/** 全部 messageKey（含变体）、倒计时 key 和重试中提示；供文案覆盖测试使用。 */
+export const PLAYBACK_FAILURE_MESSAGE_KEYS: readonly string[] = Array.from(new Set<string>([
+    ...Object.keys(MESSAGE_KEY_REGISTRY),
+    ...Object.values(PLAYBACK_FAILURE_POLICY).flatMap(policy => (policy.countdownKey ? [policy.countdownKey] : [])),
+    PLAYBACK_RETRYING_MESSAGE_KEY,
+]));
+
+export const PLAYBACK_FAILURE_ACTION_LABEL_KEYS = ['ui.retry', 'status.skipUnavailableAction', 'status.cancel'] as const;
+
+const ACTION_LABEL_KEY: Record<PlaybackFailureAction, string> = {
+    retry: 'ui.retry',
+    skip: 'status.skipUnavailableAction',
+};
+
+// 本模块发出的常驻失败消息。“重试 / 跳过”两个按钮占满了消息，没有单独的关闭按钮，
+// transport 和 audio bridge 的 autoplay 在播放真正恢复时据此收起它；倒计时等其他常驻消息不在其中，不受影响。
+const PLAYBACK_FAILURE_STATUSES = new WeakSet<StatusMessage>();
+
+/** 这条消息是不是 buildPlaybackFailureStatus 发出的常驻失败消息。 */
+export const isPlaybackFailureStatus = (message: StatusMessage | null | undefined): boolean => (
+    Boolean(message && PLAYBACK_FAILURE_STATUSES.has(message))
+);
+
+/**
+ * 把策略变成一条状态消息：先过滤掉没有 handler 的按钮；有按钮时第一个是主按钮，
+ * 第二个是副按钮（没有就用“取消”关闭消息），消息常驻；没有按钮时是一条普通错误消息。
+ */
+export const buildPlaybackFailureStatus = (
+    policy: PlaybackFailurePolicy,
+    t: (key: string, options?: Record<string, unknown>) => string,
+    handlers: { retry?: () => void; skip?: () => void; dismiss: () => void },
+): StatusMessage => {
+    const text = policy.messageParams ? t(policy.messageKey, policy.messageParams) : t(policy.messageKey);
+    const actions = policy.actions.filter(action => Boolean(handlers[action]));
+    if (actions.length === 0) return { type: 'error', text };
+
+    const [primary, secondary] = actions;
+    const status: StatusMessage = {
+        type: 'error',
+        text,
+        persistent: true,
+        actionLabel: t(ACTION_LABEL_KEY[primary]),
+        onAction: handlers[primary],
+        cancelLabel: secondary ? t(ACTION_LABEL_KEY[secondary]) : t('status.cancel'),
+        onCancel: secondary ? handlers[secondary] : handlers.dismiss,
+    };
+    PLAYBACK_FAILURE_STATUSES.add(status);
+    return status;
+};
+
+/** loader 自动重试之间的等待；用 globalThis.setTimeout，Node 测试环境和浏览器都能用。 */
+export const sleepForPlaybackRetry = (ms: number): Promise<void> => new Promise(resolve => {
+    globalThis.setTimeout(resolve, ms);
+});

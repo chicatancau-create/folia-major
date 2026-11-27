@@ -1,0 +1,114 @@
+  socket.once('error', (error) => {
+    finish({ error: errorOf(error, tcpMs === null ? 'tcp' : 'tls') });
+  });
+});
+
+// 一次真实的 HTTPS GET（走 Node 默认的地址选择，与内嵌后端发请求的方式相同）；任何 HTTP 响应都说明这条路通。
+const probeHttps = ({ host, timeoutMs, now, httpsModule = https }) => new Promise((resolve) => {
+  const startedAt = now();
+  const request = httpsModule.get({ host, path: '/', timeout: timeoutMs, agent: false }, (response) => {
+    response.resume();
+    const serverDate = Date.parse(response.headers?.date ?? '');
+    const finishedAt = now();
+    resolve({
+      httpStatus: response.statusCode ?? null,
+      durationMs: finishedAt - startedAt,
+      remote: response.socket?.remoteAddress
+        ? { address: response.socket.remoteAddress, family: response.socket.remoteFamily === 'IPv6' ? 6 : 4 }
+        : null,
+      error: null,
+      // Date 头只到秒；偏差在几秒以内都当作准确，结论只看大偏差。
+      clockSkewMs: Number.isFinite(serverDate) ? Math.round(finishedAt - serverDate) : null,
+    });
+  });
+  request.on('timeout', () => request.destroy(Object.assign(new Error(`no response within ${timeoutMs}ms`), { code: 'ETIMEDOUT' })));
+  request.on('error', (error) => {
+    resolve({ httpStatus: null, durationMs: now() - startedAt, remote: null, error: errorOf(error, 'http'), clockSkewMs: null });
+  });
+});
+
+const probeHost = async ({ host, deps }) => {
+  const { lookup, timeoutMs, now } = deps;
+  const dnsResult = await lookupHost({ host, lookup, timeoutMs, now });
+  const targets = [4, 6]
+    .map(family => dnsResult.addresses.find(item => item.family === family))
+    .filter(Boolean);
+  const [connections, httpsResult] = await Promise.all([
+    Promise.all(targets.map(target => probeTlsHandshake({ host, ...target, timeoutMs, now, tlsModule: deps.tlsModule }))),
+    dnsResult.error ? Promise.resolve(null) : probeHttps({ host, timeoutMs, now, httpsModule: deps.httpsModule }),
+  ]);
+  return { host, dns: dnsResult, connections, https: httpsResult };
+};
+
+const readProxyEnv = (env) => {
+  const found = {};
+  for (const name of PROXY_ENV_NAMES) {
+    const value = env[name] ?? env[name.toLowerCase()];
+    if (typeof value === 'string' && value.trim()) found[name] = maskProxyCredentials(value.trim());
+  }
+  return found;
+};
+
+/**
+ * 跑一次自检。backend 是后端此刻的状态（{ status, port, error }）；hosts 是要检查的上游域名；
+ * resolveSystemProxy(url) 返回系统代理的解析结果（Electron 的 session.resolveProxy），不可用时为 null。
+ */
+async function runLoginSelfCheck({
+  providerId,
+  backend,
+  hosts,
+  resolveSystemProxy = null,
+  env = process.env,
+  now = Date.now,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  lookup = dns.promises.lookup,
+  httpModule = http,
+  httpsModule = https,
+  tlsModule = tls,
+}) {
+  const startedAt = now();
+  const deps = { lookup, timeoutMs, now, httpsModule, tlsModule };
+
+  const backendCheck = (async () => {
+    if (!backend) return null;
+    const probe = backend.status === 'running' && backend.port
+      ? await probeLocalBackend({ port: backend.port, now, httpModule })
+      : null;
+    return { status: backend.status, port: backend.port ?? null, error: backend.error ?? null, probe };
+  })();
+
+  const proxyCheck = (async () => {
+    let system = null;
+    if (resolveSystemProxy && hosts.length > 0) {
+      try {
+        system = await withTimeout(Promise.resolve(resolveSystemProxy(`https://${hosts[0]}`)), timeoutMs, 'system proxy lookup');
+      } catch (error) {
+        system = `unavailable: ${errorOf(error).message}`;
+      }
+    }
+    return { env: readProxyEnv(env), system: typeof system === 'string' ? system : null };
+  })();
+
+  const [backendResult, proxyResult, hostResults] = await Promise.all([
+    backendCheck,
+    proxyCheck,
+    Promise.all(hosts.map(host => probeHost({ host, deps }))),
+  ]);
+
+  return {
+    providerId,
+    runtime: 'electron',
+    startedAt,
+    durationMs: now() - startedAt,
+    backend: backendResult,
+    proxy: proxyResult,
+    hosts: hostResults,
+  };
+}
+
+module.exports = {
+  isFakeIp,
+  maskProxyCredentials,
+  probeTlsHandshake,
+  runLoginSelfCheck,
+};

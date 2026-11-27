@@ -1,0 +1,73 @@
+        const flatness = arithmetic > 0 && chromaBinList.length
+            ? Math.exp(logSum / chromaBinList.length) / (arithmetic / chromaBinList.length)
+            : 1;
+        // Continuous rather than a cutoff: a chord played over a drum fill still counts, just for
+        // less than the same chord over nothing. A cutoff would make the answer depend on which
+        // side of one number a snare happened to land.
+        const tonality = Math.max(0, 1 - flatness / CHROMA_MAX_FLATNESS);
+        frameChroma.fill(0);
+        if (tonality > 0) {
+            for (const index of chromaBinList) {
+                const contribution = magnitudes[index] * tonality;
+                chroma[binPitchClass[index]] += contribution;
+                sectionBin[binPitchClass[index]] += contribution;
+                frameChroma[binPitchClass[index]] += contribution;
+            }
+        }
+
+        // How much of the harmony CHANGED since the last frame that had any.
+        //
+        // Normalised to a share of the frame before differencing, which is the whole point: without it
+        // this reads the arrangement getting louder, and the loudest moment of a bar is its downbeat
+        // only in music where the kick could already have said so. As a share, a chord change reads the
+        // same whether it happens in a verse or a chorus.
+        //
+        // Only rises are counted. A chord change puts energy into pitch classes that were not
+        // there; adding the ones that left counts the same event twice.
+        let harmonicChange = 0;
+        let chromaSum = 0;
+        for (let pitchClass = 0; pitchClass < 12; pitchClass += 1) chromaSum += frameChroma[pitchClass];
+        if (chromaSum > 0) {
+            for (let pitchClass = 0; pitchClass < 12; pitchClass += 1) {
+                const share = frameChroma[pitchClass] / chromaSum;
+                harmonicChange += Math.max(0, share - previousChroma[pitchClass]);
+                frameChroma[pitchClass] = share;
+            }
+            // Carried forward only over frames that had harmony in them. A drum fill between two
+            // chords is not a chord change, and comparing the chord after it against the fill
+            // would report one exactly where fills like to sit - just before the bar line.
+            previousChroma.set(frameChroma);
+        }
+
+        if (side) {
+            for (let index = 0; index < FFT_SIZE; index += 1) {
+                sideReal[index] = side[start + index] * window[index];
+                sideImag[index] = 0;
+            }
+            fft(sideReal, sideImag);
+            let sideBand = 0;
+            for (let index = vocalLowBin; index <= vocalHighBin; index += 1) {
+                sideBand += sideReal[index] * sideReal[index] + sideImag[index] * sideImag[index];
+            }
+            // A RATIO, not the centred energy itself. The energy rises and falls with the whole
+            // arrangement, so thresholding it finds the loudest passage rather than the voice;
+            // the share of the band that survives cancellation does not care how loud the track is.
+            const total = midBand + sideBand;
+            centre.push(total > 0 ? midBand / total : 0.5);
+        }
+
+        if (frames > 0) {
+            envelope.push(spectralFlux(spectrum, previous, fluxBins));
+            // The same measurement over the bottom of the spectrum only. That band is the kick
+            // drum and nothing else, which is what marks the bar line.
+            lowEnvelope.push(spectralFlux(spectrum, previous, lowFluxBins));
+            chromaEnvelope.push(harmonicChange);
+        }
+        previous.set(spectrum);
+
+        frames += 1;
+        // Checked every frame: `performance.now()` is tens of nanoseconds against a frame that
+        // costs tens of microseconds, so asking is free next to what it is measuring.
+        if (performance.now() >= yieldBy) {
+            await yieldToUi();
+            yieldBy = performance.now() + YIELD_BUDGET_MS;

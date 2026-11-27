@@ -1,0 +1,93 @@
+import { useCallback, useEffect } from 'react';
+import i18n from '../i18n/config';
+import { omni } from '../services/onlineMusic/omni';
+import { useOnlineProviderAccountStore } from '../stores/useOnlineProviderAccountStore';
+import type { MediaId, ProviderCollection, ProviderUser } from '../types/onlineMusic';
+import { handleLoginStatusFailure } from '../services/onlineMusic/loginStatusFailure';
+import {
+    clearProviderAccountSnapshot,
+    loadProviderAccountSnapshot,
+    saveProviderAccountSnapshot,
+} from '../services/onlineMusic/providerAccountCache';
+
+// src/hooks/useKugouLibrary.ts
+
+const PAGE_SIZE = 50;
+
+type KugouLikedState = { likedSongIds: MediaId[]; likedSongFileIds: Record<string, MediaId> };
+
+/**
+ * 刷新期间用户点的收藏要保住。整份列表是刷新开始时拉的，分页之后这个窗口有好几秒，
+ * 直接覆盖会把窗口内的改动抹掉，心形跟着变暗。这里只把窗口内的增删差量重放到新列表上。
+ */
+export const mergeLikedStateMutations = (
+    refreshed: KugouLikedState,
+    before: MediaId[],
+    current: MediaId[],
+): KugouLikedState => {
+    const beforeKeys = new Set(before.map(String));
+    const currentKeys = new Set(current.map(String));
+    const added = current.filter(id => !beforeKeys.has(String(id)));
+    const removedKeys = new Set(before.filter(id => !currentKeys.has(String(id))).map(String));
+    if (added.length === 0 && removedKeys.size === 0) return refreshed;
+
+    const likedSongIds = refreshed.likedSongIds.filter(id => !removedKeys.has(String(id)));
+    const presentKeys = new Set(likedSongIds.map(String));
+    added.forEach(id => {
+        if (presentKeys.has(String(id))) return;
+        presentKeys.add(String(id));
+        likedSongIds.push(id);
+    });
+
+    // 窗口内动过的歌，行号一律作废：加收藏拿不到新行号，取消收藏让旧行号失效。
+    const touchedKeys = new Set([...added.map(String), ...removedKeys]);
+    const likedSongFileIds = Object.fromEntries(
+        Object.entries(refreshed.likedSongFileIds).filter(([songKey]) => !touchedKeys.has(songKey)),
+    );
+    return { likedSongIds, likedSongFileIds };
+};
+
+/**
+ * 收藏列表这一轮没读到时该写什么。读失败不能写成"一首收藏都没有"——那会连快照一起清空，
+ * 让所有心形熄灭；换了账号则不能沿用上一个账号的结果。
+ */
+export const resolveRefreshedLikedState = (
+    resolved: boolean,
+    fetched: KugouLikedState,
+    previous: { userId?: MediaId; state: KugouLikedState } | null,
+    userId: MediaId,
+): KugouLikedState => {
+    if (resolved) return fetched;
+    const isSameUser = previous?.userId !== undefined && String(previous.userId) === String(userId);
+    return isSameUser ? previous.state : { likedSongIds: [], likedSongFileIds: {} };
+};
+
+export const useKugouLibrary = () => {
+    const updateAccount = useOnlineProviderAccountStore(state => state.updateAccount);
+    const clearAccount = useOnlineProviderAccountStore(state => state.clearAccount);
+
+    // Clears the visible account first so a broken IPC logout cannot leave stale authenticated UI behind.
+    const clearAuthState = useCallback(async (error?: string) => {
+        clearAccount('kugou', error);
+        console.info('[KugouLibrary] auth-state-cleared', {
+            reason: error || 'manual-logout',
+        });
+        const cleanupResults = await Promise.allSettled([
+            omni.logout('kugou'),
+            clearProviderAccountSnapshot('kugou'),
+        ]);
+        cleanupResults.forEach((result, index) => {
+            if (result.status === 'fulfilled') return;
+            console.warn('[KugouLibrary] auth-cleanup:error', {
+                target: index === 0 ? 'provider-session' : 'account-snapshot',
+                name: result.reason instanceof Error ? result.reason.name : 'Error',
+                message: result.reason instanceof Error ? result.reason.message : String(result.reason),
+            });
+        });
+    }, [clearAccount]);
+
+    const checkLoginStatus = useCallback(async (): Promise<ProviderUser | null> => {
+        const cachedAccount = useOnlineProviderAccountStore.getState().accounts.kugou;
+        try {
+            const user = await omni.getLoginStatus('kugou');
+            if (!user) {

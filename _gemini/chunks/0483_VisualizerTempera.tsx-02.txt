@@ -1,0 +1,87 @@
+        () => compileTemperaProgram(programLines, committedSeed, { wholeLineLyrics }),
+        [programLines, committedSeed, wholeLineLyrics],
+    );
+    const { activeLine, recentCompletedLine, nextLines } = useVisualizerRuntime({
+        currentTime,
+        currentLineIndex,
+        lines,
+        getLineEndTime: getLineRenderEndTime,
+    });
+
+    // Cover-art colours feed the gradient colour mode only; the other modes derive everything
+    // from the theme, so there is no reason to decode the artwork for them.
+    const needsCoverColors = temperaTuning.colorMode === 'gradient';
+    useEffect(() => {
+        if (!needsCoverColors || !coverUrl) {
+            setCoverColors([]);
+            return undefined;
+        }
+        let active = true;
+        void extractRepresentativeColors(coverUrl, 5).then(colors => {
+            if (active) setCoverColors(colors);
+        }).catch(() => {
+            if (active) setCoverColors([]);
+        });
+        return () => {
+            active = false;
+        };
+    }, [coverUrl, needsCoverColors]);
+
+    // The placed images live in IndexedDB; only their ids and placement ride in the tuning.
+    // Blobs are handed to the renderer as-is, which decodes them itself - see the note there
+    // on why an object URL would not survive Pixi's asset loader.
+    const layerImages = temperaTuning.layerImages;
+    const layerImagesRef = useRef(layerImages);
+    layerImagesRef.current = layerImages;
+    const injectedAssetsRef = useRef(temperaLayerImageAssets);
+    injectedAssetsRef.current = temperaLayerImageAssets;
+    // Keyed on the id set, not the array: dragging a slider hands down a new array every
+    // pointer move, and re-reading storage for each of those would be pure waste.
+    const layerImageIds = layerImages.map(image => image.id).join('|');
+    const injectedAssetIds = (temperaLayerImageAssets ?? []).map(asset => asset.id).join('|');
+    useEffect(() => {
+        const placements = layerImagesRef.current;
+        const injected = injectedAssetsRef.current;
+        if (placements.length === 0) {
+            setImageBlobs(new Map());
+            return undefined;
+        }
+        let active = true;
+        // The OBS overlay ships the pool inline because that page has no access to the app's
+        // IndexedDB; when it does, storage is not consulted at all.
+        const load = injected && injected.length > 0
+            ? Promise.all(injected.map(async asset => [
+                asset.id,
+                await fetch(asset.url).then(response => response.blob()),
+            ] as const)).then(entries => new Map(entries))
+            : loadTemperaLayerImageBlobs(placements);
+        void load.then(blobs => {
+            if (active) setImageBlobs(blobs);
+        }).catch(() => {
+            if (active) setImageBlobs(new Map());
+        });
+        return () => {
+            active = false;
+        };
+    }, [layerImageIds, injectedAssetIds]);
+
+    // Song-scoped inputs, kept as one object so a track change is a single identity change.
+    const songContext = useMemo<TemperaSongContext>(
+        () => ({ seed: committedSeed, program, theme, coverColors }),
+        [committedSeed, coverColors, program, theme],
+    );
+
+    const runtimeRef = useVisualizerPixiHost<TemperaPixiRuntime, TemperaSongContext>({
+        hostRef,
+        label: 'Tempera',
+        // Only inputs that genuinely need a new WebGL context and texture pool. The song is
+        // handed to the live runtime instead - see TemperaPixiRuntime.swapSong.
+        rebuildKey: [currentTime, imageBlobs, lyricsFontScale, staticMode],
+        song: songContext,
+        create: async (host, song, signal) => {
+            const { TemperaPixiRuntime } = await import('./createTemperaPixiRuntime');
+            const metadata = latestSongMetadataRef.current;
+            const runtime = await TemperaPixiRuntime.create({
+                host,
+                songSeed: song.seed,
+                program: song.program,

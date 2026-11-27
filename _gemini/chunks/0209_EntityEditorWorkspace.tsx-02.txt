@@ -1,0 +1,95 @@
+        () => memberSongs.filter(song => selectedSongIds.has(song.id)),
+        [memberSongs, selectedSongIds],
+    );
+    const nameSuggestions = useMemo(
+        () => buildEntityNameSuggestions(entity.kind, splitMode && selectedSongs.length > 0 ? selectedSongs : memberSongs).slice(0, 5),
+        [entity.kind, memberSongs, selectedSongs, splitMode],
+    );
+    const mergeSuggestions = useMemo(
+        () => identityInput.trim()
+            ? filterMergeEntitySuggestions(sameKindEntities, entity.id, identityInput, 4)
+            : [],
+        [entity.id, identityInput, sameKindEntities],
+    );
+    const splitTargetSuggestions = useMemo(
+        () => splitInput.trim()
+            ? filterMergeEntitySuggestions(sameKindEntities, entity.id, splitInput, 4)
+            : [],
+        [entity.id, sameKindEntities, splitInput],
+    );
+    const exactMergeSource = findExactEntitySuggestion(mergeSuggestions, identityInput);
+    const mergeSource = sameKindEntities.find(candidate => candidate.id === mergeSourceId) || exactMergeSource;
+    const exactSplitTarget = findExactEntitySuggestion(splitTargetSuggestions, splitInput);
+    const splitTarget = sameKindEntities.find(candidate => candidate.id === splitTargetId) || exactSplitTarget;
+    const inputValue = splitMode ? splitInput : identityInput;
+    const normalizedInput = normalizeLocalLibraryName(inputValue);
+    const canRename = Boolean(normalizedInput && normalizedInput !== normalizeLocalLibraryName(entity.displayName));
+    const canSubmit = splitMode
+        ? selectedSongIds.size > 0 && (entity.kind === 'artist'
+            ? artistSplitTargets.length > 0
+            : Boolean(splitTarget || normalizedInput))
+        : mergeSource
+            ? true
+            : canRename;
+
+    const toggleSong = useCallback((songId: string) => {
+        setSelectedSongIds(current => {
+            const next = new Set(current);
+            if (next.has(songId)) next.delete(songId);
+            else next.add(songId);
+            return next;
+        });
+    }, []);
+
+    const addArtistSplitTarget = (targetEntity: LocalLibraryEntity | undefined = splitTarget) => {
+        const displayName = targetEntity?.displayName || splitInput.trim();
+        const normalizedName = normalizeLocalLibraryName(displayName);
+        if (!normalizedName) return;
+        setArtistSplitTargets(current => {
+            if (current.some(target => (
+                (targetEntity && target.entityId === targetEntity.id)
+                || normalizeLocalLibraryName(target.displayName) === normalizedName
+            ))) return current;
+            return [...current, { entityId: targetEntity?.id, displayName }];
+        });
+        setSplitInput('');
+        setSplitTargetId('');
+    };
+
+    // Dispatches the primary button according to the context currently visible to the user.
+    const submit = async () => {
+        if (!canSubmit || pending) return;
+        if (splitMode) {
+            const targets = entity.kind === 'artist'
+                ? artistSplitTargets
+                : [{ entityId: splitTarget?.id, displayName: splitTarget?.displayName || splitInput.trim() }];
+            const ok = await onSplit(Array.from(selectedSongIds), targets, artistAssignmentMode);
+            if (ok) {
+                setSplitMode(false);
+                setSplitInput('');
+                setSplitTargetId('');
+                setArtistSplitTargets([]);
+                setSelectedSongIds(new Set());
+            }
+            return;
+        }
+        if (mergeSource) {
+            const ok = await onMerge(mergeSource.id, mergeIntoCurrent);
+            if (ok) setMergeSourceId('');
+            return;
+        }
+        await onRename(identityInput.trim());
+    };
+
+    const chooseSuggestedName = (name: string) => {
+        if (splitMode) {
+            setSplitInput(name);
+            setSplitTargetId('');
+        }
+        else {
+            setIdentityInput(name);
+            setMergeSourceId('');
+        }
+    };
+
+    return (

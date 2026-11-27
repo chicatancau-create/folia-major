@@ -1,0 +1,73 @@
+        expect(DIORAMA_PARTICLE_VERTEX_SHADER).toContain('atan(sin(dAngle), cos(dAngle))');
+        // And the detail field's angular harmonic is floored to an integer at runtime.
+        expect(DIORAMA_PARTICLE_VERTEX_SHADER).toContain('float n = max(1.0, floor(k));');
+    });
+
+    it('welds the box into one shell instead of six independent plates', () => {
+        const box = buildDioramaStructuredSurface('box', 576, 1);
+        const half = 0.55;
+        const onEdge = (i: number): boolean => {
+            const p = [box.positions[i * 3], box.positions[i * 3 + 1], box.positions[i * 3 + 2]];
+            // A point on a cube EDGE is at the extreme in two axes at once.
+            return p.filter((v) => Math.abs(Math.abs(v) - half) < 1e-4).length >= 2;
+        };
+        const key = (i: number): string => [0, 1, 2]
+            .map((a) => Math.round(box.positions[i * 3 + a] * 1e4)).join(',');
+
+        const seen = new Set<string>();
+        let edgePoints = 0;
+        let duplicates = 0;
+        for (let i = 0; i < box.count; i += 1) {
+            if (onEdge(i)) edgePoints += 1;
+            if (seen.has(key(i))) duplicates += 1;
+            seen.add(key(i));
+        }
+
+        // The old sampler built six separate grids, so an edge carried two mismatched rows of points.
+        // One shell means every edge point exists exactly once and belongs to both faces at once.
+        expect(edgePoints).toBeGreaterThan(0);
+        expect(duplicates).toBe(0);
+        expect(box.count).toBeLessThanOrEqual(576);
+    });
+
+    it('bakes a CONTINUOUS normal field on the sharp-edged primitives, so no face can move on its own', () => {
+        // The flat face normal is the whole bug: it jumps 90 degrees across an edge, so displacing along
+        // it pulls the two faces apart. Assert that a small step in POSITION only ever turns the normal by
+        // a small amount - i.e. the direction the shader displaces along is continuous over the edges.
+        // Only the sharp-edged primitives are in scope: the cylinder and torus normals were always smooth
+        // fields, and the torus's 0.12 tube legitimately curves fast enough to fail any fixed threshold.
+        for (const kind of ['box', 'cone'] as const) {
+            const surface = buildDioramaStructuredSurface(kind, 576, 1);
+            const at = (i: number, a: Float32Array): [number, number, number] => (
+                [a[i * 3], a[i * 3 + 1], a[i * 3 + 2]]
+            );
+            const gapBetween = (i: number, j: number): number => {
+                const pi = at(i, surface.positions);
+                const pj = at(j, surface.positions);
+                return Math.hypot(pi[0] - pj[0], pi[1] - pj[1], pi[2] - pj[2]);
+            };
+            // Judge only true lattice neighbours, sized from the lattice itself rather than a guess.
+            let spacing = Infinity;
+            for (let j = 1; j < surface.count; j += 1) {
+                const gap = gapBetween(0, j);
+                if (gap > 1e-6) spacing = Math.min(spacing, gap);
+            }
+            const neighbourhood = spacing * 1.6;
+
+            let worstTurn = 0;
+            for (let i = 0; i < surface.count; i += 1) {
+                const ni = at(i, surface.normals);
+                for (let j = i + 1; j < surface.count; j += 1) {
+                    if (gapBetween(i, j) > neighbourhood) continue;
+                    const nj = at(j, surface.normals);
+                    const dot = ni[0] * nj[0] + ni[1] * nj[1] + ni[2] * nj[2];
+                    worstTurn = Math.max(worstTurn, Math.acos(Math.min(1, Math.max(-1, dot))));
+                }
+            }
+            // Flat face normals put neighbours across an edge a full pi/2 (90 degrees) apart.
+            expect(worstTurn, `${kind} neighbours turn ${(worstTurn * 57.3).toFixed(0)} degrees`)
+                .toBeLessThan(Math.PI / 4);
+        }
+    });
+
+    it('gives coincident points an identical normal, so shared edges cannot split', () => {

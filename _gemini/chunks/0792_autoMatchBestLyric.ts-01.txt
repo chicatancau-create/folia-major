@@ -1,0 +1,105 @@
+import { LyricData, LyricProviderSource, SongResult } from '../../types';
+import { getOnlineMusicProvider } from '../../services/onlineMusic/providerRegistry';
+import type { OnlineProviderId, ProviderLyricsResult } from '../../types/onlineMusic';
+import { applyNeteaseChorusByTime } from './chorusEffects';
+import type { NeteaseChorusRange } from './chorusEffects';
+import { searchQQLyrics, fetchQQLyrics } from './providers/qqLyricProvider';
+import { fetchAmllDbLyrics, getAmllDbMusicIds } from './providers/amllDbProvider';
+import { normalizeLyricMatchDurationMs } from './duration';
+import { calculateMatchScoreDetails } from './matchScore';
+import { buildLyricSearchQuery } from './searchQuery';
+import { buildLyricSourceOrder } from './sourcePriority';
+import { resolveProviderLyricsChorus } from './chorusResolver';
+import { hasRenderableLyrics } from './validity';
+
+// src/utils/lyrics/autoMatchBestLyric.ts
+// Utility module for preferring word-by-word lyrics while retaining a usable line-by-line fallback.
+
+const PROVIDER_SEARCH_TIMEOUT_MS = 3500;
+const PROVIDER_LYRIC_TIMEOUT_MS = 5000;
+const AUTO_MATCH_SEARCH_LIMIT = 10;
+const AUTO_MATCH_MIN_SCORE = 75;
+const SHOULD_LOG_MATCH_DETAILS = import.meta.env.DEV;
+
+const hasChorusMarkers = (lyrics: LyricData | null): boolean => (
+    Boolean(lyrics?.lines.some(line => line.isChorus))
+);
+
+const getProviderChorusRanges = (providerId: OnlineProviderId, song: SongResult) => (
+    getOnlineMusicProvider(providerId)?.lyrics?.getChorusRanges?.(song.id) ?? Promise.resolve([])
+);
+
+export interface AutoMatchProviderCandidate {
+    providerId: 'netease' | 'kugou' | 'qq';
+    song: SongResult;
+    lyricsResult: ProviderLyricsResult;
+}
+
+export interface AutoMatchBestLyricOptions {
+    album?: string;
+    preferredSource?: LyricProviderSource;
+    metadataCandidate?: {
+        source: 'netease' | 'qq' | 'kugou';
+        songId: number | string;
+    };
+    exactMatchOnly?: boolean;
+    providerCandidate?: AutoMatchProviderCandidate;
+    /** @deprecated Use providerCandidate so the baseline follows the song's provider. */
+    neteaseCandidate?: {
+        id: number | string;
+        lyrics: LyricData | null;
+        isPureMusic?: boolean;
+        chorusRanges?: NeteaseChorusRange[];
+    };
+}
+
+export type AutoMatchBestLyricMatch = {
+    lyrics: LyricData;
+    source: LyricProviderSource;
+    id: number | string;
+    qqMid?: string;
+    kgHash?: string;
+    song: SongResult;
+    matchedLyricsProviderPlatform?: 'ncm' | 'qq';
+    isPureMusic?: false;
+};
+
+export type AutoMatchBestLyricPureMusic = {
+    isPureMusic: true;
+    source?: LyricProviderSource;
+    id?: number | string;
+};
+
+export type AutoMatchBestLyricResult = AutoMatchBestLyricMatch | AutoMatchBestLyricPureMusic | null;
+
+const getNumericNeteaseId = (id: number | string): number | null => {
+    const numericId = typeof id === 'number' ? id : Number(id);
+    return Number.isSafeInteger(numericId) && numericId > 0 ? numericId : null;
+};
+
+const isSelectedMetadataCandidate = (
+    source: 'netease' | 'qq' | 'kugou',
+    song: SongResult,
+    candidate?: AutoMatchBestLyricOptions['metadataCandidate'],
+): boolean => {
+    if (!candidate || candidate.source !== source) return false;
+    if (source === 'qq') {
+        return String(song.qqMid ?? song.id) === String(candidate.songId);
+    }
+    if (source === 'kugou') {
+        return String(song.kgHash ?? song.id).toUpperCase() === String(candidate.songId).toUpperCase();
+    }
+    return String(song.id) === String(candidate.songId);
+};
+
+function selectBestCandidate(
+    source: LyricProviderSource,
+    songs: SongResult[],
+    target: { title: string; artist: string; durationMs: number; album?: string }
+): SongResult | null {
+    const isReliableCandidate = (details: ReturnType<typeof calculateMatchScoreDetails>) =>
+        details.titleMatched && (details.artistMatched || details.albumMatched === true);
+
+    const scored = songs
+        .slice(0, AUTO_MATCH_SEARCH_LIMIT)
+        .map(song => ({

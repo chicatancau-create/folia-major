@@ -1,0 +1,73 @@
+        const before = await latticeX(wall);
+        const positions = await wall.locator('.lattice-field').evaluate(node => {
+            const world = node.querySelector('.lattice-world')!;
+            const read = () => new DOMMatrix(getComputedStyle(world).transform).m41;
+            return [6, 14, 22, 18].map(delta => {
+                node.dispatchEvent(new WheelEvent('wheel', { deltaX: delta, bubbles: true, cancelable: true }));
+                return read();
+            });
+        });
+        expect(positions[0]).toBeCloseTo(before - 6, 4);
+        expect(positions[1]).toBeCloseTo(before - 20, 4);
+        expect(positions[2]).toBeCloseTo(before - 42, 4);
+        expect(positions[3]).toBeCloseTo(before - 60, 4);
+        await page.waitForTimeout(200);
+        expect(await latticeX(wall)).toBeCloseTo(before - 60, 4);
+    });
+
+    test('reduced queue collage motion lands a wheel notch in one frame', async ({ mount, page }) => {
+        await page.addInitScript(() => localStorage.setItem('reduce_motion_lattice', 'true'));
+        const wall = await mountLattice(mount, page);
+        const before = await latticeX(wall);
+        const landed = await wall.locator('.lattice-field').evaluate(node => {
+            node.dispatchEvent(new WheelEvent('wheel', { deltaX: 120, bubbles: true, cancelable: true }));
+            return new DOMMatrix(getComputedStyle(node.querySelector('.lattice-world')!).transform).m41;
+        });
+        expect(landed).toBeCloseTo(before - 120, 4);
+    });
+
+    test('pressing on the wall stops a gliding wheel where it is', async ({ mount, page }) => {
+        const wall = await mountLattice(mount, page);
+        const before = await latticeX(wall);
+        await page.mouse.wheel(400, 0);
+        await page.waitForTimeout(50);
+        await page.mouse.down();
+        const stopped = await latticeX(wall);
+        await page.waitForTimeout(300);
+        await page.mouse.up();
+        expect(stopped).toBeLessThan(before);
+        expect(stopped).toBeGreaterThan(before - 400 + 1);
+        expect(await latticeX(wall)).toBeCloseTo(stopped, 1);
+    });
+});
+
+const stage = (page: Page) => page.locator('[data-library-stage="bravais"]');
+const settled = (page: Page) => expect(stage(page)).not.toHaveAttribute('data-bravais-settling', /.*/, { timeout: 10_000 });
+const bravaisWorld = (page: Page) => page.locator('[data-bravais-half="left"]');
+const bravaisY = (page: Page) => bravaisWorld(page).evaluate(node => new DOMMatrix(getComputedStyle(node).transform).m42);
+
+const mountBravais = async (mount: (id: string) => Promise<unknown>, page: Page) => {
+    await page.route(LOCAL_MUSIC_SERVICE_ROUTE, route => route.fulfill({ contentType: 'text/javascript', body: buildServiceStubModule() }));
+    await mount('homeBehavior');
+    await expect.poll(() => page.evaluate(() => window.__homeProbe?.ready() ?? false), { timeout: 30_000 }).toBe(true);
+    await page.evaluate(() => window.__homeProbe!.setSuite('bravais'));
+    await expect(stage(page)).toHaveAttribute('data-bravais-layer', 'home:playlist', { timeout: 15_000 });
+    await expect(page.locator('[data-library-card]').first()).toBeAttached();
+    await settled(page);
+    // 鼠标放在墙面上、缝的左边（缝不是墙的一部分，滚轮不经过它）。
+    const point = await page.evaluate(() => {
+        const field = document.querySelector('.bravais-field')!.getBoundingClientRect();
+        const seamRect = document.querySelector('[data-bravais-seam]')?.getBoundingClientRect();
+        const right = seamRect && seamRect.width > 1 ? seamRect.left : field.right;
+        return { x: (field.left + right) / 2, y: field.top + field.height * 0.4 };
+    });
+    await page.mouse.move(point.x, point.y);
+};
+
+test.describe('[bravais] wheel smoothing', () => {
+    test.beforeEach(async ({ mount, page }) => {
+        await mountBravais(mount, page);
+    });
+
+    test('a mouse wheel notch glides the wall over several frames and lands exactly', async ({ page }) => {
+        await startSampler(bravaisWorld(page));

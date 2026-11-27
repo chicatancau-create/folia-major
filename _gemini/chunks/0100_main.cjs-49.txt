@@ -1,0 +1,98 @@
+          console.warn('[WallpaperMac] exit on window close failed:', error && error.message);
+        }
+      }
+      displaySleepBlocker.stop();
+      mainWindowClickThroughUnlockHover = false;
+      stopMainWindowClickThroughUnlockHoverMonitor();
+      if (remoteControlWindow && !remoteControlWindow.isDestroyed()) {
+        remoteControlWindow.close();
+      }
+      refreshTrayMenu();
+    }
+  });
+  win.on('show', refreshTrayMenu);
+  win.on('hide', refreshTrayMenu);
+  win.on('minimize', refreshTrayMenu);
+  win.on('restore', refreshTrayMenu);
+
+  return win;
+}
+
+function recreateMainWindowWithTransparencyMode(enabled, handoff = null) {
+  store.set(TRANSPARENT_PLAYER_BACKGROUND_SETTING_KEY, Boolean(enabled));
+  rememberWindowPlaybackHandoff(handoff);
+
+  // Windows wallpaper mode: whatever window ends up as the main window must be re-attached —
+  // the helper holds the old window's hwnd, which is about to be destroyed. Detach (graceful)
+  // so the old window is un-parented from the WorkerW before its destroy — killing the helper
+  // instead would leave the destroyed window's last frame stuck on the desktop layer.
+  const reattachWindowsWallpaper = process.platform === 'win32' && isWindowsWallpaperMode();
+  if (reattachWindowsWallpaper) {
+    windowsWallpaper.detach();
+  }
+
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    const createdWindow = createWindow();
+    if (process.platform === 'darwin' && rebindMacWallpaperSessionToCurrentWindow()) {
+      return createdWindow;
+    }
+    focusMainWindow();
+    if (reattachWindowsWallpaper) {
+      windowsWallpaper.attach();
+    }
+    return createdWindow;
+  }
+
+  const previousWindow = mainWindow;
+  saveWindowState(previousWindow);
+  // Capture the monitor the app window is on *before* it is destroyed: the wallpaper window that
+  // replaces it must land on that display, and a maximized window never updates WINDOW_BOUNDS, so
+  // the stored geometry alone would resolve the wrong monitor. No-op when the outgoing window is
+  // itself a wallpaper window (a rebuild inside an active session keeps the session target).
+  if (reattachWindowsWallpaper) {
+    windowsWallpaperTarget.rememberFromWindow(previousWindow);
+  }
+  mainWindow = null;
+
+  // Wallpaper mode: windowtolayer only hands the layer surface to a window created while no
+  // other window holds it (see ensureWallpaperLayerHeldByMainWindow), so the old wallpaper
+  // window must be gone before the replacement is built — otherwise the rebuilt main window
+  // comes back as an ordinary window and the wallpaper disappears with the old one.
+  if (isWallpaperWrapped()) {
+    isSwappingMainWindow = true;
+    try {
+      previousWindow.destroy();
+      const createdWindow = createWindow();
+      focusMainWindow();
+      return createdWindow;
+    } finally {
+      isSwappingMainWindow = false;
+    }
+  }
+
+  const nextWindow = createWindow({ showImmediately: false });
+  nextWindow.once('ready-to-show', () => {
+    nextWindow.show();
+    if (!previousWindow.isDestroyed()) {
+      previousWindow.destroy();
+    }
+    // macOS wallpaper mode never rebuilds the window anywhere else, so a transparent toggle
+    // reaching this path would otherwise sink the wallpaper together with the destroyed window.
+    // Re-sink the replacement; a wallpaper window never takes key focus, so skip it on success.
+    // If the re-sink fails, exit the session so the rebuilt window is not left flagged as a
+    // wallpaper it is not actually running (the renderer keys its chrome off that flag).
+    const macWallpaperLiveBeforeSwap = process.platform === 'darwin' && isMacWallpaperActive;
+    if (macWallpaperLiveBeforeSwap) {
+      const rebound = rebindMacWallpaperSessionToCurrentWindow();
+      if (!rebound) {
+        try {
+          exitMacWallpaperMode();
+        } catch (error) {
+          // ignore
+        }
+      }
+    }
+    if (!macWallpaperLiveBeforeSwap || !isMacWallpaperActive) {
+      focusMainWindow();
+    }
+    if (reattachWindowsWallpaper) {

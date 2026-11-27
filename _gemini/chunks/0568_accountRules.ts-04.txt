@@ -1,0 +1,79 @@
+const QR_LOGIN_ERROR_REASONS: ReadonlySet<string> = new Set<QrLoginErrorReason>(['canceled-on-device', 'connection-reset', 'device-limit']);
+
+/** 扫码失败的结构化原因只认已知的几种；provider 或主进程带回的其它值按普通失败处理。 */
+export const knownQrLoginErrorReason = (reason: unknown): QrLoginErrorReason | null => (
+    typeof reason === 'string' && QR_LOGIN_ERROR_REASONS.has(reason) ? reason as QrLoginErrorReason : null
+);
+
+/** 要码 / 轮询抛出的错误上带的结构化原因（error.qrLoginReason，例如连接被重置）；读不出时为 null。 */
+export const qrLoginErrorReasonOf = (error: unknown): QrLoginErrorReason | null => (
+    knownQrLoginErrorReason(error && typeof error === 'object' ? (error as { qrLoginReason?: unknown }).qrLoginReason : undefined)
+);
+
+/** 错误里带的后端冷却时长（OnlineProviderError.retryAfterMs，429 退避）；读不出时为 null。 */
+export const retryAfterMsOf = (error: unknown): number | null => {
+    const value = error && typeof error === 'object' ? (error as { retryAfterMs?: unknown }).retryAfterMs : undefined;
+    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+};
+
+/**
+ * 登录后端的状态：只有网易登录、且 Electron 后端已知启动失败时算故障（web 构建 supported=false，永远不算）。
+ * 其它 provider 的后端健康不在范围内。
+ */
+export const resolveLoginBackendState = (
+    providerId: OnlineProviderId,
+    health: LibraryNeteaseBackendHealth,
+): LibraryLoginBackendState => {
+    const failed = health.supported && providerId === 'netease' && health.status === 'error';
+    return {
+        failed,
+        detail: failed ? health.error : null,
+        restarting: health.restarting,
+        canRestart: failed && !health.restarting,
+    };
+};
+
+/** 重启后端之后要不要直接把二维码要回来：恢复运行才要，省掉一次手动刷新。 */
+export const shouldResumeLoginAfterBackendRestart = (health: LibraryNeteaseBackendHealth): boolean => (
+    health.status === 'running'
+);
+
+/**
+ * 失败时的状态行：在手机上取消、连接被重置、登录设备超限、以及要等后端冷却时，换成说明原因 / 剩余秒数的文案；其余按阶段。
+ * 秒数按失败那一刻算，不随时间倒数；冷却结束时快照清掉秒数，状态行回到普通文案、重试同时可用。
+ */
+const resolveLoginFailureStatus = (
+    session: Pick<LibraryLoginSessionSnapshot, 'phase'> & Partial<Pick<LibraryLoginSessionSnapshot, 'failure' | 'retryCooldownSeconds'>>,
+): LibraryHomeMessage | null => {
+    const seconds = session.retryCooldownSeconds ?? null;
+    if (session.failure === 'canceled-on-device') {
+        return seconds === null
+            ? { key: 'home.qrCanceledOnDevice' }
+            : { key: 'home.qrCanceledOnDeviceCooldown', values: { seconds } };
+    }
+    if (session.failure === 'connection-reset' && seconds === null) {
+        return { key: 'home.qrConnectionReset' };
+    }
+    if (session.failure === 'device-limit' && seconds === null) {
+        return { key: 'home.qrDeviceLimit' };
+    }
+    if (seconds !== null && (session.phase === 'error' || session.phase === 'expired')) {
+        return { key: 'home.qrRetryCooldown', values: { seconds } };
+    }
+    return resolveLoginStatusMessage(session.phase);
+};
+
+/**
+ * 登录会话的整套文案：标题与说明按 provider；状态行按阶段（失败原因与冷却见 resolveLoginFailureStatus），
+ * 但在选方式的第一步、后端故障时不显示（弹窗在这两种情况下藏起状态行——关窗重开时上一轮的状态是过期信息）。
+ */
+export const resolveLoginSessionCopy = (
+    session: Pick<LibraryLoginSessionSnapshot, 'providerId' | 'phase' | 'methods' | 'selectedMethodId'>
+        & Partial<Pick<LibraryLoginSessionSnapshot, 'failure' | 'retryCooldownSeconds'>>
+        & { backend: Pick<LibraryLoginBackendState, 'failed'> },
+): LibraryLoginCopy => ({
+    ...resolveLoginCopy(session.providerId),
+    status: isAwaitingLoginMethod(session) || session.backend.failed
+        ? null
+        : resolveLoginFailureStatus(session),
+});

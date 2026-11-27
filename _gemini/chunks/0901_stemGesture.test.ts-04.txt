@@ -1,0 +1,67 @@
+        const bar = 2.08;
+        const windowSec = 16.64;
+        const downbeats = Array.from({ length: 8 }, (_, index) => 0.4 + index * bar);
+        const plan = planStemHandover(windowSec, bar, bar, downbeats, flat(windowSec, 1), flat(windowSec, 1));
+
+        expect(windowSec - plan.bassAt).toBeLessThanOrEqual(2 * bar + 1e-9);
+        // Moved LATER, not shortened: the extra length is spent before the handover, not after it.
+        expect(plan.swap).toBeGreaterThan(0.42 * windowSec);
+        expect(plan.bassAt - plan.swap).toBeCloseTo(bar, 6);
+    });
+
+    it('does not leave a long blend with neither track singing', () => {
+        // The 23.52s blend the listener reported as swallowing both vocals, rebuilt from its own
+        // log line: a 2s bar, the drum swap on the downbeat at 18.23s, the incoming voice due at
+        // 20.15s - and a real -35dB rest at 5.35s that the outgoing singer came back from.
+        //
+        // The assertion is on the GAP rather than on where the cut went, because the gap is what
+        // was audible. Two songs playing at once with neither one singing for fourteen seconds is
+        // not heard as a misplaced edit; it is heard as both tracks being swallowed.
+        const windowSec = 23.52;
+        const downbeats = Array.from({ length: 12 }, (_, index) => 0.23 + index * 2);
+        const vocals = withRest(windowSec, 1, 5.35, 6.35, 1e-6);
+        const plan = planStemHandover(windowSec, 2, 1.92, downbeats, vocals, flat(windowSec, 1));
+
+        expect(plan.swap).toBeCloseTo(18.23, 6);
+        expect(plan.vocalIn - plan.exit.to).toBeLessThanOrEqual(0);
+    });
+
+    it('leaves a blend short enough to already land late exactly where it was', () => {
+        // The bound is a `max` against the fraction, so it has to be inert here - 8s at a 2s bar
+        // leaves 8 - 3 x 2 = 2s, well before the 42% target of 3.36s.
+        const plan = planStemHandover(8, 2, 2, bars, flat(8, 1), flat(8, 1));
+        expect(plan.swap).toBe(2.5);
+    });
+
+    it('still places a handover when the track has no bar lines at all', () => {
+        // An unanalysed track must not lose the gesture; it loses only the placement.
+        const plan = planStemHandover(8, null, null, [], flat(8, 1), flat(8, 1));
+        expect(plan.swap).toBeCloseTo(0.42 * 8, 6);
+        expect(plan.bassAt).toBeGreaterThan(plan.swap);
+    });
+
+    // `flat` has no rest anywhere, so the exit is always a recede - which is the arm under test.
+    it('starts a recede near the beat change, never at the top of the window', () => {
+        const plan = planStemHandover(8, 2, 2, bars, flat(8, 1), flat(8, 1));
+
+        expect(plan.exit.kind).toBe('recede');
+        // The original property, and it still holds: beginning at the FLOOR faded the voice out
+        // against nothing - measured on a real window, it reached -38 dB before the incoming voice
+        // had even entered, so the two songs never overlapped at all.
+        expect(plan.exit.from).toBeGreaterThan(0.05);
+        expect(plan.exit.to).toBeGreaterThan(plan.vocalIn);
+        // `swap` is now a ceiling on the start rather than the start itself. It answers when the
+        // fall may BEGIN; it never answered how fast the fall is, and on this window anchoring to
+        // it alone left the voice 2.5s to get out in - see RECEDE_BARS.
+        expect(plan.exit.from).toBeLessThanOrEqual(plan.swap + 1e-6);
+    });
+
+    it('never squeezes a recede down into a cut', () => {
+        // A long bar in a short window drags `swap` up against the deadline; past that point the
+        // fade would be shorter than the half second a cut takes, in a place already judged too
+        // loud to cut in.
+        const plan = planStemHandover(3, 8, 8, [], flat(3, 1), flat(3, 1));
+        expect(plan.exit.to - plan.exit.from).toBeGreaterThanOrEqual(1);
+    });
+
+    // Rare by nature - most rests the search finds are at the separation's noise floor - and the

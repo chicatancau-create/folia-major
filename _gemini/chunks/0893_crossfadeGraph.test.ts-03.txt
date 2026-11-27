@@ -1,0 +1,96 @@
+                const after = param.events.filter(
+                    event => event.type === 'set' || event.type === 'ramp',
+                );
+                expect(after.length).toBeGreaterThan(0);
+                for (const event of after) {
+                    expect(event.time).toBeGreaterThan(curve.time + curve.duration);
+                }
+            }
+        }
+    });
+
+    const run = (request: Partial<Parameters<typeof scheduleBandBlend>[5]> = {}) => {
+        const context = createFakeContext(0);
+        const outgoing = stack();
+        const incoming = stack();
+        scheduleBandBlend(context, outgoing.nodes, incoming.nodes, 0, 4, {
+            crossover: 0.5,
+            swapBass: true,
+            sweepOut: true,
+            tiltDb: [0, 0],
+            ...request,
+        });
+        return { outgoing, incoming };
+    };
+
+    it('brings the incoming track in without its bass and hands the low end over', () => {
+        // The one thing two overlapping tracks cannot share. Everything below ~250Hz doubles in
+        // level, beats against itself and cancels; the mids overlap perfectly happily.
+        const { outgoing, incoming } = run();
+
+        const arriving = lastCurve(incoming.params[0])!.curve;
+        const leaving = lastCurve(outgoing.params[0])!.curve;
+        expect(arriving[0]).toBeLessThan(-12);
+        expect(arriving.at(-1)).toBeCloseTo(0, 5);
+        expect(leaving[0]).toBeCloseTo(0, 5);
+        expect(leaving.at(-1)!).toBeLessThan(-12);
+    });
+
+    it('takes the top off the outgoing track only after the two have changed places', () => {
+        // A departing track that is filtered as well as faded reads as being pulled away rather
+        // than turned down - but not before the handover, or it is simply missing its cymbals.
+        const { outgoing } = run({ crossover: 0.5 });
+
+        const high = lastCurve(outgoing.params[2])!.curve;
+        expect(high[0]).toBeCloseTo(0, 5);
+        expect(high[Math.floor(high.length / 2)]).toBeCloseTo(0, 2);
+        expect(high.at(-1)!).toBeLessThan(-5);
+    });
+
+    it('leaves every band flat when the styles that want none are used', () => {
+        const { outgoing, incoming } = run({ swapBass: false, sweepOut: false });
+
+        for (const param of [...outgoing.params, ...incoming.params]) {
+            const curve = lastCurve(param)!.curve;
+            expect(Math.max(...Array.from(curve, Math.abs))).toBeCloseTo(0, 6);
+        }
+    });
+
+    it('lands the incoming track back on its own tone by the handover', () => {
+        // The tone match is a way in, not an effect: it has to be gone by the time the arriving
+        // track is the one being listened to.
+        const { incoming } = run({ tiltDb: [-2.5, 2] });
+
+        const mid = lastCurve(incoming.params[1])!.curve;
+        expect(mid[0]).toBeCloseTo(-2.5, 5);
+        expect(mid[Math.round((mid.length - 1) * 0.5)]).toBeCloseTo(0, 5);
+        expect(mid.at(-1)).toBeCloseTo(0, 5);
+    });
+
+    it('puts every band back to flat after the curve, not at wherever it ended', () => {
+        // setValueCurveAtTime leaves a parameter at its last value for ever, and "for ever" here
+        // is the next track. A deck left 24dB down in the low end plays it with no bass.
+        const { outgoing, incoming } = run();
+
+        for (const param of [...outgoing.params, ...incoming.params]) {
+            expect(finalTarget(param)).toBe(0);
+        }
+    });
+});
+
+describe('scheduleEchoThrow', () => {
+    const node = () => {
+        const send = createFakeGainNode();
+        const delayTime = createFakeGainNode();
+        return {
+            send,
+            delayTime,
+            handle: {
+                send: asGain(send),
+                delay: { delayTime: delayTime.gain } as unknown as DelayNode,
+                feedback: asGain(createFakeGainNode()),
+            },
+        };
+    };
+
+    it('opens into the delay just before the track goes, and shuts as it goes', () => {

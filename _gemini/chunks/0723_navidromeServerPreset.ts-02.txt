@@ -1,0 +1,63 @@
+const writePreset = (preset: NavidromeServerPreset, current: NavidromeConfig | null): void => {
+    const next = toNavidromePresetConfig(preset);
+    if (current?.serverUrl !== next.serverUrl || current?.username !== next.username) {
+        clearNavidromeServerProfile();
+    }
+    saveNavidromeConfig(next, 'server');
+};
+
+/** 按上面的优先级决定是否写入预置。'applied' 表示这个浏览器第一次拿到配置。 */
+export const applyNavidromeServerPreset = async (waitMs?: number): Promise<NavidromePresetApplyResult> => {
+    // 先看本地：手动配置或清除过时预置注定用不上，不必为它发请求、更不必挡着首屏。
+    const before = getNavidromeConfig();
+    if (before ? getNavidromeConfigOrigin() !== 'server' : isNavidromeServerPresetDismissed()) return 'skipped';
+
+    const request = fetchNavidromeServerPreset();
+    const preset = await (waitMs === undefined ? request : waitAtMost(request, waitMs, null));
+    if (!preset) return 'skipped';
+
+    const current = getNavidromeConfig();
+    if (current) {
+        if (getNavidromeConfigOrigin() !== 'server') return 'skipped';
+        if (isSameNavidromeCredentials(current, toNavidromePresetConfig(preset))) return 'skipped';
+        writePreset(preset, current);
+        return 'updated';
+    }
+
+    if (isNavidromeServerPresetDismissed()) return 'skipped';
+    writePreset(preset, null);
+    return 'applied';
+};
+
+/**
+ * 渲染前调用：写入预置，第一次拿到配置且用户没表过态时顺手打开 Navidrome。
+ * 只写 localStorage；已经按旧值初始化的 store 由调用方同步。
+ */
+export const bootNavidromeServerPreset = async (): Promise<NavidromePresetApplyResult> => {
+    const result = await applyNavidromeServerPreset(NAVIDROME_PRESET_BOOT_TIMEOUT_MS);
+    if (result === 'applied' && !hasNavidromeEnabledPreference()) {
+        setNavidromeEnabled(true);
+    }
+    return result;
+};
+
+/**
+ * 设置页手动测试成功、已按手动配置保存之后调用：凭据其实就是预置的话改标成预置，
+ * 以后管理员改密码时这个浏览器还会跟。等预置期间用户又改了配置就不动。
+ */
+export const markNavidromeConfigAsPresetIfMatching = async (config: NavidromeConfig): Promise<boolean> => {
+    const preset = await fetchNavidromeServerPreset();
+    if (!preset || !isSameNavidromeCredentials(config, toNavidromePresetConfig(preset))) return false;
+    const stored = getNavidromeConfig();
+    if (!stored || getNavidromeConfigOrigin() !== 'manual' || !isSameNavidromeCredentials(stored, config)) return false;
+    saveNavidromeConfig(stored, 'server');
+    return true;
+};
+
+/** 设置页「恢复使用服务器预置」：丢掉手动配置，改回预置。拿不到预置时返回 null，不动现有配置。 */
+export const restoreNavidromeServerPreset = async (): Promise<NavidromeConfig | null> => {
+    const preset = await fetchNavidromeServerPreset();
+    if (!preset) return null;
+    writePreset(preset, getNavidromeConfig());
+    return getNavidromeConfig();
+};

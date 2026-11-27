@@ -1,0 +1,85 @@
+        const nextMods = new Map();
+        const hostVersion = typeof app.getVersion === 'function' ? app.getVersion() : null;
+        plan.order.forEach((modId, loadOrder) => {
+            const runtime = buildEntry(prepared.get(modId), 'disabled', null);
+            runtime.loadOrder = loadOrder;
+            // The plan is topological, so every dependency has already been
+            // tried. One that did not load (host-version mismatch, a throwing
+            // main) fails its dependents too instead of leaving them running
+            // against a dependency that never ran.
+            const failedDependencies = runtime.manifest.depends
+                .map((dependency) => parseDependency(dependency).id)
+                .filter((dependencyId) => nextMods.get(dependencyId)?.status !== 'loaded');
+            if (failedDependencies.length > 0) {
+                runtime.status = 'dependency-failed';
+                runtime.error = failedDependencies
+                    .map((dependencyId) => `dependency "${dependencyId}" required by "${modId}" failed to load`)
+                    .join('; ');
+                nextMods.set(modId, runtime);
+                return;
+            }
+            // A mod pinned to host versions (it uses folium.internals) never runs
+            // on a host outside that range: internals carry no compatibility promise.
+            const range = runtime.manifest.folia;
+            if (range && !satisfiesHostRange(hostVersion, range)) {
+                runtime.status = 'error';
+                runtime.error = 'host-version-mismatch';
+                nextMods.set(modId, runtime);
+                return;
+            }
+            try {
+                runtime.load();
+                runtime.status = 'loaded';
+            } catch (error) {
+                runtime.status = 'error';
+                runtime.error = serializeError(error);
+            }
+            nextMods.set(modId, runtime);
+        });
+
+        prepared.forEach((entry, modId) => {
+            if (nextMods.has(modId)) {
+                return;
+            }
+            const failure = plan.failures.get(modId);
+            if (failure) {
+                nextMods.set(modId, buildEntry(entry, 'dependency-failed', failure.join('; ')));
+                return;
+            }
+            // No digest means the tree could not be hashed, so it can never be
+            // trusted; say so instead of showing an innocuous "disabled".
+            nextMods.set(modId, entry.digest
+                ? buildEntry(entry, 'disabled', null)
+                : buildEntry(entry, 'error', 'mod-content-unverifiable'));
+        });
+
+        broken.forEach(({ key, discovery }) => {
+            nextMods.set(key, {
+                manifest: brokenManifest(key, discovery),
+                dirPath: discovery.dirPath,
+                digest: null,
+                status: 'error',
+                error: (discovery.validationErrors ?? ['invalid manifest']).join('; '),
+                enabled: false,
+                trustStale: false,
+                getRpcHandler: () => null,
+            });
+        });
+
+        mods.clear();
+        nextMods.forEach((runtime, modId) => mods.set(modId, runtime));
+        notifyStateChanged();
+        return listMods();
+    };
+
+    /*
+     * The enable confirmation. Native and main-process owned on purpose: a
+     * loaded mod's client code shares the renderer with the app UI, so a dialog
+     * drawn there could be spoofed or dismissed by mod code. This one cannot,
+     * and it is the only path that writes an "enabled" trust record.
+     */
+    const confirmEnableMod = async (runtime, digest, signature) => {
+        const locale = resolveDialogLocale();
+        const signatureLine = signature.status === 'verified'
+            ? locale.signatureVerified(signature.keyLabel ? `${signature.keyLabel}, ${signature.keyId}` : signature.keyId)
+            : signature.status === 'invalid'

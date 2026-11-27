@@ -1,0 +1,60 @@
+`core/model/collectionNavigation.ts` 的 `resolveCollectionPush(snapshot, collection)` 决定一次打开怎么落：
+
+- 栈顶就是它 → `noop`；
+- 正好是倒数第二层（X → Y → X）→ `back`：当作一次返回，浏览器历史同步退一步（`popCollectionLayer({ leaveLayer: true })`，连同这一层之上 suite 自己写的面板记录一起越过，见下面「suite 自己的 history 记录」）；
+- 其余 → `push`。栈里**可以有重复的集合**，深度不设上限（A › B › C › D › E 再打开 B 是压栈，不会丢掉 C、D、E）。
+
+`useCollectionNavigationStore.push` 返回这个决定。宿主只在 `push` 分支跑 `transitions.beforePush`；`back` 分支与浏览器后退一样，由弹栈通知跑一次 `beforeBack`。`history.back()` 在途（popstate 落地前，≤1 秒）时忽略新的压栈与跳层。
+
+### 返回：「完成」与「离开」
+
+同一个手势在每套 suite 里含义相同：
+
+| 手势 | 回调 | 含义 | 宿主做什么 |
+| --- | --- | --- | --- |
+| 显式的返回按钮 | `onDone` | 看完了 | 清掉这一层的浏览会话（筛选、焦点）；让**每一套** suite 忘掉这一层的布局记录（manifest 的 `layout.forget`，网格丢掉 `folia_gridview_state:v2:` / `folia_artist_grid_state:v2:` 两份记录，bravais 丢掉 `folia_bravais_layout:v1:`）；再返回 |
+| Escape 阶梯的最后一步 | `onBack` | 离开但保留 | 只返回 |
+| 浏览器后退 | —（不经过 suite） | 离开但保留 | popstate 弹栈之前由导航 store 通知（`subscribeCollectionPop`），宿主让渲染这一层的 suite 跑 `transitions.beforeBack` |
+| 面包屑跳层 | `onPopTo(depth)` | 一次退回到某一层 | 见下面「跳层」 |
+
+要点：
+
+- 两条返回路径都只跑一次 `beforeBack`：应用内返回先跑，再走 `history.back()`；随后的弹栈通知认出这是同一次弹栈，不再跑。浏览器后退时 `beforeBack` 也是在界面与导航 store 都还没变的时候运行，网格的反向移形换影与卡片散开和点返回按钮一样出现。
+- 「完成」先清会话再返回。离开的那一层卸载时如果还想把焦点写回（TUI 会），要先比较会话的「代」（`getLibrarySessionGeneration`）：挂载以来被清过就不写，否则会把刚清掉的会话又写出来。
+- 布局记录不在 core 里，但「忘掉」要由宿主统一发起：在 TUI 里看完的集合，下次在网格里打开也应该从头开始。有布局记录的 suite 在 entry 里给 `layout: { forget(sessionKey) }`。
+
+### 跳层：`onPopTo` 与 `trail`
+
+- **`onPopTo(depth)`**（`LibraryCollectionNavigation.onPopTo`，经 `useAppNavigation.popCollectionTo` → `HomeViewModel.onPopCollectionTo` → 宿主 prop 交给集合 / 歌手 surface）：`depth` 是保留的层数（与导航快照的 `depth` 同一种量，0 = 整个关掉），栈有重复时按位置算；不比当前浅、负数、非整数时什么都不做。导航层在历史日志（`src/hooks/navigationHistoryJournal.ts`）里找到目标层的第一条记录后 `history.go(-k)`，一次 popstate；找不到时兜底为通知弹栈 + 压一条截短的记录。调用方**不要**自己跑 `beforeBack`（弹栈通知触发一次），也不要先关自己的面板。
+- **`trail`**（`LibraryNavigationContext.trail`，`core/model/collectionNavigation.ts` 的 `projectNavigationTrail` 投影）：导航栈每一层的 `{ key, name, type }`（key = collectionKey），自底向上按位置，重复的集合各占一项，长度等于 `depth`。面包屑用它显示中间层的名字；宿主总会给，测试替身可以不给（当作不知道中间层的名字）。stage 的 `navigation` 与转场钩子的上下文都带它。
+
+### suite 自己的 history 记录
+
+suite 可以为自己的「导航状态」（例如 bravais 的列表 / 目录树面板：打开面板是一次导航，浏览器后退先关面板）写 history 记录，规则：
+
+- 沿用 `useAppNavigation` 的历史状态形状：拷贝当前记录（含 `appHistorySession`），加上自己的标记（bravais 是 `bravaisPanel: 层 key`）、`appHistoryIndex + 1` 后 `pushState`。这样历史日志认得它是本会话的记录。
+- 宿主 popstate 在这类记录之间来回时导航栈不变，不算弹栈，不跑 `beforeBack`；suite 自己听 popstate 按标记开合。
+- 应用内返回（返回按钮 / Esc）在面板记录在顶上时只关面板；N1 的折叠往返与 `onPopTo` 跳层会越过它们：`findLayerBaseIndex` 把「往回连着的、首页视图、集合栈逐层一致」的记录认作同一层，折叠往返退到上一层、跳层落在目标层的第一条记录上。网格与 TUI 不写这种记录。
+
+## 转场与背景板
+
+集合和歌手页的转场由实际渲染该 surface 的 suite 提供，包括回退到默认网格的情况。宿主不读取网格的动效设置，也不保存网格专属时长。
+
+`transitions.backdrop` 是可选的订阅接口（类型在 `core/contracts/suite.ts`）：
+
+- `getSnapshot()` 返回稳定的快照：`enabled`、`enter`，以及可选的 `exit`。`enter` / `exit` 包含以秒计的 `duration` 和四点贝塞尔曲线 `ease`；没有 `exit` 时退场沿用 `enter`。
+- `subscribe(listener)` 返回退订函数。suite 自己解析设置，只有最终快照变化时通知；宿主通过 `app/useLibraryBackdrop` 订阅，切 suite 时自动换订阅。
+- `enabled` 控制这套 suite 的 `beforePush` / `beforeBack` 与 `Overlay`。没有声明背景板时使用 0.18 秒的中性淡入淡出，并保留该 suite 已声明的转场钩子；服务端渲染也使用中性快照。
+
+`transitions.reset` 在切换 suite 时对每一套都调用（`app/switchLibrarySuite`），丢掉还没用掉的转场计划。
+
+各 suite 的做法：
+
+- **网格**在 `suites/grid/transitions/gridBackdrop.ts` 解析「降低动态效果」的 `collectionMorph` 设置：正常入场 0.62 秒、退场 0.28 秒；降低动效时使用 0.18 秒中性背景板，并关闭移形换影（`Overlay`）。应用内返回与浏览器后退仍走同一套 `beforeBack`，一次返回只调用一次。
+- **TUI** 没有声明转场，使用中性背景板。
+- **带 stage 的 suite（bravais）** 的转场由 stage 观察导航深度驱动，所以只声明需要的钩子：`beforePush`（宿主压栈前记下起点磁贴）与 `reset`（丢掉没用掉的起点）。不声明 `beforeBack`（应用内返回、浏览器后退、折叠往返、跳层都是一次深度变浅，stage 各翻一次）、`Overlay` 与 `backdrop`（宿主不给它垫背景板；「降低动态效果」由 stage 自己解析）。entry 只能静态 import react，钩子的实现由 stage 的 chunk 加载后装上，没选过它的人钩子是空操作。
+
+## 常驻舞台（stage）
+
+有的 suite 不是「首页一张图、集合层盖一张图」，而是一块横跨首页与集合层的画面（bravais 的整面墙：换层时墙上的磁贴原地翻牌，不能因为换 surface 而重挂）。这种 suite 在 manifest 上声明可选的 `stage`（类型 `LibrarySuiteStageProps`，在 `core/contracts/suite.ts`）：
+

@@ -1,0 +1,62 @@
+        // Folded into the curves rather than hung off the changeover so that the clipping walk
+        // below measures the levels that will actually play - and because all four of a deck's
+        // curves are at unity across its own splice, the stems still meet their element there.
+        const outLevel = args.tailChain.replayGain.gain.value;
+        const inLevel = args.activeChain.replayGain.gain.value;
+        for (const name of STEM_NAMES) {
+            for (let i = 0; i < outCurves[name].length; i += 1) outCurves[name][i] *= outLevel;
+            for (let i = 0; i < inCurves[name].length; i += 1) inCurves[name][i] *= inLevel;
+        }
+
+        // Everything above was measured against a start time chosen BEFORE it ran, and it does not run for
+        // free. Whatever it overran by, both elements have already played - so handing the buffers the
+        // planned media position would open the window by replaying what was just heard and close it by
+        // skipping the same amount, on the track that is by then the loud one. The buffers start that much
+        // further in instead, which keeps them on the elements however long the analysis took.
+        //
+        // The curves are left where they are: they describe the SHAPE of the window and the shape has not
+        // moved. What shifts is which fraction of a second the shape starts on, and the hoisted walk above
+        // put that back into the tens of milliseconds.
+        const at = Math.max(context.currentTime, args.startAt);
+        const late = Math.min(
+            at - args.startAt,
+            (fromStems.buffers.vocals.length - (offset + length)) / rate,
+            (toStems.buffers.vocals.length - (inOffset + length)) / rate,
+        );
+
+        // Both decks sum through one soft limiter rather than straight into the mix. The pair
+        // is the only thing here that can go past full scale - a master on its own cannot -
+        // and this is the whole of what keeps it under, in place of a pass that predicted the
+        // overshoot and pulled the entire blend down to cover it. See `softLimit`.
+        stemBus = connectStemBus(context, args.tailChain.output);
+        const outgoing = connectStemDeck(
+            context, fromStems, stemBus.input, startMedia + late, at, true,
+        );
+        const incoming = connectStemDeck(
+            context, toStems, stemBus.input, args.inAt + late, at, false,
+        );
+        stemChains = [outgoing, incoming];
+
+        if (expansion) {
+            // Read from where the STEMS were told to start, not from where the plan said. Both are
+            // offset by `late`, and a build sourced from the other one would stutter material the
+            // window is not about to play.
+            const lateSamples = Math.round(late * rate);
+            const rendered = expansion.stems.flatMap(name => renderExpansion(
+                slice(fromStems.buffers[name], offset + lateSamples), expansion, rate,
+            ).map((channel, index) => ({ name, index, channel })));
+            // The two stems are summed rather than given a source each: they are going into one
+            // gain at one time, and one buffer is one thing to stop.
+            const channels = Array.from(
+                { length: fromStems.buffers.drums.numberOfChannels },
+                (_, index) => {
+                    const parts = rendered.filter(part => part.index === index);
+                    const out = new Float32Array(parts[0]?.channel.length ?? 0);
+                    for (const part of parts) {
+                        for (let i = 0; i < out.length; i += 1) out[i] += part.channel[i];
+                    }
+                    return out;
+                },
+            );
+            // Into the deck's CHANGEOVER, not straight at the bus. Everything else leaving this
+            // element crosses the 8ms splice on its way to the stems, and a build may legally

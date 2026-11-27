@@ -1,0 +1,97 @@
+        // 状态还不知道时按「未订阅」处理（与 GridView 的 !null 一致）。
+        const next = !subscribed;
+        subscribing = true;
+        emit();
+        try {
+            await omni.subscribe(descriptor, next);
+            subscriptionWrites += 1;
+            subscribed = next;
+            if (isAlbum) followUp('Notifying favorite albums', () => port.notifyFavoriteAlbumsChanged?.());
+            followUp('Refreshing collections after subscription', () => inputs.port.onCollectionMutated?.());
+            return OK;
+        } catch (error) {
+            console.error('[LibraryUi] Failed to toggle collection subscription:', error);
+            return failed(error);
+        } finally {
+            subscribing = false;
+            emit();
+        }
+    };
+
+    // ---- 来源动作 ----
+
+    /**
+     * 共用一个 pending 标记（与 GridView 的 isSourceActionPending 一致：进行中时这些按钮都不可点），
+     * 进行中再次提交任何一个都返回 busy。只打开对话框的动作不占这个标记。
+     */
+    const runSourceAction = async (
+        capability: keyof CollectionMutationCapabilities,
+        run: () => Promise<void> | void,
+        { exclusive = true }: { exclusive?: boolean } = {},
+    ): Promise<LibraryMutationResult> => {
+        if (disposed) return fail('stale');
+        if (!currentCapabilities()[capability].supported) return fail('unsupported');
+        if (!exclusive) {
+            try {
+                await run();
+                return OK;
+            } catch (error) {
+                console.error(`[LibraryUi] Collection action ${capability} failed:`, error);
+                return failed(error);
+            }
+        }
+        if (sourceActionPending) return fail('busy');
+        sourceActionPending = true;
+        emit();
+        try {
+            await run();
+            return OK;
+        } catch (error) {
+            console.error(`[LibraryUi] Collection action ${capability} failed:`, error);
+            return failed(error);
+        } finally {
+            sourceActionPending = false;
+            emit();
+        }
+    };
+
+    const rename = async (name: string): Promise<LibraryMutationResult> => {
+        if (disposed) return fail('stale');
+        const { descriptor, port } = inputs;
+        if (!currentCapabilities().rename.supported) return fail('unsupported');
+        const nextName = name.trim();
+        // 与当前显示的名字比：刚改过名、宿主还没跟上时，改回原名不是空操作。
+        if (!nextName || nextName === (currentRename() ?? descriptor.name)) return OK;
+        return runSourceAction('rename', async () => {
+            if (descriptor.source === 'local' && descriptor.playlistId) {
+                await port.local?.renamePlaylist?.(descriptor.playlistId, nextName);
+            } else if (descriptor.source === 'navidrome') {
+                await port.navidrome?.renamePlaylist?.(String(descriptor.id), nextName);
+            } else {
+                return;
+            }
+            // 按此刻宿主的描述记：请求期间宿主已经带回新名字的话就不用再记。
+            const hostName = inputs.descriptor.name;
+            renamed = hostName === nextName ? null : { from: hostName, to: nextName };
+        });
+    };
+
+    const deleteCollection = () => {
+        const { descriptor, port } = inputs;
+        const branches = resolveBranches();
+        return runSourceAction('deleteCollection', () => {
+            if (branches.isLocalFolderCollection && descriptor.source === 'local') {
+                return port.local?.deleteFolder?.(descriptor);
+            }
+            if (branches.isLocalPlaylistCollection && descriptor.source === 'local' && descriptor.playlistId) {
+                return port.local?.deletePlaylist?.(descriptor.playlistId);
+            }
+            if (branches.isNavidromePlaylistCollection) {
+                return port.navidrome?.deletePlaylist?.(String(descriptor.id));
+            }
+        });
+    };
+
+    const setDailyDate = async (date: string, { afresh = false }: { afresh?: boolean } = {}): Promise<LibraryMutationResult> => {
+        if (disposed) return fail('stale');
+        const resource = inputs.resource;

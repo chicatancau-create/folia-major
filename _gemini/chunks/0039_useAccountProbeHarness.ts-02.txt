@@ -1,0 +1,86 @@
+    recordAccountCall({ op: 'backend-restart', providerId: ACCOUNT_NETEASE });
+    if (store.getState().restarting) return;
+    store.setState({ restarting: true });
+    try {
+        await delay(restartPlan.delayMs);
+        store.setState({
+            status: backendStatus(restartPlan.outcome, restartPlan.outcome === 'error' ? 'probe: restart failed' : null),
+        });
+    } finally {
+        store.setState({ restarting: false });
+    }
+};
+
+/** 装好探针环境；返回是否就绪。 */
+export const useAccountProbeEnvironment = (): boolean => {
+    const [ready, setReady] = useState(false);
+
+    useEffect(() => {
+        const builtins: OnlineMusicProvider[] = listOnlineMusicProviders();
+        builtins.forEach(provider => unregisterOnlineMusicProvider(provider.id));
+        resetFakeAuth();
+        restartPlan = { outcome: 'running', delayMs: 300 };
+        ACCOUNT_PROVIDERS.forEach(rule => registerOnlineMusicProvider(createFakeAuthProvider(rule)));
+
+        const accountStore = useOnlineProviderAccountStore.getState();
+        const previousAccounts = accountStore.accounts;
+        const previousProviderId = accountStore.activeProviderId;
+        const previousStoredProviderId = localStorage.getItem(ACTIVE_PROVIDER_STORAGE_KEY);
+        // 直接 setState，不走 setActiveProviderId：后者写 localStorage（切换时平台照常会写，卸载时还原）。
+        useOnlineProviderAccountStore.setState({ accounts: {}, activeProviderId: ACCOUNT_INITIAL_ACTIVE });
+        ACCOUNT_PROVIDERS.forEach(rule => {
+            if (rule.initial) seedAccount(rule.id, rule.initial);
+        });
+
+        const previousNetease = useNeteaseApiStatusStore.getState();
+        useNeteaseApiStatusStore.setState({ supported: false, status: null, restarting: false, restart: probeRestartNeteaseApi });
+        useCollectionNavigationStore.getState().clear();
+        useLibrarySuiteStore.setState({ suite: DEFAULT_LIBRARY_SUITE_ID });
+        setReady(true);
+
+        return () => {
+            setReady(false);
+            useNeteaseApiStatusStore.setState({
+                supported: previousNetease.supported,
+                status: previousNetease.status,
+                restarting: previousNetease.restarting,
+                restart: previousNetease.restart,
+            });
+            useCollectionNavigationStore.getState().clear();
+            useOnlineProviderAccountStore.setState({ accounts: previousAccounts, activeProviderId: previousProviderId });
+            if (previousStoredProviderId === null) localStorage.removeItem(ACTIVE_PROVIDER_STORAGE_KEY);
+            else localStorage.setItem(ACTIVE_PROVIDER_STORAGE_KEY, previousStoredProviderId);
+            ACCOUNT_PROVIDERS.forEach(rule => unregisterOnlineMusicProvider(rule.id));
+            builtins.forEach(registerOnlineMusicProvider);
+        };
+    }, []);
+
+    return ready;
+};
+
+// ---- 宿主注入给平台的两张表：与 App 的 onlineProviderRefreshers / onlineProviderLogouts 同形，只记账 ----
+
+// 账户刷新：成功时把账户写成已登录（App 的刷新器从 provider 拉登录态再写 store），失败时回 false、不动账户。
+const refreshProbeAccount = async (providerId: OnlineProviderId): Promise<boolean> => {
+    await delay(30);
+    if (shouldFailRefresh(providerId)) {
+        recordAccountCall({ op: 'refresh', providerId, ok: false });
+        return false;
+    }
+    seedAccount(providerId, 'authenticated');
+    recordAccountCall({ op: 'refresh', providerId, ok: true });
+    return true;
+};
+
+// 宿主登出：先记一笔，再走 omni.logout 和清账户（酷狗等 provider 的登出还会清自己的完整登录态）。
+const logoutProbeAccount = async (providerId: OnlineProviderId): Promise<void> => {
+    recordAccountCall({ op: 'host-logout', providerId });
+    await omni.logout(providerId);
+    useOnlineProviderAccountStore.getState().clearAccount(providerId);
+};
+
+const AUTH_PROVIDER_IDS = ACCOUNT_PROVIDERS.filter(rule => rule.auth).map(rule => rule.id);
+// mod 源没有刷新器和登出器，与 App 一致（App 的两张表只有内置 provider）。
+const REFRESHERS: Partial<Record<OnlineProviderId, () => Promise<unknown>>> = Object.fromEntries(
+    AUTH_PROVIDER_IDS.map(providerId => [providerId, () => refreshProbeAccount(providerId)]),
+);

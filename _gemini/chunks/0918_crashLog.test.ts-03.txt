@@ -1,0 +1,85 @@
+        for (const name of [`crash-${stamp}.log`, `crash-${stamp}-2.log`, `crash-${stamp}-10.log`, 'crash-legacy.log']) {
+            fs.writeFileSync(path.join(dir, name), '');
+        }
+
+        // 无法解析的旧名字排最前，这样它会先被清掉，而不是永远留在上限之外。
+        expect(orderedCrashFiles(dir)).toEqual([
+            'crash-legacy.log',
+            `crash-${stamp}.log`,
+            `crash-${stamp}-2.log`,
+            `crash-${stamp}-10.log`,
+        ]);
+    });
+
+    it('reports nothing rather than throwing when there is nowhere to write', () => {
+        vi.spyOn(fs, 'mkdirSync').mockImplementation(() => { throw new Error('EROFS'); });
+        const crashLog = createCrashLog({
+            app: fakeApp({ exe: path.join(workspace, 'nope', 'Folia'), userData: path.join(workspace, 'nope2') }),
+            dialog: { showMessageBoxSync: vi.fn(), showMessageBox: vi.fn(), showErrorBox: vi.fn() },
+            shell: { showItemInFolder: vi.fn() },
+            getLocale: () => locale,
+        });
+
+        expect(crashLog.dir).toBeNull();
+        expect(crashLog.reportError('uncaughtException', new Error('boom'))).toBeNull();
+    });
+});
+
+describe('which failures reach the user', () => {
+    /** Removes the process-level handlers again; leaving them installed would swallow real errors. */
+    const withHandlers = (run: (app: EventEmitter & { exit: ReturnType<typeof vi.fn> }, report: ReturnType<typeof vi.fn>) => void, options = {}) => {
+        const before = {
+            uncaughtException: process.listeners('uncaughtException').slice(),
+            unhandledRejection: process.listeners('unhandledRejection').slice(),
+        };
+        const app = Object.assign(new EventEmitter(), { exit: vi.fn() });
+        const report = vi.fn(() => '/tmp/crash.log');
+        installCrashHandlers({ app, crashLog: { report, reportError: report }, ...options });
+        try {
+            run(app as EventEmitter & { exit: ReturnType<typeof vi.fn> }, report);
+        } finally {
+            for (const event of ['uncaughtException', 'unhandledRejection'] as const) {
+                for (const listener of process.listeners(event)) {
+                    if (!before[event].includes(listener)) process.removeListener(event, listener);
+                }
+            }
+        }
+    };
+
+    const gone = (reason: string) => ({ reason, exitCode: 1 });
+
+    it('ignores a renderer that exited cleanly', () => {
+        withHandlers((app, report) => {
+            app.emit('render-process-gone', {}, { getURL: () => 'x' }, gone('clean-exit'));
+            expect(report).not.toHaveBeenCalled();
+        });
+    });
+
+    it('records but does not announce a crash the app recovers from itself', () => {
+        // 壁纸模式下渲染进程崩溃会自动恢复（Linux 重启进程，Win/mac 就地 reload）。
+        const contents = { getURL: () => 'x' };
+        const isRendererCrashRecovered = vi.fn(() => true);
+        withHandlers((_app, report) => {
+            _app.emit('render-process-gone', {}, contents, gone('crashed'));
+            expect(report).toHaveBeenCalledTimes(1);
+            expect(report.mock.calls[0][2]).toEqual({ announceToUser: false });
+            expect(report.mock.calls[0][1]).toContain('Recovered  true');
+            expect(isRendererCrashRecovered).toHaveBeenCalledWith(gone('crashed'), contents);
+        }, { isRendererCrashRecovered });
+    });
+
+    it('announces a renderer crash nothing is handling', () => {
+        withHandlers((app, report) => {
+            app.emit('render-process-gone', {}, { getURL: () => 'x' }, gone('killed'));
+            expect(report.mock.calls[0][2]).toEqual({ announceToUser: true });
+        });
+    });
+
+    it('stays quiet once a shutdown has started', () => {
+        withHandlers((app, report) => {
+            app.emit('before-quit');
+            app.emit('render-process-gone', {}, { getURL: () => 'x' }, gone('killed'));
+            expect(report.mock.calls[0][2]).toEqual({ announceToUser: false });
+        });
+    });
+

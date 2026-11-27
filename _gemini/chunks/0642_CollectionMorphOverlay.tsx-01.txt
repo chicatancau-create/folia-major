@@ -1,0 +1,76 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { useCollectionNavigationStore } from '../../../../stores/useCollectionNavigationStore';
+import MorphExitLayer from './MorphExitLayer';
+import MorphFlightLayer, { CROSSFADE_SECONDS, type MorphFastForwardStart } from './MorphFlightLayer';
+import { reportMorphCapture, useCollectionMorphStore } from './collectionMorphStore';
+import {
+    COLLECTION_MORPH_Z_INDEX,
+    estimateCenterTarget,
+    isMorphTargetSettled,
+    MORPH_NESTED_LANDING_DETAIL_MS,
+    type CollectionMorphExit,
+    type CollectionMorphGeometry,
+    type CollectionMorphHeroMeasured,
+    type CollectionMorphPending,
+    type CollectionMorphRect,
+    type CollectionMorphTarget,
+} from './morphGeometry';
+import { attachMorphCapture, findMorphCard, probeArtistIntroTargets, probeHeroTargets, rectOfElement } from './morphProbes';
+
+// src/library/suites/grid/transitions/CollectionMorphOverlay.tsx
+// The match-cut both ways of the「移形换影」transition. Rendered via portal:
+//
+// Forward (open): the clicked home card's frame, cover artwork and title line
+// each morph from their captured rectangles onto the detail grid's centered
+// hero song card, carrying a motion blur that sharpens as they land; the title
+// and cover crossfade into the song's content mid-flight, then the composite
+// fades out over the positioned hero for a seamless cut.
+//
+// Reverse (back): the hero card's elements fly back onto the original home
+// card rectangles with the same blur/crossfade language, while the backdrop
+// fades the home surface in underneath. Symmetric easing makes the two halves
+// read as one continuous gesture.
+//
+// This file owns the LIFECYCLE only (stages, timers, polling, store wiring);
+// the two composites live in MorphFlightLayer / MorphExitLayer and the geometry
+// and probes live in morphGeometry.ts / morphProbes.ts.
+//
+// Timing contract (kept snappy and self-terminating): springs fly fast toward
+// live hero measurements polled on a throttled schedule; if the hero never
+// renders the lifecycle still runs to consume — the poll's deadline always hands
+// over to the fade, so a missing hero can never leave the composite parked over
+// an already-revealed grid — and a hard watchdog guarantees the morph plan can
+// never leave the detail grid stuck with its hero hidden.
+
+type MorphStage = 'idle' | 'flying' | 'settling' | 'fading' | 'exiting';
+
+// 时间线（首次打开，冷封面）：
+//   0        点击 → 合成层起飞，朝 hero 的估算位滑过去
+//   ~200ms   连续两拍量到同一张卡（含 hero 落在最终位置）→ 锁定真实落点
+//   +140ms   形状到位 → settling（封面/标题开始交叉淡化），**输入封锁在这一刻解除**
+//   +240ms   fading：外框与标题淡出，形状变化到此结束
+//   之后     封面层单独留到 hero 自己的封面解码完（或兜底上限）再淡出
+//
+// 关键取舍：**飞行与淡入淡出不再等封面**。之前 requirable 的 coverReady 让整段动画的长度
+// 由一张 512px 缩略图的网络请求决定（首次打开它是冷的），实测把 2s 的封锁层和 2s 的合成层
+// 都拖在那里。现在封面层是唯一等待方，而且它只是静静停在 hero 的封面上 —— 不会露出 hero
+// 自己的加载占位（灰底转圈），也不需要挡住任何交互。
+const SETTLE_AFTER_TARGET_MS = 140;
+const FAST_FORWARD_FLIGHT_MS = 260;
+// …and the whole accelerated lifecycle ends on this hard timer so the input
+// blockade never outlives it.
+const FAST_FORWARD_FINISH_MS = 140;
+// 探针每 70ms 一次：连续两拍确认（见下）决定了锁定落点的最早时刻，所以这个间隔直接是
+// 动画前段的延迟。测量本身只是几个 getBoundingClientRect，加密到这里仍然可以忽略。
+const HERO_POLL_INTERVAL_MS = 70;
+// The probe only ever measures the ACTIVE grid (see morphProbes.activeGridRoot),
+// so the outgoing grid's cards can no longer be mistaken for the hero. What is
+// left is the incoming grid's own restore pan: on its first frames the cards are
+// still sliding, so a target is accepted only once two consecutive polls measure
+// the SAME card at (nearly) the same rectangles. That gate — not a fixed delay —
+// is what keeps the flight from retargeting onto a moving card; the warmup below
+// only skips the first tick, before the grid has rendered at all.
+const HERO_POLL_WARMUP_MS = 60;
+const HERO_POLL_MAX_MS = 2400;
+// A candidate counts as settled when the same card repeats within this tolerance.

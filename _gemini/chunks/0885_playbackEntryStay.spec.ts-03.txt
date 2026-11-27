@@ -1,0 +1,63 @@
+    await grid.locator('[data-grid-card-play="play"]').first().dispatchEvent('click');
+    await expect.poll(() => currentSongName(page)).toBe('Midnight Train');
+    await page.waitForTimeout(500);
+    expect(await appView(page)).toBe('home');
+    expect(await page.evaluate(() => window.location.hash)).toBe(hash);
+    await expect(grid).toHaveCount(1);
+    await expect(grid.locator('[data-grid-card-play="play"]')).toHaveCount(0);
+
+    await setPlaying(page);
+    const pause = grid.locator('[data-grid-card-play="playing"]').first();
+    await expect(pause).toHaveAttribute('title', 'Pause');
+    await expect(pause.locator('svg.lucide-pause')).toHaveCount(1);
+});
+
+test('[grid] the player setting still leaves the grid for the player', async ({ page }) => {
+    await openLocalLibrary(page, 'player');
+    await page.getByRole('heading', { name: 'All Songs' }).first().click();
+    await expect(page.getByText('Midnight Train').first()).toBeVisible();
+    await page.locator('[data-library-renderer="grid"] [data-grid-card-play="play"]').first().dispatchEvent('click');
+    await expect.poll(() => appView(page)).toBe('player');
+});
+
+test('the settings section offers stay here, and the command palette switches to it', async ({ page }) => {
+    await page.addInitScript(([version, guideKey]) => {
+        localStorage.clear();
+        localStorage.setItem('library_suite_prompt_seen', 'true');
+        localStorage.setItem('i18nextLng', 'en');
+        localStorage.setItem('static_mode', 'true');
+        localStorage.setItem('playback_entry_view_chosen', 'true');
+        localStorage.setItem(guideKey, version);
+    }, [APP_VERSION, GUIDE_VERSION_STORAGE_KEY]);
+    await page.route('**/__mock_netease__/**', route => route.fulfill({ status: 200, contentType: 'application/json', body: '{}' }));
+    await page.goto('/');
+    await waitForAppMounted(page);
+    await page.evaluate(async () => {
+        const modulePath = '/src/stores/useSettingsModalStore.ts';
+        const { useSettingsModalStore } = await import(/* @vite-ignore */ modulePath);
+        useSettingsModalStore.getState().openSettings('options', 'general', null, 'playbackEntryView');
+    });
+    const options = page.locator('[data-playback-entry-view]');
+    await expect(options).toHaveCount(3);
+    await expect(page.locator('[data-playback-entry-view="player"]')).toHaveAttribute('aria-pressed', 'true');
+    const stay = page.locator('[data-playback-entry-view="stay"]');
+    await expect(stay).toContainText('Stay here');
+    await stay.click();
+    await expect(stay).toHaveAttribute('aria-pressed', 'true');
+    expect(await page.evaluate(() => localStorage.getItem('playback_entry_view'))).toBe('stay');
+    await page.locator('[data-playback-entry-view="player"]').click();
+    expect(await page.evaluate(() => localStorage.getItem('playback_entry_view'))).toBe('player');
+    await page.keyboard.press('Escape');
+
+    // 命令面板：「播放后：留在原处」可用（当前不是它），执行后写进设置；之后它不再出现在结果里。
+    const palette = page.getByTestId('command-palette-panel');
+    await expect.poll(async () => {
+        await page.keyboard.press('ControlOrMeta+k');
+        return palette.count();
+    }).toBeGreaterThan(0);
+    await palette.getByRole('combobox').fill('stay here');
+    const row = palette.getByText('Play opens: Stay here', { exact: true }).first();
+    await expect(row).toBeVisible();
+    await row.click();
+    await expect.poll(() => page.evaluate(() => localStorage.getItem('playback_entry_view'))).toBe('stay');
+});

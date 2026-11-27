@@ -1,0 +1,114 @@
+// bits are ever cleared; never the FullScreen bit (clearing that mid-transition made an
+// earlier fix loop).
+function clearAutoHidePresentationOptions() {
+  const s = initWindowLevel();
+  const app = s && s.ok ? sharedApplication() : null;
+  if (!app) return false;
+  try {
+    const requested = Number(s.msgSend_ulong(app, s.SEL('presentationOptions')));
+    const mask = NS_PRESENTATION_AUTOHIDE_DOCK | NS_PRESENTATION_AUTOHIDE_MENU_BAR;
+    if ((requested & mask) !== 0) {
+      s.msgSend_v_ulong(app, s.SEL('setPresentationOptions:'), (requested & ~mask) >>> 0);
+    }
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+// Creates the controller. Every system effect is injectable so headless tests exercise the Dock
+// and permission state machines without touching `defaults` / killall or the Input Monitoring
+// prompt.
+function createMacWallpaperController(options = {}) {
+  const {
+    store,
+    userDataPath = () => null,
+    execFile = require('child_process').execFile,
+    execFileSync = require('child_process').execFileSync,
+    fsModule = require('fs'),
+    env = process.env,
+    platform = process.platform,
+    testMode = isMacWallpaperTestMode(env),
+    logWarn = console.warn.bind(console),
+  } = options;
+
+  // The user's Dock state before WE touched it; null means this session never changed it.
+  let dockPriorAutohide = null; // '0' | '1' | 'absent'
+  let dockPriorAutohideDelay = null; // raw string | 'absent'
+
+  function dockAllowed() {
+    return platform === 'darwin' && !testMode;
+  }
+
+  function resolveDockMarkerPath() {
+    try {
+      const dir = typeof userDataPath === 'function' ? userDataPath() : userDataPath;
+      return dir ? require('path').join(dir, MAC_WALLPAPER_DOCK_MARKER) : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function writeDockMarker(priorAutohide, priorDelay) {
+    const p = resolveDockMarkerPath();
+    if (!p) return;
+    try {
+      fsModule.writeFileSync(p, JSON.stringify({ autohide: priorAutohide, delay: priorDelay }));
+    } catch (e) {
+      // ignore
+    }
+  }
+
+  function clearDockMarker() {
+    const p = resolveDockMarkerPath();
+    if (!p) return;
+    try {
+      if (fsModule.existsSync(p)) fsModule.unlinkSync(p);
+    } catch (e) {
+      // ignore
+    }
+  }
+
+  // Dock `defaults` writes + `killall Dock` are async chains over the SAME preference keys, so two
+  // overlapping chains (startup crash recovery + wallpaper re-enter, or a quick exit -> re-enter)
+  // would interleave writes and leave the Dock state and the marker disagreeing. Every async Dock
+  // transition therefore runs on one FIFO promise queue, and each op performs its reads when its
+  // turn comes — no op can observe a state the previous op is still mutating.
+  let dockOpTail = Promise.resolve();
+  function dockEnqueue(op) {
+    const next = dockOpTail.then(() => op());
+    dockOpTail = next.catch(() => undefined);
+    return next;
+  }
+
+  // `defaults read` for a Dock key; 'absent' when the key is missing or unreadable.
+  function readDockPref(arg) {
+    try {
+      const out = execFileSync('/usr/bin/defaults', ['read', 'com.apple.dock', arg], { timeout: 4000 });
+      return String(out || '').trim();
+    } catch (e) {
+      return 'absent';
+    }
+  }
+
+  // Runs one step of a Dock transition; resolves after the execFile callback (never rejects).
+  function execDockStep(cmd, args, warnPrefix) {
+    return new Promise((resolve) => {
+      try {
+        execFile(cmd, args, (err) => {
+          if (err && warnPrefix) logWarn(warnPrefix, err && err.message);
+          resolve();
+        });
+      } catch (e) {
+        resolve();
+      }
+    });
+  }
+
+  // Auto-hide the Dock (and drop the reveal delay to zero so it pops up instantly on mouse
+  // approach) while the wallpaper is up. Reads the user's prior autohide only once, so a later
+  // restore puts the Dock back exactly as it was.
+  function setDockAutohide(on) {
+    return dockEnqueue(async () => {
+      if (!dockAllowed()) return;
+      try {

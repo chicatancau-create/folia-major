@@ -1,0 +1,81 @@
+        expect(page.items[0]).toMatchObject({
+            providerId: 'qq',
+            id: '000MkMni19ClKG',
+            type: 'album',
+            name: '范特西',
+            coverUrl: 'https://y.qq.com/music/photo_new/T002M000000MkMni19ClKG.jpg',
+            trackCount: 12,
+            publishedAt: 1419609600000,
+        });
+        expect(page.items[0].artists?.[0]).toMatchObject({ id: '0025NhlN2yWrP4', name: '周杰伦' });
+        expect(page).toMatchObject({ total: 1, hasMore: false, nextOffset: 1 });
+    });
+
+    it('keeps the favourite album shape stable when a cached collection is fed back in', async () => {
+        requestMock.mockResolvedValue({ code: 200, albums: [FAVORITE_ALBUM], total: 1, more: false });
+        const [normalized] = (await qqProvider.library!.getUserAlbums!(123, 20, 0)).items;
+
+        // 缓存水合会把已正规化的结果再喂回来一次，不幂等就会把封面与发行时间洗掉。
+        expect(normalizeQqCollection(normalized, 'album')).toEqual(normalized);
+    });
+
+    it('pages the favourite albums through the backend and stops on an empty page', async () => {
+        requestMock
+            .mockResolvedValueOnce({ code: 200, albums: [FAVORITE_ALBUM], total: 2, more: true })
+            .mockResolvedValueOnce({ code: 200, albums: [], total: 2, more: true });
+
+        const firstPage = await qqProvider.library!.getUserAlbums!(123, 1, 0);
+        expect(requestMock).toHaveBeenLastCalledWith('user_albums', { offset: 0, limit: 1 });
+        expect(firstPage).toMatchObject({ total: 2, hasMore: true, nextOffset: 1 });
+
+        // 后端说还有下一页却一条都没给：继续翻就是死循环，必须就地停住。
+        const emptyPage = await qqProvider.library!.getUserAlbums!(123, 1, 1);
+        expect(requestMock).toHaveBeenLastCalledWith('user_albums', { offset: 1, limit: 1 });
+        expect(emptyPage).toMatchObject({ items: [], hasMore: false, nextOffset: 1 });
+    });
+
+    it('reports an empty favourite album collection as an empty page', async () => {
+        requestMock.mockResolvedValue({ code: 200, albums: [], total: 0, more: false });
+
+        await expect(qqProvider.library!.getUserAlbums!(123, 20, 0)).resolves.toMatchObject({
+            items: [],
+            total: 0,
+            hasMore: false,
+            nextOffset: 0,
+        });
+    });
+
+    // 🔴 回归：微信凭据的 `musicid` 是占位的 0，把它当账号 ID 送上去，后端就会拿 `uin=0` 去查
+    // GetPlaylistByUin，自建歌单整段消失，只剩走 encryptUin 的收藏歌单。
+    // 会话账号本来就是这条 route 唯一读得到的账号，任何账号 ID 都不该由前端来选。
+    it('never lets a client-side account id select the playlist account', async () => {
+        requestMock.mockResolvedValue({ code: 200, playlist: [PLAYLIST_ITEM], total: 1, more: false });
+
+        for (const userId of ['', 0, '0', 123]) {
+            await qqProvider.library!.getUserPlaylists(userId, 50, 0);
+            expect(requestMock).toHaveBeenLastCalledWith('user_playlist', {});
+        }
+    });
+
+    it('short-circuits the login status without a stored session', async () => {
+        transportState.hasSession = false;
+
+        await expect(qqProvider.auth!.getLoginStatus()).resolves.toBeNull();
+        expect(requestMock).not.toHaveBeenCalled();
+    });
+
+    it('reads the login status and treats an expired backend session as anonymous', async () => {
+        requestMock
+            .mockResolvedValueOnce({ code: 200, data: { profile: { musicid: 123, nickname: '我的 QQ 账号' } } })
+            .mockResolvedValueOnce({ code: 200, data: {} })
+            .mockRejectedValueOnce(new OnlineProviderError('auth-required', 'QQMusicApi login required', 'qq'));
+
+        await expect(qqProvider.auth!.getLoginStatus()).resolves.toEqual({ id: 123, nickname: '我的 QQ 账号' });
+        await expect(qqProvider.auth!.getLoginStatus()).resolves.toBeNull();
+        await expect(qqProvider.auth!.getLoginStatus()).resolves.toBeNull();
+        expect(requestMock).toHaveBeenCalledWith('login_status');
+    });
+
+    it('propagates non-auth login status failures', async () => {
+        requestMock.mockRejectedValue(new OnlineProviderError('network', 'QQMusicApi request failed: 502', 'qq'));
+

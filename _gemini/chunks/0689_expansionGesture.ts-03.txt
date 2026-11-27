@@ -1,0 +1,74 @@
+        if (lift >= 3) score += 0.25;
+        else if (lift <= -3) score -= 0.5;
+        else if (lift <= -1) score -= 0.25;
+    }
+    // Snapped to a step rather than left continuous: the four are distinguishable settings, and a
+    // continuum would be four times the tuning surface for a difference nobody can name.
+    return nearestStep(clamp(score, 0.25, 1)).at;
+};
+
+/**
+ * Lays the build out on the outgoing track's own grid, ending exactly at the swap.
+ *
+ * Ending AT the handover rather than across it is deliberate. The swap is already a six-millisecond
+ * changeover between two drum kits - the hardest edge in the gesture - and a build is the one thing
+ * that makes an edge like that read as intended rather than as a seam. So this schedules no drop of
+ * its own; it arrives at the one that was always there.
+ *
+ * Returns null only when there is genuinely no room in front of the swap, which the caller must LOG
+ * rather than swallow.
+ */
+export const planExpansion = (
+    intensity: number,
+    /** Seconds into the window where the drums change hands. */
+    swapAt: number,
+    /** Bar length of the outgoing track, seconds. Null falls back the way planStemHandover does. */
+    barSec: number | null,
+    windowSec: number,
+    beatsPerBar = 4,
+): ExpansionPlan | null => {
+    const step = nearestStep(intensity);
+    const bar = barSec && barSec > 0 ? barSec : windowSec / 4;
+    const beat = bar / Math.max(1, beatsPerBar);
+
+    // What the step asks for, cut down to what is in front of the swap. Shortening the build is
+    // always better than moving the drop: the drop is where the music says it is.
+    const asked = step.beats * beat;
+    const span = Math.min(asked, swapAt);
+    if (!Number.isFinite(span) || span < MIN_SPAN_SEC) return null;
+
+    const from = swapAt - span;
+    const divisionAt = (level: number) => beat / (SHALLOWEST_DIVISION * 2 ** level);
+    // Levels are dropped rather than squeezed when the span was cut. A level narrower than two of
+    // its own repeats is a division that never audibly divides.
+    let levels = step.levels;
+    while (levels > 1 && span * levelShare(levels - 1, levels) < divisionAt(levels - 1) * 2) {
+        levels -= 1;
+    }
+
+    const repeats: ExpansionRepeat[] = [];
+    let levelStart = 0;
+    for (let level = 0; level < levels; level += 1) {
+        const levelSpan = span * levelShare(level, levels);
+        const division = divisionAt(level);
+        const count = Math.max(1, Math.round(levelSpan / division));
+        const length = levelSpan / count;
+        // Where this level's slice is TAKEN FROM, snapped to the beat grid.
+        //
+        // A beat-repeat loops a fragment that starts on a transient; a fragment that starts in the
+        // decay between two hits is a loop of nothing. `levelStart` is a running sum of 4/7, 2/7 and
+        // 1/7 of the span, landing on 4.571 and 6.857 beats - measured on the 176 BPM demo, where level
+        // two's source slice peaked at 0.000 and level one's at 0.022 against level zero's 0.938.
+        // Reported by ear as "very quiet roll", which is what looping silence sounds like next to
+        // looping a kick.
+        //
+        // Introduced by the halving that fixed 太快: equal thirds happened to land on 4 and 8 beats of
+        // a twelve-beat span, on the grid by accident, so nothing flagged it as load bearing. The two
+        // are independent - halving decides how the TIME is split, this decides where the MATERIAL
+        // comes from - so the fix keeps both.
+        //
+        // Counted back from the swap rather than forward from `from`, because the swap is the end known
+        // to sit on a bar line (`planStemHandover` put it there) while `from` is `swap - span` and only
+        // lands on a beat when the span was not cut.
+        const wanted = from + levelStart;
+        const snapped = swapAt - Math.round((swapAt - wanted) / beat) * beat;

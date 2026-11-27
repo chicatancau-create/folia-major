@@ -1,0 +1,76 @@
+        if (clean) return { x: clean.x, cut: false };
+    }
+    let best = null;
+    for (const x of cands) {
+        if (!fits(x) || (forceCut && !crossesAny(x))) continue;
+        const score = seamLineCost(x) + Math.abs(x - state.cam.x) * BH * .12;
+        if (!best || score < best.score) best = { x, score };
+    }
+    return { x: best ? best.x : state.cam.x, cut: true };
+}
+// 新层的锚点：缝可见时继承它的世界位置，收起时在当前视口里另找一条
+// 块边界方案：候选是相机两侧的几条块边界（或指定的 preferX）；某条边界放不下整条缝时，算出让它刚好放下所需的最小相机平移，
+// 取「平移量 + 离缝基准线距离」最小的那条。返回裂缝的世界 x 和目标相机 x
+function blockSeamPlan(target, preferX) {
+    const s = state.scale, line = seamLineX(), need = target / 2 + SEAM_EDGE;
+    const base = Math.round((state.cam.x + GAP / 2) / BW);
+    const cands = preferX !== undefined ? [preferX] : [-1, 0, 1].map(k => (base + k) * BW - GAP / 2);
+    let best = null;
+    for (const B of cands) {
+        const sx = line + (B - state.cam.x) * s;
+        const fitSx = Math.max(need, Math.min(state.vw - need, sx));
+        const camX = B - (fitSx - line) / s;
+        const score = Math.abs(camX - state.cam.x) * s + Math.abs(fitSx - line) * .15;
+        if (!best || score < best.score) best = { x: B, camX, score };
+    }
+    return { x: best.x, camX: best.camX, cut: false };
+}
+// 新层/新缝的锚点。block：缝可见时沿用它所在的边界（只在放不下新宽度时让位），收起时取最近的边界；
+// nearest：缝可见时继承它的世界位置，收起时在当前视口里另找一条
+function pickAnchor(target) {
+    if (opts.seamPick === 'block') return blockSeamPlan(target, seamCollapsed() ? undefined : seamWorldX());
+    return seamCollapsed() ? findSeamLineX(target) : { x: seamWorldX(), cut: !!(cur() && cur().cutThrough) };
+}
+// 把缝当前所在的屏幕位置换算回世界 x（新层锚点从这里继承，避免缝跳位）
+const seamWorldX = () => state.cam.x + (seamScreenX() - seamLineX()) / state.scale;
+function applyTransforms() {
+    const s = state.scale, line = seamLineX(), split = seamScreenX(), [offL, offR] = halfOffsets();
+    halfL.style.left = '0px'; halfL.style.width = split + 'px';
+    halfR.style.left = split + 'px'; halfR.style.width = (state.vw - split) + 'px';
+    const ty = state.vh / 2 - state.cam.y * s;
+    worldL.style.transform = `translate3d(${line + offL - state.cam.x * s}px,${ty}px,0) scale(${s})`;
+    worldR.style.transform = `translate3d(${line - split + offR - state.cam.x * s}px,${ty}px,0) scale(${s})`;
+    const sw = seamGeom().w;
+    seamEl.style.left = (split - sw / 2) + 'px';
+    seamEl.style.width = sw + 'px';
+    seamEl.classList.toggle('closed', sw < 1);
+    // 内容的排版宽度跟「当前渲染的是哪一级的内容」走，不跟目标宽度走：
+    // 翻转前半段显示的仍是旧内容，必须保持旧宽度排版，只被变窄的缝裁掉；翻到 90° 换内容时才切到新宽度
+    const target = Math.max(renderedSeamW, 1);
+    seamInner.style.width = target + 'px';
+    // 播放条在场时，缝的底部整体让出安全区，关键按钮（播放、展开、输入框）不会被胶囊挡住
+    seamInner.style.paddingBottom = (opts.playerBar ? PLAYER_BAR_SAFE_PX : 20) + 'px';
+    $('fakebar').classList.toggle('off', !opts.playerBar);
+    seamInner.style.opacity = Math.max(0, Math.min(1, (sw / target - .35) / .65));
+    // 收起后在缝离开的那一侧边缘留一个标签，点击在当前视口里裂开新缝
+    const collapsed = seamCollapsed() || seamHidden();
+    seamTab.style.display = collapsed ? 'block' : 'none';
+    if (collapsed) {
+        const left = split < line;
+        seamTab.classList.toggle('left', left);
+        seamTab.classList.toggle('right', !left);
+        const label = cur().kind === 'home' ? '書庫' : cur().crumb;
+        if (seamTab.dataset.label !== label) { seamTab.dataset.label = label; seamTab.textContent = label; }
+    }
+}
+function visibleRect() {
+    const s = state.scale, line = seamLineX(), margin = 260;
+    return {
+        x0: state.cam.x - (line + state.seamW) / s - margin, x1: state.cam.x + (state.vw - line + state.seamW) / s + margin,
+        y0: state.cam.y - state.vh / 2 / s - margin, y1: state.cam.y + state.vh / 2 / s + margin,
+    };
+}
+function cull() {
+    const r = visibleRect(), seen = new Set();
+    for (let bx = Math.floor(r.x0 / BW); bx <= Math.floor(r.x1 / BW); bx++) for (let by = Math.floor(r.y0 / BH); by <= Math.floor(r.y1 / BH); by++) {
+        for (const slot of getBlock(bx, by)) {

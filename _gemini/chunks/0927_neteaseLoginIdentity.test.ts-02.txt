@@ -1,0 +1,55 @@
+        // 已登录（MUSIC_U）或自带匿名 cookie 的请求不动。
+        for (const cookie of ['MUSIC_U=u', 'MUSIC_A=renderer', { MUSIC_U: 'u' }]) {
+            await wrapped('/api/song/detail', {}, { cookie });
+            expect(request).toHaveBeenLastCalledWith('/api/song/detail', {}, { cookie });
+        }
+    });
+
+    it('counts every reset but rotates once per QR key request', async () => {
+        const { identity, setDeviceId } = setup();
+        const request = vi.fn<Request>().mockRejectedValueOnce(RESET).mockRejectedValueOnce(RESET).mockResolvedValue({ status: 200 });
+        const wrapped = identity.wrapRequest(request);
+        await expect(wrapped(QR_CHECK, {}, {})).rejects.toBe(RESET);
+        await expect(wrapped(QR_CHECK, {}, {})).rejects.toBe(RESET);
+        await wrapped(QR_KEY, {}, {});
+        expect(setDeviceId).toHaveBeenCalledTimes(1);
+        expect(identity.describe()).toMatchObject({ connectionResets: 2, rotations: 1, pendingRotation: false });
+    });
+
+    it('reports when a later rotation finds no newer token, and keeps the last good one when the file cannot be read', async () => {
+        const { identity } = setup(['fresh-token', 'fresh-token', new Error('ENOENT')]);
+        const request = vi.fn<Request>().mockResolvedValue({ status: 200 });
+        const failing = vi.fn<Request>().mockRejectedValue(RESET);
+        const rotateOnce = async () => {
+            await expect(identity.wrapRequest(failing)(QR_CHECK, {}, {})).rejects.toBe(RESET);
+            await identity.wrapRequest(request)(QR_KEY, {}, {});
+        };
+
+        await rotateOnce();
+        expect(identity.describe().lastTokenRenewed).toBe(true);
+        await rotateOnce();
+        expect(identity.describe()).toMatchObject({ rotations: 2, lastTokenRenewed: false });
+        await rotateOnce();
+        expect(identity.describe()).toMatchObject({ rotations: 3, lastTokenRenewed: false });
+        expect(request).toHaveBeenLastCalledWith(QR_KEY, {}, { cookie: { MUSIC_A: 'fresh-token' } });
+    });
+
+    it('does not count the token read at load as new', async () => {
+        const { identity } = setup(['token-at-load']);
+        await expect(identity.wrapRequest(vi.fn<Request>().mockRejectedValue(RESET))(QR_CHECK, {}, {})).rejects.toBe(RESET);
+        await identity.wrapRequest(vi.fn<Request>().mockResolvedValue({ status: 200 }))(QR_KEY, {}, {});
+        expect(identity.describe()).toMatchObject({ rotations: 1, lastTokenRenewed: false });
+    });
+
+    it.each([
+        ['a reset outside QR login', '/api/song/detail', RESET],
+        ['another network error', QR_CHECK, { status: 502, body: { code: 502, msg: 'timeout of 0ms exceeded' } }],
+        ['an upstream rejection', QR_CHECK, { status: 400, body: { code: 8821, message: '需要行为验证码验证' } }],
+    ])('keeps the identity on %s', async (_label, uri, error) => {
+        const { identity, setDeviceId } = setup();
+        await expect(identity.wrapRequest(vi.fn<Request>().mockRejectedValue(error))(uri as string, {}, {})).rejects.toBe(error);
+        await identity.wrapRequest(vi.fn<Request>().mockResolvedValue({ status: 200 }))(QR_KEY, {}, {});
+        expect(setDeviceId).not.toHaveBeenCalled();
+        expect(identity.describe()).toMatchObject({ connectionResets: 0, rotations: 0, pendingRotation: false });
+    });
+});

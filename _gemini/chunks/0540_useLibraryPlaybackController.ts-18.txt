@@ -1,0 +1,85 @@
+            const ownLyricsResult = await omni.getLyrics(currentSong);
+            const bestMatch = await autoMatchBestLyric(currentSong.name, artistName, currentSongMetadata.durationMs, {
+                album: albumName,
+                preferredSource: settingsLyricSettings.preferredAlternativeLyricSource,
+                providerCandidate: sourceRef.kind === 'online'
+                    && (sourceRef.providerId === 'netease' || sourceRef.providerId === 'kugou')
+                    ? { providerId: sourceRef.providerId as 'netease' | 'kugou', song: currentSong, lyricsResult: ownLyricsResult }
+                    : undefined,
+            });
+
+            if (!bestMatch) {
+                setStatusMsg({ type: 'info', text: t('status.bestLyricsNotFound') || '' });
+                return false;
+            }
+            if ('isPureMusic' in bestMatch) {                    setStatusMsg({ type: 'info', text: t('status.bestLyricsPureMusic') });
+                return false;
+            }
+
+            const previousState = await loadOnlineLyricsState(currentSong);
+            const usesOwnProviderLyrics = sourceRef.kind === 'online' && bestMatch.source === sourceRef.providerId;
+            const nextState: OnlineLyricsState = {
+                lyricsSource: 'online',
+                importedLyrics: previousState?.importedLyrics ?? null,
+                importedLyricsName: previousState?.importedLyricsName ?? null,
+                hasOnlineOverride: !usesOwnProviderLyrics,
+                onlineOverrideLyrics: usesOwnProviderLyrics ? null : bestMatch.lyrics,
+                matchedSongId: bestMatch.id,
+                matchedIsPureMusic: false,
+                matchedLyricsSource: bestMatch.source,
+                matchedLyricsProviderPlatform: bestMatch.matchedLyricsProviderPlatform,
+            };
+            await saveOnlineLyricsState(currentSong, nextState);
+
+            const updatedSong = { ...currentSong, onlineLyricsState: nextState, isPureMusic: false };
+            setCurrentSong(prev => isSamePlaybackSong(prev, currentSong) ? updatedSong : prev);
+            setLyrics(bestMatch.lyrics);
+            setCurrentLineIndex(-1);
+            await persistLastPlaybackCache(updatedSong, playQueue);
+            setStatusMsg({ type: 'success', text: t('status.bestLyricsMatched') || '' });
+            return true;
+        } catch (error) {
+            console.error('[CommandPalette] Failed to auto-match best lyric:', error);
+            setStatusMsg({ type: 'error', text: t('status.bestLyricsMatchFailed') || '' });
+            return false;
+        }
+    }, [
+        currentSong,
+        loadLocalSongs,
+        persistLastPlaybackCache,
+        playQueue,
+        resolveLatestLocalSongRecord,
+        resolveLocalSongRecord,
+        setCurrentLineIndex,
+        setCurrentSong,
+        setLyrics,
+        setStatusMsg,
+        t,
+    ]);
+
+    const handleLike = useCallback(async () => {
+        if (!currentSong) return;
+
+        if (isStagePlaybackSong(currentSong)) {
+            setStatusMsg({ type: 'info', text: t('status.stageLikeUnavailable') || '' });
+            return;
+        }
+
+        const localSong = resolveLocalSongRecord(currentSong);
+        if (isLocalPlaybackSong(currentSong) && localSong) {
+            const nextLiked = !isLocalSongLiked(currentSong);
+            try {
+                await setLocalSongFavorite(localSong, nextLiked);
+                await loadLocalPlaylists();
+                setStatusMsg({ type: 'success', text: nextLiked ? t('status.liked') : (t('status.unliked') || '') });
+            } catch (error) {
+                console.error('Failed to update local favorite playlist', error);
+                setStatusMsg({ type: 'error', text: t('status.likeFailed') });
+            }
+            return;
+        }
+
+        if (isNavidromePlaybackSong(currentSong)) {
+            const navidromeSong = resolveNavidromePlaybackCarrier(currentSong);
+            if (!navidromeSong) return;
+

@@ -1,0 +1,77 @@
+        const { result, blobUrlRef, fetchedAtRef, setLyrics } = restore();
+        await expect(result).resolves.toBe('stale');
+        expect(setAudioSrcMock).not.toHaveBeenCalled();
+        expect(setStatusMsgMock).not.toHaveBeenCalled();
+        expect(setLyrics).not.toHaveBeenCalled();
+        expect(revokeSpy).toHaveBeenCalledWith('blob:folia/restored');
+        expect(blobUrlRef.current).toBeNull();
+        expect(fetchedAtRef.current).toBeNull();
+    });
+
+    it('does not report a failure for a song the listener already left', async () => {
+        loadAudioSourceMock.mockImplementation(async () => {
+            playbackState.currentSong = otherSong;
+            return { kind: 'failed', failure: { reason: 'network', stage: 'restore', providerId: 'bodian' } };
+        });
+
+        await expect(restore().result).resolves.toBe('stale');
+        expect(setStatusMsgMock).not.toHaveBeenCalled();
+    });
+
+    it('does not write lyrics for a song the listener left during the lyric fetch', async () => {
+        loadAudioSourceMock.mockResolvedValue({ kind: 'ok', audioSrc: 'https://cdn.example/song.mp3' });
+        getLyricsMock.mockImplementationOnce(async () => {
+            playbackState.currentSong = otherSong;
+            return { lyrics: null, isPureMusic: false };
+        });
+
+        const { result, setLyrics } = restore();
+        await expect(result).resolves.toBe('stale');
+        expect(setLyrics).not.toHaveBeenCalled();
+        // The lyric fetch is still delegated to Omni (lyrics architecture test relies on it).
+        expect(getLyricsMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps a restored source when only the lyric fetch fails', async () => {
+        loadAudioSourceMock.mockResolvedValue({ kind: 'ok', audioSrc: 'https://cdn.example/song.mp3' });
+        getLyricsMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+        const { result, setLyrics } = restore();
+        await expect(result).resolves.toBe('restored');
+        expect(setAudioSrcMock).toHaveBeenCalledWith('https://cdn.example/song.mp3');
+        expect(setStatusMsgMock).not.toHaveBeenCalled();
+        expect(setLyrics).not.toHaveBeenCalled();
+    });
+
+    it('reports stale when the lyric fetch fails after the listener switched songs', async () => {
+        loadAudioSourceMock.mockResolvedValue({ kind: 'ok', audioSrc: 'https://cdn.example/song.mp3' });
+        getLyricsMock.mockImplementationOnce(async () => {
+            playbackState.currentSong = otherSong;
+            throw new TypeError('Failed to fetch');
+        });
+
+        await expect(restore().result).resolves.toBe('stale');
+        expect(setStatusMsgMock).not.toHaveBeenCalled();
+    });
+
+    it('does not replace a persistent toast with its plain failure line', async () => {
+        const newerToast = { type: 'error', text: 'status.songNetworkFailed', persistent: true };
+        toastState.current = newerToast;
+        loadAudioSourceMock.mockResolvedValue({
+            kind: 'failed',
+            failure: { reason: 'network', stage: 'restore', providerId: 'bodian' },
+        });
+
+        await expect(restore().result).resolves.toBe('failed');
+        expect(toastState.current).toBe(newerToast);
+    });
+
+    it('shows the evidence-free message when no provider can play the song', async () => {
+        canPlaySongMock.mockReturnValue(false);
+
+        await expect(restore().result).resolves.toBe('failed');
+        expect(setStatusMsgMock).toHaveBeenCalledWith({ type: 'error', text: 'status.songTemporarilyUnavailable' });
+        expect(loadAudioSourceMock).not.toHaveBeenCalled();
+    });
+});

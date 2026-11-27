@@ -1,0 +1,88 @@
+                notify();
+            })
+            .catch(() => {
+                // Offline with the chunk not cached: report the icon as missing until a later call retries.
+                failedIcons.add(key);
+                notify();
+            })
+            .finally(() => pendingIcons.delete(key));
+        pendingIcons.set(key, pending);
+    }
+    return pending;
+};
+
+const trimName = (name: unknown) => (typeof name === 'string' ? name.trim() : '');
+
+/**
+ * Loads the named icons so the synchronous lookups below can return them. Names match
+ * case-insensitively; unknown names are skipped. Settles once every icon has loaded or failed.
+ */
+export const loadLucideIcons = async (names: readonly unknown[] | undefined): Promise<void> => {
+    const requested = (names ?? []).map(trimName).filter(Boolean);
+    if (requested.length === 0) return;
+    let icons: IconTable;
+    try {
+        icons = await loadIconTable();
+    } catch {
+        return;
+    }
+    await Promise.all(requested.map(name => {
+        const canonical = icons.keysByName.has(name) ? name : icons.namesByLowercase.get(name.toLowerCase());
+        const key = canonical ? icons.keysByName.get(canonical) : undefined;
+        return key ? loadIconModule(icons, key) : undefined;
+    }));
+};
+
+/** Whether `name` is a lucide export name (case-sensitive), for editor validation. */
+export const hasLucideIcon = async (name: string): Promise<boolean> => {
+    const trimmed = trimName(name);
+    if (!trimmed) return false;
+    try {
+        return (await loadIconTable()).keysByName.has(trimmed);
+    } catch {
+        return false;
+    }
+};
+
+/** The icon component for an exact export name, or null when it is unknown or not loaded yet. */
+export const resolveLucideIcon = (name: string | null | undefined): LucideIcon | null => {
+    const key = table?.keysByName.get(trimName(name));
+    return key ? loadedIcons.get(key) ?? null : null;
+};
+
+/**
+ * Where an exact export name stands: `loading` until its chunk (or the name table) has arrived,
+ * `missing` for names lucide does not have or chunks that failed to load. Lets a renderer hold a
+ * placeholder instead of flashing its fallback for an icon that is about to appear.
+ */
+export const getLucideIconStatus = (name: string | null | undefined): LucideIconStatus => {
+    const trimmed = trimName(name);
+    if (!trimmed) return 'missing';
+    if (!table) return tableFailed ? 'missing' : 'loading';
+    const key = table.keysByName.get(trimmed);
+    if (!key) return 'missing';
+    if (loadedIcons.has(key)) return 'ready';
+    return failedIcons.has(key) ? 'missing' : 'loading';
+};
+
+/**
+ * Resolves a theme's lyricsIcons list to canonical lucide export names: case-insensitive, deduplicated,
+ * unknown and not-yet-loaded names dropped. No fallback - callers that want a default icon add it
+ * themselves. Call loadLucideIcons first.
+ */
+export const resolveLucideIconNames = (names: readonly string[] | undefined): string[] => [
+    ...new Set((names ?? [])
+        .map(name => (typeof name === 'string' ? table?.namesByLowercase.get(name.trim().toLowerCase()) : undefined))
+        .filter((name): name is string => name !== undefined && resolveLucideIcon(name) !== null)),
+];
+
+/** Subscribes to icon arrivals (useSyncExternalStore shape). */
+export const subscribeLucideIcons = (listener: () => void) => {
+    listeners.add(listener);
+    return () => {
+        listeners.delete(listener);
+    };
+};
+
+/** Bumps every time an icon (or the name table) finishes loading or fails. */
+export const getLucideIconRevision = () => revision;

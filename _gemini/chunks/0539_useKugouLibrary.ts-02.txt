@@ -1,0 +1,87 @@
+                await clearAuthState(cachedAccount?.user ? 'auth-required' : undefined);
+                console.info('[KugouLibrary] login-status:anonymous', {
+                    previousAccountExpired: Boolean(cachedAccount?.user),
+                });
+                return null;
+            }
+            updateAccount('kugou', {
+                status: 'authenticated',
+                user,
+                hydration: 'ready',
+                error: undefined,
+            });
+            return user;
+        } catch (error) {
+            // 只有 provider 明确报告鉴权失效才清账号；网络抖动/上游 5xx 只标记刷新失败，保留缓存账号和快照。
+            return handleLoginStatusFailure(error, {
+                providerId: 'kugou',
+                cachedUser: cachedAccount?.user,
+                fallbackMessage: 'kugou_login_status_failed',
+                clearAuthState,
+                updateAccount: patch => updateAccount('kugou', patch),
+            });
+        }
+    }, [clearAuthState, updateAccount]);
+
+    const refresh = useCallback(async () => {
+        const availability = omni.getProviderAvailability('kugou');
+        console.info('[KugouLibrary] refresh:start', { configured: availability.configured });
+        if (!omni.getProviderCapabilities('kugou').auth || !availability.configured) {
+            updateAccount('kugou', {
+                status: availability.configured ? 'error' : 'anonymous',
+                user: null,
+                error: availability.reason,
+                hydration: 'ready',
+                freshness: availability.configured ? 'error' : 'fresh',
+            });
+            console.warn('[KugouLibrary] refresh:unavailable', { reason: availability.reason });
+            return false;
+        }
+
+        const cachedAccount = useOnlineProviderAccountStore.getState().accounts.kugou;
+        updateAccount('kugou', {
+            status: cachedAccount?.user ? 'authenticated' : 'unknown',
+            hydration: cachedAccount?.user ? 'ready' : 'loading',
+            freshness: 'refreshing',
+            error: undefined,
+        });
+        const user = await checkLoginStatus();
+        if (!user) return false;
+
+        console.info('[KugouLibrary] refresh:authenticated', {
+            hasAvatar: Boolean(user.avatarUrl),
+        });
+
+        const collections: ProviderCollection[] = [];
+        let likedSongIds: MediaId[] = [];
+        let likedSongFileIds: Record<string, MediaId> = {};
+        let likedSongsResolved = false;
+        try {
+            if (omni.getProviderCapabilities('kugou').likes) {
+                try {
+                    const likedSongs = await omni.getProviderLikedSongs('kugou', user.id);
+                    likedSongIds = likedSongs.map(song => song.id).filter(Boolean);
+                    likedSongFileIds = {};
+                    for (const song of likedSongs) {
+                        const sourceData = song.sourceRef?.kind === 'online'
+                            ? song.sourceRef.providerData
+                            : undefined;
+                        const fileId = sourceData?.fileId;
+                        if (typeof fileId === 'string' || typeof fileId === 'number') {
+                            likedSongFileIds[String(song.id)] = fileId;
+                        }
+                    }
+                    likedSongsResolved = true;
+                } catch (error) {
+                    console.warn('[KugouLibrary] liked-songs:error', {
+                        name: error instanceof Error ? error.name : 'Error',
+                        message: error instanceof Error ? error.message : String(error),
+                    });
+                }
+            }
+            if (omni.getProviderCapabilities('kugou').userLibrary) {
+                let offset = 0;
+                let hasMore = true;
+                while (hasMore && offset < 1000) {
+                    const page = await omni.getProviderUserPlaylists('kugou', user.id, { limit: PAGE_SIZE, offset });
+                    collections.push(...page.items);

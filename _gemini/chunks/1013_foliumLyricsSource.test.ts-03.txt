@@ -1,0 +1,81 @@
+        expect(result).toEqual({ lyrics: null, isPureMusic: true });
+        expect(parseLyricsAsync).not.toHaveBeenCalled();
+    });
+
+    it('keeps only well-formed chorus ranges, up to the limit', async () => {
+        const valid = Array.from({ length: FOLIUM_CHORUS_RANGE_LIMIT + 5 }, (_, index) => ({ startTime: index, endTime: index + 0.5 }));
+        const result = await resolveFoliumLyricsResult({
+            main: { format: 'lrc', text: LRC },
+            chorusRanges: [
+                { startTime: Number.NaN, endTime: 2 },
+                { startTime: -1, endTime: 2 },
+                { startTime: 3, endTime: 3 },
+                null,
+                ...valid,
+            ],
+        }, 'p');
+
+        expect(result.chorusRanges).toHaveLength(FOLIUM_CHORUS_RANGE_LIMIT);
+        expect(result.chorusRanges?.[0]).toEqual({ startTime: 0, endTime: 0.5 });
+    });
+
+    it('omits chorus ranges when none are usable', async () => {
+        const result = await resolveFoliumLyricsResult({ main: { format: 'lrc', text: LRC }, chorusRanges: [{ startTime: 2, endTime: 1 }] }, 'p');
+        expect(result).not.toHaveProperty('chorusRanges');
+    });
+
+    // The documented contract: the host does not check content against its format label.
+    it('parses lyrics in an unsupported form, labelled as a supported one, to nothing', async () => {
+        const platformJson = JSON.stringify({ lines: [{ t: 1000, words: [{ w: '你', d: 250 }] }] });
+        expect(await resolveFoliumLyricsResult({ main: { format: 'lrc', text: platformJson } }, 'p'))
+            .toEqual({ lyrics: null, isPureMusic: false });
+    });
+
+    it('falls back to main when the word-timed track is mislabelled', async () => {
+        const result = await resolveFoliumLyricsResult({
+            main: { format: 'lrc', text: LRC },
+            wordByWord: { format: 'ttml', text: YRC },
+        }, 'p');
+
+        expect(textLines(result.lyrics).map((line) => line.fullText)).toEqual(['你好', '世界']);
+        expect(result.lyrics?.isWordByWord).toBe(false);
+    });
+
+    it('answers no lyrics when neither track yields lines', async () => {
+        expect(await resolveFoliumLyricsResult({ main: { format: 'yrc', text: 'nothing here' } }, 'p'))
+            .toEqual({ lyrics: null, isPureMusic: false });
+        expect(await resolveFoliumLyricsResult({}, 'p')).toEqual({ lyrics: null, isPureMusic: false });
+        expect(await resolveFoliumLyricsResult(null, 'p')).toEqual({ lyrics: null, isPureMusic: false });
+    });
+
+    describe('the Folium 1.3 shape', () => {
+        it('parses plain LRC on the spot, exactly as 1.3 did', async () => {
+            const result = await resolveFoliumLyricsResult({ lrc: LRC, translationLrc: TRANSLATION }, 'p');
+
+            expect(result).toEqual({
+                lyrics: parseLRC(LRC, TRANSLATION),
+                mainText: LRC,
+                translationText: TRANSLATION,
+                isPureMusic: false,
+            });
+            expect(parseLyricsAsync).not.toHaveBeenCalled();
+        });
+
+        it('answers no lyrics for blank LRC', async () => {
+            expect(await resolveFoliumLyricsResult({ lrc: '   ' }, 'p')).toEqual({ lyrics: null, isPureMusic: false });
+        });
+
+        it('yields to the 1.4 shape when both are present', async () => {
+            const result = await resolveFoliumLyricsResult({ lrc: '[00:01.00]old', main: { format: 'lrc', text: LRC } }, 'p');
+            expect(textLines(result.lyrics).map((line) => line.fullText)).toEqual(['你好', '世界']);
+        });
+    });
+});
+
+describe('folium.lyrics.parse', () => {
+    it('returns frozen line DTOs with word timings', async () => {
+        const parsed = await FOLIUM_LYRICS_HELPERS.parse({ format: 'yrc', text: YRC, translationText: TRANSLATION });
+
+        expect(parsed.isWordByWord).toBe(true);
+        expect(Object.isFrozen(parsed)).toBe(true);
+        expect(Object.isFrozen(parsed.lines)).toBe(true);

@@ -1,0 +1,104 @@
+2. CRITICAL: Do NOT include punctuation, apostrophes, curly quotes, hyphens, or spaces in Latin-script 'word' values. Use clean whole words like "train", "gone", "hidden", "cities"; do NOT return "train’s gone", "well-hidden", "set me free", or "shun the light".
+3. Avoid function words such as articles, prepositions, pronouns, particles, and auxiliaries (for example: the, a, an, to, me, and, of, in, on).
+4. For CJK lyrics, short meaningful semantic terms may contain multiple CJK characters, but do not select single particles unless they are emotionally meaningful.
+5. The 'word' field MUST match text from the source snippet after removing surrounding punctuation. If the pure-instrumental title is very short, using the exact full title as a phrase is allowed.
+
+IMPORTANT for 'lyricsIcons':
+1. Identify 3-5 visual concepts/objects mentioned in or strongly implied by the source text.
+2. Return them as valid Lucide React icon names (PascalCase, e.g., 'CloudLightning', 'HeartHandshake').`;
+
+    const schemaPrompt = includeSchemaText ? `
+Response MUST be a valid JSON object. Do not include markdown formatting like \`\`\`json. Just the raw JSON.
+
+JSON Schema:
+${JSON.stringify(THEME_JSON_SCHEMA, null, 2)}` : '';
+
+    return `${instructionPrompt}${schemaPrompt}`;
+};
+
+const buildThemeSourcePrompt = (snippet: string, isPureMusic: boolean, songTitle?: string) => `Pure instrumental: ${isPureMusic ? 'yes' : 'no'}
+${isPureMusic && songTitle ? `Song title: ${songTitle}\n` : ''}Source snippet:
+${snippet}`;
+
+const buildOpenAICompatibleRequestBody = (
+    model: string,
+    provider: OpenAICompatibleProvider,
+    systemPrompt: string,
+    sourcePrompt: string,
+    temperature: number
+) => {
+    const messages = [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: sourcePrompt }
+    ];
+
+    if (providerSupportsStructuredOutputs(provider)) {
+        return {
+            model,
+            messages,
+            temperature,
+            max_completion_tokens: THEME_MAX_OUTPUT_TOKENS,
+            response_format: {
+                type: 'json_schema',
+                json_schema: {
+                    name: THEME_JSON_SCHEMA_NAME,
+                    strict: true,
+                    schema: THEME_JSON_SCHEMA
+                }
+            }
+        };
+    }
+
+    return {
+        model,
+        messages,
+        temperature,
+        max_tokens: 8192,
+        response_format: { type: 'json_object' }
+    };
+};
+
+const extractResponseContentText = (message: { content?: unknown; refusal?: unknown; } | undefined) => {
+    if (!message) {
+        return null;
+    }
+
+    if (typeof message.refusal === 'string' && message.refusal.trim()) {
+        throw new Error(`Model refused request: ${message.refusal}`);
+    }
+
+    if (typeof message.content === 'string') {
+        return message.content;
+    }
+
+    if (Array.isArray(message.content)) {
+        const text = message.content
+            .filter((part): part is { type?: unknown; text?: unknown; } => !!part && typeof part === 'object')
+            .filter((part) => part.type === 'text' && typeof part.text === 'string')
+            .map((part) => part.text)
+            .join('');
+        return text || null;
+    }
+
+    return null;
+};
+
+export async function handleGenerateOpenAITheme(request: Request, env: WorkerEnv) {
+    if (request.method !== 'POST') {
+        return Response.json({ error: 'Method Not Allowed' }, { status: 405 });
+    }
+
+    try {
+        const { lyricsText, isPureMusic = false, songTitle } = await request.json() as {
+            lyricsText?: string;
+            isPureMusic?: boolean;
+            songTitle?: string;
+        };
+
+        if (!lyricsText) {
+            return Response.json({ error: 'Missing lyricsText' }, { status: 400 });
+        }
+
+        const apiKey = env.OPENAI_API_KEY;
+        const apiUrl = normalizeOpenAIChatCompletionsUrl(env.OPENAI_API_URL);
+        const model = resolveOpenAICompatibleModel(apiUrl, env.OPENAI_API_MODEL);

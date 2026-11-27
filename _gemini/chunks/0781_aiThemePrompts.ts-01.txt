@@ -1,0 +1,97 @@
+import type { DualTheme } from '../types';
+
+// src/utils/aiThemePrompts.ts
+// Shared prompt and response helpers for manually generating song themes with AI tools.
+
+const isRecord = (value: unknown): value is Record<string, unknown> => (
+    Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+);
+
+const hasDualThemeShape = (value: unknown): value is Partial<DualTheme> => (
+    isRecord(value) && isRecord(value.light) && isRecord(value.dark)
+);
+
+const findBalancedJsonObject = (text: string) => {
+    const start = text.indexOf('{');
+    if (start === -1) return null;
+
+    let depth = 0;
+    let inString = false;
+    let isEscaped = false;
+
+    for (let index = start; index < text.length; index += 1) {
+        const char = text[index];
+
+        if (inString) {
+            if (isEscaped) {
+                isEscaped = false;
+            } else if (char === '\\') {
+                isEscaped = true;
+            } else if (char === '"') {
+                inString = false;
+            }
+            continue;
+        }
+
+        if (char === '"') {
+            inString = true;
+        } else if (char === '{') {
+            depth += 1;
+        } else if (char === '}') {
+            depth -= 1;
+            if (depth === 0) {
+                return text.slice(start, index + 1);
+            }
+        }
+    }
+
+    return null;
+};
+
+const getJsonCandidates = (input: string) => {
+    const trimmed = input.trim();
+    const candidates = [trimmed];
+    const fencePattern = /```(?:json)?\s*([\s\S]*?)```/gi;
+    let match: RegExpExecArray | null;
+
+    while ((match = fencePattern.exec(trimmed)) !== null) {
+        candidates.push(match[1].trim());
+    }
+
+    const balancedJson = findBalancedJsonObject(trimmed);
+    if (balancedJson) {
+        candidates.push(balancedJson);
+    }
+
+    return Array.from(new Set(candidates.filter(Boolean)));
+};
+
+// Parses raw JSON, fenced JSON, or prose-wrapped AI output into a dual theme object.
+export const parseAiThemeJsonInput = (input: string): Partial<DualTheme> => {
+    let lastError: unknown = null;
+
+    for (const candidate of getJsonCandidates(input)) {
+        try {
+            const parsed = JSON.parse(candidate);
+            if (hasDualThemeShape(parsed)) {
+                return parsed;
+            }
+        } catch (error) {
+            lastError = error;
+        }
+    }
+
+    throw new Error('Invalid AI theme JSON format', { cause: lastError });
+};
+
+export const THEME_GENERATION_PROMPT_PREFIX = `Analyze the mood of the provided song source text and generate TWO visual theme configurations for a music player - one for LIGHT mode and one for DARK mode.
+
+DUAL THEME REQUIREMENTS:
+1. Generate TWO complete themes: one optimized for LIGHT/DAYLIGHT mode, one for DARK/MIDNIGHT mode.
+2. Both themes should capture the SAME emotional essence of the source text, but with appropriate color palettes for their respective modes.
+3. The theme names must be in Chinese and strictly limited to 10 characters or less. They should reflect both the mood AND the mode (e.g., "忧郁破晓" for light, "忧郁子夜" for dark).
+4. The theme description must be a brief, emotional sentence in Chinese (strictly limited to 15 to 30 Chinese characters) reflecting a stream-of-consciousness style with youth and literary characteristics, capturing a listener's immediate emotional reaction to this song. Do not write formal analytical text. Must be written from a first-person listener perspective.
+   GUIDELINES FOR THE EXPRESSIVE STYLE:
+   - Stream of Consciousness & Literary Vibe: Emphasize poetic, reflective, or introspective thoughts (e.g., emotional connection, existential thoughts, quiet solitude).
+   - Youth & Nostalgia: Associate the mood with nostalgic memories of youth, dreams, seasons, or romantic longing.
+   - Spatial & Situational Synesthesia: Translate the music's vibe into a vivid situation, atmosphere, weather, or imagery (e.g., summer breeze, starry sky, quiet room).

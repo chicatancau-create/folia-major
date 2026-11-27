@@ -1,0 +1,97 @@
+                    console.info('[KugouLibrary] playlists:page', {
+                        offset,
+                        itemCount: page.items.length,
+                        hasMore: page.hasMore,
+                    });
+                    hasMore = page.hasMore && page.nextOffset > offset;
+                    offset = page.nextOffset;
+                }
+            }
+            if (omni.getProviderCapabilities('kugou').userCloud) {
+                collections.push({
+                    providerId: 'kugou', id: 'cloud', name: i18n.t('ui.cloudDrive'), type: 'cloud',
+                    coverUrl: user.avatarUrl,
+                });
+            }
+            // 分页之后一次刷新要发多次请求，失败概率比原来高得多，所以读失败要沿用上一轮的结果。
+            // 比的是 checkLoginStatus 之前的那份账号：它已经把 user 换成了刚登录的这个，
+            // 之后再读就永远是"同一个人"，切号保护会变成死代码。
+            const fallbackState = resolveRefreshedLikedState(
+                likedSongsResolved,
+                { likedSongIds, likedSongFileIds },
+                cachedAccount?.user
+                    ? {
+                        userId: cachedAccount.user.id,
+                        state: {
+                            likedSongIds: cachedAccount.likedSongIds || [],
+                            likedSongFileIds: cachedAccount.likedSongFileIds || {},
+                        },
+                    }
+                    : null,
+                user.id,
+            );
+            const {
+                likedSongIds: nextLikedSongIds,
+                likedSongFileIds: nextLikedSongFileIds,
+            } = mergeLikedStateMutations(
+                fallbackState,
+                cachedAccount?.likedSongIds || [],
+                useOnlineProviderAccountStore.getState().accounts.kugou?.likedSongIds || [],
+            );
+
+            const snapshot = await saveProviderAccountSnapshot('kugou', {
+                user,
+                collections,
+                likedSongIds: nextLikedSongIds,
+            });
+            updateAccount('kugou', {
+                status: 'authenticated',
+                user,
+                collections,
+                likedSongIds: nextLikedSongIds,
+                likedSongFileIds: nextLikedSongFileIds,
+                error: undefined,
+                hydration: 'ready',
+                freshness: 'fresh',
+                lastUpdatedAt: snapshot.savedAt,
+            });
+            console.info('[KugouLibrary] refresh:complete', {
+                collectionCount: collections.length,
+                likedSongCount: nextLikedSongIds.length,
+                likedSongFileIdCount: Object.keys(nextLikedSongFileIds).length,
+                likedSongsResolved,
+            });
+        } catch (error) {
+            const message = error instanceof Error ? error.message : 'kugou_library_failed';
+            updateAccount('kugou', {
+                status: 'authenticated',
+                user,
+                error: message,
+                hydration: 'ready',
+                freshness: 'error',
+            });
+            console.warn('[KugouLibrary] playlists:error', {
+                name: error instanceof Error ? error.name : 'Error',
+                message,
+            });
+        }
+        return true;
+    }, [checkLoginStatus, updateAccount]);
+
+    const logout = useCallback(async () => {
+        await clearAuthState();
+    }, [clearAuthState]);
+
+    useEffect(() => {
+        let cancelled = false;
+        void (async () => {
+            const snapshot = await loadProviderAccountSnapshot('kugou');
+            if (cancelled) return;
+            if (snapshot) {
+                const user = omni.normalizeCachedUser('kugou', snapshot.user);
+                if (user) {
+                    const collections = snapshot.collections
+                        .map(collection => omni.normalizeCachedCollection('kugou', collection, collection.type))
+                        .filter(Boolean) as ProviderCollection[];
+                    updateAccount('kugou', {
+                        status: 'authenticated',

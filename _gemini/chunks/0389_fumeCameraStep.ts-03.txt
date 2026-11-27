@@ -1,0 +1,87 @@
+    const entryFocusBias = Math.pow(retargetBoost, 0.58);
+
+    if (entryFocusPoint) {
+        targetCameraX = mix(targetCameraX, entryFocusPoint.x, entryFocusBias);
+        targetCameraY = mix(targetCameraY, entryFocusPoint.y, entryFocusBias);
+    }
+
+    if (!staticMode) {
+        const floatConfig = animationIntensity === 'chaotic'
+            ? { distance: 24, duration: 5.8, scaleAmplitude: 0.014 }
+            : animationIntensity === 'calm'
+                ? { distance: 14, duration: 8.5, scaleAmplitude: 0.008 }
+                : { distance: 18, duration: 7, scaleAmplitude: 0.011 };
+        const floatPhase = (now / 1000 / floatConfig.duration) * Math.PI * 2;
+        const overviewAttenuation = shouldShowOverview ? 0.36 : 1;
+        const screenFloatX = Math.sin(floatPhase * 0.74 + 0.8) * floatConfig.distance * 0.34;
+        const screenFloatY = (
+            Math.sin(floatPhase) * floatConfig.distance
+            + Math.sin(floatPhase * 0.5 + 1.1) * floatConfig.distance * 0.22
+        ) * overviewAttenuation;
+        const worldFloatDivisor = Math.max(targetCameraScale, 0.001);
+
+        targetCameraX -= screenFloatX / worldFloatDivisor;
+        targetCameraY -= screenFloatY / worldFloatDivisor;
+        targetCameraScale = clamp(
+            targetCameraScale * (1 + Math.sin(floatPhase + 0.9) * floatConfig.scaleAmplitude * overviewAttenuation),
+            CAMERA_SCALE_MIN,
+            CAMERA_SCALE_MAX,
+        );
+    }
+
+    if (didRetargetThisFrame) {
+        const bridgeScale = Math.max(state.camera.scale, targetCameraScale, 0.001);
+        const screenDeltaX = Math.abs(targetCameraX - state.retarget.fromX) * bridgeScale;
+        const screenDeltaY = Math.abs(targetCameraY - state.retarget.fromY) * bridgeScale;
+        const screenDistance = Math.hypot(screenDeltaX, screenDeltaY);
+        state.retarget.bridgeMode = screenDistance >= Math.min(viewport.width, viewport.height) * 0.42
+            ? 'direct'
+            : 'none';
+        state.retarget.bridgeWaypointX = targetCameraX;
+        state.retarget.bridgeWaypointY = targetCameraY;
+        state.retarget.bridgeWaypointScale = targetCameraScale;
+        state.retarget.bridgeWaypointPhase = 0.5;
+
+        if (state.retarget.sourceLineIndex >= 0) {
+            const overviewFlightBridge = resolveOverviewFlightBridge({
+                fromX: state.retarget.fromX,
+                fromY: state.retarget.fromY,
+                fromScale: state.retarget.fromScale,
+                targetX: targetCameraX,
+                targetY: targetCameraY,
+                targetScale: targetCameraScale,
+                overviewCamera,
+                viewport,
+            });
+
+            if (overviewFlightBridge) {
+                state.retarget.bridgeMode = 'overview';
+                state.retarget.bridgeWaypointX = overviewFlightBridge.waypointX;
+                state.retarget.bridgeWaypointY = overviewFlightBridge.waypointY;
+                state.retarget.bridgeWaypointScale = overviewFlightBridge.waypointScale;
+                state.retarget.bridgeWaypointPhase = overviewFlightBridge.waypointPhase;
+                state.retarget.duration = Math.max(
+                    state.retarget.duration,
+                    clamp(overviewFlightBridge.duration / cameraSpeed, 0.16, 0.9),
+                );
+            }
+        }
+    }
+
+    const cameraDistance = Math.hypot(
+        targetCameraX - state.camera.x,
+        targetCameraY - state.camera.y,
+    );
+    const shouldUseBridge = state.retarget.bridgeMode !== 'none' && retargetPhase < 1;
+
+    if (shouldUseBridge) {
+        let bridgedCameraX = targetCameraX;
+        let bridgedCameraY = targetCameraY;
+        let bridgedCameraScale = targetCameraScale;
+
+        if (state.retarget.bridgeMode === 'overview') {
+            const bridgePhase = easeOutCubic(retargetPhase);
+            bridgedCameraX = quadraticBezier(
+                state.retarget.fromX,
+                state.retarget.bridgeWaypointX,
+                targetCameraX,

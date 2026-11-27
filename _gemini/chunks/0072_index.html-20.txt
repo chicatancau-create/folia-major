@@ -1,0 +1,86 @@
+            if (slot.x > r.x1 || slot.x + slot.w < r.x0 || slot.y > r.y1 || slot.y + slot.h < r.y0) continue;
+            seen.add(slot.key);
+            if (!tiles.has(slot.key)) createTile(slot);
+            else applyRect(tiles.get(slot.key), true);
+        }
+    }
+    for (const rec of [...tiles.values()]) if (!seen.has(rec.slot.key)) removeTile(rec);
+}
+function isOnScreen(slot) {
+    const s = state.scale;
+    const x0 = state.cam.x - (seamLineX() + state.seamW) / s, x1 = state.cam.x + (state.vw - seamLineX() + state.seamW) / s;
+    const y0 = state.cam.y - state.vh / 2 / s, y1 = state.cam.y + state.vh / 2 / s;
+    return !(slot.x > x1 || slot.x + slot.w < x0 || slot.y > y1 || slot.y + slot.h < y0);
+}
+
+/* ───────────── tween ───────────── */
+
+const tweens = new Map();
+const easeOut = t => 1 - Math.pow(1 - t, 3);
+const easeInOut = t => t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+// 具名 tween：同名新 tween 会顶掉旧的
+function tween(name, from, to, dur, apply, ease = easeInOut) {
+    return new Promise(resolve => {
+        const prev = tweens.get(name);
+        if (prev) prev.resolve();
+        if (dur <= 0) { apply(to); dirty = true; resolve(); return; }
+        tweens.set(name, { from, to, dur, start: performance.now(), apply, ease, resolve });
+    });
+}
+const tweenSeam = (to, dur) => tween('seam', state.seamW, to, dur, v => { state.seamW = v; });
+const tweenCam = (to, dur) => tween('cam', { ...state.cam }, to, dur, v => { state.cam.x = v.x; state.cam.y = v.y; }, easeOut);
+function stepTweens(now) {
+    for (const [name, t] of [...tweens]) {
+        const k = Math.min(1, (now - t.start) / t.dur), e = t.ease(k);
+        t.apply(typeof t.from === 'number' ? t.from + (t.to - t.from) * e : { x: t.from.x + (t.to.x - t.from.x) * e, y: t.from.y + (t.to.y - t.from.y) * e });
+        dirty = true;
+        if (k >= 1) { tweens.delete(name); t.resolve(); }
+    }
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/* ───────────── 翻牌与整墙转场 ───────────── */
+
+const PERSP = 'perspective(1400px) ';
+// 单张磁贴：先转到 90°，在侧面换内容，再转回来
+function flipTile(rec, item, delay, dir) {
+    const tok = ++rec.token;
+    rec.anims.forEach(a => a.cancel());
+    rec.shownKey = item ? item.key : 'wall';
+    const inners = [rec.innerL, rec.innerR];
+    rec.anims = inners.map(el => el.animate([{ transform: PERSP + 'rotateY(0deg)' }, { transform: PERSP + `rotateY(${90 * dir}deg)` }],
+        { duration: 170, delay, easing: 'cubic-bezier(.55,0,.9,.45)', fill: 'forwards' }));
+    rec.anims[0].onfinish = () => {
+        if (rec.token !== tok) return;
+        rec.anims.forEach(a => a.cancel());
+        setContent(rec, item);
+        rec.anims = inners.map(el => el.animate([{ transform: PERSP + `rotateY(${-90 * dir}deg)` }, { transform: PERSP + 'rotateY(0deg)' }],
+            { duration: 240, easing: 'cubic-bezier(.2,.7,.25,1)' }));
+    };
+}
+// 从 origin（世界坐标）向外按距离错开翻牌；只翻屏幕内且内容变化的磁贴
+function flipWall(origin) {
+    clearFocus();
+    let maxDelay = 0;
+    for (const rec of tiles.values()) {
+        const item = contentFor(rec.slot);
+        const key = item ? item.key : 'wall';
+        if (key === rec.shownKey) { refreshTile(rec); continue; }
+        if (!isOnScreen(rec.slot)) { rec.anims.forEach(a => a.cancel()); rec.token++; setContent(rec, item); continue; }
+        const d = Math.hypot(rec.slot.cx - origin.x, rec.slot.cy - origin.y) / P;
+        const delay = Math.min(420, d * 18);
+        maxDelay = Math.max(maxDelay, delay);
+        flipTile(rec, item, delay, rec.slot.cx < origin.x ? -1 : 1);
+    }
+    return maxDelay + 410;
+}
+// 整墙出场 → 换内容 → 入场（沿用 Lattice 的 lift wave：从视口左上角扩散）
+function swapWall() {
+    clearFocus();
+    const s = state.scale;
+    const ox = state.cam.x - seamLineX() / s, oy = state.cam.y - state.vh / 2 / s;
+    for (const rec of tiles.values()) {
+        const item = contentFor(rec.slot);
+        const tok = ++rec.token;
+        rec.anims.forEach(a => a.cancel());
+        rec.shownKey = item ? item.key : 'wall';

@@ -1,0 +1,90 @@
+            if ((navidromeSong as NavidromeSong & { lyricsSource?: string; matchedLyrics?: LyricData; }).lyricsSource === 'online' && (navidromeSong as NavidromeSong & { matchedLyrics?: LyricData; }).matchedLyrics) {
+                return (navidromeSong as NavidromeSong & { matchedLyrics?: LyricData; }).matchedLyrics ?? null;
+            }
+
+            const config = getNavidromeConfig();
+            if (config) {
+                await hydrateNavidromeLyricPayload(config, navidromeSong);
+            }
+
+            const resolved = await resolvePreferredNavidromeLyrics(navidromeSong);
+            if (resolved) return resolved;
+
+            return lyrics;
+        }
+
+        const onlineSong = currentSong;
+        const resolved = await resolveOnlineSongLyricsState(onlineSong, lyrics);
+        return resolved.lyrics;
+    }, [currentSong, lyrics, resolveLocalSongRecord, resolveOnlineSongLyricsState]);
+
+    const handleLocalQueueAdd = useCallback(async (localSong: LocalSong) => {
+        const preparedLocalSong = await ensureLocalSongCoverAsset(localSong);
+        const { unifiedSong } = await resolveLocalMetadataUI(preparedLocalSong, null);
+        const baseQueue = playQueue.length > 0 ? playQueue : (currentSong ? [currentSong] : []);
+        const { nextQueue, affectedSongs, changed } = applyQueueAddBehavior({
+            queue: baseQueue,
+            songs: [unifiedSong],
+            currentSong,
+            behavior: queueAddBehavior,
+        });
+
+        if (!changed || affectedSongs.length === 0) {
+            return;
+        }
+
+        setPlayQueue(nextQueue);
+        void persistLastPlaybackCache(currentSong, nextQueue);
+        setStatusMsg({
+            type: 'success',
+            text: queueAddBehavior === 'next' ? (t('status.insertedToNext') || '') : (t('status.queueUpdated') || ''),
+            nonce: Date.now(),
+            durationMs: 1200,
+        });
+    }, [currentSong, persistLastPlaybackCache, playQueue, queueAddBehavior, resolveLocalMetadataUI, setPlayQueue, setStatusMsg, t]);
+
+    // 预热一首本地歌曲的封面与在线匹配；可能写过库（提取了封面或跑过匹配）时返回 true，供调用方回写到 localSongs。
+    const prewarmLocalSongMetadata = useCallback(async (localSong: LocalSong): Promise<boolean> => {
+        const preparedLocalSong = await ensureLocalSongCoverAsset(localSong);
+        const coverExtracted = preparedLocalSong !== localSong;
+        Object.assign(localSong, preparedLocalSong);
+
+        const onlineFirst = useLyricSettingsStore.getState().localLyricsPriority === 'online';
+        const needsLyricsMatch = (
+            (onlineFirst || (!localSong.hasLocalLyrics && !localSong.hasEmbeddedLyrics))
+            && (!localSong.matchedLyrics && !localSong.matchedIsPureMusic
+                || shouldRefreshLocalSongLyricsFromMetadata(localSong))
+        );
+        const needsCoverMatch = !hasLocalSongCover(localSong) && !localSong.onlineMetadata?.coverUrl;
+        if (!localSong.markedPureMusic && (needsLyricsMatch || needsCoverMatch) && shouldRunLocalSongAutomaticMatch(localSong)) {
+            try {
+                const { matchLyrics } = await import('../services/localMusicService');
+                await matchLyrics(localSong);
+            } catch (error) {
+                console.warn('[LocalPrewarm] Failed to prewarm local song metadata:', error);
+            }
+            return true;
+        }
+        return coverExtracted;
+    }, []);
+
+    const prewarmNearbyLocalSongs = useCallback((currentLocalSong: LocalSong, queue: LocalSong[] = []) => {
+        if (queue.length === 0) {
+            return;
+        }
+
+        const currentIndex = queue.findIndex(song => song.id === currentLocalSong.id);
+        if (currentIndex === -1) {
+            return;
+        }
+
+        const nearbySongs = [-1, 1, 2]
+            .map(offset => queue[currentIndex + offset])
+            .filter((song): song is LocalSong => Boolean(song));
+
+        if (nearbySongs.length === 0) {
+            return;
+        }
+
+        window.setTimeout(() => {
+            void (async () => {

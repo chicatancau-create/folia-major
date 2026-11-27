@@ -1,0 +1,91 @@
+                kugouBestCandidate = exactCandidate ?? null;
+                return kugouBestCandidate;
+            }
+        }
+        kugouBestCandidate = selectBestCandidate('kugou', page.items, targetSong);
+        return kugouBestCandidate;
+    };
+
+    const getNeteaseProcessed = async (song: SongResult) => {
+        if (providerCandidate?.providerId === 'netease' && String(providerCandidate.song.id) === String(song.id)) {
+            return providerCandidate.lyricsResult;
+        }
+
+        return await withTimeout(
+                (async () => {
+                    return await getOnlineMusicProvider('netease')?.lyrics?.getLyrics(song) || null;
+                })(),
+                PROVIDER_LYRIC_TIMEOUT_MS,
+                `NetEase lyric fetch for ${song.id}`,
+                null
+            );
+    };
+
+    const getKugouProcessed = async (song: SongResult): Promise<ProviderLyricsResult | null> => {
+        if (providerCandidate?.providerId === 'kugou'
+            && String(providerCandidate.song.kgHash ?? providerCandidate.song.id).toUpperCase() === String(song.kgHash ?? song.id).toUpperCase()) {
+            return providerCandidate.lyricsResult;
+        }
+        return await withTimeout(
+            getOnlineMusicProvider('kugou')?.lyrics?.getLyrics(song) ?? Promise.resolve(null),
+            PROVIDER_LYRIC_TIMEOUT_MS,
+            `Kugou lyric fetch for ${song.id}`,
+            null,
+        );
+    };
+
+    const getQqProcessed = async (song: SongResult): Promise<ProviderLyricsResult | null> => {
+        const songIdentity = String(song.qqMid ?? (
+            song.sourceRef?.kind === 'online' ? song.sourceRef.mediaId : song.id
+        ));
+        const candidateIdentity = providerCandidate?.providerId === 'qq'
+            ? String(providerCandidate.song.qqMid ?? (
+                providerCandidate.song.sourceRef?.kind === 'online'
+                    ? providerCandidate.song.sourceRef.mediaId
+                    : providerCandidate.song.id
+            ))
+            : '';
+        if (providerCandidate?.providerId === 'qq' && candidateIdentity === songIdentity) {
+            return providerCandidate.lyricsResult;
+        }
+
+        const lyrics = await withTimeout(
+            fetchQQLyrics(song, {
+                chorusRanges: activeProviderChorusRanges.length > 0
+                    ? activeProviderChorusRanges
+                    : discoveredNeteaseChorusRanges,
+            }),
+            PROVIDER_LYRIC_TIMEOUT_MS,
+            `QQ lyric fetch for ${song.id}`,
+            null,
+        );
+        return lyrics ? { lyrics, isPureMusic: false } : null;
+    };
+
+    // Applies chorus behavior from the active provider result to whichever lyric source wins.
+    const resolveMatchedLyrics = async (
+        lyrics: LyricData,
+        sourceResult: ProviderLyricsResult | null,
+        sourceProviderId: 'netease' | 'kugou',
+        sourceSong: SongResult,
+    ): Promise<LyricData> => {
+        const providerResult = providerCandidate
+            ? { ...providerCandidate.lyricsResult, lyrics, isPureMusic: false }
+            : { ...(sourceResult ?? { isPureMusic: false }), lyrics, isPureMusic: false };
+        const resolved = await resolveProviderLyricsChorus(providerResult, {
+            providerId: providerCandidate?.providerId ?? sourceProviderId,
+            songId: providerCandidate?.song.id ?? sourceSong.id,
+        });
+        return resolved.result.lyrics ?? lyrics;
+    };
+
+    const tryAmllDbCandidate = async (
+        platform: 'ncm' | 'qq',
+        song: any,
+    ): Promise<AutoMatchBestLyricMatch | null> => {
+        console.log(`[autoMatchBestLyric] Probing AMLLDB ${platform}/${song.id} for "${song.name || title}"`);
+        // QQ 要依次试 mid 和数字 ID，每次请求各有超时，外层按 ID 个数放宽，否则第一次慢了第二个 ID 就轮不到
+        const musicIds = getAmllDbMusicIds(platform, song);
+        const lyrics = await withTimeout(
+            fetchAmllDbLyrics(platform, musicIds),
+            PROVIDER_LYRIC_TIMEOUT_MS * Math.max(1, musicIds.length),

@@ -1,0 +1,96 @@
+import type { Line, Word } from '../../types';
+import { hasWordSegmentationOverride, segmentLyricWords } from './wordSegmentation';
+
+// src/utils/lyrics/cjkSemanticLayout.ts
+// Builds parser-preserving lyric layout units for visualizer display planning.
+//
+// This file runs after lyrics have already been parsed into Line.words.
+// It must not rewrite the Line object or collapse parser words globally, because YRC/QRC/enhanced-LRC
+// can intentionally expose tiny timed fragments such as:
+//
+//   Line.words: ["It", "’", "s", "unbelievable"]
+//
+// Visualizers often need a more readable display shape than those raw timed fragments. Layout units are
+// that display-planning layer: they can group fragments for row splitting and rendering while still keeping
+// every original Word inside `words` for timing.
+//
+// Example with sticky punctuation:
+//
+//   input words:  It | ’ | s | unbelievable
+//   layoutUnits: It’s(isSticky, words=[It, ’, s]) | unbelievable
+//
+// Example with CJK semantic grouping:
+//
+//   input words:  世 | 界 | 。
+//   layoutUnits: 世界。(isSemantic, isSticky, words=[世, 界, 。])
+//
+// Display words are derived later. Sticky non-semantic units render as one visual word; semantic CJK units
+// still return their original words so per-character timing stays intact.
+
+export interface LyricLayoutUnit {
+    // Text used for layout planning. This can differ from the raw parser token when semantic or sticky grouping is applied.
+    text: string;
+    // Original parser words contained in this layout unit. Their timing is preserved and remains the source of truth.
+    words: Word[];
+    // Start/end span of the contained parser words.
+    startTime: number;
+    endTime: number;
+    // True when Intl.Segmenter grouped CJK parser words into a semantic layout unit.
+    isSemantic: boolean;
+    // True when punctuation/contraction fragments have been attached for visual layout stability.
+    isSticky?: boolean;
+}
+
+/**
+ * The Line fields layout planning reads. `wordSegments` carries the user's saved split,
+ * `autoWordSegments` icu-folia's default one.
+ */
+export type SegmentableLine = Pick<Line, 'fullText' | 'words' | 'wordSegments' | 'autoWordSegments'>;
+
+export interface BuildPostLyricLayoutUnitsOptions {
+    // Enables CJK semantic grouping before sticky punctuation is applied.
+    semantic?: boolean;
+    // Enables language-agnostic punctuation/contraction attachment.
+    sticky?: boolean;
+}
+
+interface WordSegment {
+    segment: string;
+    isWordLike?: boolean;
+}
+
+const CJK_REGEX = /[\u4e00-\u9fa5\u3040-\u30ff\uac00-\ud7af]/;
+const WHITESPACE_REGEX = /^\s+$/;
+const APOSTROPHE_ONLY_REGEX = /^['’]\s*$/;
+const CONTRACTION_SUFFIX_REGEX = /^(s|t|m|d|ll|re|ve|em)\s*$/i;
+const DIRECT_CONTRACTION_REGEX = /^['’](s|t|m|d|ll|re|ve|em)\s*$/i;
+const TRAILING_APOSTROPHE_REGEX = /['’]\s*$/;
+const TRAILING_WORD_CHAR_REGEX = /[\p{L}\p{N}]$/u;
+const INLINE_CONTRACTION_REGEX = /[\p{L}\p{N}]+['’](s|t|m|d|ll|re|ve|em)/iu;
+const STICKY_TRAILING_PUNCTUATION_REGEX = /^[,.;:!?，。！？、：；）】》」』〉〕］)}\]"'’”’]+$/u;
+
+const hasCjkText = (text: string) => CJK_REGEX.test(text);
+
+export const createSingleWordLayoutUnits = (words: Word[]): LyricLayoutUnit[] => words.map(word => ({
+    text: word.text,
+    words: [word],
+    startTime: word.startTime,
+    endTime: word.endTime,
+    isSemantic: false,
+}));
+
+// Delegates to the one word segmenter in the codebase, which also honours the user's saved
+// segmentation for this line. Only the two fields this file aligns on are kept.
+const getWordSegments = (line: SegmentableLine): WordSegment[] | null => {
+    const segments = segmentLyricWords(line);
+    return segments.length > 0
+        ? segments.map(({ segment, isWordLike }) => ({ segment, isWordLike }))
+        : null;
+};
+
+const appendWordsToUnit = (unit: LyricLayoutUnit, text: string, words: Word[]) => {
+    unit.text += text;
+    unit.words.push(...words);
+    unit.endTime = words[words.length - 1]?.endTime ?? unit.endTime;
+};
+

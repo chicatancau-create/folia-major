@@ -1,0 +1,81 @@
+        }
+    }, []);
+
+    const onRefreshLocalSongs = useCallback(async () => {
+        const [songs, catalog] = await Promise.all([
+            getLocalSongs(),
+            getLocalLibraryCatalogSnapshot(),
+            loadLocalPlaylists(),
+        ]);
+        setLocalSongs(songs);
+        const songsById = new Map(songs.map(song => [song.id, song]));
+        const rebuild = (snapshot: SongResult): SongResult | null => {
+            if (!isLocalPlaybackSong(snapshot)) return snapshot;
+            const localSong = songsById.get(snapshot.localRef.songId);
+            return localSong ? buildLocalQueue([localSong], undefined, catalog)[0] || null : null;
+        };
+        const playingBefore = usePlaybackStore.getState().currentSong;
+        setCurrentSong(previous => previous ? rebuild(previous) : null);
+        setPlayQueue(previous => previous.map(rebuild).filter((song): song is SongResult => Boolean(song)));
+
+        // 正在播放的这首被标成 / 取消纯音乐（窗口、资料库或命令面板）时，就地换歌词，不重新播放。
+        if (!isLocalPlaybackSong(playingBefore)) return;
+        const record = songsById.get(playingBefore.localRef.songId);
+        const rebuilt = rebuild(playingBefore);
+        if (!record || !rebuilt || Boolean(rebuilt.isPureMusic) === Boolean(playingBefore.isPureMusic)) return;
+        const resolvedLyrics = await resolveLocalSongLyrics(record, useLyricSettingsStore.getState().localLyricsPriority);
+        const shown = usePlaybackStore.getState();
+        if (!isSamePlaybackSong(shown.currentSong, playingBefore)) return;
+        // 屏幕上已经是这份来源与有无歌词（例如快照标志过期造成的「翻转」），就不换，免得清掉当前行。
+        if (resolvedLyrics.source === shown.activeLocalLyricsSource
+            && Boolean(resolvedLyrics.lyrics?.lines.length) === Boolean(shown.lyrics?.lines.length)) return;
+        setLyrics(resolvedLyrics.lyrics);
+        setActiveLocalLyricsSource(resolvedLyrics.source);
+        setCurrentLineIndex(-1);
+    }, [loadLocalPlaylists, setCurrentSong, setLyrics, setPlayQueue]);
+
+    const getFavoriteLocalPlaylist = useMemo(
+        () => localPlaylists.find(playlist => playlist.isFavorite) ?? null,
+        [localPlaylists],
+    );
+
+    const loadBaseOnlineLyrics = useCallback(async (
+        onlineSong: SongResult,
+        fallbackLyrics: LyricData | null = lyrics
+    ): Promise<LyricData | null> => {
+        const cachedLyrics = await getSongCacheWithLegacyMigration<LyricData>('lyric', onlineSong, migrateLyricDataRenderHints);
+        if (cachedLyrics) return cachedLyrics;
+
+        const prefetched = getPrefetchedData(onlineSong, audioQuality);
+        if (prefetched?.lyrics) return prefetched.lyrics;
+
+        return (await omni.getLyrics(onlineSong, { userId })).lyrics ?? fallbackLyrics;
+    }, [audioQuality, lyrics, userId]);
+
+    const resolveOnlineSongLyricsState = useCallback(async (
+        onlineSong: SongResult,
+        fallbackLyrics: LyricData | null = lyrics
+    ): Promise<{ state: OnlineLyricsState | null; lyrics: LyricData | null; }> => {
+        const state = await loadOnlineLyricsState(onlineSong);
+        const baseLyrics = await loadBaseOnlineLyrics(onlineSong, fallbackLyrics);
+        return {
+            state,
+            lyrics: resolveOnlineLyrics(state, baseLyrics),
+        };
+    }, [loadBaseOnlineLyrics, lyrics]);
+
+    // 同一文件被导入两次时，歌单里留下的是 canonical 那一份的 id，而播放中的可能是另一份副本。
+    const canonicalLocalSongIds = useMemo(() => buildCanonicalLocalSongIdIndex(localSongs), [localSongs]);
+
+    const isLocalSongLiked = useCallback((song: SongResult | null) => {
+        if (!song || !isLocalPlaybackSong(song) || !getFavoriteLocalPlaylist) {
+            return false;
+        }
+
+        const songId = song.localRef.songId;
+        return getFavoriteLocalPlaylist.songIds.includes(canonicalLocalSongIds.get(songId) ?? songId);
+    }, [canonicalLocalSongIds, getFavoriteLocalPlaylist]);
+
+    const saveCurrentQueueAsLocalPlaylist = useCallback(async (name: string) => {
+        const trimmedName = name.trim();
+        if (!trimmedName) {

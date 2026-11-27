@@ -1,0 +1,87 @@
+        expect(session.getSnapshot()).toMatchObject({ phase: 'error', failure: null });
+        await ticket.settled;
+
+        expect(auth.createQrLogin).not.toHaveBeenCalled();
+        expect(manual.pendingTimers()).toBe(0);
+    });
+
+    it('classifies a failed QR request as start-error', async () => {
+        auth.createQrLogin.mockRejectedValue(new TypeError('Failed to fetch'));
+        const session = createSession();
+
+        await session.start('netease').settled;
+
+        expect(session.getSnapshot()).toMatchObject({ phase: 'error', failure: 'start-error' });
+        expect(auth.checkQrLogin).not.toHaveBeenCalled();
+        expect(log).toHaveBeenLastCalledWith('warn', 'start:error', expect.objectContaining({
+            providerId: 'netease', name: 'TypeError', message: 'Failed to fetch',
+        }));
+    });
+
+    it('classifies a thrown check as check-error and stops polling and the TTL', async () => {
+        auth.checkQrLogin
+            .mockResolvedValueOnce({ state: 'scanned' })
+            .mockRejectedValueOnce(new Error('socket hang up'));
+        const session = createSession();
+        await session.start('kugou').settled;
+
+        await manual.advance(2 * QR_POLL_INTERVAL_MS);
+
+        expect(session.getSnapshot()).toMatchObject({ phase: 'error', failure: 'check-error' });
+        expect(manual.pendingTimers()).toBe(0);
+        expect(log).toHaveBeenLastCalledWith('warn', 'check:error', expect.objectContaining({
+            providerId: 'kugou', polls: 2, scanned: true, message: 'socket hang up',
+        }));
+    });
+
+    it('counts a backend-reported expiry after a scan as expired-after-scan and keeps the session until stop', async () => {
+        auth.checkQrLogin
+            .mockResolvedValueOnce({ state: 'scanned' })
+            .mockResolvedValueOnce({ state: 'expired' });
+        const session = createSession();
+        await session.start('qq').settled;
+
+        await manual.advance(2 * QR_POLL_INTERVAL_MS);
+
+        expect(session.getSnapshot()).toMatchObject({ phase: 'expired', failure: 'expired-after-scan' });
+        expect(manual.pendingTimers()).toBe(0);
+        // 后端报的过期不立即取消（A0 钉着的现状）：重试 / 关窗时才释放。
+        expect(auth.cancelQrLogin).not.toHaveBeenCalled();
+        session.stop();
+        expect(auth.cancelQrLogin).toHaveBeenCalledExactlyOnceWith('qq', 'qr-key-1');
+    });
+
+    it('drops the confirm callback result when a new start supersedes the session meanwhile', async () => {
+        const refresh = deferred<boolean>();
+        onConfirmed.mockImplementation(() => refresh.promise);
+        auth.checkQrLogin.mockResolvedValueOnce({ state: 'confirmed' });
+        auth.createQrLogin
+            .mockResolvedValueOnce({ key: 'qr-key-1', imageUrl: 'qr-1.png' })
+            .mockResolvedValueOnce({ key: 'qr-key-2', imageUrl: 'qr-2.png' });
+        const session = createSession();
+        await session.start('qq').settled;
+        await manual.advance(QR_POLL_INTERVAL_MS);
+        expect(onConfirmed).toHaveBeenCalledTimes(1);
+
+        auth.checkQrLogin.mockResolvedValue({ state: 'waiting' });
+        const next = session.start('qq');
+        await next.settled;
+        refresh.resolve(false);
+        await manual.flush();
+
+        // 刷新失败的结论属于上一轮：不能把新一轮改成 account-refresh-failed，也不记 complete。
+        expect(session.getSnapshot()).toMatchObject({
+            sessionId: next.sessionId, phase: 'waiting', failure: null, qrImageUrl: 'qr-2.png',
+        });
+        expect(log.mock.calls.map(([, event]) => event)).not.toContain('complete');
+        // 已确认的会话不在新 start 时被取消。
+        expect(auth.cancelQrLogin).not.toHaveBeenCalled();
+    });
+
+    it('hands back a QR that arrives after stop', async () => {
+        const pending = deferred<{ key: string; imageUrl: string }>();
+        auth.createQrLogin.mockImplementationOnce(() => pending.promise);
+        const session = createSession();
+        const ticket = session.start('kugou');
+
+        session.stop();

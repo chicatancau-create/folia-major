@@ -1,0 +1,87 @@
+        }, [deltaX, deltaY]);
+        await wait(400);
+    }
+    await wait(1200);
+};
+
+const runMode = async (mode) => {
+    const userDataDir = mkdtempSync(path.join(tmpdir(), `folia-cover-${mode}-`));
+    const marker = path.basename(userDataDir);
+    const readRaw = createProcessSampler(marker);
+
+    const context = await chromium.launchPersistentContext(userDataDir, {
+        headless: !options.headed,
+        args: ['--no-sandbox'],
+        viewport: { width: options.width, height: options.height },
+        deviceScaleFactor: options.dpr,
+    });
+    const page = context.pages()[0] ?? await context.newPage();
+    page.on('pageerror', error => console.error('[pageerror]', error.message));
+
+    // A PerformanceObserver rather than getEntriesByType: dev mode serves hundreds of modules and
+    // fills the 250-entry resource buffer long before the first cover, so the entries that matter
+    // are exactly the ones that get dropped.
+    await page.addInitScript(() => {
+        window.__covers = [];
+        new PerformanceObserver(list => {
+            for (const entry of list.getEntries()) {
+                if (!entry.name.includes('navidrome.test')) continue;
+                window.__covers.push({ name: entry.name, bytes: entry.encodedBodySize || entry.transferSize || 0 });
+            }
+        }).observe({ type: 'resource', buffered: true });
+    });
+
+    // Every cover is generated at the size the URL asks for, so the ladder's choices are what
+    // decide how many pixels reach the renderer. Bytes are counted here because a fulfilled route
+    // reports an encodedBodySize of 0 to the page's own resource timing.
+    let wireBytes = 0;
+    await page.route('https://navidrome.test/**', route => {
+        const url = new URL(route.request().url());
+        const size = Number(url.searchParams.get('size')) || options.original;
+        const body = renderCover(size);
+        wireBytes += body.length;
+        route.fulfill({ contentType: 'image/png', body });
+    });
+
+    await page.goto(`http://127.0.0.1:${options.port}/dev-probe.html`);
+    await page.evaluate(([covers, queueLength]) => window.mount({
+        story: 'lattice',
+        props: { covers, queueLength },
+    }), [mode, options.queue]);
+    await page.waitForSelector('.lattice-poster');
+    await wait(options.settleMs);
+    // First screenful only: the closest thing to "open the wall and look at it".
+    const atRest = sampleByType(readRaw);
+
+    // Frame intervals across the pan. Chromium discards decoded image data and re-decodes on
+    // demand, so oversized sources cost repeated raster work long after they stop costing resident
+    // bytes - this is where that shows. Intervals include every kind of browser work, so they bound
+    // the cost rather than attributing it.
+    await page.evaluate(() => {
+        window.__frames = [];
+        window.__sampling = true;
+        let previous = performance.now();
+        const tick = (now) => {
+            window.__frames.push(now - previous);
+            previous = now;
+            if (window.__sampling) requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+    });
+    await panWall(page);
+    const frames = await page.evaluate(() => {
+        window.__sampling = false;
+        return window.__frames.slice(2);
+    });
+    // Idle long enough for the wall's own unmounts to have run and for the browser to have settled;
+    // what is still resident here is what browsing the wall actually holds.
+    await wait(2000);
+
+    const memory = sampleByType(readRaw);
+
+    // Read after sampling: these Image objects would otherwise add decoded bitmaps of their own.
+    const assets = await page.evaluate(() => {
+        const entries = window.__covers ?? [];
+        const distinct = [...new Set(entries.map(entry => entry.name))];
+        return Promise.all(distinct.map(url => new Promise(resolve => {
+            const image = new Image();

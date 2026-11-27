@@ -1,0 +1,85 @@
+        fetchMock.mockResolvedValue(jsonResponse(429, { status: 429, error: 'Too Many Requests', message: '' }));
+
+        await expect(fetchAmllDbLyrics('ncm', 123)).resolves.toBeNull();
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('Rate limited'));
+    });
+
+    it('returns null when the response body is not JSON', async () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        fetchMock.mockResolvedValue({ status: 200, text: vi.fn().mockResolvedValue('<html>bad gateway</html>') });
+
+        await expect(fetchAmllDbLyrics('ncm', 123)).resolves.toBeNull();
+    });
+
+    it('returns null when the envelope status is not 200 or data is empty', async () => {
+        fetchMock
+            .mockResolvedValueOnce(jsonResponse(200, { status: 500, error: 'Internal', message: '' }))
+            .mockResolvedValueOnce(jsonResponse(200, { status: 200, data: null }));
+
+        await expect(fetchAmllDbLyrics('ncm', 1)).resolves.toBeNull();
+        await expect(fetchAmllDbLyrics('ncm', 2)).resolves.toBeNull();
+        expect(parseLyricsByFormatMock).not.toHaveBeenCalled();
+    });
+
+    it('returns null when the request fails', async () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        fetchMock.mockRejectedValue(new TypeError('fetch failed'));
+
+        await expect(fetchAmllDbLyrics('ncm', 123)).resolves.toBeNull();
+    });
+
+    it('goes through the electron proxy without a UA when build constants are missing', async () => {
+        const fetchLyricProxy = vi.fn().mockResolvedValue({
+            ok: false, status: 404, statusText: 'Not Found', headers: {}, bodyText: '',
+        });
+        vi.stubGlobal('window', { electron: { fetchLyricProxy } });
+
+        await expect(fetchAmllDbLyrics('qq', 105094238)).resolves.toBeNull();
+        expect(fetchLyricProxy).toHaveBeenCalledWith(
+            'https://api.amll.dev/v1/lyrics/get?qqMusicId=105094238',
+            { method: 'GET' },
+        );
+        expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('sends the Folia UA through the electron proxy', async () => {
+        vi.stubGlobal('__APP_VERSION__', '0.7.16');
+        vi.stubGlobal('__BUILD_COMMIT__', '537fa57');
+        vi.stubGlobal('__BUILD_REPO__', 'chthollyphile/folia-major');
+        const fetchLyricProxy = vi.fn().mockResolvedValue({
+            ok: true, status: 200, statusText: 'OK', headers: {},
+            bodyText: JSON.stringify({ status: 200, data: songItem({ lyrics: TTML }) }),
+        });
+        vi.stubGlobal('window', { electron: { fetchLyricProxy } });
+        parseLyricsByFormatMock.mockReturnValue(parsedLyrics);
+
+        await expect(fetchAmllDbLyrics('ncm', 2048982668)).resolves.toBe(parsedLyrics);
+        expect(fetchLyricProxy).toHaveBeenCalledWith(
+            'https://api.amll.dev/v1/lyrics/get?ncmMusicId=2048982668',
+            { method: 'GET', headers: { 'User-Agent': 'Folia/0.7.16-537fa57 (chthollyphile/folia-major)' } },
+        );
+    });
+
+    it('reuses cached fetch results for the same platform id', async () => {
+        fetchMock.mockResolvedValue(lyricsHit());
+        parseLyricsByFormatMock.mockReturnValue(parsedLyrics);
+
+        const first = await fetchAmllDbLyrics('ncm', 123);
+        const second = await fetchAmllDbLyrics('ncm', '123');
+
+        expect(first).toBe(second);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(parseLyricsByFormatMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('tries each id in order and stops at the first hit', async () => {
+        fetchMock
+            .mockResolvedValueOnce(notFound())
+            .mockResolvedValueOnce(lyricsHit());
+        parseLyricsByFormatMock.mockReturnValue(parsedLyrics);
+
+        const ids = getAmllDbMusicIds('qq', { id: 105094238, qqMid: '000zi9gH0OEMMu' });
+        const result = await fetchAmllDbLyrics('qq', ids);
+
+        expect(ids).toEqual(['000zi9gH0OEMMu', '105094238']);

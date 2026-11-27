@@ -1,0 +1,104 @@
+        return image !== null && image === this.failedCoverSource;
+    }
+
+    /** Uploads cover art when the decoded image changes; returns whether a cover is ready. */
+    private syncCoverImage(image: CanvasImageSource | null) {
+        const gl = this.gl!;
+        if (!image || image === this.failedCoverSource) {
+            if (this.coverTex) {
+                gl.deleteTexture(this.coverTex);
+                this.coverTex = null;
+            }
+            this.coverSource = null;
+            return false;
+        }
+        if (image === this.coverSource && this.coverTex) return true;
+        if (!this.coverTex) this.coverTex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, this.coverTex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        try {
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image as TexImageSource);
+        } catch {
+            this.failedCoverSource = image;
+            gl.deleteTexture(this.coverTex);
+            this.coverTex = null;
+            this.coverSource = null;
+            return false;
+        }
+        this.coverSource = image;
+        return true;
+    }
+
+    private resize(pixelWidth: number, pixelHeight: number) {
+        const gl = this.gl!;
+        if (this.canvas.width !== pixelWidth || this.canvas.height !== pixelHeight) {
+            this.canvas.width = pixelWidth;
+            this.canvas.height = pixelHeight;
+        }
+        gl.viewport(0, 0, pixelWidth, pixelHeight);
+    }
+
+    /** Draws one clockwork frame. Positions in the mesh are CSS pixels. */
+    draw(options: {
+        input: PendoloClockworkFrameInput;
+        cssWidth: number;
+        cssHeight: number;
+        dpr: number;
+    }) {
+        const gl = this.gl;
+        if (!gl || !this.isReady) return;
+        const { input, cssWidth, cssHeight, dpr } = options;
+        const pixelW = Math.round(cssWidth * dpr);
+        const pixelH = Math.round(cssHeight * dpr);
+        if (pixelW <= 0 || pixelH <= 0) return;
+        this.resize(pixelW, pixelH);
+        const hasCover = input.showCover && this.syncCoverImage(input.coverImage);
+
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+
+        if (input.showCenterGradient) {
+            this.drawGradient(input, pixelW, pixelH, dpr);
+        }
+        if (hasCover) {
+            this.drawCover(input, pixelW, pixelH, dpr);
+        }
+        if (input.showGearDecor !== 'none') {
+            this.drawMesh(input, pixelW, pixelH, dpr);
+        }
+    }
+
+    private drawGradient(
+        input: PendoloClockworkFrameInput,
+        pixelW: number,
+        pixelH: number,
+        dpr: number,
+    ) {
+        const gl = this.gl!;
+        const anchors = resolvePendoloClockworkAnchors(input);
+        gl.useProgram(this.gradProgram);
+        gl.bindVertexArray(this.fullscreenVao);
+        const rgb = colorToRgb(input.backgroundColor || '#000000');
+        gl.uniform2f(this.gradUniformCenter, input.centerX * dpr, input.centerY * dpr);
+        gl.uniform1f(this.gradUniformRadius, anchors.gradientR * dpr);
+        gl.uniform2f(this.gradUniformRes, pixelW, pixelH);
+        gl.uniform3f(this.gradUniformBg, rgb[0], rgb[1], rgb[2]);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        gl.bindVertexArray(null);
+    }
+
+    private drawCover(
+        input: PendoloClockworkFrameInput,
+        pixelW: number,
+        pixelH: number,
+        dpr: number,
+    ) {
+        const gl = this.gl!;
+        const anchors = resolvePendoloClockworkAnchors(input);
+        const r = anchors.coverRadius;
+        const { centerX, centerY, showGearDecor } = input;
+        const opacity = 0.42 * (showGearDecor === 'full' ? 1.0 : 0.6);

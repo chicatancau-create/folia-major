@@ -1,0 +1,87 @@
+        .filter((assignment): assignment is LocalLibraryAssignment => Boolean(assignment))
+        .map(assignment => source.kind === 'artist'
+          ? {
+              ...assignment,
+              artistEntityIds: assignment.artistEntityIds.map(id => id === source.id ? entity.id : id),
+              artistOrigin: 'split' as const,
+              updatedAt: now,
+            }
+          : assignment.albumEntityId === source.id
+            ? { ...assignment, albumEntityId: entity.id, albumOrigin: 'split' as const, updatedAt: now }
+            : assignment);
+      await Promise.all([
+        appDatabase.local_library_entities.put(entity),
+        appDatabase.local_library_assignments.bulkPut(assignments),
+      ]);
+      return entity;
+    },
+  );
+};
+
+// Reassigns only the selected members while leaving both existing entities active.
+export const moveEntityMembersToExistingEntity = async (
+  sourceEntityId: string,
+  targetEntityId: string,
+  songIds: string[],
+): Promise<LocalLibraryEntity> => {
+  return await appDatabase.transaction(
+    'rw',
+    [appDatabase.local_library_entities, appDatabase.local_library_assignments],
+    async () => {
+      const entities = await appDatabase.local_library_entities.toArray();
+      const index = buildLocalLibraryIndex(entities);
+      const sourceId = followEntityRedirect(sourceEntityId, index.entitiesById);
+      const targetId = followEntityRedirect(targetEntityId, index.entitiesById);
+      const source = sourceId && index.entitiesById.get(sourceId);
+      const target = targetId && index.entitiesById.get(targetId);
+      if (!source || !target) throw new Error('Cannot move members between missing entities');
+      if (source.id === target.id) throw new Error('Cannot move members into the same entity');
+      if (source.kind !== target.kind) throw new Error('Cannot move members between different entity kinds');
+
+      const now = Date.now();
+      const assignments = (await appDatabase.local_library_assignments.bulkGet(Array.from(new Set(songIds))))
+        .filter((assignment): assignment is LocalLibraryAssignment => Boolean(assignment))
+        .flatMap((assignment): LocalLibraryAssignment[] => {
+          if (source.kind === 'artist') {
+            if (!assignment.artistEntityIds.includes(source.id)) return [];
+            return [{
+              ...assignment,
+              artistEntityIds: appendUnique(assignment.artistEntityIds.map(id => id === source.id ? target.id : id)),
+              artistOrigin: 'split' as const,
+              updatedAt: now,
+            }];
+          }
+          if (assignment.albumEntityId !== source.id) return [];
+          return [{
+            ...assignment,
+            albumEntityId: target.id,
+            albumOrigin: 'split' as const,
+            updatedAt: now,
+          }];
+        });
+      if (assignments.length === 0) throw new Error('No selected members belong to the source entity');
+      await appDatabase.local_library_assignments.bulkPut(assignments);
+      return target;
+    },
+  );
+};
+
+// Applies multiple existing or newly named artists using explicit append/replace semantics.
+export const splitArtistEntityToTargets = async (
+  sourceEntityId: string,
+  songIds: string[],
+  destinations: LocalLibrarySplitTarget[],
+  mode: LocalLibraryArtistAssignmentMode,
+): Promise<LocalLibraryEntity[]> => {
+  return await appDatabase.transaction(
+    'rw',
+    [appDatabase.local_library_entities, appDatabase.local_library_assignments],
+    async () => {
+      const entities = await appDatabase.local_library_entities.toArray();
+      const index = buildLocalLibraryIndex(entities);
+      const resolvedSourceId = followEntityRedirect(sourceEntityId, index.entitiesById);
+      const source = resolvedSourceId && index.entitiesById.get(resolvedSourceId);
+      if (!source || source.kind !== 'artist') throw new Error('Cannot split a missing or non-artist entity');
+
+      const now = Date.now();
+      const selectedTargets: LocalLibraryEntity[] = [];

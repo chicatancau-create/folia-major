@@ -1,0 +1,89 @@
+ * Windows wheels that exist upstream: electron-builder does not target those, so neither do we.
+ */
+const TARGETS = {
+    'win32-x64': {
+        triple: 'x86_64-pc-windows-msvc',
+        wheelTag: 'win_amd64',
+        exe: 'python.exe',
+        sitePackages: ['Lib', 'site-packages'],
+    },
+    'darwin-arm64': {
+        triple: 'aarch64-apple-darwin',
+        wheelTag: 'macosx_14_0_arm64',
+        exe: join('bin', 'python3'),
+        sitePackages: ['lib', `python${PY_TAG}`, 'site-packages'],
+    },
+    'linux-x64': {
+        triple: 'x86_64-unknown-linux-gnu',
+        wheelTag: 'manylinux_2_28_x86_64',
+        exe: join('bin', 'python3'),
+        sitePackages: ['lib', `python${PY_TAG}`, 'site-packages'],
+    },
+};
+
+/**
+ * Deleted from every build. Two thirds of this is tkinter, which a headless inference process will
+ * never draw with, and pip/setuptools, which nothing installs anything with after we are done - and
+ * which are the only parts of the bundle that could fetch and execute more code.
+ */
+const DROP_DIRS = new Set([
+    '__pycache__', 'test', 'tests', 'idlelib', 'lib2to3', 'ensurepip', 'distutils',
+    'tkinter', 'turtledemo', 'pip', 'setuptools', '_distutils_hack',
+    'tcl', 'tcl8', 'tcl8.6', 'tk8.6', 'include', 'libs', 'share', 'man', 'Scripts', 'pkgconfig',
+]);
+/**
+ * Matched against the file name. The tk shared libraries are several megabytes and unreachable.
+ *
+ * `distutils-precedence.pth` is here because a .pth is EXECUTED at interpreter startup: setuptools
+ * leaves one behind that imports `_distutils_hack`, which the directory list above removes, and the
+ * result was a traceback on stderr before every single run. The sidecar forwards the runner's stderr
+ * to the app log, so a harmless one is worse than it sounds - it is the noise a real failure has to
+ * be spotted against.
+ */
+const DROP_FILES = [
+    /^_tkinter\./, /^tcl\d/i, /^tk\d/i, /^libtcl/i, /^libtk/i,
+    /^pythonw\.exe$/i, /\.pdb$/i, /^BUILD$/,
+    /^distutils-precedence\.pth$/,
+];
+
+/** Any constant would do; this is the zip timestamp every entry gets. See the note at `zip`. */
+const EPOCH = new Date('2020-01-01T00:00:00Z');
+
+const sha256 = (buffer) => createHash('sha256').update(buffer).digest('hex');
+const mb = (bytes) => `${(bytes / 1048576).toFixed(1)}MB`;
+
+/**
+ * The only subprocess this build runs, and it only ever runs pip.
+ *
+ * Given a `cwd` and relative paths rather than absolute ones, because a Windows path carries a
+ * colon and not every tool reads that as a drive letter - the tar this used to shell out to read
+ * `C:` as a remote HOST and tried to ssh to it. Unpacking is done in-process now (see readTar),
+ * so pip is all that is left, but the habit is worth keeping for the next tool.
+ */
+const run = (command, args, cwd) => {
+    const result = spawnSync(command, args, { stdio: 'inherit', cwd });
+    if (result.error) throw result.error;
+    if (result.status !== 0) throw new Error(`${command} exited ${result.status}`);
+};
+
+/** The host's Python, only ever used to run `pip download`. Never the one being packaged. */
+const HOST_PYTHON = ['py', 'python3', 'python'].find(candidate => {
+    const probe = spawnSync(candidate, ['-c', 'import pip'], { stdio: 'ignore' });
+    return !probe.error && probe.status === 0;
+});
+if (!HOST_PYTHON) throw new Error('no host python with pip on PATH');
+
+/** Cached: a rebuild of three platforms would otherwise pull the same 26MB three times. */
+const fetchCached = async (url) => {
+    const file = join(CACHE, url.split('/').pop());
+    if (existsSync(file)) return file;
+    console.log(`  fetching ${url.split('/').pop()}`);
+    const response = await fetch(url, { redirect: 'follow' });
+    if (!response.ok) throw new Error(`${url}: ${response.status} ${response.statusText}`);
+    await writeFile(file, Buffer.from(await response.arrayBuffer()));
+    return file;
+};
+
+/**
+ * Reads a ustar archive into `path -> { body }` / `path -> { link }`.
+ *

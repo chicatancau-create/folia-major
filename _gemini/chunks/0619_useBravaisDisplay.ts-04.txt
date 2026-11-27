@@ -1,0 +1,69 @@
+        setCameraRange(resolveFiniteCameraRange({ finite, itemCount: next.items.length, view, seamWidth: openWidthFor(next) }), true);
+        return finite;
+    }, []);
+
+    /** 用会话记着的焦点条目摆键盘焦点（离缝最近的那一份）。 */
+    const focusSessionEntry = useCallback((next: BravaisDisplay) => {
+        const key = next.layer.focusedEntryKey;
+        if (!key) return null;
+        const { frameRef } = latestControls.current;
+        const { anchorX, center } = frameRef.current;
+        return findDisplayItemSlot(next, key, { x: anchorX ?? center.x, y: center.y })?.key ?? null;
+    }, []);
+
+    useLayoutEffect(() => {
+        const controlsNow = latestControls.current;
+        const { frameRef, slotsRef } = controlsNow;
+        const previous = displayRef.current;
+        const { wallLook } = controlsNow;
+        if (!layer || !controls.view) return;
+        const { navigation } = controlsNow;
+        const depth = navigation.depth;
+        // 同一个键、深度变了（栈里有重复的集合，面包屑跳回同名的那一层）：store 的层正是导航此刻的那一层时才算换层。
+        const sameKeyShift = previous !== null && previous.layer.key === layer.key
+            && depth !== displayedDepthRef.current && layerMatchesNavigation(layer, navigation);
+        if (previous && previous.layer === layer && !sameKeyShift && !releasedOriginRef.current && isDisplayedWallLook(previous, wallLook)) return;
+        // 移除的第一段还在放：等它放完。
+        if (holdRef.current && previous && previous.layer.key === layer.key && !sameKeyShift) return;
+        const width = controlsNow.openWidthFor(layer);
+        const seamPoint = () => ({ x: frameRef.current.anchorX ?? frameRef.current.center.x, y: frameRef.current.center.y });
+        const nearestToSeam = () => findNearestSlot(slotsRef.current, seamPoint())?.key ?? null;
+
+        // 第一次（stage 挂载）：按记忆摆好相机与锚点，直接画出当前层，不跑翻牌。B11：从搜索 / 播放页打开集合时
+        // （播放页回来 stage 才挂载）整墙入场。
+        if (!previous) {
+            const memory = readBravaisLayout(layer.sessionKey);
+            let center = memory?.center ?? frameRef.current.center;
+            frameRef.current.anchorX = memory?.anchorX ?? nearestSeamBoundaryX(center.x, BRAVAIS_METRICS);
+            if (width > 0) center = controlsNow.planOpening(center, width, true).center;
+            controlsNow.setAnchor(frameRef.current.anchorX);
+            controlsNow.moveTo(center, true);
+            releasePanelOnLayerChange('first', layer.key);
+            const draft = createBravaisDisplay(layer, memory?.startSlotKey ?? null, undefined, wallLook);
+            const entering = depth > 0 && isSourceOrigin(navigation.origin) && !controlsNow.suppressEntrance?.();
+            const entrance = entering ? planEntrance() : null;
+            const next = { ...draft, finite: resolveFinite(layer, null), entrance };
+            commit(next, depth, entering ? 'enter' : 'first');
+            if (entrance) markSettling(entrance.until - entrance.startedAt);
+            controlsNow.restoreFocus(memory?.focusSlotKey ?? focusSessionEntry(next));
+            return;
+        }
+
+        // 同一层的数据更新（含透光换档 / 换窗数：层没变但显示的透光偏好变了，按 update 翻）。
+        if (previous.layer.key === layer.key && !sameKeyShift) {
+            const released = releasedOriginRef.current;
+            releasedOriginRef.current = null;
+            const dataDecision = released ? { kind: 'update' as const } : decideDataUpdate(previous, layer);
+            const decision = dataDecision.kind === 'refresh' && !isDisplayedWallLook(previous, wallLook)
+                ? { kind: 'update' as const }
+                : dataDecision;
+            if (decision.kind === 'refresh') {
+                commit({ ...previous, layer }, displayedDepthRef.current);
+                return;
+            }
+            const start = slotFromKey(previous.startSlotKey);
+            const startPoint = start ? { x: start.centerX, y: start.centerY } : seamPoint();
+
+            if (decision.kind === 'removal') {
+                // 第一段：旧帧按住，只把消失的条目翻成墙面，从被删的那张（或离缝最近的一份）开始。
+                const originKey = takeBravaisRemovalOrigin(layer.key)

@@ -1,0 +1,115 @@
+import { FumeTuning, Line, Theme } from '../../../types';
+import { resolveThemeFontStack } from '../../../utils/fontStacks';
+import { getLineRenderEndTime } from '../../../utils/lyrics/renderHints';
+import type { FumeArticleLayout, FumeArticleLayoutMetrics, FumeBlock, FumeLayoutAttemptOptions, FumeLayoutAttemptTiming, ViewportSize } from './fumeTypes';
+import { clamp, hashString, seeded, splitGraphemes } from './fumeMath';
+import { buildWordRangesFromWords } from './fumeReveal';
+import { buildFontSpec, buildGlyphOffsets, buildPreparedSingleLine, buildRenderSegments, buildSegmentMetas, buildWordRangeIndexByOffset, countRenderableGraphemes, cursorToGlobalOffset } from './fumeTextMeasure';
+
+// src/components/visualizer/fume/fumeArticleLayout.ts
+// Builds the fume article: picks block variants and font sizes and lays every lyric line out on the page.
+
+const nowMs = () => (
+    typeof performance !== 'undefined'
+        ? performance.now()
+        : Date.now()
+);
+
+const createFumeLayoutTiming = (): FumeLayoutAttemptTiming => ({
+    lines: 0,
+    prepareLayoutMs: 0,
+    placementMs: 0,
+    renderDetailsMs: 0,
+});
+
+const roundMs = (value: number) => Number(value.toFixed(2));
+
+const chooseNaturalBlockVariant = (line: Line, index: number, total: number) => {
+    const graphemeCount = countRenderableGraphemes(line.fullText);
+    if (graphemeCount === 0) {
+        return 'body' as const;
+    }
+
+    if (line.isChorus && graphemeCount <= 22) {
+        return 'hero' as const;
+    }
+
+    const shortEnough = graphemeCount >= 4 && graphemeCount <= 28;
+    const centered = Math.abs(index - total / 2) / Math.max(total, 1);
+    const random = seeded(`${line.fullText}:${index}`);
+    return shortEnough && centered < 0.72 && ((index + 1) % 6 === 0 || random > 0.965)
+        ? 'hero'
+        : 'body';
+};
+
+const chooseFallbackHeroBlockIndex = (
+    entries: Array<{ line: Line; index: number; }>,
+) => {
+    if (entries.length === 0) {
+        return -1;
+    }
+
+    const hasNaturalHero = entries.some(({ line }, blockIndex) => (
+        chooseNaturalBlockVariant(line, blockIndex, entries.length) === 'hero'
+    ));
+    if (hasNaturalHero) {
+        return -1;
+    }
+
+    let bestIndex = -1;
+    let bestScore = Number.NEGATIVE_INFINITY;
+
+    entries.forEach(({ line }, blockIndex) => {
+        const graphemeCount = countRenderableGraphemes(line.fullText);
+        if (graphemeCount === 0) {
+            return;
+        }
+
+        const isComfortableHeroLength = graphemeCount >= 4 && graphemeCount <= 28;
+        const isAcceptableFallbackLength = graphemeCount <= 36;
+        if (!isComfortableHeroLength && !isAcceptableFallbackLength) {
+            return;
+        }
+
+        const centered = Math.abs(blockIndex - entries.length / 2) / Math.max(entries.length, 1);
+        const centerScore = 1 - centered;
+        const lengthScore = graphemeCount >= 6 && graphemeCount <= 22
+            ? 1
+            : graphemeCount <= 28
+                ? 0.72
+                : 0.36;
+        const chorusScore = line.isChorus ? 0.28 : 0;
+        const stableJitter = seeded(`${line.fullText}:${blockIndex}:fallback-hero`) * 0.04;
+        const score = centerScore * 0.62 + lengthScore * 0.34 + chorusScore + stableJitter;
+
+        if (score > bestScore) {
+            bestScore = score;
+            bestIndex = blockIndex;
+        }
+    });
+
+    if (bestIndex >= 0) {
+        return bestIndex;
+    }
+
+    let shortestIndex = -1;
+    let shortestCount = Number.POSITIVE_INFINITY;
+    entries.forEach(({ line }, blockIndex) => {
+        const graphemeCount = countRenderableGraphemes(line.fullText);
+        if (graphemeCount > 0 && graphemeCount < shortestCount) {
+            shortestCount = graphemeCount;
+            shortestIndex = blockIndex;
+        }
+    });
+
+    return shortestIndex;
+};
+
+const chooseBlockVariant = (
+    line: Line,
+    index: number,
+    total: number,
+    forcedHeroIndex: number,
+) => (
+    index === forcedHeroIndex
+        ? 'hero'

@@ -1,0 +1,80 @@
+        const collection = normalizeQqCollection({ tid: 9777066643, dirId: 1, dirName: '新建歌单1', songNum: 3, dirShow: 2 });
+
+        // `not-public` 而不是 `invalid-response`：协议没坏，是这条路由没资格读它。
+        await expect(qqProvider.catalog!.getPlaylistTracks!(9777066643, 50, 0, collection)).rejects.toMatchObject({
+            code: 'not-public',
+            message: expect.stringContaining('not a public playlist'),
+        });
+    });
+
+    it('still reports a genuinely empty playlist as an empty page', async () => {
+        requestMock.mockResolvedValue({
+            response: { code: 0, cdlist: [{ disstid: '7', dissname: '空歌单', songnum: 0, songlist: [] }] },
+        });
+
+        await expect(qqProvider.catalog!.getPlaylistTracks!(7, 50, 0)).resolves.toMatchObject({
+            items: [],
+            total: 0,
+            hasMore: false,
+        });
+    });
+
+    // 自建歌单只有带凭据的路由读得到（匿名 CGI 对不公开歌单回空壳），且它支持真正的分页。
+    it('reads an owned playlist through the authenticated route and forwards the real page window', async () => {
+        requestMock.mockResolvedValue({ code: 200, songs: [SEARCH_ITEM], total: 8, more: true });
+        const collection = normalizeQqCollection({ tid: 7, dirId: 2, dirName: '新建歌单', dirShow: 2 });
+
+        await expect(qqProvider.catalog!.getPlaylistTracks!(7, 50, 100, collection)).resolves.toMatchObject({
+            total: 8,
+            hasMore: true,
+            nextOffset: 101,
+            items: [expect.objectContaining({ qqMid: '003rJSwm3TechU' })],
+        });
+        expect(requestMock).toHaveBeenCalledWith(
+            'user_playlist_detail',
+            { tid: '7', dirid: 2, offset: 100, limit: 50 },
+        );
+    });
+
+    // 用户可以自行部署任意版本的后端，新路由在旧后端上必然 404。
+    it('falls back to the anonymous route when the backend has no authenticated playlist route', async () => {
+        requestMock
+            .mockRejectedValueOnce(new OnlineProviderError('unsupported', 'QQMusicApi has no route', 'qq'))
+            .mockResolvedValue({
+                response: { code: 0, cdlist: [{ disstid: '7', dissname: '新建歌单', total_song_num: 1, songlist: [SEARCH_ITEM] }] },
+            });
+        const collection = normalizeQqCollection({ tid: 7, dirId: 2, dirName: '新建歌单' });
+
+        await expect(qqProvider.catalog!.getPlaylistTracks!(7, 50, 0, collection)).resolves.toMatchObject({
+            total: 1,
+            items: [expect.objectContaining({ qqMid: '003rJSwm3TechU' })],
+        });
+        expect(requestMock.mock.calls.map(call => call[0]))
+            .toEqual(['user_playlist_detail', 'song_list_detail']);
+
+        // 探到一次 404 就记住，后续页不再重试新路由。
+        requestMock.mockClear();
+        await qqProvider.catalog!.getPlaylistTracks!(7, 50, 0, collection);
+        expect(requestMock.mock.calls.map(call => call[0])).toEqual(['song_list_detail']);
+    });
+
+    // 网络抖动不能被当成「后端不支持」，否则整个会话都会粘在匿名路径上。
+    it('does not treat a transient failure as a missing route', async () => {
+        requestMock.mockRejectedValue(new OnlineProviderError('network', 'QQMusicApi request failed: 502', 'qq'));
+        const collection = normalizeQqCollection({ tid: 7, dirId: 2, dirName: '新建歌单' });
+
+        await expect(qqProvider.catalog!.getPlaylistTracks!(7, 50, 0, collection))
+            .rejects.toMatchObject({ code: 'network' });
+        expect(requestMock.mock.calls.map(call => call[0])).toEqual(['user_playlist_detail']);
+    });
+
+    // 🔴 收藏的他人歌单在 `/user/playlist` 里也带 `dirId`（创建者账号里的目录号），字段形状取自
+    // 2026-09-11 的真实账号。带凭据的路由读它会少歌：37 首只回 36 首，total 也变成 36。
+    it('keeps a favourited playlist on the anonymous route even though it carries a dirId', async () => {
+        requestMock.mockResolvedValue({
+            response: { code: 0, cdlist: [{ disstid: '7009600126', dissname: '毕业季：不为青春画句号', total_song_num: 37, songlist: [SEARCH_ITEM] }] },
+        });
+        const favourite = normalizeQqCollection({
+            tid: 7009600126, dirId: 36, name: '毕业季：不为青春画句号', songnum: 37, dirShow: 1, orderTime: 1789128000, dirType: 0,
+        });
+

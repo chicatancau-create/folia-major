@@ -1,0 +1,83 @@
+ * does the downsampling in the decoder - no render pass, no resampler here, and a four-minute
+ * track lands as ~10MB of floats instead of ~80MB.
+ */
+const decodeAtProfileRate = async (bytes: ArrayBuffer): Promise<AudioBuffer | null> => {
+    const OfflineContext = window.OfflineAudioContext
+        || (window as Window & { webkitOfflineAudioContext?: typeof OfflineAudioContext }).webkitOfflineAudioContext;
+    if (!OfflineContext) return null;
+    try {
+        return await new OfflineContext(1, 1, PROFILE_SAMPLE_RATE).decodeAudioData(bytes);
+    } catch (error) {
+        console.warn('[Automix] could not decode a track for analysis', error);
+        return null;
+    }
+};
+
+interface ProfileRequest {
+    song: SongResult;
+    /**
+     * Run the beat model. False in crossfade mode, where the answer is thrown away.
+     *
+     * Not optional: the whole point is that the caller has to say, and a defaulted `false` would
+     * silently take the grid off any future caller that forgot the field.
+     */
+    wantGrid: boolean;
+    /** Where the bytes could be fetched from, when they are not already cached. */
+    audioUrl?: string | null;
+    /** Song caching is on, so downloading this track now costs nothing it was not going to cost. */
+    enableMediaCache: boolean;
+}
+
+/**
+ * How much of the front of a track to read when the whole file is off limits.
+ *
+ * Enough for the head-side evidence at any bitrate this player deals with: about 40 seconds at
+ * 320kbps and a minute and a half at 128, which comfortably covers the leading silence, whether
+ * the track opens at full level, the intro's shape, a tempo and a key. Roughly a tenth of a
+ * typical track rather than all of it.
+ */
+const PREFIX_BYTES = 1_572_864;
+
+/** Either the bytes, or the reason there are none - which is the more useful answer most days. */
+type BytesResult =
+    | { bytes: ArrayBuffer; partial: boolean }
+    | { skipped: string };
+
+/**
+ * Reads only the front of a file, and only if the server will genuinely serve only the front.
+ *
+ * A range off the END would be the more useful half - it is the outgoing track's tail that decides
+ * most transitions - but it is not decodable: strip a file's container header and no decoder will
+ * touch what is left. A range off the front keeps the header, so it decodes as a short track.
+ *
+ * If the server ignores the Range header it answers 200 with the whole file, which is exactly the
+ * download this path exists to avoid, so the body is cancelled rather than used.
+ */
+const readPrefix = async (audioUrl: string): Promise<BytesResult> => {
+    const response = await fetch(audioUrl, { headers: { Range: `bytes=0-${PREFIX_BYTES - 1}` } });
+    if (response.status !== 206) {
+        await response.body?.cancel();
+        return { skipped: 'the server would not serve a partial range, and a full download is not ours to spend' };
+    }
+    return { bytes: await response.arrayBuffer(), partial: true };
+};
+
+const readBytes = async (
+    { song, audioUrl, enableMediaCache }: ProfileRequest,
+    /** A head-only profile is already stored, so there is nothing a second range request buys. */
+    hasStoredPartial: boolean,
+): Promise<BytesResult> => {
+    const representation = getPlaybackRepresentation(song);
+    if (representation) {
+        try {
+            const response = await fetch(representation.url);
+            // An evicted transcode answers 404 with a text body. Decoding that would be stored as a
+            // permanent "unsupported" verdict for a track that is merely no longer cached.
+            if (!response.ok) throw new Error(`representation responded ${response.status}`);
+            return { bytes: await response.arrayBuffer(), partial: false };
+        } catch (error) {
+            console.warn('[Automix] could not read the playback representation for analysis', error);
+            return { skipped: 'the playback representation could not be read' };
+        }
+    }
+    const cached = await getCachedSongAudioBlob(song);

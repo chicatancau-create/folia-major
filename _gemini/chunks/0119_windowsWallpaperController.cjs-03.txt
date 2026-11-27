@@ -1,0 +1,101 @@
+      // The helper re-attaches on its own; these are informational unless it reports an error.
+      case 'workerw-destroyed':
+      case 'explorer-restarted':
+      case 'reasserted':
+      case 'moved':
+      case 'detached':
+        break;
+      case 'error':
+        if (attached) {
+          // The structured `kind` is the contract for the window-destroyed case: the Folia
+          // window was destroyed together with its WorkerW, so the main process must rebuild
+          // it — a plain re-attach of the same hwnd would be pointless. Either way the helper
+          // has nothing useful left to do.
+          attached = false;
+          if (event.kind === 'window-destroyed') {
+            killHelper();
+            onReattachNeeded?.();
+          } else {
+            handleFatal(event.message || 'helper error');
+          }
+        } else {
+          handleFatal(event.message || 'helper error before attach');
+        }
+        break;
+      default:
+        break;
+    }
+  }
+
+  function spawnHelper(helperPath, { forwardMouse, zguard }) {
+    const hwnd = getHwnd();
+    if (hwnd === null || hwnd === undefined) {
+      return 'no-window';
+    }
+    const args = ['attach', '--hwnd', String(hwnd)];
+    if (forwardMouse) {
+      args.push('--forward-mouse');
+    }
+    if (zguard) {
+      args.push('--zguard');
+    }
+    attaching = true;
+    lastEventAt = Date.now();
+    let child;
+    try {
+      child = spawnFn(helperPath, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    } catch (err) {
+      // spawn throws synchronously on invalid arguments (the async ENOENT case arrives via the
+      // 'error' event instead); without this the attach latch would stay set and every future
+      // attach() would return 'already' forever.
+      attaching = false;
+      logError('[WallpaperWin] helper spawn threw', err);
+      handleFatal(String(err?.code || err));
+      return 'failed';
+    }
+    helperProcess = child;
+    // Watch the spawn itself: if the helper never emits `attached`, the heartbeat watchdog
+    // still reaps it (see startHeartbeatMonitor).
+    startHeartbeatMonitor();
+
+    let buffered = '';
+    child.stdout?.on('data', (chunk) => {
+      // Same ownership rule as the exit handler: once killHelper/detach has dropped the
+      // reference, residual stdout from the superseded child must not reach the session —
+      // a late error line would otherwise be misattributed as a failure of the current
+      // (possibly already replaced) session and pollute the crash-loop counter.
+      if (helperProcess !== child) {
+        return;
+      }
+      buffered += chunk.toString();
+      let newlineIndex = buffered.indexOf('\n');
+      while (newlineIndex !== -1) {
+        const line = buffered.slice(0, newlineIndex);
+        buffered = buffered.slice(newlineIndex + 1);
+        const event = parseHelperEventLine(line);
+        if (event) {
+          handleHelperEvent(event);
+        }
+        newlineIndex = buffered.indexOf('\n');
+      }
+    });
+    child.stderr?.on('data', (chunk) => {
+      logWarn(`[WallpaperWin] helper stderr: ${chunk.toString().trim()}`);
+    });
+    child.on('error', (err) => {
+      if (helperProcess !== child) {
+        return;
+      }
+      logError('[WallpaperWin] helper spawn failed', err);
+      helperProcess = null;
+      attaching = false;
+      handleFatal(String(err?.code || err));
+    });
+    child.on('exit', (code) => {
+      // killHelper()/detach() drop the process reference BEFORE the async exit event fires, so
+      // an exit from a killed or superseded child must not touch the current session: it would
+      // otherwise null the freshly spawned helper, stop its heartbeat watchdog, and schedule a
+      // duplicate attach (two helpers on the same hwnd → double-injected mouse input). This
+      // also covers intentional detaches: the detached child's late exit finds the reference
+      // gone and cannot schedule a re-attach of the just-restored window.
+      if (helperProcess !== child) {

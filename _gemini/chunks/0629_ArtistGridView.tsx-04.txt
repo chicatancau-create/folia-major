@@ -1,0 +1,90 @@
+    declaredActions,
+    onBack,
+    onDone,
+    onSelectAlbum,
+    onSelectArtist,
+    theme,
+    isDaylight,
+    onEditEntity,
+    isInteractive = true,
+    morphPlan = null,
+}) => {
+    const { t } = useTranslation();
+    // The artist wall renders the same cards as GridView, so it follows the same look settings.
+    const fullBleedCover = useGridViewSettingsStore(state => state.gridViewFullBleedCover);
+    const squareCards = useGridViewSettingsStore(state => state.gridViewSquareCards) && fullBleedCover;
+    const minCardScale = useGridViewSettingsStore(state => state.gridViewMinCardScale);
+    const minCardOpacity = useGridViewSettingsStore(state => state.gridViewMinCardOpacity);
+    const closeBtnBg = isDaylight ? 'bg-black/5 hover:bg-black/10 text-black/60' : 'bg-black/20 hover:bg-white/10 text-white/60';
+    const cardBg = isDaylight ? 'bg-white/60 border border-white/30' : 'bg-zinc-900/60 border border-white/10';
+
+    // Viewport Size Observer
+    const containerRef = useRef<HTMLDivElement>(null);
+    const [containerSize, setContainerSize] = useState({ width: 1024, height: 768 });
+    // 退场动画期间旧歌手页仍挂着：只有在场的那一个接筛选框与命令面板。
+    const isPresent = useIsPresent();
+    const isActive = isInteractive && isPresent;
+    // Coordinate motion values mapping grid drags
+    const dragX = useMotionValue(0);
+    const dragY = useMotionValue(0);
+    const dragControls = useDragControls();
+    const isDraggingRef = useRef(false);
+
+    // 歌手数据：宿主的歌手资源。专辑的后台分页在拖拽中先暂存，松手后提交（与集合网格同一道门）。
+    const { snapshot, flushHeld } = useArtistResourceState(resource, { holdBackground: () => isDraggingRef.current });
+    // fb3：「留在原处」时热门歌曲卡片上正在播放的那首切换暂停 / 继续（与集合网格同一个规则，见 useGridStayPlayback）。
+    const stayPlayback = useGridStayPlayback(playback.playTrack, playback);
+    const stayPort = useMemo<LibraryPlaybackPort>(
+        () => ({ ...playback, playTrack: stayPlayback.selectTrack }),
+        [playback, stayPlayback.selectTrack],
+    );
+    // 筛选词、专辑筛选、能力与动作：与 TUI 歌手页同一份 core 绑定。
+    const artistView = useArtistView({
+        collection,
+        resource,
+        snapshot,
+        playback: stayPort,
+        declaredActions,
+        onEditEntity,
+        onOpenAlbum: onSelectAlbum,
+        setStatus: setStatusMessage,
+    });
+    const { sessionKey, offers, actions: artistActions, capabilities } = artistView;
+    const navigationStorageKey = useMemo(() => artistGridStateStorageKey(sessionKey), [sessionKey]);
+    // 恢复目标在挂载时定下（歌手页按 collectionKey 挂载）：会话里的语义焦点 + 网格自己的布局记录。
+    const [initialRestoreTarget] = useState<ArtistGridRestoreTarget | null>(() => {
+        const stored = readStoredArtistGridState(navigationStorageKey);
+        const entryKey = getLibraryBrowseSession(sessionKey).focusedEntryKey;
+        return stored || entryKey ? { entryKey, stored } : null;
+    });
+    const pendingRestoreStateRef = useRef<ArtistGridRestoreTarget | null>(initialRestoreTarget);
+    const hasRestoredNavigationRef = useRef(false);
+    // 初始定位只做一次：专辑列表是分页追加的，只看 items.length 会在数据落地时把相机从用户
+    // 已经移过去的那张卡上拽回介绍卡。判据见 shouldApplyInitialGridFocus。
+    const hasAppliedInitialFocusRef = useRef(false);
+
+    useEffect(() => {
+        const el = containerRef.current;
+        if (!el) return;
+
+        const handleResize = (entries: ResizeObserverEntry[]) => {
+            const entry = entries[0];
+            if (entry) {
+                setContainerSize({
+                    width: Math.max(100, entry.contentRect.width),
+                    height: Math.max(100, entry.contentRect.height),
+                });
+            }
+        };
+
+        const observer = new ResizeObserver(handleResize);
+        observer.observe(el);
+        return () => observer.disconnect();
+    }, []);
+
+    // Layout values for different container size breakpoints
+    const layoutConfig = useMemo(() => {
+        const box = resolveArtistGridCardBox(containerSize.width);
+        return squareCards ? squareGridCardBox(box) : box;
+    }, [containerSize.width, squareCards]);
+

@@ -1,0 +1,92 @@
+    const { controller, children, store } = createHarness();
+    controller.attach();
+    controller.killHelper();
+    controller.attach();
+    // The killed child flushes a late error after the reference was dropped: it must not
+    // reach handleHelperEvent as a failure of the replacement session.
+    children[0].writeStdout('{"event":"error","message":"late boom"}\n');
+    expect(store.get(WALLPAPER_WINDOWS_FAILURE_COUNT_KEY)).toBeUndefined();
+    expect(controller.isDegraded()).toBe(false);
+    // The replacement session is unaffected and still attached-capable.
+    children[1].writeStdout('{"event":"attached","mode":"classic"}\n');
+    expect(controller.isAttached()).toBe(true);
+  });
+});
+
+describe('watchdog state machine', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('schedules a re-attach when the helper exits young', () => {
+    const { controller, children } = createHarness();
+    controller.attach();
+    children[0].writeStdout('{"event":"attached"}\n');
+    children[0].emitExit(1);
+    expect(children).toHaveLength(1);
+    vi.advanceTimersByTime(3000);
+    expect(children).toHaveLength(2);
+  });
+
+  it('does not re-attach after an intentional detach (the window must stay normal)', () => {
+    const { controller, children } = createHarness();
+    controller.attach();
+    children[0].writeStdout('{"event":"attached"}\n');
+    controller.detach();
+    // The helper restores the window and exits on its own; that exit closes the session
+    // instead of scheduling a re-attach (a re-attach would weld the window back into the
+    // WorkerW ~2s after the user turned the mode off).
+    children[0].emitExit(0);
+    vi.advanceTimersByTime(30_000);
+    expect(children).toHaveLength(1);
+  });
+
+  it('a superseded child exit must not clobber the new session or spawn a duplicate', () => {
+    const { controller, children } = createHarness();
+    controller.attach();
+    children[0].writeStdout('{"event":"attached"}\n');
+    // Mirrors the synchronous main.cjs pattern (killHelper(); attach();) used by the
+    // helper-flag save-settings path, rebuild, and recreate: killHelper drops the old
+    // reference before its async exit event fires.
+    controller.killHelper();
+    controller.attach();
+    expect(children).toHaveLength(2);
+    // The late exit of the killed child must be ignored entirely: no third spawn, no state
+    // clobbering of the freshly spawned helper.
+    children[0].emitExit(1);
+    vi.advanceTimersByTime(3000);
+    expect(children).toHaveLength(2);
+    // The replacement session is still fully functional: it attaches and its heartbeat
+    // watchdog is armed (it gets reaped when it goes silent).
+    children[1].writeStdout('{"event":"attached"}\n');
+    expect(controller.isAttached()).toBe(true);
+    vi.advanceTimersByTime(20_000);
+    expect(children[1].killed).toBe(true);
+  });
+
+  it('degrades when helpers die young without ever attaching (no infinite respawn)', () => {
+    const { controller, children, store, onDegrade } = createHarness();
+    controller.attach();
+    for (let died = 1; died <= 3; died += 1) {
+      const child = children[children.length - 1];
+      child.emitExit(1); // exits before any stdout event (e.g. corrupted binary)
+      vi.advanceTimersByTime(3000); // covers the 2s re-attach delay
+    }
+    expect(children).toHaveLength(3);
+    expect(store.get(WALLPAPER_MODE_SETTING_KEY)).toBe(false);
+    expect(onDegrade).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(60_000);
+    expect(children).toHaveLength(3);
+  });
+
+  it('keeps prior failures across an attach and resets only after a full healthy window', () => {
+    const { controller, children, store } = createHarness({
+      store: createFakeStore({
+        [WALLPAPER_MODE_SETTING_KEY]: true,
+        [WALLPAPER_WINDOWS_FAILURE_COUNT_KEY]: 2,
+      }),
+    });
+    controller.attach();

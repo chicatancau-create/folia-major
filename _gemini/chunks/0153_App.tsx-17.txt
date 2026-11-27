@@ -1,0 +1,93 @@
+    const { setupAudioAnalyzer, cacheSongAssets, cacheSongAssetsFor, adoptActiveDeckSource } = usePlaybackAudioBridge({
+        audioRef,
+        localSongs,
+        isLyricsLoading,
+        shouldAutoPlayRef: shouldAutoPlay,
+        audioContextRef,
+        analyserRef,
+        gainNodeRef,
+        connectDecks: automix.connectDecks,
+        getActiveChain: automix.getActiveChain,
+        suppressAutoplayRef: automix.suppressAutoplayRef,
+        isAutoplayHeld: automix.autoplayHeld,
+        syncOutputGain,
+        getTargetPlaybackVolume,
+        getCoverUrl,
+        updateCacheSize,
+    });
+
+    const handleTranscodeFallback = useTranscodeFallback({
+        audioSrc,
+        localSongs,
+        currentTime,
+        pendingResumeTimeRef,
+        shouldAutoPlayRef: shouldAutoPlay,
+        getRecoveryTarget: automix.getRecoveryTarget,
+        replaceRecoverySource: automix.replaceRecoverySource,
+        clearFailedWarmSource: automix.clearFailedWarmSource,
+        abortTransition: automix.abortTransition,
+        handleTailEnded: automix.handleTailEnded,
+        skipAfterPlaybackFailure,
+    });
+
+    // Now the writer exists, point the automix settle path at it. A track that blends out never fires
+    // `ended`, so this is the only place its assets get cached; the cover is derived from the exit
+    // song's own metadata inside `cacheSongAssetsFor` rather than from the now-arriving track's view.
+    cachePlayedOutRef.current = (song, src) => { void cacheSongAssetsFor(song, src); };
+
+    /**
+     * The two controls that mean something different while a blend is in flight, held as refs.
+     *
+     * Both are implemented far below, once automix and playSong exist, and both are needed above
+     * that point - the transport controller here, the remote bridge a little further down. A ref
+     * plus a stable wrapper is what lets those be wired now and written later without either one
+     * re-subscribing every render.
+     */
+    const seekDuringTransitionRef = useRef<(time: number) => boolean>(() => false);
+    const pauseDuringTransitionRef = useRef<() => boolean>(() => false);
+    /** Shared by every entry point that can seek while a blend is in flight. */
+    const seekDuringTransition = useCallback((time: number) => seekDuringTransitionRef.current(time), []);
+    const handlePauseDuringTransition = useCallback(() => pauseDuringTransitionRef.current(), []);
+
+    const { resumePlayback, pausePlayback } = usePlaybackTransportController({
+        stageActiveEntryKind,
+        isNowPlayingStageActive,
+        audioRef,
+        audioContextRef,
+        stageLyricsClockRef,
+        setupAudioAnalyzer,
+        syncOutputGain,
+        getTargetPlaybackVolume,
+        shouldRefreshCurrentOnlineAudioSource,
+        recoverOnlinePlaybackSource,
+        getSyntheticStageLyricsTime,
+        syncStageLyricsClock,
+        pauseDuringTransition: handlePauseDuringTransition,
+        isTransitionAudible: automix.isTransitionAudible,
+    });
+    useNavidromeScrobbleReporter({
+        audioRef,
+        currentSong,
+        activeDeck: automix.activeDeck,
+    });
+    useNeteaseScrobbleReporter({
+        audioRef,
+        currentSong,
+        activeDeck: automix.activeDeck,
+    });
+
+    const {
+        mediaSessionPlayRef,
+        mediaSessionPauseRef,
+        mediaSessionPrevRef,
+        mediaSessionNextRef,
+        taskbarHasTrackRef,
+        taskbarPlayerStateRef,
+    } = useTransportCommandRefs({ resumePlayback, pausePlayback, handlePrevTrack, handleNextTrack });
+
+    useMediaSessionBridge({
+        audioRef,
+        // All three describe the DISPLAYED track, and that is the whole of the fix: the metadata,
+        // the clock the position is read off, and the source the readiness guard compares against.
+        // Pairing the displayed song with the ACTIVE deck put the outgoing track's title over the
+        // incoming track's duration and progress for the length of every blend - the system panel

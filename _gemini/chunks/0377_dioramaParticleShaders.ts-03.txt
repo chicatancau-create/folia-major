@@ -1,0 +1,90 @@
+/** Clouds: sum of every live ripple, in the shape's own unit space. Each cluster spins the origin by its
+ *  own phase, so neighbouring clouds are struck in the same instant but not at the same spot. */
+float cloudRipples(vec3 unitPos, float phase) {
+    float spin = cos(phase);
+    float spun = sin(phase);
+    float total = 0.0;
+    for (int i = 0; i < RIPPLE_COUNT; i += 1) {
+        vec4 source = uRippleSource[i];
+        vec4 shape = uRippleShape[i];
+        float age = uTime - source.w;
+        if (shape.x <= 0.0 || age < 0.0) continue;
+        vec3 origin = vec3(
+            source.x * spin - source.z * spun,
+            source.y,
+            source.x * spun + source.z * spin
+        );
+        total += ripplePacket(distance(unitPos, origin), age, shape);
+    }
+    return total;
+}
+
+/**
+ * Offset from a source to this point ON THE TUNNEL WALL, as (along, arc), both in radius units so the
+ * result is directly comparable to a cloud's 3D distance and one set of ripple parameters drives both.
+ * The angular term is wrapped to [-PI, PI] by atan(sin, cos), which is EXACTLY periodic - that is what
+ * makes a ripple cross the seam without noticing it, and lets it spread round the circumference and meet
+ * itself on the far side. See the seam note at the top of this file.
+ */
+vec2 corridorSurfaceDelta(vec2 w, vec2 origin) {
+    float dAngle = w.y - origin.y;
+    return vec2(w.x - origin.x, atan(sin(dAngle), cos(dAngle)));
+}
+
+/** Corridor: the same ripples, measured across the wall - so a hit lifts a contiguous patch of cylinder
+ *  that then travels both round the ring and along the tunnel. */
+float corridorRipples(vec2 w) {
+    float total = 0.0;
+    for (int i = 0; i < RIPPLE_COUNT; i += 1) {
+        vec4 source = uRippleSource[i];
+        vec4 shape = uRippleShape[i];
+        float age = uTime - source.w;
+        if (shape.x <= 0.0 || age < 0.0) continue;
+        total += ripplePacket(length(corridorSurfaceDelta(w, source.xy)), age, shape);
+    }
+    return total;
+}
+
+// A slow continuous breath so a cloud is alive between hits. Still one smooth field of position, so it
+// cannot separate anything; deliberately far below the ripples in scale, and excluded from d so it never
+// lights the shape up.
+float cloudIdle(vec3 unitPos) {
+    return 0.11 * sin(unitPos.x * 1.7 + uTime * 0.5) * cos(unitPos.z * 1.4 - uTime * 0.37)
+         + 0.06 * sin(unitPos.y * 2.1 - uTime * 0.66);
+}
+
+// The corridor's equivalent: a slow region envelope carrying finer travelling waves along the tunnel.
+// Every ANGULAR term is an integer harmonic (2.0, 3.0) so it closes on itself after a full turn.
+float corridorIdle(vec2 w) {
+    float t = uTime * uFlow;
+    float region = 0.6 + 0.4 * sin(w.x * 0.42 - t * 0.33);
+    float ripple = 0.62 * sin(w.x * 1.25 - t * 1.15)
+                 + 0.30 * sin(w.x * 0.8 + w.y * 2.0 - t * 0.8)
+                 + 0.08 * sin(w.y * 3.0 + t * 0.5);
+    return region * ripple;
+}
+
+// Fine surface texture for sustained treble. Products of sines beat together into diagonal components
+// above the nominal frequency, so these run at 0.7 of the lattice ceiling to leave that headroom.
+float cloudDetail(vec3 p) {
+    float k = uWaveNumberMax * 0.7;
+    return sin(p.x * k + uTime * 3.1)
+         * sin(p.y * k - uTime * 2.6)
+         * sin(p.z * k + uTime * 2.2);
+}
+
+// Same, on the wall. The angular harmonic is floored to an integer so it closes round the circle.
+float corridorDetail(vec2 w) {
+    float k = uWaveNumberMax * 0.7;
+    float n = max(1.0, floor(k));
+    return sin(w.x * k + uTime * 3.1) * sin(w.y * n - uTime * 2.4);
+}
+
+void main() {
+    float colorSlot = aStyle.y;
+    float isFar = aStyle.z;
+    vec3 normalDir = normalize(aNormal);
+    // How big this primitive actually is, in its own local units. Everything below moves by a fraction
+    // of it, never by a world-constant number of units.
+    float localRadius = aScale.z;
+

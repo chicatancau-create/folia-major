@@ -1,0 +1,72 @@
+import { describe, expect, it } from 'vitest';
+import { evaluateBreaker } from '../../../.github/scripts/triage/lib/breaker.mjs';
+import { findBotComment, parseMarker, renderMarker } from '../../../.github/scripts/triage/lib/comments.mjs';
+import { resolveMode } from '../../../.github/scripts/triage/lib/config.mjs';
+import { canClose } from '../../../.github/scripts/triage/lib/guards.mjs';
+import { validateClassification, validateDuplicateConfirm } from '../../../.github/scripts/triage/lib/schema.mjs';
+import { config, DAY, daysAgo, makeIssue, noHistory, NOW } from './helpers';
+
+// test/unit/triage/guards.test.ts
+
+const close = (overrides: Record<string, unknown> = {}) => canClose({
+    reason: 'duplicate',
+    issue: makeIssue(),
+    history: noHistory,
+    evidence: { target: { number: 492, open: true, isPullRequest: false }, confirmed: true, confirmConfidence: 0.95, candidateNumbers: [492] },
+    mode: 'live',
+    closesSoFar: 0,
+    config,
+    ...overrides,
+});
+
+describe('canClose', () => {
+    it('allows a confirmed duplicate in live mode', () => {
+        expect(close()).toEqual({ allowed: true, blockedBy: [] });
+    });
+
+    it.each([
+        ['dry-run mode', { mode: 'dry-run' }],
+        ['maintainer author', { issue: makeIssue({ authorAssociation: 'OWNER' }) }],
+        ['announcement', { issue: makeIssue({ labels: ['announcement'] }) }],
+        ['bot: skip', { issue: makeIssue({ labels: ['bot: skip'] }) }],
+        ['assignee', { issue: makeIssue({ assignees: 1 }) }],
+        ['milestone', { issue: makeIssue({ hasMilestone: true }) }],
+        ['locked', { issue: makeIssue({ locked: true }) }],
+        ['reopened before', { history: { ...noHistory, reopened: true } }],
+        ['closed by bot before', { history: { ...noHistory, botClosedBefore: true } }],
+        ['maintainer commented', { history: { ...noHistory, maintainerCommented: true } }],
+        ['run close cap reached', { closesSoFar: config.thresholds.maxClosesPerRun }],
+    ])('blocks when %s', (_, overrides) => {
+        expect(close(overrides).allowed).toBe(false);
+    });
+
+    it('blocks a duplicate the LLM made up outside the candidate set', () => {
+        const evidence = { target: { number: 1, open: true, isPullRequest: false }, confirmed: true, confirmConfidence: 1, candidateNumbers: [492] };
+        expect(close({ evidence }).allowed).toBe(false);
+    });
+
+    it('blocks a duplicate whose second-stage confirmation failed', () => {
+        const evidence = { target: { number: 492, open: true, isPullRequest: false }, confirmed: false, confirmConfidence: 0.99, candidateNumbers: [492] };
+        expect(close({ evidence }).allowed).toBe(false);
+    });
+
+    it('needs both an empty body and a confident LLM to close as invalid', () => {
+        const invalid = (evidence: Record<string, unknown>) => close({ reason: 'invalid', evidence }).allowed;
+        expect(invalid({ effectivelyEmpty: true, llmSuggestion: 'invalid', llmConfidence: 0.97 })).toBe(true);
+        // 注入用例：LLM 被操纵成「invalid、置信度 1」，但正文并不空 → 不关。
+        expect(invalid({ effectivelyEmpty: false, llmSuggestion: 'invalid', llmConfidence: 1 })).toBe(false);
+        expect(invalid({ effectivelyEmpty: true, llmSuggestion: 'none', llmConfidence: 0 })).toBe(false);
+    });
+
+    it('only closes out of scope for configured topics', () => {
+        expect(close({ reason: 'out_of_scope', evidence: { topic: 'mobile-tv-native', llmConfidence: 0.95 } }).allowed).toBe(true);
+        expect(close({ reason: 'out_of_scope', evidence: { topic: 'made-up', llmConfidence: 1 } }).allowed).toBe(false);
+    });
+
+    it('lets stale closes through even after a maintainer comment', () => {
+        expect(close({ reason: 'stale', evidence: {}, history: { ...noHistory, maintainerCommented: true } }).allowed).toBe(true);
+    });
+});
+
+describe('evaluateBreaker', () => {
+    const counts = { globalHour: 1, globalDay: 1, authorDay: 1 };

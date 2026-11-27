@@ -1,0 +1,114 @@
+import { describe, expect, it, vi } from 'vitest';
+import * as THREE from 'three';
+import {
+    DEFAULT_DIORAMA_GEOMETRY_VISIBILITY,
+    DEFAULT_DIORAMA_TUNING,
+    DIORAMA_PARTICLE_DENSITY_MAX,
+    DIORAMA_PARTICLE_DENSITY_MIN,
+    DIORAMA_PARTICLE_GLOW_INTENSITY_MAX,
+    DIORAMA_PARTICLE_SCALE_MAX,
+    DIORAMA_PARTICLE_SCALE_MIN,
+} from '@/types';
+import {
+    buildDioramaPath,
+    buildFormation,
+    DIORAMA_PARTICLE_AUDIO_SCALE_MAX,
+    DIORAMA_STEP_DISTANCE,
+    type DioramaFrame,
+} from '@/components/visualizer/diorama/cameraPath';
+import {
+    resolveDioramaUnitFill,
+    resolveGradientEnergy,
+    resolveTextLife,
+    shouldResetDioramaUnitState,
+} from '@/components/visualizer/diorama/dioramaSceneUnits';
+import {
+    getDioramaKeywordDisplayedContrastRatio,
+    prepareDioramaKeywordMatchers,
+    resolveDioramaKeywordUnitColors,
+} from '@/components/visualizer/diorama/dioramaKeywordColor';
+import { TRANSITION_DISTANCE } from '@/components/visualizer/diorama/dioramaTransition';
+import {
+    DIORAMA_MOTE_LINES_AHEAD,
+    DIORAMA_MOTE_LINES_BEHIND,
+    DIORAMA_MOTE_MAX_POINTS,
+    DIORAMA_MOTE_WINDOW_LINES,
+    dioramaMoteSlot,
+    extendDioramaFrame,
+    resolveDioramaMoteCircumference,
+    resolveDioramaMoteRadial,
+    writeDioramaMoteLine,
+} from '@/components/visualizer/diorama/dioramaMoteField';
+import {
+    DIORAMA_CLUSTER_COLLISION_LINE_SPAN,
+    selectVisibleDioramaClusters,
+    type DioramaParticleClusterAnchor,
+} from '@/components/visualizer/diorama/dioramaGeometry';
+import {
+    buildDioramaCloudGeometryData,
+    buildDioramaCorridorGeometryData,
+    createDioramaBandTracker,
+    createDioramaParticleElasticState,
+    DIORAMA_MAX_PARTICLE_POINTS,
+    resolveDioramaParticleAudioResponse,
+    resolveDioramaPulseTarget,
+    resolveWaveNumberMax,
+    RIPPLE_BANDS,
+    stepDioramaBandTracker,
+    stepDioramaParticleElasticResponse,
+    type DioramaBandSignal,
+} from '@/components/visualizer/diorama/dioramaParticleModel';
+import {
+    buildDioramaParticleCorridorSpan,
+    buildDioramaParticleCorridorWindow,
+    DIORAMA_PARTICLE_CORRIDOR_RADIUS,
+    type DioramaParticleCorridorSpan,
+} from '@/components/visualizer/diorama/dioramaParticleCorridor';
+import { appendSegment, createSequencerState } from '@/components/visualizer/diorama/dioramaSequencer';
+import { resolveStoredDioramaTuning } from '@/stores/visualizerSettingsPersistence';
+import {
+    getDioramaParticleContrastRatio,
+    getDioramaParticleDisplayedContrastRatio,
+    resolveDioramaParticleContrastColors,
+} from '@/components/visualizer/diorama/dioramaParticleMaterials';
+import {
+    DIORAMA_PARTICLE_FRAGMENT_SHADER,
+    DIORAMA_PARTICLE_VERTEX_SHADER,
+} from '@/components/visualizer/diorama/dioramaParticleShaders';
+import { buildDioramaStructuredSurface } from '@/components/visualizer/diorama/dioramaParticleSurfaces';
+
+// test/unit/visualizer/dioramaGeometry.test.ts
+// Locks Diorama's two mutually-exclusive point-cloud modes, deterministic buffers, audio shaping caps,
+// theme-adaptive contrast, background particles, and tuning migration.
+const makeCluster = (
+    kind: DioramaParticleClusterAnchor['kind'],
+    sourceLine: number,
+    x = 4,
+): DioramaParticleClusterAnchor => ({
+    key: `${sourceLine}-${kind}-${x}`,
+    sourceLine,
+    particleSeed: `song:${sourceLine}:${kind}`,
+    role: 'formation',
+    kind,
+    position: { x, y: 0, z: 0 },
+    scale: 1,
+    stretchY: 1,
+    upright: false,
+    spinSpeed: 0.1,
+    colorSlot: 0,
+    layer: 'near',
+});
+
+const straightSpan = (startZ: number, pathStart = startZ / 8): DioramaParticleCorridorSpan => ({
+    start: { x: 0, y: 0, z: startZ },
+    end: { x: 0, y: 0, z: startZ + 8 },
+    startRight: { x: 1, y: 0, z: 0 },
+    endRight: { x: 1, y: 0, z: 0 },
+    startUp: { x: 0, y: 1, z: 0 },
+    endUp: { x: 0, y: 1, z: 0 },
+    pathStart,
+    enabled: true,
+});
+
+describe('Diorama cloud visibility', () => {
+    it('hides everything while the parent switch is off, keeping child preferences', () => {

@@ -1,0 +1,67 @@
+    console.log(`[models] fetching ${model.file} (${(model.bytes / 1e6).toFixed(0)}MB)`);
+    let written = false;
+    const skipped = [];
+
+    for (const url of urlsFor(model)) {
+        const host = new URL(url).host;
+        // Two deadlines on one controller: the first covers the headers, and the moment they
+        // arrive it is replaced by the transfer's. `fetch` resolves as soon as the response
+        // starts, so clearing it there is what stops a slow-but-working mirror being abandoned.
+        const controller = new AbortController();
+        let deadline = setTimeout(() => controller.abort(new Error('no response')), RESPOND_TIMEOUT_MS);
+        try {
+            const response = await fetch(url, { redirect: 'follow', signal: controller.signal });
+            clearTimeout(deadline);
+            deadline = setTimeout(() => controller.abort(new Error('transfer stalled')), TRANSFER_TIMEOUT_MS);
+
+            if (!response.ok) {
+                skipped.push(`${host}: ${response.status} ${response.statusText}`);
+                continue;
+            }
+            const buffer = Buffer.from(await response.arrayBuffer());
+
+            // A mirror that serves the wrong bytes is treated exactly like one that is down: move
+            // on. Nothing is written until something verifies, so an interrupted or substituted
+            // download never leaves a half-file behind for the next run to package.
+            if (!verified(buffer, model)) {
+                skipped.push(`${host}: ${buffer.length} bytes, sha256 ${sha256(buffer).slice(0, 12)}`
+                    + ` (wanted ${model.bytes}, ${model.sha256.slice(0, 12)})`);
+                continue;
+            }
+
+            if (model.unpack) {
+                // Straight from the buffer: this is a dev checkout, not the app's install path, and
+                // the archive is not worth keeping once its 1400 files are on disk. The chmod is the
+                // one thing a zip cannot carry, and without it the interpreter will not execute.
+                const home = join(MODELS, model.unpack);
+                await rm(home, { recursive: true, force: true });
+                for (const [name, body] of Object.entries(unzipSync(buffer))) {
+                    if (name.endsWith('/')) continue;
+                    const out = join(home, name);
+                    await mkdir(dirname(out), { recursive: true });
+                    await writeFile(out, body);
+                }
+                if (process.platform !== 'win32') await chmod(join(home, ...RUNTIME_BIN), 0o755);
+            } else {
+                await writeFile(path, buffer);
+            }
+            console.log(`[models] ${model.file} verified and written, from ${host}`);
+            written = true;
+            break;
+        } catch (error) {
+            skipped.push(`${host}: ${reason(error)}`);
+        } finally {
+            clearTimeout(deadline);
+        }
+    }
+
+    // Reported even when a later mirror worked, which is the whole point.
+    //
+    // These used to be printed only if EVERY route failed, so a successful run looked identical
+    // whether the first choice was healthy or dead. The first choice is the only route our
+    // mainland users can reach and the last is the only one they cannot, so a silent fallback
+    // means the route that matters most can rot while every build goes on saying it is fine.
+    for (const failure of skipped) console.warn(`[models]   skipped ${failure}`);
+
+    if (!written) throw new Error(`[models] could not get a good copy of ${model.file}`);
+}

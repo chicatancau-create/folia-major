@@ -1,0 +1,61 @@
+    it('the filter narrows only the albums: every top song stays on the wall', () => {
+        const albums = [album(1, 'Cedar Lane'), album(2, 'Birch'), album(3, 'cedar heights')];
+        const items = project([song(1), song(2), song(3)], filterArtistAlbums(albums, 'cedar'));
+        expect(items.map(item => item.key)).toEqual([songKey(1), songKey(2), songKey(3), 'album:al-1', 'album:al-3']);
+    });
+
+    it('in the finite tiling (filtering) the top songs take the ranks nearest the seam', () => {
+        const items = project(range(10, 1).map(song), range(5, 1).map(id => album(id)));
+        const base = createBravaisDisplay(layer(items, 'finite'), null);
+        const finite = planBravaisFinite({ count: 140, anchorX: 0, center: { x: 0, y: 0 }, view, reservedPerBlock: 0 });
+        const display = { ...base, finite };
+        const order = finite.order;
+        order.slice(0, 10).forEach(slot => expect(resolveSlotItem(display, slot)?.kind).toBe('track'));
+        order.slice(10, 15).forEach(slot => expect(resolveSlotItem(display, slot)?.kind).toBe('album'));
+        expect(resolveSlotItem(display, order[15])).toBeNull();
+    });
+});
+
+describe('album paging period', () => {
+    it('uses the detail album total while pages are still coming', () => {
+        expect(resolveArtistWallPeriod({ topSongCount: 10, albumCount: 50, albumTotal: 130, albumSync: syncing(50) })).toBe(140);
+        // 失败中断、被暂停：周期不变（续页只填空着的位置）。
+        expect(resolveArtistWallPeriod({
+            topSongCount: 10, albumCount: 50, albumTotal: 130, albumSync: { state: 'interrupted', offset: 50, reason: 'failed' },
+        })).toBe(140);
+        // 分页结束：回到条目数。
+        expect(resolveArtistWallPeriod({ topSongCount: 10, albumCount: 128, albumTotal: 130, albumSync: { state: 'none' } })).toBe(138);
+    });
+
+    it('estimates the total in doubling buckets when the detail has none (or too few)', () => {
+        expect(resolveArtistWallPeriod({ topSongCount: 10, albumCount: 0, albumTotal: undefined, albumSync: syncing(0) })).toBe(60);
+        expect(resolveArtistWallPeriod({ topSongCount: 10, albumCount: 50, albumTotal: undefined, albumSync: syncing(50) })).toBe(110);
+        expect(resolveArtistWallPeriod({ topSongCount: 10, albumCount: 100, albumTotal: 40, albumSync: syncing(100) })).toBe(210);
+        // 同一档里再来一页，周期不变。
+        expect(resolveArtistWallPeriod({ topSongCount: 10, albumCount: 150, albumTotal: undefined, albumSync: syncing(150) })).toBe(210);
+    });
+
+    it('a new album page only flips slots that were empty wall; slots with content keep it', () => {
+        const songs = range(10, 1).map(song);
+        const all = range(130, 1).map(id => album(id));
+        const wallFor = (albumCount: number, sync: LibraryArtistAlbumSync) => ({
+            periodCount: resolveArtistWallPeriod({ topSongCount: 10, albumCount, albumTotal: 130, albumSync: sync }),
+        });
+        const first = layer(project(songs, all.slice(0, 50)), 'infinite', wallFor(50, syncing(50)));
+        const second = layer(project(songs, all.slice(0, 100)), 'infinite', wallFor(100, syncing(100)));
+        const last = layer(project(songs, all), 'infinite', wallFor(130, { state: 'none' }));
+        const start = '0,0,3';
+        const before = createBravaisDisplay(first, start);
+        const middle = createBravaisDisplay(second, start);
+        const after = createBravaisDisplay(last, start);
+        expect(decideDataUpdate(before, second)).toEqual({ kind: 'update' });
+
+        for (const [from, to] of [[before, middle], [middle, after]] as const) {
+            const changes = diffDisplays(from, to, slots).filter(change => change.from !== change.to);
+            expect(changes.length).toBeGreaterThan(0);
+            // 变了的只有原本空着的 slot。
+            expect(changes.every(change => change.from === null)).toBe(true);
+        }
+        // 起点磁贴始终是第 1 首热门歌曲。
+        const startSlot = slots.find(slot => slot.key === start)!;
+        expect(resolveSlotItem(after, startSlot)?.key).toBe(songKey(1));

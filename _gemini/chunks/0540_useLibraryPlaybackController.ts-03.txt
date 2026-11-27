@@ -1,0 +1,90 @@
+    const [localPlaylists, setLocalPlaylists] = useState<LocalPlaylist[]>([]);
+    const [showLyricMatchModal, setShowLyricMatchModal] = useState(false);
+    const [showNaviLyricMatchModal, setShowNaviLyricMatchModal] = useState(false);
+    const [showOnlineLyricMatchModal, setShowOnlineLyricMatchModal] = useState(false);
+    const managedCachedCoverObjectUrlRef = useRef<string | null>(null);
+    const resolveLocalSongRecord = useCallback((song: SongResult | null | undefined): LocalSong | undefined => {
+        const songId = (song as SongResult & { localRef?: { songId: string } } | null | undefined)?.localRef?.songId;
+        return songId ? localSongs.find(localSong => localSong.id === songId) : undefined;
+    }, [localSongs]);
+
+    // `localSongs` only refreshes on explicit reloads, so a panel action can otherwise spread a
+    // record that predates the last write and persist it back over the newer fields.
+    const resolveLatestLocalSongRecord = useCallback(async (song: SongResult | null | undefined): Promise<LocalSong | undefined> => {
+        const songId = (song as SongResult & { localRef?: { songId: string } } | null | undefined)?.localRef?.songId;
+        if (!songId) return undefined;
+        try {
+            const songs = await getLocalSongs();
+            return songs.find(localSong => localSong.id === songId) ?? resolveLocalSongRecord(song);
+        } catch (error) {
+            console.error('Failed to reload local song record:', error);
+            return resolveLocalSongRecord(song);
+        }
+    }, [resolveLocalSongRecord]);
+
+    const revokeManagedCachedCoverObjectUrl = useCallback(() => {
+        if (managedCachedCoverObjectUrlRef.current) {
+            URL.revokeObjectURL(managedCachedCoverObjectUrlRef.current);
+            managedCachedCoverObjectUrlRef.current = null;
+        }
+    }, []);
+
+    const setManagedCachedCoverUrl = useCallback((nextUrl: string | null) => {
+        const previousUrl = managedCachedCoverObjectUrlRef.current;
+        if (previousUrl && previousUrl !== nextUrl) {
+            URL.revokeObjectURL(previousUrl);
+            managedCachedCoverObjectUrlRef.current = null;
+        }
+
+        if (isBlobObjectUrl(nextUrl)) {
+            managedCachedCoverObjectUrlRef.current = nextUrl;
+        }
+
+        setCachedCoverUrl(nextUrl);
+    }, [setCachedCoverUrl]);
+
+    useEffect(() => {
+        return () => {
+            revokeManagedCachedCoverObjectUrl();
+        };
+    }, [revokeManagedCachedCoverObjectUrl]);
+
+    useEffect(() => {
+        if (!isLocalPlaybackSong(currentSong)) {
+            revokeManagedCachedCoverObjectUrl();
+        }
+    }, [currentSong, revokeManagedCachedCoverObjectUrl]);
+
+    const loadLocalSongs = useCallback(async () => {
+        try {
+            const songs = await getLocalSongs();
+            setLocalSongs(songs);
+        } catch (error) {
+            console.error('Failed to load local songs:', error);
+        }
+    }, []);
+
+    // 按 id 把给定的最新记录换进 localSongs，不重读整张 local_music 表。
+    // 内容与状态里那条相同的记录不换（库里读回的总是新对象，只比引用会每次都换），没有实际替换时保持原数组：
+    // localSongs 的引用一变，useLocalLibraryCatalog 就要整表重读目录，曲库视图也跟着重算。
+    const patchLocalSongsInState = useCallback((records: LocalSong[]) => {
+        if (records.length === 0) return;
+        const recordsById = new Map(records.map(record => [record.id, record]));
+        setLocalSongs(previous => {
+            let changed = false;
+            const next = previous.map(song => {
+                const record = recordsById.get(song.id);
+                if (!record || isSameLocalSongRecord(record, song)) return song;
+                changed = true;
+                return record;
+            });
+            return changed ? next : previous;
+        });
+    }, []);
+
+    const loadLocalPlaylists = useCallback(async () => {
+        try {
+            const playlists = await getLocalPlaylists();
+            setLocalPlaylists(playlists);
+        } catch (error) {
+            console.error('Failed to load local playlists:', error);

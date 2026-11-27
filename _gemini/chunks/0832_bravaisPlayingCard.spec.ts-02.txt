@@ -1,0 +1,74 @@
+    const entry = (await card.getAttribute('data-library-entry'))!;
+    return { card, entry, playbackKey: entry.replace(/-\d+$/, '') };
+};
+
+/** 聚焦卡整张在视口里（相机做过最小平移）。 */
+const isInViewport = (page: Page) => page.locator('[data-bravais-expanded]').evaluate(node => {
+    const rect = node.getBoundingClientRect();
+    return rect.left >= -1 && rect.top >= -1 && rect.right <= window.innerWidth + 1 && rect.bottom <= window.innerHeight + 1;
+});
+
+test.describe('[bravais-only] the playing song on the wall', () => {
+    test('the playing focus card pauses and resumes in place and enters the view the setting names', async ({ mount, page }) => {
+        await mountBravais(mount, page);
+        await openCard(page);
+        const { card, playbackKey } = await expandSong(page);
+        const play = card.locator('[data-bravais-action="play"]');
+        const enter = card.locator('[data-bravais-action="enter"]');
+
+        // 不是正在播放的那首：立即播放，没有「进入」。
+        await expect(play).toHaveAccessibleName('Play now');
+        await expect(play).not.toHaveAttribute('data-bravais-playback', /.*/);
+        await expect(enter).toHaveCount(0);
+
+        // 正在播放：暂停（纯图标、可访问名与 title 同步），点了交给播放开关，不再立即播放。
+        await setNowPlaying(page, playbackKey, true);
+        await expect(card).toHaveAttribute('data-bravais-current', 'true');
+        await expect(play).toHaveAttribute('data-bravais-playback', 'playing');
+        await expect(play).toHaveAccessibleName('Pause');
+        await expect(play).toHaveAttribute('title', 'Pause');
+        expect((await play.innerText()).trim()).toBe('');
+        await clearLog(page);
+        await play.dispatchEvent('click');
+        await expect.poll(async () => (await calls(page, 'togglePlayback')).length).toBe(1);
+        expect(await calls(page, 'playSong')).toHaveLength(0);
+
+        // 暂停中：继续。
+        await setNowPlaying(page, playbackKey, false);
+        await expect(play).toHaveAttribute('data-bravais-playback', 'paused');
+        await expect(play).toHaveAccessibleName('Resume');
+        await play.dispatchEvent('click');
+        await expect.poll(async () => (await calls(page, 'togglePlayback')).length).toBe(2);
+        expect(await calls(page, 'playSong')).toHaveLength(0);
+
+        // 「进入」：同一族的纯图标按钮，名字跟着设置走；留在原处时去播放页。
+        await expect(enter).toHaveCount(1);
+        await expect(enter).toHaveClass(/\bis-icon\b/);
+        await expect(enter).toHaveAccessibleName('Open the player');
+        await expect(enter).toHaveAttribute('data-bravais-enter', 'player');
+        await setEntryView(page, 'lattice');
+        await expect(enter).toHaveAccessibleName('Open Lattice');
+        await expect(enter).toHaveAttribute('title', 'Open Lattice');
+        await expect(enter).toHaveAttribute('data-bravais-enter', 'lattice');
+        await enter.dispatchEvent('click');
+        await expect.poll(async () => (await calls(page, 'enterPlaybackView')).length).toBe(1);
+        await setEntryView(page, 'stay');
+        await expect(enter).toHaveAccessibleName('Open the player');
+        await expect(enter).toHaveAttribute('data-bravais-enter', 'player');
+        // 点按钮不会收起聚焦卡、不会打开别的层。
+        await expect(card).toHaveCount(1);
+        expect(await stack(page)).toHaveLength(1);
+
+        // 换成别的歌在播：这张回到立即播放，「进入」消失。
+        await setNowPlaying(page, 'online:elsewhere:1', true);
+        await expect(play).toHaveAccessibleName('Play now');
+        await expect(enter).toHaveCount(0);
+    });
+
+    test('playing from the wall keeps that card expanded when the wall comes back, until it is collapsed by hand', async ({ mount, page }) => {
+        await mountBravais(mount, page);
+        await openCard(page);
+        const { card, entry, playbackKey } = await expandSong(page);
+        await clearLog(page);
+        await card.locator('[data-bravais-action="play"]').dispatchEvent('click');
+        await expect.poll(async () => (await calls(page, 'playSong')).map(call => call.ids[0])).toEqual([playbackKey]);

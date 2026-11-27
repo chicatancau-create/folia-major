@@ -1,0 +1,73 @@
+            expect(error).toMatchObject({ code: 'network', details: { upstreamCode: 152 } });
+        });
+
+        it('passes non-502 HTTP statuses through', async () => {
+            const error = await requestWithFetch(vi.fn().mockResolvedValue(new Response('busy', { status: 503 })));
+
+            expect(error).toMatchObject({ code: 'network', httpStatus: 503 });
+            expect((error as { details?: unknown }).details).toBeUndefined();
+        });
+
+        it('converts Retry-After on a 429 into retryAfterMs', async () => {
+            const error = await requestWithFetch(vi.fn().mockResolvedValue(
+                new Response('{}', { status: 429, headers: { 'Retry-After': '25' } }),
+            ));
+
+            expect(error).toMatchObject({ code: 'network', httpStatus: 429, retryAfterMs: 25_000 });
+        });
+
+        it('keeps a 502 without a readable body as a plain network error', async () => {
+            const error = await requestWithFetch(vi.fn().mockResolvedValue(new Response('Bad Gateway', { status: 502 })));
+
+            expect(error).toMatchObject({ code: 'network' });
+            expect((error as { httpStatus?: number }).httpStatus).toBeUndefined();
+            expect((error as { details?: unknown }).details).toBeUndefined();
+        });
+    });
+
+    describe('legacy playInfo failures', () => {
+        it('marks a non-2xx Web answer as a network failure of the legacy stage', async () => {
+            vi.stubGlobal('window', undefined);
+            vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('', { status: 502 })));
+            const { requestKugouLegacyPlayInfo } = await import('@/services/onlineMusic/kugouTransport');
+
+            await expect(requestKugouLegacyPlayInfo('HASH')).rejects.toMatchObject({
+                code: 'network',
+                providerId: 'kugou',
+                details: { stage: 'legacy_play_info' },
+            });
+        });
+
+        it('keeps the status of a real HTTP answer and drops the lyric proxy\'s own 500 / 502', async () => {
+            vi.stubGlobal('window', undefined);
+            vi.stubGlobal('fetch', vi.fn()
+                .mockResolvedValueOnce(new Response('', { status: 404 }))
+                .mockResolvedValueOnce(new Response('', { status: 502 })));
+            const { requestKugouLegacyPlayInfo } = await import('@/services/onlineMusic/kugouTransport');
+
+            await expect(requestKugouLegacyPlayInfo('HASH')).rejects.toMatchObject({
+                code: 'network', httpStatus: 404, details: { stage: 'legacy_play_info' },
+            });
+            const proxyFailure = await requestKugouLegacyPlayInfo('HASH').catch((caught: unknown) => caught);
+            expect(proxyFailure).toMatchObject({ code: 'network', details: { stage: 'legacy_play_info' } });
+            expect((proxyFailure as { httpStatus?: number }).httpStatus).toBeUndefined();
+        });
+
+        it('keeps the status of an Electron proxy answer, which is always m.kugou.com\'s own', async () => {
+            const fetchLyricProxy = vi.fn().mockResolvedValue({ ok: false, status: 404, bodyText: '' });
+            vi.stubGlobal('window', { electron: { kugouRequest: vi.fn(), fetchLyricProxy } });
+            const { requestKugouLegacyPlayInfo } = await import('@/services/onlineMusic/kugouTransport');
+
+            await expect(requestKugouLegacyPlayInfo('HASH')).rejects.toMatchObject({
+                code: 'network', httpStatus: 404, details: { stage: 'legacy_play_info' },
+            });
+        });
+
+        it('maps an unreadable Web body to invalid-response', async () => {
+            vi.stubGlobal('window', undefined);
+            vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('<html>', { status: 200 })));
+            const { requestKugouLegacyPlayInfo } = await import('@/services/onlineMusic/kugouTransport');
+
+            await expect(requestKugouLegacyPlayInfo('HASH')).rejects.toMatchObject({ code: 'invalid-response' });
+        });
+

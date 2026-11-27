@@ -1,0 +1,77 @@
+        vi.mocked(getSongReplacement).mockRejectedValue(new OnlineProviderError('network', 'offline', 'bodian'));
+        vi.spyOn(console, 'error').mockImplementation(() => undefined);
+        const queue = controller();
+        await queue.playSong(songs[1], songs);
+        expect(window.setTimeout).not.toHaveBeenCalled();
+        expect(message()).toMatchObject({ text: 'status.songNetworkFailed', actionLabel: 'ui.retry' });
+    });
+
+    it('stops counting down once the automatic skips are used up', async () => {
+        loader.mockResolvedValue(failed('taken-down'));
+        const queue = controller();
+        await queue.playSong(songs[1], songs, false, { unavailableSkipCount: 2 });
+        expect(window.setTimeout).not.toHaveBeenCalled();
+        expect(message()).toEqual({ type: 'error', text: 'status.songUnavailable' });
+    });
+});
+
+describe('stale requests', () => {
+    it('drops a superseded failure so the newer request keeps its message', async () => {
+        const first = deferred<OnlineAudioSourceResult>();
+        loader.mockReturnValueOnce(first.promise).mockResolvedValueOnce(failed('unknown'));
+        const queue = controller();
+        const a = queue.playSong(songs[1], songs);
+        await vi.waitFor(() => expect(loader).toHaveBeenCalledOnce());
+        await queue.playSong(songs[2], songs);
+        const latest = message();
+        first.resolve(failed('network'));
+        await a;
+        expect(message()).toBe(latest);
+        expect(message()).toMatchObject({ text: 'status.songTemporarilyUnavailable' });
+        expect(window.setTimeout).not.toHaveBeenCalled();
+        expect(queue.pause).toHaveBeenCalledOnce();
+    });
+
+    it('ignores the retry notice of a superseded request', async () => {
+        const first = deferred<OnlineAudioSourceResult>();
+        let onRetrying: (() => void) | undefined;
+        loader.mockImplementationOnce((_song, _quality, _prefetched, options) => {
+            onRetrying = () => options?.retry?.onRetrying?.({ reason: 'network', stage: 'resolve-url' }, 1);
+            return first.promise;
+        }).mockResolvedValueOnce(failed('unknown'));
+        const queue = controller();
+        const a = queue.playSong(songs[1], songs);
+        await vi.waitFor(() => expect(loader).toHaveBeenCalledOnce());
+        await queue.playSong(songs[2], songs);
+        const latest = message();
+        onRetrying?.();
+        expect(message()).toBe(latest);
+        first.resolve(failed('network'));
+        await a;
+    });
+
+    it('does not open a replacement dialog for a superseded lookup', async () => {
+        const lookup = deferred<{ song: UnifiedSong; label: string } | null>();
+        vi.mocked(isSongUnavailable).mockImplementation(song => song === songs[1]);
+        vi.mocked(getSongReplacement).mockReturnValueOnce(lookup.promise);
+        loader.mockResolvedValue(failed('unknown'));
+        const queue = controller();
+        const a = queue.playSong(songs[1], songs);
+        await vi.waitFor(() => expect(getSongReplacement).toHaveBeenCalledOnce());
+        await queue.playSong(songs[2], songs);
+        const latest = message();
+        lookup.resolve({ song: makeSong('7'), label: 'Live' });
+        await a;
+        expect(queue.setPendingUnavailableReplacement).not.toHaveBeenCalledWith(expect.objectContaining({ originalSong: songs[1] }));
+        expect(message()).toBe(latest);
+        expect(window.setTimeout).not.toHaveBeenCalled();
+    });
+
+    it('writes nothing from a superseded loader error', async () => {
+        const first = deferred<OnlineAudioSourceResult>();
+        loader.mockReturnValueOnce(first.promise).mockResolvedValueOnce(failed('unknown'));
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+        const queue = controller();
+        const a = queue.playSong(songs[1], songs);
+        await vi.waitFor(() => expect(loader).toHaveBeenCalledOnce());
+        await queue.playSong(songs[2], songs);

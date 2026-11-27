@@ -1,0 +1,90 @@
+        `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160" data-qr-key="${key}">`
+        + `<rect width="160" height="160" fill="#fff"/><text x="8" y="84" font-size="10">${key}</text></svg>`,
+    )}`
+);
+
+const NO_CAPABILITIES = {
+    search: false,
+    playback: false,
+    lyrics: false,
+    userLibrary: false,
+    playlists: false,
+    albums: false,
+    artists: false,
+    recommendations: false,
+    mutations: false,
+    wordByWordLyrics: false,
+};
+
+/** 由固定规则生成一个假 provider；auth 为 false 的规则生成没有账户的源（mod）。 */
+export const createFakeAuthProvider = (rule: AccountProviderRule): OnlineMusicProvider => {
+    const providerId = rule.id;
+    const base: OnlineMusicProvider = {
+        id: providerId,
+        displayName: rule.displayName,
+        shortName: rule.shortName,
+        getAvailability: () => ({ configured: true }),
+        capabilities: { ...NO_CAPABILITIES, auth: rule.auth },
+        normalizeSong: raw => raw as UnifiedSong,
+    };
+    if (!rule.auth) return base;
+
+    const methods = rule.methods;
+    return {
+        ...base,
+        auth: {
+            getLoginStatus: async () => accountUser(providerId),
+            logout: async () => {
+                recordAccountCall({ op: 'auth-logout', providerId });
+            },
+            ...(methods ? {
+                getQrLoginMethods: () => methods,
+                resolveQrLoginMethods: async () => {
+                    recordAccountCall({ op: 'resolve-methods', providerId });
+                    return methods;
+                },
+            } : {}),
+            getQrKey: async (methodId?: string) => {
+                qrSerial += 1;
+                const key = qrKeyOf(providerId, methodId, qrSerial);
+                recordAccountCall({ op: 'create', providerId, key, methodId: methodId ?? null });
+                // 网易本地后端没起来时，真实的要码请求必然失败。
+                const backendDown = providerId === ACCOUNT_NETEASE
+                    && useNeteaseApiStatusStore.getState().status?.status === 'error';
+                if (backendDown || takeFailure(createFailures, providerId)) {
+                    throw new Error(`probe: cannot create QR for ${providerId}`);
+                }
+                return key;
+            },
+            createQr: async (key: string) => qrImageOf(key),
+            checkQr: async (key: string) => {
+                recordAccountCall({ op: 'check', providerId, key });
+                const queue = qrQueues.get(providerId) ?? [];
+                const state = queue.shift() ?? 'waiting';
+                qrQueues.set(providerId, queue);
+                if (state === 'canceled') {
+                    return {
+                        state: 'error' as const,
+                        message: 'probe: canceled on device',
+                        reason: 'canceled-on-device' as const,
+                        retryAfterMs: ACCOUNT_CANCEL_COOLDOWN_MS,
+                    };
+                }
+                return state === 'error' ? { state, message: 'probe: check error' } : { state };
+            },
+            cancelQr: async (key: string) => {
+                recordAccountCall({ op: 'cancel', providerId, key });
+            },
+            getQrTtlMs: () => qrTtls.get(providerId) ?? 0,
+            getQrLoginDiagnostics: async () => [`probe: ${providerId} diagnostics`],
+            canRunQrLoginSelfCheck: () => selfChecks.has(providerId),
+            runQrLoginSelfCheck: async () => {
+                recordAccountCall({ op: 'self-check', providerId });
+                const script = selfChecks.get(providerId);
+                if (!script) return null;
+                if (script === 'error') throw new Error('probe: self-check unavailable');
+                return selfCheckResultOf(providerId, script);
+            },
+        },
+    };
+};

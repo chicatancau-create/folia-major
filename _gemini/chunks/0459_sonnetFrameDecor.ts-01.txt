@@ -1,0 +1,112 @@
+import type { Theme } from '../../../types';
+import type { SonnetSemanticSegment } from './types';
+import { hashSonnetSeed } from './sonnetRandom';
+import { resolveSonnetGlyphMotionDuration } from './sonnetGlyphLayout';
+import { easeSonnetElasticOut, easeSonnetExpoOut, clamp01 } from './sonnetMotion';
+import type { SonnetTypographyPlacement } from './sonnetTypographyLayout';
+
+// src/components/visualizer/sonnet/sonnetFrameDecor.ts
+// Decorative open frames around a deterministic 30% subset of segments. Each
+// frame traces its sides in with a growth animation, never fully closes at the
+// corners, and finishes with a small floral/geometric ornament per corner.
+export interface SonnetFrameDecorView {
+    container: import('pixi.js').Container;
+    startTime: number;
+    endTime: number;
+    update: (progress: number) => void;
+}
+
+type PixiModule = typeof import('pixi.js');
+
+export const SONNET_FRAME_DECOR_PROBABILITY = 0.4;
+export const SONNET_FRAME_DECOR_VARIANTS = 4;
+
+interface SonnetFrameDecorSpec {
+    applied: boolean;
+    variant: number;
+}
+
+// Deterministic per-segment choice so seeks and replays keep the same frames.
+export const resolveSonnetFrameDecorSpec = (segment: SonnetSemanticSegment): SonnetFrameDecorSpec => {
+    const hash = hashSonnetSeed([
+        segment.text,
+        segment.startOffset,
+        segment.endOffset,
+        'frame-decor',
+    ].join(':'));
+    return {
+        applied: (hash & 1023) / 1024 < SONNET_FRAME_DECOR_PROBABILITY,
+        variant: (hash >>> 10) % SONNET_FRAME_DECOR_VARIANTS,
+    };
+};
+
+const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
+
+// Dims the text color so frames read as a quiet secondary layer.
+const dimmedColor = (pixi: PixiModule, color: string, multiplier: number) => {
+    const base = pixi.Color.shared.setValue(color).toNumber();
+    const r = Math.round(((base >> 16) & 255) * multiplier);
+    const g = Math.round(((base >> 8) & 255) * multiplier);
+    const b = Math.round((base & 255) * multiplier);
+    return (r << 16) | (g << 8) | b;
+};
+
+interface FrameGeometry {
+    halfW: number;
+    halfH: number;
+    cornerGap: number;
+    pad: number;
+}
+
+interface Corner {
+    x: number;
+    y: number;
+    sx: number;
+    sy: number;
+}
+
+const resolveCorners = ({ halfW, halfH }: FrameGeometry): Corner[] => [
+    { x: -halfW, y: -halfH, sx: -1, sy: -1 },
+    { x: halfW, y: -halfH, sx: 1, sy: -1 },
+    { x: halfW, y: halfH, sx: 1, sy: 1 },
+    { x: -halfW, y: halfH, sx: -1, sy: 1 },
+];
+
+// Sides run clockwise from each corner to the next, inset by the corner gap so
+// the outline stays deliberately unclosed.
+const resolveSideEnds = (geometry: FrameGeometry, corners: Corner[], side: number) => {
+    const from = corners[side];
+    const to = corners[(side + 1) % 4];
+    const insetX = to.x === from.x ? 0 : geometry.cornerGap * (to.x > from.x ? 1 : -1);
+    const insetY = to.y === from.y ? 0 : geometry.cornerGap * (to.y > from.y ? 1 : -1);
+    return {
+        startX: from.x + insetX,
+        startY: from.y + insetY,
+        endX: to.x - insetX,
+        endY: to.y - insetY,
+    };
+};
+
+export interface SonnetFrameDecorOptions {
+    segment: SonnetSemanticSegment;
+    placement: SonnetTypographyPlacement;
+    theme: Theme;
+    fontSize: number;
+    shotStartTime: number;
+    shotEndTime: number;
+    firstGlyphStartTime: number;
+}
+
+// Restores the local text dimensions before the frame container applies its rotation.
+export const resolveSonnetFrameLocalDimensions = (
+    placement: Pick<SonnetTypographyPlacement, 'measuredWidth' | 'measuredHeight' | 'rotation'>,
+) => {
+    const quarterTurns = Math.round(placement.rotation / (Math.PI / 2));
+    const snappedRotation = quarterTurns * (Math.PI / 2);
+    const isOddQuarterTurn = (
+        Math.abs(placement.rotation - snappedRotation) < 1e-6
+        && Math.abs(quarterTurns % 2) === 1
+    );
+
+    return isOddQuarterTurn
+        ? { width: placement.measuredHeight, height: placement.measuredWidth }

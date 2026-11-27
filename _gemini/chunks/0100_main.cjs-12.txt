@@ -1,0 +1,94 @@
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('wallpaper-input-monitor-requested', null);
+  }
+}
+
+// Dock auto-hide during a wallpaper session is position-aware: the Dock is hidden only while it
+// sits at the bottom edge (where it overlaps the wallpaper's lower content); side Docks are never
+// touched. The stored on/off switch is the override — off disables even a bottom Dock. Whatever
+// the decision, exit/quit restore the user's original Dock state.
+function shouldMacWallpaperAutohideDock(controller) {
+  if (!controller) {
+    return false;
+  }
+  if (store.get(WALLPAPER_MAC_AUTOHIDE_DOCK_SETTING_KEY) === false) {
+    return false;
+  }
+  try {
+    return controller.isDockAtBottom();
+  } catch (error) {
+    return false;
+  }
+}
+
+function enterMacWallpaperMode() {
+  if (process.platform !== 'darwin' || !mainWindow || mainWindow.isDestroyed()) {
+    return false;
+  }
+  if (isMacWallpaperActive) {
+    return true;
+  }
+  // Every failure path below rolls the setting back: the renderer keys its chrome off of the
+  // stored wallpaper_mode, so leaving a stale true would strip the titlebar controls from a
+  // window that is not actually acting as a wallpaper.
+  const revertStoredWallpaperMode = () => {
+    store.set(WALLPAPER_MODE_SETTING_KEY, false);
+    notifyMacWallpaperModeChanged();
+  };
+  const controller = getMacWallpaperController();
+  if (!controller || !controller.isAvailable()) {
+    console.warn('[WallpaperMac] FFI bridge unavailable, wallpaper mode stays off');
+    revertStoredWallpaperMode();
+    return false;
+  }
+  // Interactivity is the point of the mac wallpaper (the sunk window can only be reached through
+  // the tap); refuse entry instead of leaving a dead, unclickable wallpaper behind the icons.
+  if (!controller.hasPermission()) {
+    try {
+      controller.requestPermission(); // surfaces the macOS Input Monitoring prompt
+    } catch (error) {
+      // ignore
+    }
+    notifyMacWallpaperInputMonitoringNeeded();
+    revertStoredWallpaperMode();
+    return false;
+  }
+  try {
+    if (mainWindow.isMinimized()) {
+      mainWindow.restore();
+    }
+    if (!mainWindow.isVisible()) {
+      // The toggle can come from the tray while the window is hidden-to-tray; the wallpaper must
+      // still appear. showInactive keeps focus on whatever the user is doing (the sunk window
+      // never takes key focus anyway).
+      try {
+        mainWindow.showInactive();
+      } catch (error) {
+        mainWindow.show();
+      }
+    }
+    // Mark active BEFORE the mutating calls so a mid-setup throw is rolled back by
+    // exitMacWallpaperMode (which clears the flag and restores whatever it can).
+    isMacWallpaperActive = true;
+    setMainWindowClickThroughEnabled(false);
+    // Wallpaper mode owns the z-order (FFI level sink below the icons), so an always-on-top
+    // preference cannot survive the session. Flip the STORED flag only — calling Electron's
+    // setAlwaysOnTop here (or from the tray before the entry) poisons the simple-full-screen
+    // presentation of this window (measured: content presented 33pt low, empty menu-bar
+    // strip above the wallpaper).
+    if (mainWindowAlwaysOnTop) {
+      mainWindowAlwaysOnTop = false;
+      store.set(MAIN_WINDOW_ALWAYS_ON_TOP_SETTING_KEY, false);
+    }
+    if (mainWindow.isFullScreen() || isMacSimpleFullScreen(mainWindow)) {
+      // Leaving native (Space-based) full screen is async, and any geometry we set while the
+      // exit animation is in flight gets overwritten by it — leaving the window stuck at the
+      // visible frame (measured: menu-bar strip of real desktop above the wallpaper, no later
+      // event to re-assert). Defer the whole posture until the exit has fully landed.
+      deferMacWallpaperEnterUntilFullScreenExit();
+      return true;
+    }
+    macWallpaperSavedState = {
+      bounds: mainWindow.getBounds(),
+      resizable: mainWindow.isResizable(),
+      movable: mainWindow.isMovable(),

@@ -1,0 +1,67 @@
+            changeover.setValueAtTime(1, begins);
+            changeover.setValueAtTime(1, ends - SPLICE_SEC);
+            changeover.linearRampToValueAtTime(0, ends);
+            // Silenced NOW rather than at `begins`, the same thing scheduleCrossfade does with its
+            // `hold` and for the same reason: this deck is already playing by the time anything is
+            // scheduled - that is what triggered it - and the window can be up to a second away. Muting
+            // only at the window start plays the next track at full level over the end of the current
+            // one for that whole second.
+            element.gain.setValueAtTime(0, context.currentTime);
+            element.gain.setValueAtTime(0, ends - SPLICE_SEC);
+            element.gain.linearRampToValueAtTime(1, ends);
+        }
+        return true;
+    } catch (error) {
+        console.warn('[Automix] the stem gesture was refused, using the plain crossfade', error);
+        chain.stop();
+        rampGain(context, element, direction === 'out' ? 0 : 1, 0.05);
+        return false;
+    }
+};
+
+/**
+ * Schedules both halves of one blend on the audio clock.
+ *
+ * Scheduled rather than driven from rAF: the ramp runs at audio rate inside the rendering thread, so a
+ * dropped frame or busy main thread cannot dent the envelope. The crossover moves where the two tracks
+ * change places without touching that guarantee - the curves are built before handover and nothing
+ * rewrites them once running.
+ *
+ * `hold` is how long the incoming deck stays silent first, and is what makes a cut a cut: the incoming
+ * deck cannot be told when to start - it starts when the media element manages to - so placing a
+ * handover anywhere other than "right now" means letting it run muted until the moment arrives. Zero
+ * for an ordinary crossfade.
+ *
+ * Returns false if the engine rejected the curves, having first put both decks back into a defined
+ * state - a blend is optional, but audio stuck at zero gain is not recoverable.
+ */
+export const scheduleCrossfade = (
+    context: AudioContext,
+    outgoing: GainNode,
+    incoming: GainNode,
+    seconds: number,
+    crossover = 0.5,
+    hold = 0,
+    /** Fraction of the blend both tracks stay held at level. 0 is a plain crossfade. */
+    together = 0,
+): boolean => {
+    const curves = buildCrossfadeCurves(crossover, together);
+    const now = context.currentTime;
+    const startAt = now + Math.max(0, hold);
+    try {
+        outgoing.gain.cancelScheduledValues(now);
+        incoming.gain.cancelScheduledValues(now);
+        if (hold > 0) {
+            outgoing.gain.setValueAtTime(1, now);
+            incoming.gain.setValueAtTime(0, now);
+        }
+        outgoing.gain.setValueCurveAtTime(curves.out, startAt, seconds);
+        incoming.gain.setValueCurveAtTime(curves.in, startAt, seconds);
+        return true;
+    } catch (error) {
+        console.warn('[Automix] Crossfade rejected by the audio engine, cutting instead', error);
+        rampGain(context, outgoing, 0, 0.05);
+        rampGain(context, incoming, 1, 0.05);
+        return false;
+    }
+};

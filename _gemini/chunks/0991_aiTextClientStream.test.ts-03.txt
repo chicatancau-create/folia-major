@@ -1,0 +1,37 @@
+        const bodies: Record<string, unknown>[] = [];
+        const fetchImpl = async (_url: string, init: { body: string }) => {
+            bodies.push(JSON.parse(init.body));
+            const full = delta('{"a":') + delta('1}') + finish('stop') + 'data: [DONE]\n\n';
+            return sseResponse([full.slice(0, 13), full.slice(13, 40), full.slice(40)]);
+        };
+
+        await expect(run(fetchImpl, 'http://s1.test/v1', true)).resolves.toBe('{"a":1}');
+        expect(bodies[0].stream).toBe(true);
+    });
+
+    it('keeps the default request non-streamed', async () => {
+        const bodies: Record<string, unknown>[] = [];
+        const fetchImpl = async (_url: string, init: { body: string }) => {
+            bodies.push(JSON.parse(init.body));
+            return Response.json({ choices: [{ finish_reason: 'stop', message: { content: '{}' } }] });
+        };
+
+        await expect(run(fetchImpl, 'http://s2.test/v1', undefined)).resolves.toBe('{}');
+        expect('stream' in bodies[0]).toBe(false);
+    });
+
+    it('still reads the error body on a non-2xx streamed request', async () => {
+        const fetchImpl = async () => Response.json({ error: { message: 'Incorrect API key' } }, { status: 401 });
+        await expect(run(fetchImpl, 'http://s3.test/v1', true)).rejects.toThrow(/401.*Incorrect API key/);
+    });
+
+    it('reports an empty streamed completion with the usual diagnosis', async () => {
+        const fetchImpl = async () => sseResponse([finish('length'), 'data: [DONE]\n\n']);
+        await expect(run(fetchImpl, 'http://s4.test/v1', true)).rejects.toThrow(/output token limit/);
+    });
+
+    it('fails with the provider message when the stream carries an error event', async () => {
+        const fetchImpl = async () => sseResponse([delta('{'), `data: ${JSON.stringify({ error: { message: 'relay down' } })}\n\n`]);
+        await expect(run(fetchImpl, 'http://s5.test/v1', true)).rejects.toThrow(/relay down/);
+    });
+});

@@ -1,0 +1,68 @@
+// electron/macWallpaperController.cjs
+// macOS desktop-wallpaper mode. Unlike Windows (helper re-parent into WorkerW) and Linux
+// (windowtolayer / X11 desktop window) there is no relaunch and no helper process: the LIVE
+// BrowserWindow is sunk to a desktop layer — below the Finder icons, above the system
+// wallpaper — and a LISTEN-ONLY CGEventTap observes clicks that macOS would otherwise route
+// to the bare Finder desktop, which we then forward into the renderer via
+// webContents.sendInputEvent (the window itself never receives those clicks: it sits below
+// the icons).
+//
+// The module owns every side that needs FFI or system state and stays free of Electron
+// imports so the pure logic is unit-testable headless:
+//   - NSWindow level / collection-behavior bridge through koffi (prebuilt N-API, no compile).
+//   - session event tap + Input Monitoring preflight/request + the bare-desktop point probe.
+//   - Dock auto-hide while the wallpaper is up, with a crash-safe marker so a hard exit
+//     cannot strand the user's Dock auto-hidden.
+//
+// All FFI entry points are darwin-gated and fail-soft: any load/symbol failure turns
+// isAvailable() false and every mutator into a no-op, so the app never crashes because the
+// wallpaper bridge is missing. The Windows/Linux paths never touch this module.
+
+const WALLPAPER_MODE_SETTING_KEY = 'wallpaper_mode';
+
+// How far below the Finder-icon layer our wallpaper sits. macOS routes clicks on the bare
+// desktop to Finder, so a desktop-level window never sees them; the tap below exists exactly
+// to observe and forward those. The measured Finder desktop layer constant lives next to the
+// desktop-point probe (it is machine-measured, not derived from an API).
+const FINDER_DESKTOP_LAYER = -2147483603;
+
+// Bare hover (no button) is forwarded so hover-reveal chrome works, but kMouseMoved fires far
+// above frame rate and every forward costs a CGWindowList enumeration on the main thread, so
+// moves are time-throttled. Same trade-off the Windows helper solves with its own throttle.
+const MOVE_THROTTLE_MS = 40;
+
+// CGEventType is a uint32 enum; the tap-disabled sentinels are 0xFFFFFFFE / 0xFFFFFFFF. The
+// koffi callback prototype MUST type it as uint32 — declared as int, koffi hands back -2/-1,
+// the re-arm branch never matches and a system-disabled tap stays dead forever.
+const kCGEventLeftMouseDown = 1;
+const kCGEventLeftMouseUp = 2;
+const kCGEventRightMouseDown = 3;
+const kCGEventRightMouseUp = 4;
+const kCGEventMouseMoved = 5;
+const kCGEventLeftMouseDragged = 6;
+const kCGEventRightMouseDragged = 7;
+const kCGEventScrollWheel = 22;
+const kCGEventTapDisabledByTimeout = 0xfffffffe;
+const kCGEventTapDisabledByUserInput = 0xffffffff;
+
+// CGWindowList reports our simple-full-screen wallpaper window at the full-screen presentation
+// layer (observed 101) even though the NSWindow level reads desktop: such a window spans the
+// whole display and must not count as "covering" the point when deciding desktop hits.
+const FULLSCREEN_PRESENTATION_LAYER = 101;
+
+// Dock-owned windows up to the Dock level (measured layer 20) carry both the visible Dock bar
+// and — in auto-hide — the full-display tracking surface. Surfaces above this level (Dock
+// menus / popovers) are ordinary chrome and always cover the point.
+const DOCK_UI_LAYER_LIMIT = 20;
+
+// How much of a display a surface must span to count as the full-display desktop chrome (the
+// Finder desktop backdrop / the Dock's full-display surface). Menu-bar and rounding offsets keep
+// these frames a couple of pixels short of CGDisplayBounds.
+const FULL_DISPLAY_SLOP_PX = 2;
+
+// Pure classification of a raw CGEventType into the tap event kinds the forwarding layer
+// consumes. Returns null for event types we do not observe, and a 'disabled-*' marker for the
+// two tap-disabled sentinels (so a caller can react to a system-disabled tap without decoding
+// the uint32 sentinels itself).
+function classifyMacTapEventType(type) {
+  switch (type) {

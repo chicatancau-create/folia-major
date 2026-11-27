@@ -1,0 +1,116 @@
+                    skipReason: null,
+                    error: null,
+                });
+                continue;
+            }
+
+            // A re-import replaces the stored handle; the old observer points at the previous one.
+            if (existing) detachWatch(rootFolderName);
+
+            const permissionAware = handle as PermissionAwareDirectoryHandle;
+            let permission: PermissionState = 'granted';
+            try {
+                permission = (await permissionAware.queryPermission?.({ mode: 'read' })) ?? 'granted';
+            } catch {
+                permission = 'denied';
+            }
+
+            if (permission !== 'granted') {
+                // Never prompt from here: requesting permission needs a user gesture, and this runs
+                // unattended. The folder stays unwatched until the next manual import.
+                roots.push({ rootFolderName, watching: false, recursive: false, skipReason: 'permission', error: null });
+                continue;
+            }
+
+            roots.push(await attachWatch(rootFolderName, handle));
+        }
+
+        patchState({ roots, attaching: false });
+    } catch (error) {
+        console.error('[LocalLibraryWatch] Failed to refresh the watched roots:', error);
+        patchState({ attaching: false, lastError: (error as Error)?.message || 'refresh-failed' });
+    }
+};
+
+/** Serialises refreshes and collapses the ones that pile up behind an in-flight run. */
+const refreshRoots = (): Promise<void> => {
+    if (refreshInFlight) {
+        refreshQueued = true;
+        return refreshInFlight;
+    }
+
+    refreshInFlight = (async () => {
+        try {
+            await runRefresh();
+            while (refreshQueued) {
+                refreshQueued = false;
+                await runRefresh();
+            }
+        } finally {
+            refreshInFlight = null;
+        }
+    })();
+
+    return refreshInFlight;
+};
+
+function scheduleRefresh() {
+    if (refreshTimer) clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => {
+        refreshTimer = null;
+        void refreshRoots();
+    }, ROOT_REFRESH_DEBOUNCE_MS);
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle
+// ---------------------------------------------------------------------------
+
+let unsubscribeSettings: (() => void) | null = null;
+let libraryUpdatedListener: (() => void) | null = null;
+
+/**
+ * Attaches the watcher runtime. Reference counted so React StrictMode's double mount, or two
+ * mounted consumers, cannot leave the subscriptions half torn down.
+ */
+export const startLocalLibraryAutoScan = (): void => {
+    startCount += 1;
+    if (startCount > 1) return;
+
+    if (!isLocalLibraryAutoScanSupported()) {
+        patchState({ supported: false });
+        return;
+    }
+
+    unsubscribeSettings = useLocalLibrarySettingsStore.subscribe((next, previous) => {
+        if (next.autoScanEnabled === previous.autoScanEnabled) return;
+        patchState({ enabled: next.autoScanEnabled });
+        if (!next.autoScanEnabled) pendingScanRoots.clear();
+        void refreshRoots();
+    });
+
+    // Imports, folder removals and re-grants all land as this event; the root list follows them.
+    libraryUpdatedListener = () => scheduleRefresh();
+    window.addEventListener(LOCAL_MUSIC_UPDATED_EVENT, libraryUpdatedListener);
+
+    patchState({ supported: true, enabled: useLocalLibrarySettingsStore.getState().autoScanEnabled });
+    void refreshRoots();
+};
+
+export const stopLocalLibraryAutoScan = (): void => {
+    startCount = Math.max(0, startCount - 1);
+    if (startCount > 0) return;
+
+    unsubscribeSettings?.();
+    unsubscribeSettings = null;
+    if (libraryUpdatedListener) {
+        window.removeEventListener(LOCAL_MUSIC_UPDATED_EVENT, libraryUpdatedListener);
+        libraryUpdatedListener = null;
+    }
+    if (refreshTimer) {
+        clearTimeout(refreshTimer);
+        refreshTimer = null;
+    }
+
+    pendingScanRoots.clear();
+    detachAllWatches();

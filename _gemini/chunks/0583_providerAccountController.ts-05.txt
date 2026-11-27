@@ -1,0 +1,78 @@
+    const selectLoginMethod = async (methodId: string): Promise<LibraryLoginRequestResult> => {
+        if (disposed || !login) return { status: 'no-session' };
+        if (!login.methods.some(method => method.id === methodId)) return { status: 'rejected', reason: 'unknown-method' };
+        if (currentBackend(login).failed) return { status: 'rejected', reason: 'backend-failed' };
+        return { status: 'requested', sessionId: beginSession(++loginSeq, login, methodId) };
+    };
+
+    const retryLogin = async (): Promise<LibraryLoginRequestResult> => {
+        if (disposed || !login) return { status: 'no-session' };
+        const current = deriveLogin(null)!;
+        if (isAwaitingLoginMethod(current)) return { status: 'rejected', reason: 'method-required' };
+        if (current.backend.failed) return { status: 'rejected', reason: 'backend-failed' };
+        if (isLoginRetryCoolingDown(current)) return { status: 'rejected', reason: 'cooling-down' };
+        if (!canRetryLogin(current)) return { status: 'rejected', reason: 'not-retryable' };
+        // 保留已选的登录方式，否则用户会被踢回第一步。
+        return { status: 'requested', sessionId: beginSession(++loginSeq, login, login.selectedMethodId) };
+    };
+
+    const closeLogin = (): LibraryLoginCloseResult => {
+        if (disposed || !login) return { status: 'no-session' };
+        const sessionId = login.id;
+        batch(() => {
+            loginSeq += 1;
+            session.stop();
+            login = null;
+        });
+        return { status: 'closed', sessionId };
+    };
+
+    const restartLoginBackend = async (): Promise<LibraryBackendRestartResult> => {
+        if (disposed || !login) return { status: 'no-session' };
+        if (!currentBackend(login).canRestart) return { status: 'rejected', reason: 'not-restartable' };
+        const attempt = loginSeq;
+        try {
+            await neteaseBackend.restart();
+        } catch (error) {
+            log('warn', 'login:backend-restart-error', { message: describeError(error) });
+        }
+        // 重启期间关窗、换了登录或 dispose：不再替用户要码。
+        if (disposed || !login || attempt !== loginSeq) return { status: 'no-session' };
+        if (!shouldResumeLoginAfterBackendRestart(neteaseBackend.getHealth())) return { status: 'still-down' };
+        // 重启成功后直接把二维码要回来（Grid3D 的 handleRestartNeteaseApi），沿用当前的登录方式。
+        return { status: 'resumed', sessionId: beginSession(++loginSeq, login, login.selectedMethodId) };
+    };
+
+    const buildLoginDiagnosticReport = async (): Promise<LibraryLoginDiagnosticResult> => {
+        if (disposed) return { status: 'no-session' };
+        const report = await session.buildDiagnosticReport();
+        return report === null ? { status: 'no-session' } : { status: 'ok', report };
+    };
+
+    const ownsSession = (sessionId: number): boolean => (
+        !disposed && login !== null && login.stage === 'session' && login.sessionId === sessionId
+    );
+
+    /**
+     * 扫码确认后的链路。会话的确认回调只刷新账户并返回（false / 抛错 → 会话回到 error + account-refresh-failed）；
+     * 回调结束后在这里收尾：刷新失败保留登录快照（界面重新出现并显示失败）；成功则收起登录，
+     * 不是当前平台时再发起 activate-after-login 的待确认切换（激活这一步不再刷新）。
+     * 登录在刷新期间被关掉或换掉时不再收尾（用户已经走开）。
+     */
+    const handleConfirmed = (event: ProviderLoginConfirmedEvent): Promise<boolean> => {
+        const refreshed = (async () => {
+            try {
+                return await providerAccounts.refresh(event.providerId) !== false;
+            } catch (error) {
+                log('warn', 'login:refresh-error', { providerId: event.providerId, ...describeLoginError(error) });
+                return false;
+            }
+        })();
+        void refreshed.then(ok => finishConfirmedLogin(event, ok));
+        return refreshed;
+    };
+
+    const finishConfirmedLogin = async (event: ProviderLoginConfirmedEvent, refreshed: boolean): Promise<void> => {
+        if (!ownsSession(event.sessionId)) return;
+        const loginId = login!.id;
+        const complete = (outcome: LibraryLoginCompletion['outcome']) => {

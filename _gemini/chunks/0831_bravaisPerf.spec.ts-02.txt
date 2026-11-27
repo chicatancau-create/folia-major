@@ -1,0 +1,57 @@
+            // 渲染次数超过「触发次数 × 在场磁贴 × 4」说明翻牌期间在逐帧重渲染。
+            expect(result.counts.tileRenders).toBeLessThanOrEqual(result.animation.triggers * result.tiles.peak * 4);
+        }
+        // 5000 首的翻牌不比 500 首多掉帧（有限墙按全量 5000 规划，但只翻屏内）。
+        expect(large.motion.over33 - small.motion.over33).toBeLessThan(6);
+        expect(large.motion.loafMaxMs).toBeLessThan(250);
+    });
+
+    test('panning inside the culled range writes nothing but the world transforms', async ({ page }) => {
+        const drift = await run(page, { items: [5000], scenarios: ['drift'], seconds: 2.5 });
+        // eslint-disable-next-line no-console
+        console.log('PERF bravais drift', JSON.stringify({ counts: drift.counts, motion: drift.motion }));
+        expect(drift.motion.frames).toBeGreaterThan(30);
+        // 帧状态直接写 DOM：块底板随世界层平移（不重画、不新挂）、磁贴不重渲染、没有新磁贴、stage 不提交。
+        expect(drift.counts.plateRedraws).toBe(0);
+        expect(drift.counts.platesAdded).toBe(0);
+        expect(drift.counts.tileRenders).toBe(0);
+        expect(drift.counts.tilesAdded).toBe(0);
+        expect(drift.counts.stageCommits).toBe(0);
+    });
+
+    test('a long pan renders only the tiles it brings in', async ({ page }) => {
+        const pan = await run(page, { items: [5000], scenarios: ['pan'], seconds: 3 });
+        // eslint-disable-next-line no-console
+        console.log('PERF bravais pan', JSON.stringify({ counts: pan.counts, tiles: pan.tiles, motion: pan.motion }));
+        // 跨了块边界：重新裁剪、带进新磁贴与新块的底板——已挂的块底板一次都不重画。
+        expect(pan.counts.tilesAdded).toBeGreaterThan(0);
+        expect(pan.counts.platesAdded).toBeGreaterThan(0);
+        expect(pan.counts.plateRedraws).toBe(0);
+        // 新挂的磁贴各渲染一次（StrictMode 下两次），已在场的不重渲染。
+        expect(pan.counts.tileRenders).toBeLessThanOrEqual(pan.counts.tilesAdded * 2);
+        expect(pan.tiles.peak).toBeLessThanOrEqual(400);
+    });
+
+    test('focus expansion and home tab waves stay within their budgets', async ({ page }) => {
+        const expand = await run(page, { items: [5000], scenarios: ['expand'], seconds: 3.2 });
+        const tab = await run(page, { items: [5000], scenarios: ['tab'], seconds: 2.8 });
+        // eslint-disable-next-line no-console
+        console.log('PERF bravais expand/tab', JSON.stringify({ expand: { counts: expand.counts, animation: expand.animation }, tab: { counts: tab.counts, animation: tab.animation, tiles: tab.tiles } }));
+
+        expect(expand.animation.triggers).toBeGreaterThanOrEqual(3);
+        // 放大只让位一个块（12 张）、收起另一个块：在动的磁贴不超过两块。
+        expect(expand.animation.peakAnimated).toBeGreaterThan(0);
+        expect(expand.animation.peakAnimated).toBeLessThanOrEqual(24);
+        // 只重画放大的块与收起归位的那一块（让位期间都逐帧）：重画过的块都在「展开过聚焦卡」的块里，块数不超过触发数 + 1。
+        expect(expand.counts.plateRedraws).toBeGreaterThan(0);
+        expect(expand.counts.strayPlateRedraws).toBe(0);
+        expect(expand.counts.plateRedrawBlocks).toBeLessThanOrEqual(expand.animation.triggers + 1);
+
+        expect(tab.animation.triggers).toBeGreaterThanOrEqual(2);
+        expect(tab.animation.peakAnimated).toBeGreaterThan(0);
+        expect(tab.animation.peakAnimated).toBeLessThanOrEqual(400);
+        expect(tab.animation.maxOffscreen).toBe(0);
+        // 窗位是结构位、固定在世界坐标上：换页签不重画块底板。
+        expect(tab.counts.plateRedraws).toBe(0);
+    });
+});

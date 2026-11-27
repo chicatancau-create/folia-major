@@ -1,0 +1,98 @@
+    lineAnchor: (lineIndex: number, time: number) => { x: number; y: number; alpha: number };
+    /** 时刻 time 的运镜（舞台容器的变换）；没有运镜时是 REST。只由 time 决定。 */
+    camera: (time: number) => TransformParams;
+    rest: TransformParams;
+    update: (time: number) => void;
+    destroy: () => void;
+}
+
+/** 镜头边界处光位交叉渐变多久（秒）。 */
+const HANDOFF = 0.9 + LUMIERE_NEUTRAL_OFFSET;
+/** 光源（眩光）从上一个光位的位置移到新位置用多久（秒）：比光束的交叉渐变长，走三次缓入缓出。 */
+const GLARE_MOVE = 1.6;
+
+const easeInOutCubic = (value: number) => {
+    const t = Math.min(1, Math.max(0, value));
+    return t < 0.5 ? 4 * t ** 3 : 1 - (-2 * t + 2) ** 3 / 2;
+};
+
+const smooth = (value: number) => {
+    const t = Math.min(1, Math.max(0, value));
+    return t * t * (3 - 2 * t);
+};
+const lerp = (a: number, b: number, k: number) => a + (b - a) * k;
+
+export interface LumierePalette {
+    light: Rgb;
+    lit: Rgb;
+    unlit: Rgb;
+}
+
+/**
+ * 光场着色器的暗场底（预乘）：folia 里恒为 0。暗场底由运行时画在所有场景之下（见 lumiereDarkField.ts），
+ * 着色器的 uDark 通路保留给 lumisynth 那样由场景自己铺底的宿主。
+ */
+export const LUMIERE_SHADER_NO_DARK: [number, number, number, number] = [0, 0, 0, 0];
+
+/** 未唱字偏向的冷灰蓝。 */
+const UNLIT_COOL: Rgb = [0.62, 0.68, 0.8];
+
+/** 按最亮通道拉到 1：保留色相、去掉暗度，深色的主题色（浅色主题的字色）也能当发光色用；近黑时退回 fallback。 */
+const glowOf = (rgb: Rgb, fallback: Rgb): Rgb => {
+    const peak = Math.max(...rgb);
+    return peak < 0.04 ? fallback : scaleRgb(rgb, 1 / peak);
+};
+
+/**
+ * 光色与字色。themeMix（「主题色占比」，0..1）为 0 时是原来的香槟金光（里面掺 18% 强调色）；
+ * 越高越跟随主题：光色（光束、烟雾、辉光、线稿、画框）→ 强调色，点亮的字 → 主色，未唱的字 → 次色（没有就用主色）。
+ * 主题色都先按最亮通道拉满再混，所以占比再高画面也还是「发光」的，不会画成暗块。
+ */
+export const resolveLumierePalette = (theme: Theme, themeMix = 0): LumierePalette => {
+    const mix = Math.min(1, Math.max(0, themeMix));
+    const accent = rgbOf(theme.accentColor, CHAMPAGNE);
+    let light = mixRgb(mixRgb(CHAMPAGNE, accent, 0.18), glowOf(accent, CHAMPAGNE), mix);
+    const peak = Math.max(...light, 1e-3);
+    light = scaleRgb(light, 1 / peak);
+    const warmLit = mixRgb(light, WHITE, 0.2);
+    const primary = glowOf(rgbOf(theme.primaryColor, warmLit), warmLit);
+    const secondary = theme.secondaryColor ? glowOf(rgbOf(theme.secondaryColor, primary), primary) : primary;
+    return {
+        light,
+        lit: mixRgb(warmLit, mixRgb(primary, WHITE, 0.2), mix),
+        unlit: mixRgb(mixRgb(light, UNLIT_COOL, 0.55), mixRgb(secondary, UNLIT_COOL, 0.35), mix),
+    };
+};
+
+/** 两套光位之间的烟雾与眩光（光束另算：两套都进光场，按强度交叉渐变）。 */
+const blendRig = (from: LightRig, to: LightRig, k: number, glareK: number): LightRig => ({
+    beams: [],
+    fog: {
+        density: lerp(from.fog.density, to.fog.density, k),
+        tyndallBase: lerp(from.fog.tyndallBase, to.fog.tyndallBase, k),
+        scale: lerp(from.fog.scale, to.fog.scale, k),
+        driftX: lerp(from.fog.driftX, to.fog.driftX, k),
+        driftY: lerp(from.fog.driftY, to.fog.driftY, k),
+        warp: lerp(from.fog.warp, to.fog.warp, k),
+        ambient: lerp(from.fog.ambient, to.fog.ambient, k),
+    },
+    // 光源移动走自己的缓动曲线（glareK），起步与到位都慢，不是匀速滑过去。
+    glare: from.glare && to.glare
+        ? {
+            x: lerp(from.glare.x, to.glare.x, glareK),
+            y: lerp(from.glare.y, to.glare.y, glareK),
+            radius: lerp(from.glare.radius, to.glare.radius, glareK),
+            intensity: lerp(from.glare.intensity, to.glare.intensity, glareK),
+            streak: lerp(from.glare.streak, to.glare.streak, glareK),
+        }
+        : (k < 0.5 ? from.glare && { ...from.glare, intensity: from.glare.intensity * (1 - k * 2) } : to.glare && { ...to.glare, intensity: to.glare.intensity * (k * 2 - 1) }),
+    // 焦散与干涉：前半段是上一个光位的（渐弱），后半段是新光位的（渐强）。
+    caustic: fadeCaustic(k < 0.5 ? from.caustic : to.caustic, k < 0.5 ? 1 - k * 2 : k * 2 - 1),
+    wave: k < 0.5
+        ? from.wave && { ...from.wave, strength: from.wave.strength * (1 - k * 2) }
+        : to.wave && { ...to.wave, strength: to.wave.strength * (k * 2 - 1) },
+});
+
+const fadeCaustic = (caustic: LightRig['caustic'], k: number): LightRig['caustic'] => caustic && {
+    ...caustic,
+    inBeam: caustic.inBeam * k,

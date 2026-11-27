@@ -1,0 +1,70 @@
+        const second = controller.removeEntry(entryIn(resource, 2));
+        gates[1].resolve();
+        gates[0].resolve();
+        expect(await Promise.all([first, second])).toEqual([{ ok: true }, { ok: true }]);
+        expect(ids(resource.getSnapshot().tracks)).toEqual(['s1']);
+    });
+
+    it('leaves the list alone and reports failed when upstream refuses', async () => {
+        const { resource } = await onlineResource(ownedPlaylist(), [onlineSong('s0'), onlineSong('s1')]);
+        const omni = fakeOmni({ updateCollectionTracks: vi.fn(async () => { throw new Error('denied'); }) });
+        const { controller, port, removeCacheEntry } = setup({ descriptor: ownedPlaylist(), resource, omni });
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+
+        expect(await controller.removeEntry(entryIn(resource, 0))).toEqual({ ok: false, reason: 'failed', message: 'denied' });
+        expect(ids(resource.getSnapshot().tracks)).toEqual(['s0', 's1']);
+        expect(removeCacheEntry).not.toHaveBeenCalled();
+        expect(port.onCollectionMutated).not.toHaveBeenCalled();
+        expect(controller.getSnapshot().pendingEntryKeys).toEqual([]);
+    });
+
+    it('refuses playlists the user cannot edit without asking upstream', async () => {
+        const descriptor = ownedPlaylist({ creator: { id: 'u2', nickname: 'them' } });
+        const { resource } = await onlineResource(descriptor, [onlineSong('s0')]);
+        const { controller, omni } = setup({ descriptor, resource });
+
+        expect(controller.getSnapshot().capabilities.removeEntry.supported).toBe(false);
+        expect(await controller.removeEntry(entryIn(resource, 0))).toEqual({ ok: false, reason: 'unsupported' });
+        expect(omni.updateCollectionTracks).not.toHaveBeenCalled();
+    });
+});
+
+describe('removing an entry from a local playlist', () => {
+    it('removes by song id: every entry of that song goes, then the library refreshes', async () => {
+        const tracks = [localSong('a'), localSong('b'), localSong('a'), localSong('c')];
+        const resource = createStaticCollectionResource('k', tracks);
+        const { controller, port } = setup({ descriptor: localPlaylist, resource });
+
+        expect(await controller.removeEntry(entryIn(resource, 2))).toEqual({ ok: true });
+        expect(port.local.removePlaylistSongs).toHaveBeenCalledTimes(1);
+        expect(port.local.removePlaylistSongs).toHaveBeenCalledWith('pl-1', ['a']);
+        expect(ids(resource.getSnapshot().tracks)).toEqual(['local-b', 'local-c']);
+        expect(port.local.refresh).toHaveBeenCalledTimes(1);
+    });
+
+    it('commits into the resource the host holds when the answer arrives', async () => {
+        const tracks = [localSong('a'), localSong('b')];
+        const first = createStaticCollectionResource('k', tracks);
+        const upstream = deferred<void>();
+        const port = fakePort();
+        port.local.removePlaylistSongs = vi.fn(() => upstream.promise);
+        const { controller } = setup({ descriptor: localPlaylist, resource: first, port });
+
+        const pending = controller.removeEntry(entryIn(first, 0));
+        // 曲库刷新换了新的静态资源（例如别处改了歌单）：删除提交给新的那一个。
+        const second = createStaticCollectionResource('k', [localSong('a'), localSong('b'), localSong('c')]);
+        controller.update({ resource: second });
+        upstream.resolve();
+
+        expect(await pending).toEqual({ ok: true });
+        expect(ids(second.getSnapshot().tracks)).toEqual(['local-b', 'local-c']);
+    });
+});
+
+describe('removing an entry from a Navidrome playlist', () => {
+    it('sends the raw index of that one duplicate and removes only it', async () => {
+        const resource = await navidromeResource([naviSong('a'), naviSong('b'), naviSong('a'), naviSong('c')]);
+        const firstA = resource.getSnapshot().tracks[0];
+        const { controller, port } = setup({ descriptor: naviPlaylist, resource });
+
+        expect(await controller.removeEntry(entryIn(resource, 2))).toEqual({ ok: true });

@@ -1,0 +1,82 @@
+            this.sceneContainer.addChild(scene.container);
+            return scene;
+        },
+        destroy: scene => this.destroyScene(scene),
+        detach: scene => this.sceneContainer.removeChild(scene.container),
+    });
+    private activeParagraphIndex = -1;
+    private destroyed = false;
+    private resizeObserver: ResizeObserver | null = null;
+    private lastWidth = 0;
+    private lastHeight = 0;
+    /**
+     * What the renderer is actually running at: `textureResolution` after the texture-pool snap.
+     * It depends on the viewport as well as the setting, so it is recomputed on every resize and
+     * every tuning change rather than read off the tuning - and the fixed-resolution filter
+     * passes are derived from this, never from `tuning.textureResolution`.
+     */
+    private renderResolution = 1;
+
+    private sceneContainer!: import('pixi.js').Container;
+    private creditsLayer!: TemperaCreditsLayer;
+    private imageTextures!: TemperaImageTextures;
+    private overlay!: TemperaOverlay;
+    /**
+     * An in-flight song handover, spread over exactly two frames. A track change is a plain cut
+     * here - no wipe, no dissolve - but a cut must not also be a stall, so the incoming scene is
+     * built on the first frame while the outgoing song still holds the picture, and the content
+     * changes on the second. What it replaces is freed later, one scene per frame.
+     */
+    private readonly songSwap = new PixiSongSwap<TemperaSongContext, TemperaStagedSong>({
+        stage: song => this.stageSong(song),
+        commit: (song, staged) => this.commitSongContext(song, staged),
+        discard: staged => this.discardStaged(staged),
+    });
+
+    private constructor(
+        private readonly pixi: PixiModule,
+        private readonly options: TemperaRuntimeOptions,
+        private readonly app: import('pixi.js').Application,
+    ) { }
+
+    static async create(options: TemperaRuntimeOptions) {
+        const pixi = await loadPixi();
+        const app = new pixi.Application();
+        const width = Math.max(options.host.clientWidth, 320);
+        const height = Math.max(options.host.clientHeight, 240);
+        const resolution = snapResolutionToTexturePool(width, height, options.tuning.textureResolution);
+        await app.init({
+            width,
+            height,
+            backgroundAlpha: 0,
+            antialias: true,
+            autoDensity: true,
+            resolution,
+            autoStart: false,
+            sharedTicker: false,
+            preference: 'webgl',
+            powerPreference: 'high-performance',
+            // The lyric layer's difference filter declares blendRequired; without the back
+            // buffer the WebGL renderer skips the whole filter stack for that container.
+            useBackBuffer: true,
+        });
+        const runtime = new TemperaPixiRuntime(pixi, options, app);
+        runtime.renderResolution = resolution;
+        runtime.sceneContainer = new pixi.Container();
+        // Paragraph scenes overlap during a boundary, so they must stack by paragraph order.
+        runtime.sceneContainer.sortableChildren = true;
+        runtime.creditsLayer = new TemperaCreditsLayer(pixi);
+        runtime.overlay = new TemperaOverlay(pixi);
+        app.stage.addChild(runtime.sceneContainer, runtime.creditsLayer.container, runtime.overlay.container);
+
+        // Textures are loaded once and shared by every scene: paragraph scenes are rebuilt as
+        // playback moves, and reloading a character cut-out on each one would thrash.
+        runtime.imageTextures = new TemperaImageTextures(pixi);
+        await runtime.imageTextures.load(options.imageBlobs, () => runtime.destroyed);
+
+        if (options.signal?.aborted) {
+            runtime.destroy();
+            throw new DOMException('Tempera runtime creation was cancelled', 'AbortError');
+        }
+        options.host.appendChild(app.canvas);
+        app.canvas.style.cssText = 'width:100%;height:100%;display:block';

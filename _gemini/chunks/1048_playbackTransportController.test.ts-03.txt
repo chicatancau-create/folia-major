@@ -1,0 +1,55 @@
+        const host = mount({ audioPlay: Promise.reject(playError) });
+        host.recover.mockResolvedValueOnce({
+            status: 'failed', failure: { reason: 'session-expired', stage: 'refresh', providerId: 'qq' },
+        });
+        await act(async () => { await expect(host.actions().resumePlayback()).rejects.toBe(playError); });
+        expect(useStatusMessageStore.getState().message).toEqual({ type: 'error', text: 'status.loginExpired' });
+        expect(usePlaybackStore.getState().playerState).toBe(PlayerState.PAUSED);
+    });
+    it('names a failed TTL refresh when the fallback play then fails without a further reason', async () => {
+        const playError = new Error('MEDIA_ELEMENT_ERROR: Format error');
+        const host = mount({ refreshSource: true, audioPlay: Promise.reject(playError) });
+        host.recover
+            .mockResolvedValueOnce({ status: 'failed', failure: { reason: 'network', stage: 'refresh' } })
+            .mockResolvedValueOnce({ status: 'not-attempted' });
+        await act(async () => { await expect(host.actions().resumePlayback()).rejects.toBe(playError); });
+        expect(useStatusMessageStore.getState().message).toEqual({ type: 'error', text: 'status.songNetworkFailed' });
+    });
+    it('keeps the generic message when no failure reason is known', async () => {
+        const playError = new Error('MEDIA_ELEMENT_ERROR: Format error');
+        const host = mount({ audioPlay: Promise.reject(playError) });
+        await act(async () => { await expect(host.actions().resumePlayback()).rejects.toBe(playError); });
+        expect(useStatusMessageStore.getState().message).toEqual({ type: 'error', text: 'status.playbackError' });
+        expect(usePlaybackStore.getState().playerState).toBe(PlayerState.PAUSED);
+    });
+    it('keeps a retry / skip failure toast when play on the failed deck is rejected again', async () => {
+        const failureToast = buildPlaybackFailureStatus(
+            resolvePlaybackFailurePolicy({ reason: 'unknown', stage: 'media-element', mediaErrorCode: 4 }, 'mid-playback'),
+            key => key,
+            { retry: vi.fn(), skip: vi.fn(), dismiss: vi.fn() },
+        );
+        useStatusMessageStore.setState({ message: failureToast });
+        const playError = new DOMException('The element has no supported sources.', 'NotSupportedError');
+        const host = mount({ audioPlay: Promise.reject(playError) });
+        await act(async () => { await expect(host.actions().resumePlayback()).rejects.toBe(playError); });
+        expect(host.recover).toHaveBeenCalledOnce();
+        expect(useStatusMessageStore.getState().message).toBe(failureToast);
+        expect(usePlaybackStore.getState().playerState).toBe(PlayerState.PAUSED);
+    });
+    it('keeps the toast onError showed for the same shared recovery that failed', async () => {
+        const failureToast = buildPlaybackFailureStatus(
+            resolvePlaybackFailurePolicy({ reason: 'network', stage: 'refresh' }, 'mid-playback'),
+            key => key,
+            { retry: vi.fn(), skip: vi.fn(), dismiss: vi.fn() },
+        );
+        useStatusMessageStore.setState({ message: failureToast });
+        const playError = new Error('MEDIA_ELEMENT_ERROR: Format error');
+        const host = mount({ audioPlay: Promise.reject(playError) });
+        host.recover.mockResolvedValueOnce({ status: 'failed', failure: { reason: 'network', stage: 'refresh' } });
+        await act(async () => { await expect(host.actions().resumePlayback()).rejects.toBe(playError); });
+        expect(useStatusMessageStore.getState().message).toBe(failureToast);
+    });
+    it('still asks for a click when autoplay is blocked', async () => {
+        const host = mount({ audioPlay: Promise.reject(new DOMException('Autoplay blocked', 'NotAllowedError')) });
+        host.recover.mockResolvedValueOnce({ status: 'failed', failure: { reason: 'unknown', stage: 'refresh' } });
+        await act(async () => { await host.actions().resumePlayback(); });

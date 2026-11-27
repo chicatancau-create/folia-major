@@ -1,0 +1,105 @@
+import React from 'react';
+import { motion } from 'framer-motion';
+
+// src/library/suites/grid/transitions/MorphFlightLayer.tsx
+// 正向飞行的合成层：卡片外框、封面、标题三件套各自从点击时的矩形形变到详情页 hero 的
+// 对应矩形。纯展示组件，不知道生命周期阶段，只接收「现在是否在淡出 / 是否处于快进」。
+//
+// 三层全部动画**盒子**（left/top/width/height），不使用 x/y/scaleX/scaleY 的 FLIP：
+// object-cover 是按布局盒子裁图的，非等比 scale 会把封面内容拉变形（首页满幅卡片飞进
+// 歌手页方形头像时尤其明显）。每一帧换布局盒子则让裁图跟着重算，内容永不变形，百分比
+// 圆角也自动跟着盒子走。旋转和那点"抬起"仍用 transform，但都是等比缩放，不影响比例。
+
+import {
+    boxOf,
+    COLLECTION_MORPH_Z_INDEX,
+    MORPH_ANIMATED_BOX_PROPERTIES,
+    MORPH_CARD_COVER_RADIUS_PX,
+    MORPH_CARD_FRAME_RADIUS_PX,
+    MORPH_CIRCLE_RADIUS,
+    radiusPercent,
+    type CollectionMorphPending,
+    type CollectionMorphRect,
+    type CollectionMorphTarget,
+} from './morphGeometry';
+
+// 用 Apple（SwiftUI）那套弹簧签名写，而不是手算 stiffness/damping/mass：
+// `visualDuration` 就是 response（视觉上「到」目标所需的时间），`bounce` 就是 1 - dampingFraction。
+// ζ ≈ 0.84 只留 ~0.8% 的收势 —— 肉眼读作「落定」而不是「停住」，也不会变成橡皮。
+// 上下两条弹簧同参数，所以宽高的过冲成比例，不会出现「呼吸」式的比例抖动。
+const MORPH_SPRING = { type: 'spring', visualDuration: 0.34, bounce: 0.16 } as const;
+export const FADE_DURATION_SECONDS = 0.18;
+export const CROSSFADE_SECONDS = 0.28;
+const FAST_FORWARD_TWEEN = { duration: 0.26, ease: [0.22, 1, 0.36, 1] } as const;
+export const FAST_FORWARD_FADE_SECONDS = 0.1;
+
+export type MorphFastForwardStart = {
+    frame: CollectionMorphRect;
+    cover: CollectionMorphRect;
+    title: CollectionMorphRect;
+};
+
+interface MorphFlightLayerProps {
+    start: CollectionMorphPending;
+    target: CollectionMorphTarget;
+    /** Fades snap shut instead of dissolving once the user fast-forwarded. */
+    fastForwarding: boolean;
+    /** On-screen rects at fast-forward time; the replay continues from these. */
+    ffStart: MorphFastForwardStart | null;
+    /** True once the flight stopped moving: the input blockade is released then. */
+    blockerReleased: boolean;
+    /**
+     * True while the hero's own cover is still decoding: this layer keeps its
+     * (already decoded) artwork parked exactly over the hero's cover slot, so the
+     * handoff never uncovers the card's grey spinner plate. Only this layer
+     * waits — the frame, the title and the blockade are already done.
+     */
+    coverHolding: boolean;
+    /** True while the flight is dissolving (stage 'fading'). */
+    fading: boolean;
+    /** True once the hero content should replace the card content. */
+    showHeroContent: boolean;
+    /** 目的地是歌手页的圆形头像：飞行中把圆角收成圆。 */
+    artistLanding: boolean;
+    frameRef: React.Ref<HTMLDivElement>;
+    coverRef: React.Ref<HTMLDivElement>;
+    titleRef: React.Ref<HTMLDivElement>;
+    /** 点击封锁层 = 跳过转场（不然第一次点击只会被无声吞掉）。
+     * 绑的是 click 而不是 pointerdown：触摸/按下就开始的拖动不应该把飞行催成一次急冲。 */
+    onSkip: () => void;
+    /** hero 那张封面解码完成（或失败）：封面层可以放手了。 */
+    onHeroCoverSettled: () => void;
+    onCoverAnimationComplete: () => void;
+    onFrameAnimationComplete: () => void;
+}
+
+const MorphFlightLayer: React.FC<MorphFlightLayerProps> = ({
+    start,
+    target,
+    fastForwarding,
+    ffStart,
+    blockerReleased,
+    coverHolding,
+    fading,
+    showHeroContent,
+    artistLanding,
+    frameRef,
+    coverRef,
+    titleRef,
+    onSkip,
+    onHeroCoverSettled,
+    onCoverAnimationComplete,
+    onFrameAnimationComplete,
+}) => {
+    const fadeSeconds = fastForwarding ? FAST_FORWARD_FADE_SECONDS : FADE_DURATION_SECONDS;
+    const spring = fastForwarding ? FAST_FORWARD_TWEEN : MORPH_SPRING;
+    const suffix = fastForwarding ? '-ff' : '';
+    // 收圆的两端都必须用百分比：混用 px 与 % framer 插不出来，落点会跳一下。
+    // 非歌手落点不碰圆角，保持卡片自己的类名圆角。
+    const frameRadius = artistLanding
+        ? { initial: { borderRadius: radiusPercent(MORPH_CARD_FRAME_RADIUS_PX, start.frame.width) }, animate: { borderRadius: MORPH_CIRCLE_RADIUS } }
+        : { initial: {}, animate: {} };
+    const coverRadius = artistLanding
+        ? { initial: { borderRadius: radiusPercent(MORPH_CARD_COVER_RADIUS_PX, start.cover.width) }, animate: { borderRadius: MORPH_CIRCLE_RADIUS } }
+        : { initial: {}, animate: {} };
+

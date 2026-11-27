@@ -1,0 +1,95 @@
+    const hue = [...id].reduce((sum, character) => sum + character.charCodeAt(0), 0) % 360;
+    return `linear-gradient(145deg, hsl(${hue} 68% 58%), hsl(${(hue + 52) % 360} 62% 18%))`;
+};
+
+const sameRect = (a: BravaisTileRect, b: BravaisTileRect) => (
+    a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
+);
+
+const arePropsEqual = (previous: BravaisTileProps, next: BravaisTileProps) => {
+    for (const key of Object.keys(next) as (keyof BravaisTileProps)[]) {
+        if (key === 'rect') continue;
+        if (!Object.is(previous[key], next[key])) return false;
+    }
+    return sameRect(previous.rect, next.rect);
+};
+
+/** 磁贴此刻画的「面」：内容、种类、透不透。翻牌转到 90° 时整个换掉。 */
+type BravaisTileFace = { item: BravaisItem | null; kind: BravaisTileKind; seeThrough: boolean };
+
+const faceKeyOf = (face: BravaisTileFace) => bravaisFaceKey(face.item?.key ?? null, face.kind, face.seeThrough);
+
+function BravaisTile({
+    slotKey,
+    rect,
+    item,
+    kind,
+    seeThrough,
+    step,
+    nowPlayingKey,
+    expanded,
+    keyboardFocused,
+    queued,
+    linked = false,
+    pixelScale,
+    reducedMotion,
+    entrance = null,
+    didDragRef,
+    handlers,
+}: BravaisTileProps) {
+    countRender('BravaisTile');
+    const faceRef = useRef<HTMLElement>(null);
+    const target: BravaisTileFace = { item, kind, seeThrough };
+    const [shown, setShown] = useState<BravaisTileFace>(target);
+    const latestFaceRef = useRef(target);
+    latestFaceRef.current = target;
+    const outAnimationRef = useRef<Animation | null>(null);
+    const inAnimationRef = useRef<Animation | null>(null);
+    /** 转出段放完、等新内容渲染出来再转进的方向；整墙入场时是落回前还要等多久（毫秒）。 */
+    const pendingInRef = useRef<{ direction: number; waveGap: number | null; fade: boolean } | null>(null);
+    /** 整墙出场已经放完的那一次（token）：之后同一次里目标又变了，只换内容，不打断正在等着落回的入场。 */
+    const waveOutDoneRef = useRef<number | null>(null);
+
+    const targetKey = faceKeyOf(target);
+    const shownKey = faceKeyOf(shown);
+    const transition = resolveTileTransition(shownKey, targetKey, step, reducedMotion);
+    // 同一项的数据更新就地刷新；翻牌途中（转到 90° 之前）仍画旧内容。
+    const face = transition === 'flip' ? shown : target;
+    const display = face.item;
+
+    // 整墙出场 / 入场的那一次只按 token 认（stage 在入场途中数据到达时只改它的 `to`，见 useBravaisDisplay）：
+    // 目标换了不重启动画，出场放完时取的是最新的内容。普通翻牌仍按「这一步 + 目标」认。
+    const animationKey = step?.wave ? `wave:${step.token}` : `${step?.token ?? ''}|${step?.delay ?? ''}|${targetKey}`;
+    useLayoutEffect(() => {
+        if (transition === 'none') return;
+        const face = faceRef.current;
+        if (transition === 'swap' || !face || !step) {
+            setShown(latestFaceRef.current);
+            return;
+        }
+        // 这一次整墙出场已经放完、正等着落回：只换内容（入场动画照常进行，看不见的那一段里换掉）。
+        if (step.wave && waveOutDoneRef.current === step.token) {
+            setShown(latestFaceRef.current);
+            return;
+        }
+        inAnimationRef.current?.cancel();
+        inAnimationRef.current = null;
+        // 降低动态效果：不错开、不抬起，原地淡出（整墙波次同样）。
+        const fade = transition === 'fade';
+        const wave = fade ? undefined : step.wave;
+        const out = fade
+            ? face.animate([SHOWN, FADED], { duration: FADE_HALF_MS, easing: 'ease-in', fill: 'forwards' })
+            : wave
+            ? face.animate([SETTLED, LIFTED], { duration: WALL_WAVE_OUT_MS, delay: step.delay, easing: 'cubic-bezier(.4,0,1,1)', fill: 'forwards' })
+            : face.animate(
+                [{ transform: rotation(0) }, { transform: rotation(90 * step.direction) }],
+                { duration: BRAVAIS_TILE_FLIP_OUT_MS, delay: step.delay, easing: 'cubic-bezier(.55,0,.9,.45)', fill: 'forwards' },
+            );
+        outAnimationRef.current = out;
+        out.onfinish = () => {
+            pendingInRef.current = {
+                direction: step.direction,
+                waveGap: wave ? Math.max(0, wave.inDelay - step.delay - WALL_WAVE_OUT_MS) : null,
+                fade,
+            };
+            if (wave) waveOutDoneRef.current = step.token;

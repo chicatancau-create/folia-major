@@ -1,0 +1,112 @@
+    providerId: OnlineProviderId;
+    reason: LibraryProviderSwitchReason;
+    title: string;
+    description: string;
+    confirmLabel: string;
+    cancelLabel: string;
+};
+
+export const projectBravaisConfirmForm = (
+    view: LibraryProviderSwitchView,
+    labels: { confirm: string; cancel: string },
+): BravaisConfirmForm => ({
+    kind: 'confirm',
+    requestId: view.request.id,
+    providerId: view.request.to,
+    reason: view.request.reason,
+    title: view.title,
+    description: view.description,
+    confirmLabel: labels.confirm,
+    cancelLabel: labels.cancel,
+});
+
+export type BravaisAccountForm = BravaisLoginForm | BravaisConfirmForm;
+
+/**
+ * 缝此刻该显示哪一个表单：待确认的切换优先（它可能紧跟在登录之后——扫码确认后问要不要切过去，也可能在登录界面
+ * 开着时到来），其次是此刻该显示的登录（方式还在解析、扫码已确认时不显示）；都没有就是 null。
+ */
+export const resolveBravaisAccountForm = ({
+    login,
+    pendingSwitch,
+    features,
+    confirmLabels,
+}: {
+    login: LibraryLoginView | null;
+    pendingSwitch: LibraryProviderSwitchView | null;
+    features: BravaisLoginFeatures;
+    confirmLabels: { confirm: string; cancel: string };
+}): BravaisAccountForm | null => {
+    if (pendingSwitch) return projectBravaisConfirmForm(pendingSwitch, confirmLabels);
+    if (login?.visible) return projectBravaisLoginForm(login, features);
+    return null;
+};
+
+// ─── 首页窄缝的平台切换 ────────────────────────────────────────────────
+
+export type BravaisAccountRow = {
+    providerId: OnlineProviderId;
+    label: string;
+    /** 平台全名（徽章没有头像时的读屏名，与 grid 切换器的第二行同一个字段）。 */
+    displayName: string;
+    /** 账户状态：昵称 / 未登录 / 无需登录 / 未配置。fb8 起不直接显示，放进行的可访问名与 title。 */
+    detail: string;
+    /**
+     * fb8（用户实测：入口与列表改成 grid 切换器的「图标 / 头像 + 名称」）：行里平台名下面那行小字，只留区分所必需的——
+     * 已登录的昵称、「无需登录」「未配置」（与 grid 切换器一致）；「未登录」不写字，由行尾的登录图标表达。
+     */
+    note: string;
+    /** 已登录账户的头像与昵称（没有时为 null，界面退回平台徽章）。 */
+    avatarUrl: string | null;
+    nickname: string | null;
+    current: boolean;
+    /** 未配置的平台不能选（行禁用）。 */
+    configured: boolean;
+    /** 选它直接切换（已登录或无账户），否则要先登录。 */
+    direct: boolean;
+    /** 选它会做什么（「切换到 X」/「登录 X」）；当前平台与未配置的为空串。 */
+    actionLabel: string;
+    /**
+     * 登出（规则同 grid 切换器：只有当前且已登录的平台有，canLogoutProvider）；已有登出在途时禁用，在途的那一行
+     * 文案换成「正在登出」。
+     */
+    logout: { label: string; disabled: boolean } | null;
+};
+
+/** 切换器里的一行能不能现在登出：有登出入口，且没有登出在途（logout.status 不是 pending）。 */
+export const canRunLogout = (row: Pick<BravaisAccountRow, 'logout'>): boolean => Boolean(row.logout && !row.logout.disabled);
+
+const describeProviderStatus = (provider: ProviderAccountSummary, t: TFunction): string => {
+    if (!provider.availability.configured) return t('libraryBravaisAccount.notConfigured');
+    if (provider.requiresAccount === false) return t('home.providerNoAccount');
+    return provider.user?.nickname || t('libraryBravaisAccount.notSignedIn');
+};
+
+/**
+ * provider 列表 → 切换器的行。与 grid 的切换器一样不列运行时不可用的 provider（availability.reason 为
+ * runtime-unavailable，例如本构建不带的后端）。
+ */
+export const projectAccountSwitcherRows = ({
+    providers,
+    activeProviderId,
+    logout,
+    t,
+}: {
+    providers: readonly ProviderAccountSummary[];
+    activeProviderId: OnlineProviderId;
+    logout: LibraryAccountLogoutState;
+    t: TFunction;
+}): BravaisAccountRow[] => {
+    const logoutPending = logout.status === 'pending';
+    return providers
+        .filter(provider => provider.availability.reason !== 'runtime-unavailable')
+        .map(provider => {
+            const current = provider.providerId === activeProviderId;
+            const configured = provider.availability.configured;
+            const loggingOut = logoutPending && logout.providerId === provider.providerId;
+            const detail = describeProviderStatus(provider, t);
+            const nickname = configured && provider.requiresAccount !== false ? provider.user?.nickname || null : null;
+            return {
+                providerId: provider.providerId,
+                label: provider.shortName || provider.displayName,
+                displayName: provider.displayName || provider.shortName,

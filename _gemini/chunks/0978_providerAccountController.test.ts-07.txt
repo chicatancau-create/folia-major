@@ -1,0 +1,71 @@
+        await manual.flush();
+        expect(controller.getSnapshot().login).toMatchObject({ phase: 'waiting', selectedMethodId: 'wechat' });
+        expect(controller.getSnapshot().login!.id).toBeGreaterThan(choosing.id);
+
+        // 还在等扫码：重试不可用。
+        await expect(controller.retryLogin()).resolves.toEqual({ status: 'rejected', reason: 'not-retryable' });
+
+        auth.checkQrLogin.mockResolvedValueOnce({ state: 'expired' } satisfies QrLoginState);
+        await manual.advance(PROVIDER_LOGIN_POLL_INTERVAL_MS);
+        expect(controller.getSnapshot().login?.phase).toBe('expired');
+
+        await expect(controller.retryLogin()).resolves.toMatchObject({ status: 'requested' });
+        await manual.flush();
+        expect(opsOf('create')).toEqual([
+            ['create', 'quill', 'wechat', 'key-1'],
+            ['create', 'quill', 'wechat', 'key-2'],
+        ]);
+        expect(controller.getSnapshot().login).toMatchObject({ phase: 'waiting', selectedMethodId: 'wechat' });
+    });
+
+    it('turns down a retry while the backend cooldown runs after a login canceled on the phone', async () => {
+        const controller = createController();
+        await controller.startLogin('netease');
+        await manual.flush();
+        auth.checkQrLogin.mockResolvedValueOnce({
+            state: 'error', message: 'QR login failed', reason: 'canceled-on-device', retryAfterMs: 30_000,
+        } satisfies QrLoginState);
+        await manual.advance(PROVIDER_LOGIN_POLL_INTERVAL_MS);
+
+        const canceled = controller.getSnapshot().login!;
+        expect(canceled).toMatchObject({ phase: 'error', failure: 'canceled-on-device', retryCooldownSeconds: 30 });
+        expect(canceled.copy.status).toEqual({ key: 'home.qrCanceledOnDeviceCooldown', values: { seconds: 30 } });
+        await expect(controller.retryLogin()).resolves.toEqual({ status: 'rejected', reason: 'cooling-down' });
+
+        await manual.advance(30_000);
+        expect(controller.getSnapshot().login).toMatchObject({ retryCooldownSeconds: null });
+        expect(controller.getSnapshot().login!.copy.status).toEqual({ key: 'home.qrCanceledOnDevice' });
+        await expect(controller.retryLogin()).resolves.toMatchObject({ status: 'requested' });
+    });
+
+    it('lets the newest startLogin win when login-method discovery resolves out of order', async () => {
+        const quillMethods = deferred<QrLoginMethod[]>();
+        auth.resolveQrLoginMethods.mockImplementationOnce(() => quillMethods.promise);
+        const controller = createController();
+
+        const first = controller.startLogin('quill');
+        const second = await controller.startLogin('gamma');
+        quillMethods.resolve(QUILL_METHODS);
+
+        await expect(first).resolves.toEqual({ status: 'superseded', providerId: 'quill' });
+        expect(second).toMatchObject({ status: 'started', providerId: 'gamma', step: 'qr' });
+        await manual.flush();
+        expect(controller.getSnapshot().login).toMatchObject({ providerId: 'gamma', phase: 'waiting', methods: [] });
+        expect(opsOf('create')).toEqual([['create', 'gamma', null, 'key-1']]);
+    });
+
+    it('stops the previous session before resolving the next provider (single login in flight)', async () => {
+        const quillMethods = deferred<QrLoginMethod[]>();
+        const controller = createController();
+        await controller.startLogin('gamma');
+        await manual.flush();
+        auth.resolveQrLoginMethods.mockImplementationOnce(() => quillMethods.promise);
+
+        const next = controller.startLogin('quill');
+
+        // 旧会话立即 keyed 取消，不等新平台的方式解析——否则它会在后台替 gamma 确认登录。
+        expect(auth.cancelQrLogin).toHaveBeenCalledExactlyOnceWith('gamma', 'key-1');
+        expect(controller.getSnapshot().login).toMatchObject({ providerId: 'quill', phase: 'resolving-methods' });
+        expect(isLoginDialogVisible(controller.getSnapshot().login)).toBe(false);
+
+        auth.checkQrLogin.mockResolvedValue({ state: 'confirmed' } satisfies QrLoginState);

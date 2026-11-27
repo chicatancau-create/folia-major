@@ -1,0 +1,97 @@
+import type { FlipOrigin, FlipPlan, FlipSlotChange } from '../../../components/wall/flipPlan';
+import { getBlockReservedMask } from '../../../components/wall/blockReservedSlots';
+import { getInfiniteSlotItem, getStartWrapOffset } from '../../../components/wall/startTile';
+import { layoutFocusedBlock, parseWallSlotKey, wallSlotKey, type WallSlot } from '../../../components/wall/wallSlots';
+import type { LibraryWallLook } from '../../../utils/libraryWallLook';
+import { BRAVAIS_METRICS } from './bravaisConstants';
+import type { BravaisItem, BravaisLayer } from './bravaisLayer';
+import type { WallWavePlan } from './bravaisWallWave';
+import type { BravaisShiftKind } from './bravaisShift';
+import { resolveFiniteRank, type BravaisFiniteState } from './bravaisFiniteWall';
+import {
+    bravaisFaceKey,
+    isSeeThroughFace,
+    resolveEmptySlotKind,
+    resolveReservedPerBlock,
+    resolveStartSlotKey,
+    SOLID_WALL_LOOK,
+    type BravaisTileKind,
+    type BravaisWallLook,
+} from './bravaisLook';
+
+// src/library/suites/bravais/bravaisDisplay.ts
+// 墙上此刻显示的是哪一层、每个 slot 显示哪一项（纯计算）。无限拼贴按起点 slot 求循环偏移（起点磁贴是第 1 项，
+// 条目数变了重新求）；有限拼贴（过滤）在 B7 接 finiteWall 的 rank→slot。
+// 换层 / 数据变化时 stage 对已渲染的 slot 逐个比较前后显示的条目 key，交给 wall 的 planFlip 排翻牌。
+
+/**
+ * 一次翻牌在单张磁贴上的安排：转到 90° 时换成 `to`（null = 墙面）。B9：`wave` 表示这是整墙出场 → 入场
+ * （bravaisWallWave）——delay 是出场开始的时刻，inDelay 是落回开始的时刻（都从这次转场开始算）。
+ */
+export type BravaisFlipStep = { token: number; to: string | null; delay: number; direction: -1 | 1; wave?: { inDelay: number } };
+
+/**
+ * B11 整墙入场（从搜索页 / 播放页打开集合，下面没有首页墙）：没有出场段——磁贴立刻换成新内容、保持抬起，按离视口
+ * 左上角（corner，世界坐标）的对角线距离错开落回（bravaisWallWave 的 getWaveStagger）。刚挂载的磁贴同样按它落回，
+ * 所以不依赖换层那一刻渲染着哪些 slot（stage 刚挂载时还没有）。reduced：降低动态效果时换成 0.18s 淡入、不错开。
+ */
+export type BravaisEntrance = {
+    token: number;
+    corner: { left: number; top: number };
+    /** performance.now() 时刻；until 之后挂载的磁贴不再入场。 */
+    startedAt: number;
+    until: number;
+    reduced: boolean;
+};
+
+/** 墙上最近一次换层（B11）：种类与序号，stage 根节点据此标记（探针数「返回只翻一次」）。first 是 stage 挂载时直接画出。 */
+export type BravaisShift = { kind: BravaisShiftKind | 'first'; seq: number };
+
+export type BravaisDisplay = {
+    layer: BravaisLayer;
+    /** 无限拼贴的起点 slot（显示第 1 项）；没有就以 0 为偏移。 */
+    startSlotKey: string | null;
+    wrapOffset: number;
+    /** 换层翻牌：slot key → 这张磁贴怎么翻。没有翻牌时为空。 */
+    flips: ReadonlyMap<string, BravaisFlipStep>;
+    flipToken: number;
+    /** B7：过滤时的有限拼贴（严格 rank）；null / 缺省是无限拼贴。 */
+    finite?: BravaisFiniteState | null;
+    /** B7：remove-entry 的第一段——这些条目先翻成墙面，后面的 rank 再前移（展示层按住旧帧）。 */
+    hiddenKeys?: ReadonlySet<string>;
+    /** 透光档位（B6b③）：决定空 slot 是窗还是空画框、全透明档的内容磁贴透不透。 */
+    look: LibraryWallLook;
+    /**
+     * 部分透明的结构窗：每块保留几个 slot（rank→slot 跳过它们）；其余档位为 0。无限拼贴的周期 / 偏移、有限拼贴的规划
+     * （`finite` 须用同一个 k 规划，见 planBravaisFinite）与反查 slot 都按它跳过窗位。
+     */
+    reservedPerBlock: number;
+    /** B11：这一层是整墙入场进来的（数据更新沿用到入场放完）。 */
+    entrance?: BravaisEntrance | null;
+    /** B11：最近一次换层（数据更新沿用）。 */
+    shift?: BravaisShift | null;
+};
+
+/** 无限拼贴的循环周期按多少条算（补页期间是上游总数，见 BravaisLayerWall.periodCount）。 */
+export const layerPeriodCount = (layer: BravaisLayer) => Math.max(layer.items.length, layer.wall?.periodCount ?? 0);
+
+const NO_FLIPS: ReadonlyMap<string, BravaisFlipStep> = new Map();
+
+const wallSlotKeyOf = (slot: Pick<WallSlot, 'column' | 'row' | 'slotIndex'> & { key?: string }) => (
+    slot.key ?? wallSlotKey(slot.column, slot.row, slot.slotIndex)
+);
+
+/** 起点 slot 的循环偏移；条目数变了要重新求（B5：层里存起点 slot，不只存偏移）。 */
+export const resolveWrapOffset = (startSlotKey: string | null, itemCount: number, reservedPerBlock = 0) => {
+    const address = startSlotKey ? parseWallSlotKey(startSlotKey) : null;
+    return getStartWrapOffset(address, itemCount, reservedPerBlock);
+};
+
+/**
+ * 一层在墙上的显示。`wallLook` 缺省为实色（没有窗）；部分透明时内容跳过每块的结构窗，起点 slot 若恰好是窗就挪到
+ * 同块最近的非窗 slot（起点磁贴不落在窗上）。
+ */
+export const createBravaisDisplay = (
+    layer: BravaisLayer,
+    startSlotKey: string | null,
+    flip?: { token: number; plan: FlipPlan },

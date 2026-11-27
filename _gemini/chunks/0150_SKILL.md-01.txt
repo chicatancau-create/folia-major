@@ -1,0 +1,51 @@
+---
+name: online-song-omni-routing
+description: Standardize Folia online-song data access around the Omni facade, including search, playback, lyrics, catalogs, libraries, recommendations, account actions, mutations, provider identity, and explicit cross-provider flows. Use when adding, refactoring, reviewing, or testing online music features, when deciding whether a caller may use a provider adapter directly, or when implementing provider aggregation, fallback, comparison, or migration.
+---
+
+# Online Song Omni Routing
+
+Use this skill for every feature that exchanges data with an online music provider. For fast navigation, read `skills/codebase-navigation/SKILL.md`, then the relevant sections of `README.md`, `src/README.md`, and `src/services/onlineMusic/README.md`; treat `src/services/onlineMusic/omni.ts` and `src/types/onlineMusic.ts` as the public contract.
+
+## Non-negotiable rule
+
+Unless the feature is explicitly cross-provider, route all online-song data interaction through `omni`.
+
+This rule applies to search, song detail, audio URLs, availability/replacement, lyrics, chorus ranges, playlists, albums, artists, recommendations, account status, likes, subscriptions, playlist mutations, and page URLs. Components, hooks, stores, and ordinary app services must not import a concrete provider, provider registry, or provider transport to perform these operations.
+
+`omni` is a facade, not a raw-response escape hatch. Callers consume `UnifiedSong`, `OmniCollection`, `OmniPage`, `OmniLyricsResult`, `OmniAudioSource`, `OmniUser`, and `OmniError`; never make caller code depend on provider-specific field names or envelopes.
+
+Current provider implementation map: `providerRegistry.ts` selects capabilities, `providerAccountCache.ts` and `providerStorage.ts` retain account/session state, `neteaseProvider.ts` and `kugouProvider.ts` normalize provider data, and `kugouTransport.ts` owns KuGou transport details. `navidromeService.ts` is a separate Subsonic service, not an Omni provider.
+
+## Decide the boundary before coding
+
+Classify the requested behavior as one of these:
+
+- **Single-provider flow**: the user is browsing, playing, editing, or reading data belonging to the active provider or to the provider that owns a song/collection. Use an `omni` method that routes by active provider, song source, or collection provider.
+- **Explicit provider selection**: the UI lets the user choose one provider. Still use `omni`, normally `searchProviderSongs`, `getProviderUserPlaylists`, `getProviderCapabilities`, or another provider-explicit Omni method. Selecting a provider is not by itself a reason to bypass Omni.
+- **Cross-provider flow**: the product behavior intentionally combines two or more providers, such as comparison, federated search, fallback across providers, duplicate review, or migration. Implement an app/service-level orchestrator that calls Omni's provider-explicit methods and preserves each result's source identity.
+- **Provider implementation**: the change adds or repairs one adapter's transport, request mapping, raw-response unwrapping, or normalization. Only the provider adapter and transport layers may use that provider's raw API. Keep the result behind the Omni contract.
+
+If the request does not explicitly say cross-provider, default to single-provider routing through Omni. Do not infer cross-provider behavior merely because multiple providers are registered.
+
+## Canonical Omni examples
+
+### Ordinary online-song flow
+
+```ts
+import { omni } from '@/services/onlineMusic/omni';
+
+const page = await omni.searchSongs(query, { limit: 30, offset: 0 });
+const song = page.items[0];
+if (song) {
+    const lyrics = await omni.getLyrics(song);
+    const audio = await omni.getAudioSource(song, 'high');
+    const availability = omni.getSongAvailability(song);
+}
+```
+
+For a song already in the queue, use the song-aware methods so Omni routes by `song.sourceRef`:
+
+```ts
+await omni.toggleSongLike(song);
+await omni.addSongToPlaylist(song, playlist);

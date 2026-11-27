@@ -1,0 +1,91 @@
+                return { ok: false, error: 'install-unsafe-path' };
+            }
+            if (path.isAbsolute(segments.join(path.sep))) {
+                return { ok: false, error: 'install-unsafe-path' };
+            }
+            inflatedTotal += bytes.length;
+            if (bytes.length > INSTALL_LIMITS.maxFileBytes || inflatedTotal > INSTALL_LIMITS.maxTotalBytes) {
+                return { ok: false, error: 'install-too-large' };
+            }
+            entries.push({ segments, bytes });
+        }
+        if (entries.length === 0) {
+            return { ok: false, error: 'install-empty-zip' };
+        }
+        return { ok: true, entries };
+    };
+
+    /*
+     * Locates the manifest root: mod.json at the archive root, or under exactly
+     * one top-level folder. Returns the depth to strip from every entry path.
+     */
+    const resolveArchiveRoot = (entries) => {
+        const manifestEntries = entries.filter((entry) => entry.segments[entry.segments.length - 1] === 'mod.json');
+        let rootDepth = 0;
+        if (!manifestEntries.some((entry) => entry.segments.length === 1)) {
+            const roots = new Set(manifestEntries.map((entry) => entry.segments[0]));
+            if (roots.size !== 1) {
+                return { ok: false, error: 'install-no-manifest' };
+            }
+            rootDepth = 1;
+        }
+        const manifestEntry = manifestEntries.find((entry) => entry.segments.length === rootDepth + 1);
+        if (!manifestEntry) {
+            return { ok: false, error: 'install-no-manifest' };
+        }
+        return { ok: true, rootDepth, manifestEntry };
+    };
+
+    /*
+     * Installs a mod from a .zip into the per-user mod directory. The zip may
+     * carry mod.json at its root or under exactly one top-level folder. The
+     * install is staged: everything is written to a temporary directory next to
+     * the target and verified there (manifest, declared main/client entry
+     * files), and only then swapped into place — an existing install is kept
+     * until the replacement is known-good, and restored if the swap fails.
+     * Zip-slip is blocked and the archive is size-capped before extraction.
+     *
+     * A replaced mod's stored approval no longer matches the new content
+     * digest, so an upgrade always lands disabled and must be confirmed again.
+     */
+    const installModFromZip = async (zipPath) => {
+        if (!isModSystemEnabled()) {
+            return { ok: false, error: 'mod-system-disabled' };
+        }
+        if (typeof zipPath !== 'string' || !zipPath.toLowerCase().endsWith('.zip')) {
+            return { ok: false, error: 'install-not-zip' };
+        }
+
+        const read = readZipEntries(zipPath);
+        if (!read.ok) {
+            return { ok: false, error: read.error };
+        }
+        const { entries } = read;
+
+        const root = resolveArchiveRoot(entries);
+        if (!root.ok) {
+            return { ok: false, error: root.error };
+        }
+        const { rootDepth, manifestEntry } = root;
+
+        let manifest;
+        try {
+            manifest = JSON.parse(new TextDecoder().decode(manifestEntry.bytes));
+        } catch {
+            return { ok: false, error: 'install-invalid-manifest' };
+        }
+        const validation = validateManifest(manifest);
+        if (!validation.ok) {
+            return { ok: false, error: `install-invalid-manifest:${validation.errors.join('; ')}` };
+        }
+
+        const modId = validation.value.id;
+        const target = path.join(getUserModsDirectory(), modId);
+        const stagingRoot = path.join(getUserModsDirectory(), STAGING_DIRECTORY);
+        const suffix = `${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
+        const stagingDir = path.join(stagingRoot, `${modId}-${suffix}`);
+        const backupDir = path.join(stagingRoot, `${modId}-backup-${suffix}`);
+        let backupTaken = false;
+
+        const removeQuietly = (directory) => {
+            try {

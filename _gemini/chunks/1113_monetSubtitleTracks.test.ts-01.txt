@@ -1,0 +1,109 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { Line } from '@/types';
+import {
+    buildMonetLayoutCacheKey,
+    measureMonetLineLayout,
+    resolveMonetSubtitleTracks,
+    type MonetLineLayoutInputs,
+} from '@/components/visualizer/monet/monetLyricsModel';
+import {
+    SECONDARY_TRACK_FONT_WEIGHT_FALLBACK,
+    SECONDARY_TRACK_GAP_EM,
+    SECONDARY_TRACK_SIZE_FACTOR,
+} from '@/utils/lyrics/subtitleTrackStyle';
+
+// test/unit/visualizer/monetSubtitleTracks.test.ts
+// Locks Monet's dual subtitle rows (romanization + translation): track resolution, per-track measurement
+// and the layout cache key. Single-track numbers are pinned to what the pre-dual-row code produced.
+
+// Same per-character pretext heuristics as monetSettings.test.ts: 10px per char, so a 512px column
+// (520 - 8) wraps at 51 chars. Node has no canvas, so line heights fall back to the font-size multiples.
+vi.mock('@chenglou/pretext', () => ({
+    prepareWithSegments: (text: string) => ({ text }),
+    layoutWithLines: (prepared: { text?: string; }, maxWidth: number) => {
+        const text = prepared.text || ' ';
+        const charsPerLine = Math.max(1, Math.floor(maxWidth / 10));
+        const lineCount = Math.max(1, Math.ceil(text.length / charsPerLine));
+        return {
+            lines: Array.from({ length: lineCount }, () => ({
+                width: Math.min(text.length, charsPerLine) * 10,
+            })),
+        };
+    },
+    clearCache: () => undefined,
+}));
+
+vi.mock('@chenglou/pretext/rich-inline', () => ({
+    prepareRichInline: (items: { text: string; }[]) => ({ text: items.map(item => item.text).join('') }),
+    measureRichInlineStats: (prepared: { text?: string; }, maxWidth: number) => {
+        const text = prepared.text || ' ';
+        const charsPerLine = Math.max(1, Math.floor(maxWidth / 10));
+        return {
+            lineCount: Math.max(1, Math.ceil(text.length / charsPerLine)),
+            maxLineWidth: Math.min(text.length, charsPerLine) * 10,
+        };
+    },
+}));
+
+const TRANSLATION_FONT_PX = 18;
+const SECONDARY_FONT_PX = TRANSLATION_FONT_PX * SECONDARY_TRACK_SIZE_FACTOR;
+
+const makeLine = (extra: Partial<Line> = {}): Line => ({
+    startTime: 0,
+    endTime: 3,
+    fullText: 'A bright river',
+    words: [],
+    ...extra,
+});
+
+const measure = (
+    line: Line,
+    options: Partial<Parameters<typeof measureMonetLineLayout>[0]> = {},
+) => measureMonetLineLayout({
+    line,
+    status: 'active',
+    fontPx: 32,
+    translationFontPx: TRANSLATION_FONT_PX,
+    fontStack: 'Arial',
+    maxWidthPx: 520,
+    translationFontWeight: 500,
+    ...options,
+});
+
+const cacheInputs = (overrides: Partial<MonetLineLayoutInputs> = {}): MonetLineLayoutInputs => ({
+    fontPx: 32,
+    translationFontPx: TRANSLATION_FONT_PX,
+    fontStack: 'Arial',
+    translationFontStack: 'Arial',
+    fontWeight: 600,
+    translationFontWeight: 500,
+    secondaryTranslationFontWeight: 400,
+    maxWidthPx: 512,
+    subtitleContentMode: 'both',
+    ...overrides,
+});
+
+describe('resolveMonetSubtitleTracks', () => {
+    const both = makeLine({ romanization: 'ohayou', translation: '早安' });
+
+    it('stacks romanization above translation when both exist', () => {
+        expect(resolveMonetSubtitleTracks(both, 'both')).toEqual([
+            { role: 'romanization', text: 'ohayou' },
+            { role: 'translation', text: '早安' },
+        ]);
+    });
+
+    it('keeps only the romanization row when there is no translation', () => {
+        expect(resolveMonetSubtitleTracks(makeLine({ romanization: 'ohayou' }), 'both'))
+            .toEqual([{ role: 'romanization', text: 'ohayou' }]);
+    });
+
+    it('keeps only the translation row when there is no romanization', () => {
+        expect(resolveMonetSubtitleTracks(makeLine({ translation: '早安' }), 'both'))
+            .toEqual([{ role: 'translation', text: '早安' }]);
+    });
+
+    it('yields no rows when the line has neither', () => {
+        expect(resolveMonetSubtitleTracks(makeLine(), 'both')).toEqual([]);
+    });
+

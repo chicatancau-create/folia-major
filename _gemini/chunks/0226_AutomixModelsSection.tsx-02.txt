@@ -1,0 +1,91 @@
+    // the engine badge and the 表现模式 switch are computed from the same question, and a page that
+    // updated only its own half would be the "settings page lies" bug wearing a new hat.
+    const refresh = React.useCallback(async () => {
+        const next = await window.electron?.getAutomixModelStatus?.();
+        if (next) setStatus(next);
+        await refreshModelAvailability();
+    }, []);
+
+    React.useEffect(() => {
+        void refresh();
+        return window.electron?.onAutomixModelProgress?.((event) => {
+            setProgress(current => ({ ...current, [event.name]: event }));
+            if (event.status !== 'downloading') void refresh();
+        });
+    }, [refresh]);
+
+    const download = async (name: string) => {
+        setFailures(current => ({ ...current, [name]: [] }));
+        setScanResult(null);
+        const result = await window.electron?.downloadAutomixModel?.(name);
+        // Per-mirror reasons are kept and shown, not collapsed into "failed": which mirror was
+        // tried and what it said is what tells a listener whether to wait, switch network, or go
+        // to the netdisk.
+        if (result && !result.ok) setFailures(current => ({ ...current, [name]: result.skipped ?? [] }));
+        await refresh();
+    };
+
+    const scan = async () => {
+        setScanning(true);
+        setScanResult(null);
+        try {
+            const found = await window.electron?.scanForAutomixModels?.();
+            let installed = 0;
+            for (const hit of found?.found ?? []) {
+                const result = await window.electron?.installAutomixModel?.(hit.name, hit.path);
+                if (result?.ok) installed += 1;
+            }
+            setScanResult(installed > 0
+                ? t('options.modelScanFound', { count: installed })
+                : t('options.modelScanNone'));
+            await refresh();
+        } finally {
+            setScanning(false);
+        }
+    };
+
+    const chooseDirectory = async () => {
+        await window.electron?.chooseModelsDirectory?.();
+        await refresh();
+    };
+
+    const removeAll = async () => {
+        setRemoveOpen(false);
+        setFailures({});
+        const result = await window.electron?.removeAllAutomixModels?.();
+        // A copy in the installer's own read-only directory can't be deleted; the page then
+        // correctly goes on saying 已安装 off it, so that failure is reported rather than read
+        // as the button having done nothing.
+        setScanResult(result && !result.ok
+            ? t('options.modelRemoveFailed', { what: result.failed.map(f => f.name).join(', ') })
+            : t('options.modelRemoveDone', { size: megabytes(result?.freed ?? 0) }));
+        await refresh();
+    };
+
+    const resetDirectory = async () => {
+        await window.electron?.resetModelsDirectory?.();
+        await refresh();
+    };
+
+    // The "copied" state clears itself so a second copy can be confirmed too: a button stuck on
+    // "copied" leaves a listener who re-copies unable to tell whether the click did anything.
+    const copyCode = (code: string) => {
+        void navigator.clipboard?.writeText(code).then(() => {
+            console.log('[Models] extraction code copied to the clipboard');
+            setCopiedCode(code);
+            window.setTimeout(() => setCopiedCode(current => (current === code ? null : current)), 1600);
+        }).catch((error: unknown) => {
+            console.warn('[Models] could not copy the extraction code', error);
+        });
+    };
+
+    if (!status) return null;
+
+    const anyFailed = Object.values(failures).some(list => list.length > 0);
+    const manualLinks = (status.manual?.links ?? []).filter(link => link.url.trim());
+
+    return (
+        <div id="automix-models" className="rounded-lg border px-3 py-3 space-y-3" style={{ borderColor }}>
+            <div>
+                <div className="text-sm font-medium" style={{ color: 'var(--text-primary)' }}>
+                    {t('options.modelsTitle')}

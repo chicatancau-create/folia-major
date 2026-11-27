@@ -1,0 +1,79 @@
+        const urls = fetchMock.mock.calls.map(call => new URL(call[0]));
+        expect(urls.map(url => url.pathname)).toEqual([
+            '/getMusicPlay/song-mid',
+            '/getSongListDetail/9757480713',
+            '/getSongInfo/song-mid/42',
+        ]);
+        expect(urls[0].searchParams.get('quality')).toBe('flac');
+        expect(urls[0].searchParams.get('songmid')).toBeNull();
+        expect(urls[1].searchParams.get('disstid')).toBeNull();
+        expect(urls[2].searchParams.get('songid')).toBeNull();
+    });
+
+    it('reads the favourite albums from the paged user route', async () => {
+        const fetchMock = vi.fn().mockImplementation(async () => Response.json({ code: 200 }));
+        vi.stubGlobal('fetch', fetchMock);
+        const { requestQq } = await import('@/services/onlineMusic/qqTransport');
+
+        await requestQq('user_albums', { offset: 20, limit: 20 });
+
+        const url = new URL(fetchMock.mock.calls[0][0]);
+        expect(url.pathname).toBe('/user/albums');
+        expect(url.searchParams.get('offset')).toBe('20');
+        expect(url.searchParams.get('limit')).toBe('20');
+    });
+
+    // 专辑 / 歌手路由虽然声明了路径参数，但 controller 只读 `ctx.query`，
+    // 走路径参数会被静默忽略，上游只会回 400。
+    it('sends every album and artist identifier as a query parameter instead of a path segment', async () => {
+        const fetchMock = vi.fn().mockImplementation(async () => Response.json({ code: 200 }));
+        vi.stubGlobal('fetch', fetchMock);
+        const { requestQq } = await import('@/services/onlineMusic/qqTransport');
+
+        await requestQq('album_info', { albummid: '0016l2F430zMux' });
+        await requestQq('artist_albums', { singermid: '0025NhlN2yWrP4', limit: 20, page: 40 });
+        await requestQq('artist_songs', { singermid: '0025NhlN2yWrP4', limit: 20, page: 3 });
+
+        const urls = fetchMock.mock.calls.map(call => new URL(call[0]));
+        expect(urls.map(url => url.pathname)).toEqual([
+            '/getAlbumInfo',
+            '/getSingerAlbum',
+            '/getSingerHotsong',
+        ]);
+        expect(urls[0].searchParams.get('albummid')).toBe('0016l2F430zMux');
+        expect(urls[1].searchParams.get('singermid')).toBe('0025NhlN2yWrP4');
+        expect(urls[1].searchParams.get('limit')).toBe('20');
+        expect(urls[1].searchParams.get('page')).toBe('40');
+        expect(urls[2].searchParams.get('singermid')).toBe('0025NhlN2yWrP4');
+        expect(urls[2].searchParams.get('page')).toBe('3');
+    });
+
+    // 被上游拒收时 HTTP 仍是 200，状态码只在响应体里。放过它的代价是人工验收看到的那个现象：
+    // 专辑页与歌手页全空，日志里没有任何一条错误，只能靠抓包才知道 id 传错了类型。
+    it('surfaces an upstream rejection that arrives as HTTP 200', async () => {
+        // 每次都新建 Response：body 只能读一次，复用同一个实例第二次会读成空。
+        const fetchMock = vi.fn().mockImplementation(async () => Response.json({
+            response: { code: 1101, subcode: 1101, message: 'para error!' },
+        }));
+        vi.stubGlobal('fetch', fetchMock);
+        const { requestQq } = await import('@/services/onlineMusic/qqTransport');
+
+        await expect(requestQq('album_info', { albummid: '88971' })).rejects.toMatchObject({
+            code: 'invalid-response',
+            message: expect.stringContaining('1101'),
+        });
+        await expect(requestQq('album_info', { albummid: '88971' })).rejects.toThrow(/para error!/);
+    });
+
+    // 两条歌手路由的外层 code 恒为 0，真正的状态藏在 `response.singer.code` 里。
+    it('surfaces a singer rejection nested below an all-clear envelope', async () => {
+        const fetchMock = vi.fn()
+            .mockResolvedValueOnce(Response.json({
+                response: { code: 0, singer: { code: 400, data: { songlist: [] } } },
+            }))
+            .mockResolvedValueOnce(Response.json({
+                response: { code: 0, singer: { code: 104400, data: { albumList: [], total: 0 } } },
+            }));
+        vi.stubGlobal('fetch', fetchMock);
+        const { requestQq } = await import('@/services/onlineMusic/qqTransport');
+

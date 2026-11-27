@@ -1,0 +1,110 @@
+            direction: 'inside-out',
+            playerState: 'PAUSED',
+            positionMs: 2000,
+        });
+    });
+
+    it('rejects unsupported player control actions and forwards allowed ones', async () => {
+        const receivedControls: any[] = [];
+        const context = await withStageApi({
+            autoCompleteControl: true,
+            onControlRequest: payload => receivedControls.push(payload),
+        });
+        activeCleanups.push(context.cleanup);
+
+        const unsupportedResponse = await fetch(`${context.baseUrl}/stage/player/control`, {
+            method: 'POST',
+            headers: {
+                Authorization: `Bearer ${context.token}`,
+                'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ action: 'next' }),
+        });
+        expect(unsupportedResponse.status).toBe(409);
+
+        publishNormalPlayerSnapshot(context.stageApi);
+        const invalidSeekResponse = await fetch(`${context.baseUrl}/stage/player/control`, {
+            method: 'POST',
+            headers: {
+                Authorization: `Bearer ${context.token}`,
+                'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ action: 'seek' }),
+        });
+        expect(invalidSeekResponse.status).toBe(400);
+        const invalidSeekPayload = await invalidSeekResponse.json();
+        expect(invalidSeekPayload).toMatchObject({
+            code: 'INVALID_STAGE_PLAYER_SEEK_POSITION',
+        });
+        expect(receivedControls).toHaveLength(0);
+
+        const response = await fetch(`${context.baseUrl}/stage/player/control`, {
+            method: 'POST',
+            headers: {
+                Authorization: `Bearer ${context.token}`,
+                'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ action: 'seek', positionMs: 5000 }),
+        });
+        const payload = await response.json();
+        expect(payload).toMatchObject({
+            domain: 'player-playback',
+            direction: 'outside-in',
+            accepted: true,
+            action: 'seek',
+        });
+        expect(receivedControls[0]).toMatchObject({
+            action: 'seek',
+            positionMs: 5000,
+        });
+    });
+
+    it('reads and forwards player queue operations', async () => {
+        const receivedQueueRequests: any[] = [];
+        const context = await withStageApi({
+            autoCompleteQueue: true,
+            onQueueRequest: payload => receivedQueueRequests.push(payload),
+        });
+        activeCleanups.push(context.cleanup);
+        const queueItems = buildStageQueueItems(3);
+        publishNormalPlayerSnapshot(context.stageApi, {
+            queue: {
+                currentIndex: 1,
+                items: queueItems,
+            },
+        });
+
+        const getResponse = await fetch(`${context.baseUrl}/stage/player/queue?offset=1&limit=1`, {
+            headers: { Authorization: `Bearer ${context.token}` },
+        });
+        const getPayload = await getResponse.json();
+        expect(getPayload).toMatchObject({
+            domain: 'player-playback',
+            direction: 'inside-out',
+            queue: {
+                currentIndex: 1,
+                length: 3,
+                offset: 1,
+                limit: 1,
+                returned: 1,
+                hasMore: true,
+                nextOffset: 2,
+                items: [{
+                    id: '43',
+                    queueItemId: 'netease:43:1',
+                }],
+            },
+        });
+
+        const emptyWindowResponse = await fetch(`${context.baseUrl}/stage/player/queue?offset=99&limit=1`, {
+            headers: { Authorization: `Bearer ${context.token}` },
+        });
+        const emptyWindowPayload = await emptyWindowResponse.json();
+        expect(emptyWindowPayload.queue).toMatchObject({
+            length: 3,
+            offset: 3,
+            returned: 0,
+            hasMore: false,
+            items: [],
+        });
+

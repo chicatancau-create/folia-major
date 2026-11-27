@@ -1,0 +1,107 @@
+        : chooseNaturalBlockVariant(line, index, total)
+);
+
+const chooseFontPx = (
+    line: Line,
+    variant: 'body' | 'hero',
+    width: number,
+    lyricsFontScale: number,
+    densityScale: number,
+) => {
+    const graphemeCount = Math.max(countRenderableGraphemes(line.fullText), 1);
+    const density = graphemeCount + line.words.length * 1.4;
+    const base = variant === 'hero'
+        ? width / Math.max(Math.sqrt(density) * 1.5, 4.5)
+        : width / Math.max(Math.sqrt(density) * 2.25, 7);
+
+    const scaled = base * lyricsFontScale * densityScale;
+    return variant === 'hero'
+        ? clamp(scaled, 24, 54)
+        : clamp(scaled, 14, 28);
+};
+
+export const buildLayoutCacheKey = (
+    lines: Line[],
+    viewport: ViewportSize,
+    layoutTheme: Pick<Theme, 'name' | 'fontStyle' | 'fontFamily' | 'fontFamilyStack' | 'fontWeight'>,
+    lyricsFontScale: number,
+    fumeTuning: FumeTuning,
+) => {
+    // Layout cache key intentionally ignores short-lived playback state.
+    // Only geometry-affecting inputs should invalidate the whole article layout.
+    let linesHash = 2166136261;
+    for (const line of lines) {
+        const lineKey = `${line.startTime}:${line.endTime}:${line.fullText}:${line.words.length}:${line.isChorus ? 1 : 0}`;
+        linesHash ^= hashString(lineKey);
+        linesHash = Math.imul(linesHash, 16777619);
+    }
+
+    return [
+        Math.round(viewport.width),
+        Math.round(viewport.height),
+        layoutTheme.fontStyle,
+        layoutTheme.fontFamily ?? '',
+        layoutTheme.fontFamilyStack?.join(',') ?? '',
+        layoutTheme.fontWeight ?? 'auto',
+        layoutTheme.name,
+        lyricsFontScale.toFixed(4),
+        fumeTuning.heroScale.toFixed(4),
+        lines.length,
+        linesHash >>> 0,
+    ].join('|');
+};
+
+function buildArticleLayoutAttempt(
+    lines: Line[],
+    viewport: ViewportSize,
+    layoutTheme: Pick<Theme, 'name' | 'fontStyle' | 'fontFamily' | 'fontFamilyStack' | 'fontWeight'>,
+    lyricsFontScale: number,
+    fumeTuning: FumeTuning,
+    options: FumeLayoutAttemptOptions & { mode: 'measure' },
+): FumeArticleLayoutMetrics | null;
+function buildArticleLayoutAttempt(
+    lines: Line[],
+    viewport: ViewportSize,
+    layoutTheme: Pick<Theme, 'name' | 'fontStyle' | 'fontFamily' | 'fontFamilyStack' | 'fontWeight'>,
+    lyricsFontScale: number,
+    fumeTuning: FumeTuning,
+    options: FumeLayoutAttemptOptions & { mode?: 'render' },
+): FumeArticleLayout | null;
+function buildArticleLayoutAttempt(
+    lines: Line[],
+    viewport: ViewportSize,
+    layoutTheme: Pick<Theme, 'name' | 'fontStyle' | 'fontFamily' | 'fontFamilyStack' | 'fontWeight'>,
+    lyricsFontScale: number,
+    fumeTuning: FumeTuning,
+    options: FumeLayoutAttemptOptions,
+): FumeArticleLayout | FumeArticleLayoutMetrics | null {
+    if (viewport.width <= 0 || viewport.height <= 0 || lines.length === 0) {
+        return null;
+    }
+
+    const {
+        paperWidth,
+        viewportHeight,
+        columns,
+        gap,
+        densityScale,
+        seedKey,
+        mode = 'render',
+        timing,
+    } = options;
+    const shouldBuildRenderDetails = mode === 'render';
+    const horizontalMargin = Math.max(viewport.width * 0.86, 280);
+    const verticalMargin = Math.max(viewport.height * 0.82, 220);
+    const columnWidth = (paperWidth - gap * (columns - 1)) / columns;
+    const fontFamily = resolveThemeFontStack(layoutTheme);
+    // Empty lines do not help the article layout.
+    // Also shuffle placement order deterministically so the paper feels composed rather than strictly chronological.
+    const filteredLines = lines
+        .map((line, index) => ({ line, index }))
+        .filter(entry => entry.line.fullText.trim().length > 0)
+        .sort((left, right) => {
+            const leftSeed = seeded(`${seedKey}:${left.index}:${left.line.fullText}`);
+            const rightSeed = seeded(`${seedKey}:${right.index}:${right.line.fullText}`);
+            return leftSeed - rightSeed;
+        });
+

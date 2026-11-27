@@ -1,0 +1,66 @@
+        const frame = resolved ? resolved.frame : getFrame([], 0);
+        const R = frame.right;
+        const U = frame.up;
+        const F = frame.forward;
+
+        // A shot held far past its line resolves back to a clean frame on the lyric it is showing (see
+        // resolveHoldSettle): the excursion, the truck and the look offset all release together, so an
+        // instrumental gets one slow settling move instead of a frozen pose with the line off the edge.
+        const settle = line ? resolveHoldSettle(now - getLineRenderEndTime(line)) : 1;
+
+        // Read-head = the line's ACTUAL text position (path anchor + placement offsets) + the lateral
+        // truck that follows the sung word.
+        const truck = resolveReadHeadTruck(wordProgress, activeLineWidthRef.current, visibleHalf) * settle;
+        const headR = placement.offsetR + truck;
+        const headU = placement.offsetU;
+        const baseX = frame.position.x + R.x * headR + U.x * headU;
+        const baseY = frame.position.y + R.y * headR + U.y * headU;
+        const baseZ = frame.position.z + R.z * headR + U.z * headU;
+
+        // Shot offset (local right/up/back) + faint idle drift, composed with the frame into a world pose.
+        // Seed + LOCAL index (not global) so the shot handedness matches this song's formation build.
+        const shotSeed = resolved?.segment.seed;
+        const shot = resolveShotOffset(shotKind, {
+            progress,
+            wordProgress,
+            hero: DIORAMA_HERO_DISTANCE,
+            lift: DIORAMA_CAMERA_LIFT,
+            seed: shotSeed,
+            lineIndex: resolved?.localIndex ?? 0,
+            // moveScale IS the excursion away from the neutral trailing pose, so the settle rides it.
+            moveScale: motion.moveScale * settle,
+        });
+        const drift = resolveCameraDrift(now, shotSeed, motion.driftScale);
+        const offRight = shot.right + drift.swayX;
+        const offUp = shot.up + drift.swayY + drift.lift;
+        const offBack = shot.back + drift.dist;
+        const poseX = baseX + R.x * offRight + U.x * offUp - F.x * offBack;
+        const poseY = baseY + R.y * offRight + U.y * offUp - F.y * offBack;
+        const poseZ = baseZ + R.z * offRight + U.z * offUp - F.z * offBack;
+
+        // ── Cinematic transition flight (flavours the normal follow, never replaces it) ────────────
+        // On an epoch bump (song change / loop) `pose` now belongs to the incoming corridor far away.
+        // Instead of a rigid path that ignores the live target, the flight FLAVOURS the normal follow for
+        // TRANSITION_DURATION: it suppresses the seek-snap (the big jump is flown, not cut), stretches the
+        // smooth-time to a slow sweep that eases back to normal, and adds a decaying perpendicular ARC +
+        // BANK + aim SWEEP. Because the underlying move stays a SmoothDamp toward the LIVE pose, a song that
+        // is already singing (its read-head stepping forward mid-flight) is tracked smoothly - no juddering
+        // toward a stale target, no snap onto the current lyric at the end, no fixed path to go stale.
+        const flight = flightRef.current;
+        if (transitionEpoch !== flight.epoch && transitionEpoch > 0) {
+            flight.epoch = transitionEpoch;
+            flight.flying = true;
+            flight.start = state.clock.elapsedTime;
+            _flightTo.set(poseX, poseY, poseZ);
+            const perp = flightPerp(posRef.current, _flightTo);
+            flight.perp.set(perp.x, perp.y, perp.z);
+            flight.side = flightSide(shotSeed, transitionEpoch);
+            flight.flightLen = posRef.current.distanceTo(_flightTo);
+        }
+        let flying = false;
+        let te = 1;
+        if (flight.flying) {
+            te = (state.clock.elapsedTime - flight.start) / TRANSITION_DURATION;
+            if (te >= 1) flight.flying = false;
+            else flying = true;
+        }

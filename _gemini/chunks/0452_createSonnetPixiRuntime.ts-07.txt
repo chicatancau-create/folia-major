@@ -1,0 +1,82 @@
+     * Advances the wall-clock dissolve by one frame. The cover is a plain full-bleed rect added
+     * above every container - not a filter - so it cannot interact with the per-scene blur and
+     * glitch filters, and the frame is never transparent at any point of the swap.
+     */
+    private advanceSongSwap() {
+        const swap = this.songSwap;
+        if (!swap) return;
+        const progress = (performance.now() - swap.startedAt) / SONNET_SONG_SWAP_MS;
+        if (swap.pending && swap.pendingIcons && !swap.staged && progress >= SONNET_SWAP_STAGE_PROGRESS) {
+            // Built here, not at the commit: this is one scene's worth of layout and glyph
+            // rasterisation, and the frame it costs is spent with the cover most of the way in
+            // rather than on the frame the listener is looking at the new song on.
+            const index = findSonnetParagraphIndexAtTime(
+                swap.pending.program,
+                this.options.currentTime.get(),
+            );
+            if (index >= 0 && index < swap.pending.program.paragraphs.length) {
+                const scene = this.buildScene(swap.pending, swap.pendingIcons.textures, index);
+                scene.container.visible = false;
+                this.sceneContainer.addChild(scene.container);
+                swap.staged = { scene, index };
+            }
+        }
+        if (swap.pending && swap.pendingIcons && progress >= 0.5) {
+            this.commitSongContext(swap.pending, swap.pendingIcons, swap.staged);
+            swap.pending = null;
+            swap.pendingIcons = null;
+            swap.staged = null;
+        }
+        if (progress >= 1) {
+            this.settleSongSwap();
+            return;
+        }
+
+        if (!this.swapCover) {
+            this.swapCover = new this.pixi.Graphics();
+            // Added last, so it sits above the scene, credits and overlay containers.
+            this.app.stage.addChild(this.swapCover);
+        }
+        const cover = this.swapCover;
+        // 0 -> 1 -> 0 across the dissolve, opaque exactly where the commit lands.
+        cover.alpha = 1 - Math.abs(progress * 2 - 1);
+        cover.clear();
+        cover
+            .rect(0, 0, this.lastWidth, this.lastHeight)
+            .fill({ color: this.pixi.Color.shared.setValue(this.options.theme.backgroundColor).toNumber() });
+    }
+
+    /** Reads a mod modulation key, falling back to 1 so the frame is unchanged when absent. */
+    private readonly mod = (key: string): number => readSonnetModulation(this.options.modulation, key);
+
+    /**
+     * Applies a settings change to the live runtime. Every scene is rebuilt against the new
+     * tuning, but the WebGL context, the canvas and the icon textures stay; the settings that
+     * shape those (`textureResolution`, `showOnlyText`, `showBackgroundDecor`) are part of the
+     * host's rebuild key instead.
+     */
+    setTuning(tuning: SonnetTuning) {
+        if (this.destroyed || this.options.tuning === tuning) return;
+        this.options.tuning = tuning;
+        // Staged against the old tuning, so it can no longer be adopted.
+        if (this.songSwap?.staged) {
+            this.destroyScene(this.songSwap.staged.scene);
+            this.songSwap.staged = null;
+        }
+        this.clearScenes();
+        // Before the first resize pass there is nothing sized to redraw; the install pass
+        // draws both against real dimensions.
+        if (this.lastWidth > 0 && this.lastHeight > 0) {
+            this.drawCredits(this.lastWidth, this.lastHeight);
+            this.drawOverlay(this.lastWidth, this.lastHeight);
+        }
+        if (this.options.paused) this.renderOnce();
+    }
+
+    /** Hot-swaps the modulation map every time a mod slider moves, without recreating the Pixi context. */
+    setModulation(modulation: Record<string, number>) {
+        if (this.destroyed) return;
+        this.options.modulation = modulation;
+        if (this.options.paused) this.renderOnce();
+    }
+

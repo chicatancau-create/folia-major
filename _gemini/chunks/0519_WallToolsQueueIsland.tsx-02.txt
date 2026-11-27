@@ -1,0 +1,87 @@
+        () => !readOnly && canSaveQueueAsLocalPlaylist(currentSong, playQueue),
+        [currentSong, playQueue, readOnly],
+    );
+
+    const listRef = useListRef(null);
+    const frameRef = useRef<HTMLDivElement>(null);
+    // 列表的像素高度：自己量列表外框（窗口矮时浮岛会被压缩），以数字交给 react-window——它拿到的是确定的高度，
+    // 打开那一帧的居中滚动就不会落在「还没量完、高度当 0」的那一刻。量到之前先用按行数算出的理想高度。
+    const [measuredListHeight, setMeasuredListHeight] = useState<number | null>(null);
+    const [announcement, setAnnouncement] = useState({ text: '', nonce: 0 });
+
+    // 行动作与按键处理读这里（身份稳定的 actions 对象，行不因为它重渲染）。
+    const latest = useRef({ playQueue, host, readOnly, currentIndex, currentSongKey, playingSongKey, t });
+    latest.current = { playQueue, host, readOnly, currentIndex, currentSongKey, playingSongKey, t };
+
+    /** 第 index 行是不是正在播放（显示的那首或内部 currentSong）：这两行不能移除、不能「下一首播放」。 */
+    const isPlayingRow = useCallback((index: number) => {
+        const song = latest.current.playQueue[index];
+        if (!song) return false;
+        const key = getPlaybackSongKey(song);
+        return key === latest.current.currentSongKey || key === latest.current.playingSongKey;
+    }, []);
+
+    /** 播报一句（每次换一个子节点，同一句连说两次读屏也会再读）。 */
+    const announce = useCallback((text: string) => {
+        setAnnouncement(previous => ({ text, nonce: previous.nonce + 1 }));
+    }, []);
+
+    /** 把第 index 行滚进视口并把焦点放到它的主按钮上（那一行可能要等滚动后才挂载，最多再等两帧）。 */
+    const focusRow = useCallback((index: number) => {
+        const list = listRef.current;
+        if (!list || index < 0 || index >= latest.current.playQueue.length) return;
+        list.scrollToRow({ index, align: 'auto', behavior: 'instant' });
+        let attempts = 3;
+        const tryFocus = () => {
+            const button = list.element?.querySelector<HTMLButtonElement>(`[data-queue-index="${index}"] .lattice-tools-island-song`);
+            if (button) button.focus({ preventScroll: true });
+            else if (--attempts > 0) requestAnimationFrame(tryFocus);
+        };
+        requestAnimationFrame(tryFocus);
+    }, [listRef]);
+
+    const moveSong = useCallback((from: number, to: number) => {
+        const { host: currentHost, t: translate, readOnly: locked } = latest.current;
+        // 拖拽 / Alt+↑↓ 提交的这一刻再查一次：拖到一半外部舞台接管了播放，就不再改队列。
+        if (locked) return;
+        currentHost.moveQueueSong(from, to);
+        announce(translate('wallTools.queueMoved', { position: to + 1 }));
+    }, [announce]);
+
+    const keyAt = useCallback((index: number) => {
+        const song = latest.current.playQueue[index];
+        return song ? getPlaybackSongKey(song) : null;
+    }, []);
+
+    const reorder = useQueueDragReorder({
+        captureRef: frameRef,
+        getScrollElement: () => listRef.current?.element ?? null,
+        rowCount: playQueue.length,
+        keyAt,
+        onDrop: moveSong,
+    });
+    const { drag, beginDrag, ghostRef, cancel: cancelDrag, isDragging } = reorder;
+
+    /** 行上的按键：Enter 播放、↑↓ 移焦、Alt+↑↓ 挪一位、Delete 移除；用掉的都 preventDefault。 */
+    const handleRowKeyDown = useCallback((index: number, event: ReactKeyboardEvent<HTMLButtonElement>) => {
+        if (event.nativeEvent.isComposing || event.ctrlKey || event.metaKey) return;
+        const { playQueue: queue, host: currentHost, readOnly: locked } = latest.current;
+        const { key, altKey, shiftKey } = event;
+        if (key === 'Enter' && !altKey && !shiftKey) {
+            event.preventDefault();
+            const song = queue[index];
+            if (song) currentHost.playQueueSong(song);
+            return;
+        }
+        if ((key === 'ArrowUp' || key === 'ArrowDown') && !shiftKey) {
+            event.preventDefault();
+            const target = index + (key === 'ArrowUp' ? -1 : 1);
+            if (target < 0 || target >= queue.length) return;
+            if (altKey) {
+                if (locked) return;
+                moveSong(index, target);
+            }
+            focusRow(target);
+            return;
+        }
+        if (key === 'Delete') {

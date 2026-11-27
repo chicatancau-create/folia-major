@@ -1,0 +1,79 @@
+    for (let frame = 0; frame < frames; frame += 1) {
+        if (check()) return true;
+        await nextFrame();
+    }
+    return check();
+};
+// GridMap 标题按钮：打开 / 关闭侧面板（批量面板或隐藏管理面板）。
+const titleButton = (): HTMLButtonElement | null => (
+    firstHostElement(gridMapFiber())?.querySelector<HTMLButtonElement>('button[class*="group/grid-title"]') ?? null
+);
+const isPanelOpen = () => Boolean(batchPanelProps()) || Boolean(panelButton('home.hidePlaylists') || panelButton('home.finishHidingPlaylists'));
+const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+// ---- 目录命令：真实的命令定义，配一个只有 scope 与 t 的 context（目录命令只用到这两样） ----
+const DIRECTORY_COMMANDS = COMMAND_PALETTE_COMMANDS.filter(command => command.scope === 'directory-surface');
+const directoryCommandContext = (): CommandPaletteContext => ({
+    scope: {
+        view: useAppViewStore.getState().view,
+        filter: useAppViewStore.getState().commandFilter,
+        grid: useGridSurfaceStore.getState().gridSurface,
+        directory: useLibraryDirectorySurfaceStore.getState().directorySurface,
+    },
+    shared: { t: (key: string, fallback?: string) => i18n.t(key, { defaultValue: fallback }) },
+}) as unknown as CommandPaletteContext;
+
+/** 安装 `window.__homeProbe`，返回卸载函数。 */
+export const installHomeProbeApi = (bindings: HarnessBindings): (() => void) => {
+    const api: HomeProbeApi = {
+        ...bindings,
+        // 模拟重启：隐藏 store 是模块级状态，重挂载不会重读存储；先从 localStorage 重读一遍，
+        // 「重启后仍隐藏」断言的才是持久化的那份。
+        remount: () => {
+            useHiddenCollectionsStore.getState().hydrate();
+            useNavidromeHomeSectionStore.getState().hydrate();
+            bindings.remount();
+        },
+        suite: () => useLibrarySuiteStore.getState().suite,
+        homeSuite,
+        suites: () => listLibrarySuites().map(suite => suite.id),
+        // 与 DEV 浮层在首页上点到的同一条：switchLibrarySuite（首页没有集合会话要冲刷）。
+        setSuite: suiteId => switchLibrarySuite('home', suiteId),
+        chrome: () => {
+            const handle = useLibrarySuiteChromeStore.getState().chrome;
+            if (!handle) return null;
+            const declared = getLibrarySuite(handle.suiteId)?.chromeActions ?? [];
+            return { suiteId: handle.suiteId, available: declared.map(action => action.id).filter(id => handle.isAvailable(id)) };
+        },
+        runChrome: actionId => useLibrarySuiteChromeStore.getState().chrome?.run(actionId) ?? false,
+        setPlayQueue: playbackKeys => setPlayQueue(playbackKeys.map(probeOnlineSong)),
+        setNowPlaying: (playbackKey, playing = true) => {
+            setCurrentSong(playbackKey ? probeOnlineSong(playbackKey) : null);
+            setPlayerState(playbackKey ? (playing ? PlayerState.PLAYING : PlayerState.PAUSED) : PlayerState.IDLE);
+        },
+        setEntryView: view => usePlaybackEntryViewStore.getState().setPlaybackEntryView(view),
+        setWallToolsHost: setProbeWallToolsHost,
+        volume: () => {
+            const { volume, isMuted } = useAudioSettingsStore.getState();
+            return { volume, isMuted };
+        },
+        paletteRequest: () => {
+            const { seq, kind } = useAppViewStore.getState().commandPaletteRequest;
+            return { seq, kind };
+        },
+
+        tabs: readTabs,
+        tab: () => useSearchNavigationStore.getState().homeViewTab as HomeTabKey,
+        setTab: tab => useSearchNavigationStore.getState().setHomeViewTab(tab as HomeViewTab),
+        sections: () => (listState()?.sections ?? []).map(section => ({ id: section.id, active: section.active })),
+        setSection: id => homeList()?.setSection(id) ?? false,
+        items: () => {
+            const state = listState();
+            if (!state) return [];
+            const hiddenIds = currentHiddenIds();
+            return state.items.map(item => ({
+                id: asId(item.id),
+                name: nameOf(item.name),
+                type: item.type,
+                trackCount: item.trackCount,
+                trackIds: item.trackIds,

@@ -1,0 +1,93 @@
+        const { saveToCache } = await import(dbModulePath);
+        await saveToCache('last_song', songs[0]);
+        await saveToCache('last_queue', songs);
+    }, queue);
+    await page.reload();
+    await waitForAppMounted(page);
+    await page.waitForTimeout(1800);
+    // 全局键盘监听比首屏晚装上一拍，定长 sleep 只是赌它已经装好了。反复敲直到面板真的响应。
+    await expect.poll(async () => {
+        await page.keyboard.press('Control+P');
+        return page.getByTestId('command-palette-panel').count();
+    }).toBeGreaterThan(0);
+};
+
+test('steps lyric modes with the arrows and opens the full list from the name', async ({ page }) => {
+    await openControlsTab(page);
+    expect(await readVisualizerMode(page)).toBe('classic');
+
+    // 右箭头逐个前进：注册表顺序里 classic 的下一个。
+    const lyricRow = page.locator('div.space-y-1 > div').first();
+    await lyricRow.getByRole('button', { name: '歌词样式 +' }).click();
+    await page.waitForTimeout(200);
+    expect(await readVisualizerMode(page)).toBe('cadenza');
+
+    // 左箭头回到原处。
+    await lyricRow.getByRole('button', { name: '歌词样式 −' }).click();
+    await page.waitForTimeout(200);
+    expect(await readVisualizerMode(page)).toBe('classic');
+
+    // 点名称展开完整列表，并且底部有「更多设置」入口。
+    await lyricRow.getByRole('button', { name: '歌词样式', exact: true }).click();
+    const list = page.getByRole('listbox', { name: '歌词样式' });
+    await expect(list).toBeVisible();
+    await expect(list.getByRole('option')).toHaveCount(14);
+    await expect(list.getByRole('option', { name: '静止' })).toBeVisible();
+    await expect(page.getByText('更多设置', { exact: true })).toBeVisible();
+
+    await list.getByRole('option', { name: '云阶' }).click();
+    await page.waitForTimeout(200);
+    expect(await readVisualizerMode(page)).toBe('partita');
+});
+
+test('shows the word segmentation button only for the modes built from word splits', async ({ page }) => {
+    await openControlsTab(page);
+    expect(await readVisualizerMode(page)).toBe('classic');
+
+    const lyricRow = page.locator('div.space-y-1 > div').first();
+    const segmentationButton = lyricRow.getByRole('button', { name: '歌词分词调整' });
+
+    // classic 在注册表里标了 usesWordSegmentation。
+    await expect(segmentationButton).toBeVisible();
+
+    // 步到 cadenza —— 它是逐 grapheme 的，分词结果对它没有影响，按钮必须消失。
+    await lyricRow.getByRole('button', { name: '歌词样式 +' }).click();
+    await page.waitForTimeout(200);
+    expect(await readVisualizerMode(page)).toBe('cadenza');
+    await expect(segmentationButton).toBeHidden();
+
+    // 回到 classic 再出现，确认它跟着模式走而不是一次性渲染。
+    await lyricRow.getByRole('button', { name: '歌词样式 −' }).click();
+    await page.waitForTimeout(200);
+    await expect(segmentationButton).toBeVisible();
+
+    // 点它打开命令面板里那条命令的 surface，而不是另开一个弹窗。
+    await segmentationButton.click();
+    await expect(page.getByTestId('command-palette-panel')).toBeVisible();
+    await expect(page.getByTestId('command-palette-panel').getByText('当前没有可分词的歌词')).toBeVisible();
+});
+
+test('lifts the open right panel with the configured bottom bar baseline', async ({ page }) => {
+    const bottomBarOffset = 152;
+    await openPlayerPage(page, bottomBarOffset);
+    await page.getByTestId('panel-toggle').locator('button').last().click();
+
+    const panel = page.getByTestId('unified-panel-surface');
+    await expect(panel).toBeVisible();
+    const box = await panel.boundingBox();
+    const viewport = page.viewportSize();
+    expect(box).not.toBeNull();
+    expect(viewport).not.toBeNull();
+
+    // 桌面端面板保留原来的 8px 下边距，但基线和底栏共用同一个实时偏移。
+    expect(viewport!.height - box!.y - box!.height).toBeCloseTo(bottomBarOffset + 8, 0);
+    // 抬高时同步收缩滚动面板，不能把顶部推出视口。
+    expect(box!.y).toBeGreaterThanOrEqual(48);
+});
+
+test('keeps the lyric offset reset clear of the open-panel close button', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await openOnlineLyricsTab(page);
+
+    const offsetInput = page.getByRole('spinbutton', { name: 'Timeline Offset' });
+    const resetButton = page.getByRole('button', { name: 'Reset timeline offset' });

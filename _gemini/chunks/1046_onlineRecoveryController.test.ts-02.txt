@@ -1,0 +1,74 @@
+    return { promise, finish };
+};
+
+describe('online playback recovery bounds', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        loadAudioSourceMock.mockReset();
+    });
+
+    it('keys retries on the media path so a re-minted stream token cannot restart the loop', () => {
+        expect(getOnlineRecoveryKey(streamUrl('one'))).toBe(getOnlineRecoveryKey(streamUrl('two')));
+        expect(getOnlineRecoveryKey(streamUrl('one')))
+            .toBe('http://isure.stream.qqmusic.qq.com/M800004Th6td4LaoZs004Th6td4LaoZs.mp3');
+        expect(getOnlineRecoveryKey('blob:folia/abc')).toBe('blob:folia/abc');
+        expect(getOnlineRecoveryKey(null)).toBeNull();
+    });
+
+    it('refuses a second recovery for the same media file after the refreshed URL also fails', async () => {
+        const firstUrl = streamUrl('one');
+        const { controller } = createController(firstUrl);
+        loadAudioSourceMock.mockResolvedValue({ kind: 'ok', audioSrc: streamUrl('two') });
+
+        await expect(controller.recoverOnlinePlaybackSource({ failedSrc: firstUrl, autoplay: true }))
+            .resolves.toEqual({ status: 'recovered' });
+        // The refreshed URL fails too. Before this guard the differing vkey made it look brand new,
+        // so the error -> refresh -> error cycle never reached skipAfterPlaybackFailure().
+        await expect(controller.recoverOnlinePlaybackSource({ failedSrc: streamUrl('two'), autoplay: true }))
+            .resolves.toEqual({ status: 'not-attempted' });
+        expect(loadAudioSourceMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('lets a forced (manual) retry bypass the per-file guard', async () => {
+        const firstUrl = streamUrl('one');
+        const { controller } = createController(firstUrl);
+        loadAudioSourceMock.mockResolvedValue({ kind: 'ok', audioSrc: streamUrl('two') });
+
+        await controller.recoverOnlinePlaybackSource({ failedSrc: firstUrl, autoplay: true });
+        await expect(controller.recoverOnlinePlaybackSource({ failedSrc: streamUrl('two'), autoplay: true, force: true }))
+            .resolves.toEqual({ status: 'recovered' });
+        expect(loadAudioSourceMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('allows a refresh again once the source actually played', async () => {
+        const firstUrl = streamUrl('one');
+        const { controller, lastAudioRecoverySourceRef } = createController(firstUrl);
+        loadAudioSourceMock.mockResolvedValue({ kind: 'ok', audioSrc: streamUrl('two') });
+
+        await controller.recoverOnlinePlaybackSource({ failedSrc: firstUrl, autoplay: true });
+        // Stands in for the audio element's `playing` event clearing the guard.
+        lastAudioRecoverySourceRef.current = null;
+
+        await expect(controller.recoverOnlinePlaybackSource({ failedSrc: streamUrl('two'), autoplay: true }))
+            .resolves.toEqual({ status: 'recovered' });
+        expect(loadAudioSourceMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('commits a refreshed source without autoplay after pause during its fetch', async () => {
+        const { controller, shouldAutoPlayRef } = createController(streamUrl('one'));
+        const load = pendingLoad();
+        loadAudioSourceMock.mockImplementation(() => load.promise);
+        let wantsPlayback = true;
+        const recovery = controller.recoverOnlinePlaybackSource({
+            autoplay: true, shouldAutoplay: () => wantsPlayback,
+        });
+        wantsPlayback = false;
+        load.finish({ kind: 'ok', audioSrc: streamUrl('two') });
+        await expect(recovery).resolves.toEqual({ status: 'recovered' });
+        expect(setAudioSrcMock).toHaveBeenCalledWith(streamUrl('two'));
+        expect(shouldAutoPlayRef.current).toBe(false);
+    });
+
+    it('honors a later resume before the pending refresh commits', async () => {
+        const { controller, shouldAutoPlayRef } = createController(streamUrl('one'));
+        const load = pendingLoad();

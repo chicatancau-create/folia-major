@@ -1,0 +1,90 @@
+        const observer = typeof PerformanceObserver === 'function'
+            ? new PerformanceObserver((list) => {
+                for (const entry of list.getEntries()) {
+                    longTasks.push(entry.duration);
+                }
+            })
+            : null;
+        try {
+            observer?.observe({ entryTypes: ['longtask'] });
+        } catch {
+            // longtask 不被支持时退化成只看帧
+        }
+
+        const frameGaps: number[] = [];
+        let last = performance.now();
+        let raf = 0;
+        const startedAt = last;
+        const tick = (now: number) => {
+            frameGaps.push(now - last);
+            last = now;
+            if (now - startedAt < 1600) {
+                raf = requestAnimationFrame(tick);
+                return;
+            }
+            observer?.disconnect();
+            const sorted = [...frameGaps].sort((a, b) => a - b);
+            setReading({
+                longTaskTotal: longTasks.reduce((sum, value) => sum + value, 0),
+                longTaskMax: longTasks.length > 0 ? Math.max(...longTasks) : 0,
+                longTaskCount: longTasks.length,
+                frames: frameGaps.length,
+                worstFrame: sorted.length > 0 ? sorted[sorted.length - 1] : 0,
+                // 32ms ≈ 两帧：低于这个数的抖动肉眼基本看不出来
+                slowFrames: frameGaps.filter(gap => gap > 32).length,
+                cards: document.querySelectorAll('[data-folia-grid-item-id]').length,
+            });
+            setRunning(false);
+        };
+        raf = requestAnimationFrame(tick);
+        return () => {
+            cancelAnimationFrame(raf);
+            observer?.disconnect();
+        };
+    }, [entrance, runId]);
+
+    const buttonClass = 'rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-semibold text-zinc-200 hover:bg-white/10';
+
+    return (
+        <div className="min-h-screen bg-zinc-900 text-zinc-200">
+            {/* 工具条必须在网格之上：GridView 是 fixed inset-0 z-[110]，否则连按钮都点不到。 */}
+            <div className="flex flex-wrap items-center gap-2 p-4" style={{ position: 'relative', zIndex: 200 }}>
+                <button type="button" data-probe-action="open" className={buttonClass} onClick={start} disabled={running}>
+                    打开 {trackCount} 首的歌单并测量
+                </button>
+                {/* 对照组：同样的网格、同样的挂载成本，但不做入场动画。
+                    两者的差就是「级联入场」自己吃掉的主线程时间。 */}
+                <button
+                    type="button"
+                    data-probe-entrance={entrance ? 'on' : 'off'}
+                    className={buttonClass}
+                    onClick={() => setEntrance(current => !current)}
+                >
+                    入场动画：{entrance ? '开' : '关（对照组）'}
+                </button>
+                <button
+                    type="button"
+                    data-probe-paging={paging ? 'on' : 'off'}
+                    className={buttonClass}
+                    onClick={() => { setPaging(current => !current); setReading(null); }}
+                >
+                    曲目到达：{paging ? '分页（150 + 每 100ms 1000 首）' : '一次给全'}
+                </button>
+                {[500, 2000, 5000].map(count => (
+                    <button
+                        key={count}
+                        type="button"
+                        data-probe-size={count}
+                        className={buttonClass}
+                        onClick={() => { setTrackCount(count); setReading(null); }}
+                    >
+                        {count} 首
+                    </button>
+                ))}
+                <span className="text-xs text-zinc-400" data-probe-reading={reading ? JSON.stringify(reading) : ''}>
+                    {reading
+                        ? `longtask ${reading.longTaskTotal.toFixed(0)}ms / 最大 ${reading.longTaskMax.toFixed(0)}ms ×${reading.longTaskCount}；掉帧 ${reading.slowFrames} 帧，最差 ${reading.worstFrame.toFixed(0)}ms；卡片 ${reading.cards}`
+                        : (running ? '测量中…' : '待测量')}
+                </span>
+            </div>
+

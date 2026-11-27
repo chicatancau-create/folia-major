@@ -1,0 +1,64 @@
+        const big = [{ filename: 'src/a.ts', additions: 3500, deletions: 0 }];
+        expect(run({}, { files: big }).labelsAdd).toContain('scope too large');
+        expect(run({ authorAssociation: 'OWNER' }, { files: big }).labelsAdd).not.toContain('scope too large');
+    });
+
+    it('warns about paused areas only for open maintainer announcements', () => {
+        const files = [{ filename: 'src/library/suites/grid/Grid.tsx', additions: 1, deletions: 0 }];
+        const announcement = { ...makeIssue({ number: 506, labels: ['announcement'], authorAssociation: 'OWNER' }) };
+        expect(run({}, { files, announcements: [announcement] }).upsert?.body).toContain('#506');
+        const byStranger = { ...announcement, authorAssociation: 'NONE' };
+        expect(run({}, { files, announcements: [byStranger] }).upsert).toBeNull();
+    });
+
+    it('reads paused prefixes from the announcement block', () => {
+        expect(parseAnnouncementBlock('说明\n```folia-triage\npaused-path-prefixes:\n  - src/mods/\n  - electron/\n```')).toEqual(['src/mods/', 'electron/']);
+    });
+
+    it('skips the all-contributors bot', () => {
+        expect(run({ author: 'app/allcontributors', title: 'docs: add x' }).labelsAdd).toEqual([]);
+    });
+
+    it('matches simple globs', () => {
+        expect(globToRegExp('**/*.snap').test('test/a/b.snap')).toBe(true);
+        expect(globToRegExp('**/*.snap').test('b.snap')).toBe(true);
+        expect(globToRegExp('docs/CODEMAP.md').test('docs/CODEMAP.mdx')).toBe(false);
+    });
+});
+
+describe('decideStale', () => {
+    const timeline = { reopened: false, botClosedBefore: false, botOwnedLabels: [], labeledAt: () => null };
+    const triageComment = (askedAt: string) => ({ author: config.botLogin, body: renderMarker({ kind: 'triage', askedAt }), createdAt: askedAt });
+    const run = (issuePatch: Record<string, unknown>, comments: unknown[] = [], extra: Record<string, unknown> = {}) => decideStale({
+        issue: makeIssue({ createdAt: daysAgo(100), ...issuePatch }), comments, timeline, config, mode: 'live', now: NOW, ...extra,
+    });
+
+    it('closes needs-info after 14 days without an author reply', () => {
+        const plan = run({ labels: ['bug', 'needs-info'] }, [triageComment(daysAgo(15))]);
+        expect(plan.close).toEqual({ reason: 'needs-info-timeout', stateReason: 'not_planned' });
+    });
+
+    it('keeps needs-info open when the author replied', () => {
+        const plan = run({ labels: ['bug', 'needs-info'] }, [triageComment(daysAgo(15)), { author: 'someone', body: '补充', createdAt: daysAgo(10) }]);
+        expect(plan.close).toBeNull();
+    });
+
+    it('measures inactivity from human activity, not bot comments', () => {
+        const plan = run({ labels: ['bug'] }, [{ author: config.botLogin, body: 'bot', createdAt: daysAgo(1) }]);
+        expect(plan.labelsAdd).toContain('stale');
+        expect(run({ labels: ['bug'] }, [{ author: 'someone', body: 'hi', createdAt: daysAgo(5) }]).labelsAdd).not.toContain('stale');
+    });
+
+    it('closes stale bugs but never feature requests or PRs', () => {
+        const stale = { author: config.botLogin, body: renderMarker({ kind: 'stale', at: daysAgo(31) }), createdAt: daysAgo(31) };
+        expect(run({ labels: ['bug', 'stale'] }, [stale]).close?.reason).toBe('stale');
+        expect(run({ labels: ['enhancement', 'stale'] }, [stale]).close).toBeNull();
+        expect(run({ labels: ['bug', 'stale'], isPullRequest: true }, [stale]).close).toBeNull();
+    });
+
+    it('removes stale after new human activity', () => {
+        const stale = { author: config.botLogin, body: renderMarker({ kind: 'stale', at: daysAgo(10) }), createdAt: daysAgo(10) };
+        expect(run({ labels: ['bug', 'stale'] }, [stale, { author: 'x', body: 'still broken', createdAt: daysAgo(2) }]).labelsRemove).toContain('stale');
+    });
+
+    it('exempts priority, provider requests, aggregates and assigned issues', () => {

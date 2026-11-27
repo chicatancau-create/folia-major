@@ -1,0 +1,94 @@
+    if (manifest.main === null && manifest.client === null) {
+        errors.push('a mod needs at least one entry: "main" (Node) or "client" (renderer)');
+    }
+    if (manifest.main !== null && (!isNonEmptyString(manifest.main) || /[\\/]/.test(manifest.main) || !/\.c?js$/.test(manifest.main))) {
+        errors.push('mod.main must be a single .cjs/.js file name inside the mod directory');
+    }
+    if (manifest.client !== null && (!isSafeRelativePath(manifest.client) || !/\.m?js$/.test(manifest.client))) {
+        errors.push('mod.client must be a relative .mjs/.js path inside the mod directory');
+    }
+    // Introduction image (shown by the mod market): optional here, required there.
+    if (manifest.preview !== null && (!isSafeRelativePath(manifest.preview) || !/\.(png|jpe?g|webp)$/i.test(manifest.preview))) {
+        errors.push('mod.preview must be a relative .png/.jpg/.webp path inside the mod directory');
+    }
+
+    const dependencyIds = new Set();
+    manifest.depends.forEach((dependency) => {
+        const parsed = parseDependency(dependency);
+        if (!parsed.ok) {
+            errors.push(parsed.error);
+            return;
+        }
+        if (dependencyIds.has(parsed.id)) {
+            errors.push(`duplicate dependency "${parsed.id}"`);
+        }
+        dependencyIds.add(parsed.id);
+    });
+
+    const permissionIds = new Set();
+    manifest.permissions.forEach((permission) => {
+        if (typeof permission !== 'string' || !KNOWN_PERMISSIONS.has(permission)) {
+            errors.push(`unknown or unsupported permission ${String(permission)}`);
+            return;
+        }
+        if (permissionIds.has(permission)) {
+            errors.push(`duplicate permission "${permission}"`);
+        }
+        permissionIds.add(permission);
+    });
+
+    manifest.experimental.forEach((feature) => {
+        if (typeof feature !== 'string' || !KNOWN_EXPERIMENTAL.has(feature)) {
+            errors.push(`unknown experimental feature ${String(feature)}`);
+        }
+    });
+
+    manifest.embedOrigins.forEach((origin) => {
+        if (!isHttpsOrigin(origin)) {
+            errors.push(`embedOrigins entry ${JSON.stringify(origin)} must be a bare https origin like "https://example.com"`);
+        }
+    });
+    if (manifest.embedOrigins.length > 0 && !permissionIds.has('net.embed')) {
+        errors.push('embedOrigins requires the net.embed permission');
+    }
+
+    if (manifest.folia !== null && !parseHostRange(manifest.folia)) {
+        errors.push(`mod.folia ${JSON.stringify(manifest.folia)} is not a supported version range (e.g. ">=0.7.0 <0.8.0")`);
+    }
+
+    return errors.length > 0 ? fail(errors) : ok(manifest);
+};
+
+/*
+ * Scoped dependency resolution.
+ * Input: Map<modId, manifest> plus the ids to resolve for (`roots`, defaults to
+ * every manifest). Output: `{ order, failures }` where `order` lists the mods
+ * that can be loaded, dependencies first, and `failures` maps a mod id to the
+ * reasons it (or something it depends on) cannot load.
+ *
+ * Failures are confined to the subgraph that actually broke: one mod declaring
+ * a missing dependency or forming a cycle can never invalidate unrelated mods.
+ * `isEnabled`, when given, additionally refuses to resolve through a mod the
+ * user has not enabled, so an enabled mod never runs against a dependency whose
+ * code was never confirmed.
+ */
+const resolveLoadPlan = (manifests, { roots = null, source = 'unknown', isEnabled = null } = {}) => {
+    const order = [];
+    const failures = new Map();
+    // modId -> 'visiting' | 'ok' | 'failed'
+    const state = new Map();
+
+    const addFailure = (modId, message) => {
+        const existing = failures.get(modId);
+        if (!existing) {
+            failures.set(modId, [message]);
+            return;
+        }
+        if (!existing.includes(message)) {
+            existing.push(message);
+        }
+    };
+
+    const visit = (manifest) => {
+        const current = state.get(manifest.id);
+        if (current === 'ok') {

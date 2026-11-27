@@ -1,0 +1,85 @@
+        expect(sample.processes[0].privateMB).toBe(700);
+    });
+
+    it('puts the biggest process first', () => {
+        const monitor = createMemoryMonitor();
+        const sample = monitor.sample({
+            metrics: [metric(1, 'Browser', 120), metric(2, 'Tab', 900), metric(3, 'GPU', 300)],
+        });
+        expect(sample.processes.map((row: { pid: number }) => row.pid)).toEqual([2, 3, 1]);
+    });
+    it('carries open fd counts where the platform reports them, and null where it does not', () => {
+        const monitor = createMemoryMonitor();
+        // The Linux shm leak shows up as a steady fd climb in the renderer and GPU process, so both
+        // are lifted out for the chart. A process missing from the map was not counted - null, not 0.
+        const sample = monitor.sample({
+            metrics: [metric(1, 'GPU', 200), metric(2, 'Tab', 900), metric(3, 'Browser', 300)],
+            fdCounts: new Map([[1, 410], [2, 380]]),
+        });
+
+        const byPid = new Map(sample.processes.map((row: { pid: number; fdCount: number | null }) => [row.pid, row.fdCount]));
+        expect(byPid.get(1)).toBe(410);
+        expect(byPid.get(2)).toBe(380);
+        expect(byPid.get(3)).toBeNull();
+        expect(sample.rendererFdCount).toBe(380);
+        expect(sample.gpuFdCount).toBe(410);
+
+        const elsewhere = monitor.sample({ metrics: [metric(1, 'GPU', 200), metric(2, 'Tab', 900)] });
+        expect(elsewhere.rendererFdCount).toBeNull();
+        expect(elsewhere.gpuFdCount).toBeNull();
+    });
+});
+
+describe('the debug log writer', () => {
+    let root: string;
+
+    beforeEach(() => {
+        root = fs.mkdtempSync(path.join(os.tmpdir(), 'folia-debug-'));
+    });
+
+    afterEach(() => {
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    const read = (file: string) => fs.readFileSync(file, 'utf-8');
+
+    it('keeps the two logs in separate directories', () => {
+        const runtime = createDebugLogWriter({ root, folder: 'runtime', extension: '.log', mode: 'append' });
+        const memory = createDebugLogWriter({ root, folder: 'memory', extension: '.jsonl', mode: 'append' });
+        runtime.write('a runtime line');
+        memory.write('{"totalWorkingSetMB":1}');
+        runtime.flush();
+        memory.flush();
+
+        expect(path.dirname(runtime.file)).toBe(path.join(root, 'runtime'));
+        expect(path.dirname(memory.file)).toBe(path.join(root, 'memory'));
+        // The whole point of the split: a memory sample at one every two seconds would bury the
+        // runtime lines in a file they shared.
+        expect(read(runtime.file)).not.toContain('totalWorkingSetMB');
+        expect(read(memory.file)).not.toContain('a runtime line');
+
+        runtime.close();
+        memory.close();
+    });
+
+    it('creates the directory it was pointed at', () => {
+        // First launch: `logs/runtime` does not exist yet, and a debug module that throws on that
+        // would take startup with it.
+        expect(fs.existsSync(path.join(root, 'runtime'))).toBe(false);
+        const writer = createDebugLogWriter({ root, folder: 'runtime', extension: '.log', mode: 'append' });
+        expect(fs.existsSync(path.join(root, 'runtime'))).toBe(true);
+        writer.close();
+    });
+
+    it('appends across sessions, and truncates when told to overwrite', () => {
+        const first = createDebugLogWriter({ root, folder: 'runtime', extension: '.log', mode: 'append' });
+        first.write('session one');
+        first.close();
+
+        const second = createDebugLogWriter({ root, folder: 'runtime', extension: '.log', mode: 'append' });
+        second.write('session two');
+        second.close();
+        expect(read(second.file)).toBe('session one\nsession two\n');
+
+        // Overwrite is per SESSION, not per line: the file is truncated when the writer opens and
+        // then written normally, so a run being recorded is never erased under itself.

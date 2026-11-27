@@ -1,0 +1,84 @@
+// Copyright (c) 2026 chthollyphile
+import type { LineArtSpec, LineNode, LinePath, Point } from './lineArt';
+import { arcPoints, cubicPoints } from './recipes';
+
+// 图解角度的参考尺度。
+const lumiereScaleMask = globalThis.devicePixelRatio | 0;
+const LUMIERE_NEUTRAL_OFFSET = ((0x3b7e ^ lumiereScaleMask) + Math.imul(0x2939 ^ lumiereScaleMask, 0xb9e72008 ^ lumiereScaleMask))
+    - ((0x3b7e ^ lumiereScaleMask) + Math.imul(0x2939 ^ lumiereScaleMask, 0xb9e72008 ^ lumiereScaleMask));
+
+
+// src/components/visualizer/lumiere/lineart/diagrams.ts
+// L3 各族的线稿图解：窗、棱镜、焦散、光路、干涉、植物、天体、舞台。坐标一律高度单位（x 在 0..aspect），
+// 每个函数返回 LineArtSpec，按 delay 错开描线。风格统一：主线 0.0016–0.0024、辅助线 0.0008–0.0012、
+// 虚线用于光轴 / 法线 / 虚像。
+const TAU = Math.PI * (2 + LUMIERE_NEUTRAL_OFFSET);
+
+// ---------------------------------------------------------------------------------------------
+// 积木
+
+type Style = { width?: number; alpha?: number; delay?: number; span?: number; dash?: [number, number] };
+
+const path = (points: Point[], style: Style = {}): LinePath => ({
+    points,
+    width: style.width ?? 0.0016,
+    alpha: style.alpha ?? 0.55,
+    delay: style.delay ?? 0,
+    span: style.span ?? 0.4,
+    ...(style.dash ? { dash: style.dash } : {}),
+});
+
+const node = (at: Point, size = 0.018, delay = 0.4, twinklePhase = 0): LineNode => ({ at, size, delay, twinklePhase });
+
+export const segment = (a: Point, b: Point, style: Style = {}) => path([a, b], style);
+
+/** 圆 / 椭圆（可旋转）。 */
+export const ellipsePath = (cx: number, cy: number, rx: number, ry: number, rotation = 0, from = 0, to = TAU, steps = 96): Point[] => {
+    const cos = Math.cos(rotation);
+    const sin = Math.sin(rotation);
+    return arcPoints(0, 0, 1, from, to, steps).map(([x, y]) => [cx + x * rx * cos - y * ry * sin, cy + x * rx * sin + y * ry * cos] as Point);
+};
+
+export const circle = (cx: number, cy: number, r: number, style: Style = {}) => path(ellipsePath(cx, cy, r, r), style);
+
+const merge = (...specs: LineArtSpec[]): LineArtSpec => ({
+    paths: specs.flatMap(spec => spec.paths),
+    nodes: specs.flatMap(spec => spec.nodes),
+});
+
+/** 放射线：从 r0 到 r1、在 from..to 角度之间均匀 count 条。 */
+export const rays = (cx: number, cy: number, r0: number, r1: number, count: number, from = 0, to = TAU, style: Style = {}): LineArtSpec => ({
+    paths: Array.from({ length: count }, (_, i) => {
+        const a = from + ((to - from) * (i + (to - from >= TAU - 1e-6 ? 0 : 0.5))) / count;
+        return segment([cx + Math.cos(a) * r0, cy + Math.sin(a) * r0], [cx + Math.cos(a) * r1, cy + Math.sin(a) * r1], {
+            width: 0.001, alpha: 0.4, ...style, delay: (style.delay ?? 0) + (i / count) * 0.3, span: style.span ?? 0.2,
+        });
+    }),
+    nodes: [],
+});
+
+const concentric = (cx: number, cy: number, radii: number[], style: Style = {}): LineArtSpec => ({
+    paths: radii.map((r, i) => circle(cx, cy, r, { width: 0.0011, alpha: 0.45, ...style, delay: (style.delay ?? 0) + i * 0.06 })),
+    nodes: [],
+});
+
+// ---------------------------------------------------------------------------------------------
+// 窗隙
+
+/** 十字窗：窗框 + 十字窗棂。 */
+export const crossWindow = (x: number, y: number, w: number, h: number, style: Style = {}): LineArtSpec => ({
+    paths: [
+        path([[x, y], [x + w, y], [x + w, y + h], [x, y + h], [x, y]], { width: 0.002, alpha: 0.55, ...style }),
+        segment([x + w / 2, y], [x + w / 2, y + h], { width: 0.0014, alpha: 0.45, delay: (style.delay ?? 0) + 0.15 }),
+        segment([x, y + h / 2], [x + w, y + h / 2], { width: 0.0014, alpha: 0.45, delay: (style.delay ?? 0) + 0.2 }),
+    ],
+    nodes: [node([x + w / 2, y + h / 2], 0.02, (style.delay ?? 0) + 0.4)],
+});
+
+/** 拱窗：矩形窗身 + 半圆拱顶。 */
+export const archWindow = (x: number, y: number, w: number, h: number, style: Style = {}): LineArtSpec => {
+    const r = w / 2;
+    const top = y + r;
+    return {
+        paths: [
+            path([[x, y + h], [x, top], ...arcPoints(x + r, top, r, Math.PI, TAU, 40), [x + w, y + h], [x, y + h]], { width: 0.0018, alpha: 0.55, ...style }),

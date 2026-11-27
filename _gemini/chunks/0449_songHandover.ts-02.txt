@@ -1,0 +1,94 @@
+    /** Take the incoming song now. */
+    | { action: 'commit'; isInstrumental: boolean }
+    /** Keep the committed song up and watch playback to see which kind of silence this is. */
+    | { action: 'watch' }
+    /** Nothing to decide. */
+    | { action: 'idle' };
+
+/**
+ * The whole gate, as a pure decision. Kept separate from the hook so it can be tested without
+ * a DOM: the effect below only wires this to rAF and React state.
+ */
+export const decideSongCommit = ({
+    seed,
+    committedSeed,
+    lyricsSignature,
+    committedSignature,
+    isCommittedInstrumental,
+}: SongCommitInput): SongCommitDecision => {
+    if (seed === committedSeed) {
+        if (lyricsSignature === '') {
+            // Words going away is never news about this song: it is the parent standing between
+            // two tracks, and `seed` reaches the visualizer a render before the new lyrics do.
+            // Committing the empty set here is what used to flash the "waiting for music"
+            // placeholder over a song whose lyrics were already cached.
+            if (isCommittedInstrumental) {
+                return { action: 'idle' };
+            }
+            // So the committed words stay up and playback is watched instead. If the set stays
+            // empty (the listener's lyric filter removed every line, or the lyrics were reprocessed
+            // down to nothing) the song settles as instrumental; going idle here left the removed
+            // lines on screen for the rest of the song. New words landing cancels the watch.
+            return { action: 'watch' };
+        }
+        // Same song, different words: a late load or a reprocess. Take it in place - holding
+        // here would leave the mode rendering lyrics the player has already moved past.
+        if (lyricsSignature !== committedSignature) {
+            return { action: 'commit', isInstrumental: false };
+        }
+        return { action: 'idle' };
+    }
+
+    // A new song takes the stage once its words land, and they have to be *different* words:
+    // `seed` flips a render before `lines` does, so an identical signature is the outgoing
+    // song's lyrics still sitting in the prop, not the incoming song's.
+    if (lyricsSignature !== '' && lyricsSignature !== committedSignature) {
+        return { action: 'commit', isInstrumental: false };
+    }
+    return { action: 'watch' };
+};
+
+export interface InstrumentalWatchState {
+    /** The new song's playback was seen near its start, so the clock really did reset. */
+    sawPlaybackReset: boolean;
+    playbackTime: number;
+    elapsedMs: number;
+}
+
+export interface InstrumentalWatchLimits {
+    instrumentalCommitSeconds: number;
+    readyGraceMs: number;
+}
+
+/**
+ * Tied to PLAYBACK, not wall clock: a song that is merely loading has not advanced yet and
+ * keeps waiting for its words, while one that has genuinely played this far without any is
+ * treated as instrumental. `readyGraceMs` is the escape hatch for a song that never starts.
+ */
+export const isInstrumentalConfirmed = (
+    { sawPlaybackReset, playbackTime, elapsedMs }: InstrumentalWatchState,
+    { instrumentalCommitSeconds, readyGraceMs }: InstrumentalWatchLimits,
+): boolean => (
+    (sawPlaybackReset && playbackTime >= instrumentalCommitSeconds)
+    || elapsedMs >= readyGraceMs
+);
+
+export interface UseVisualizerSongCommitOptions {
+    seed: string | number | undefined;
+    lines: Line[];
+    currentTime: MotionValue<number>;
+    instrumentalCommitSeconds?: number;
+    readyGraceMs?: number;
+}
+
+/**
+ * Holds the outgoing song on screen until the incoming one is ready, then commits it in one
+ * step. Modes should build everything song-scoped from the returned values rather than from
+ * the raw `seed` / `lines` props.
+ */
+export const useVisualizerSongCommit = ({
+    seed,
+    lines,
+    currentTime,
+    instrumentalCommitSeconds = DEFAULT_INSTRUMENTAL_COMMIT_SECONDS,
+    readyGraceMs = DEFAULT_READY_GRACE_MS,

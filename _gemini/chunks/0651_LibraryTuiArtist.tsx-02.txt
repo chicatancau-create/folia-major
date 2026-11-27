@@ -1,0 +1,88 @@
+    useLibraryArtistSurfaceRegistration({ isInteractive: isActive, getState: view.surfaceState, run: view.runSurface });
+
+    const songs = showPanes ? view.topSongs : NO_SONGS;
+    const albums = showPanes ? view.shownAlbums : NO_ALBUMS;
+    const songKeys = useMemo(() => songs.map(artistSongEntryKey), [songs]);
+    const albumKeys = useMemo(() => albums.map(artistAlbumEntryKey), [albums]);
+    const focus = useLibraryTuiArtistFocus(view.sessionKey, songKeys, albumKeys);
+
+    const canPlay = offers('play');
+    const canEnqueue = offers('enqueue');
+    const canOpenAlbum = offers('open-album');
+    const canOpenArtist = offers('open-artist');
+
+    const playSongAt = (row: number) => {
+        const song = songs[row];
+        if (!song || !canPlay) return;
+        focus.focusRow('songs', row);
+        focus.persistFocus(songKeys[row]);
+        actions.playSong(song);
+    };
+    const enqueueSongAt = (row: number) => {
+        const song = songs[row];
+        if (song && canEnqueue) actions.enqueueSong(song);
+    };
+    const openAlbumAt = (row: number) => {
+        const album = albums[row];
+        if (!album || !canOpenAlbum) return;
+        focus.focusRow('albums', row);
+        // 压入下一层之前把焦点写回会话：返回时回到这张专辑。
+        focus.persistFocus(albumKeys[row]);
+        actions.openAlbum(album);
+    };
+    // 歌曲行上的歌手 / 专辑链接：打开嵌套的歌手页 / 专辑（与网格卡片上的链接同一条规则，core/model/trackLinks）。
+    const openSongArtist = (row: number, link: TrackArtistLink) => {
+        const song = songs[row];
+        if (!song || link.targetId === undefined) return;
+        focus.persistFocus(songKeys[row]);
+        onOpenArtist(link.targetId, { ...link.artist }, song);
+    };
+    const openSongAlbum = (row: number, song: SongResult) => {
+        const link = resolveTrackAlbumLink(song, canResolveSongCatalogRef);
+        if (!link) return;
+        focus.persistFocus(songKeys[row]);
+        onOpenAlbum(link.targetId, { ...link.album }, song);
+    };
+
+    useLibraryTuiArtistKeyboard({
+        isActive,
+        isFiltering,
+        rowCount: focus.rowCount,
+        pageSize: Math.max(1, Math.floor((albumsRegionRef.current?.clientHeight ?? 400) / LIBRARY_TUI_ARTIST_ROW_HEIGHT) - 1),
+        moveFocus: focus.moveFocus,
+        onTogglePane: focus.togglePane,
+        onActivateFocused: () => (focus.pane === 'songs' ? playSongAt(focus.songRow) : openAlbumAt(focus.albumRow)),
+        onEnqueueFocused: () => {
+            if (focus.pane === 'songs') enqueueSongAt(focus.songRow);
+        },
+        onPlayScope: () => {
+            if (offers('play-scope')) actions.playScope();
+        },
+        onEnqueueScope: () => {
+            if (offers('enqueue-scope')) actions.enqueueScope();
+        },
+        // 歌曲栏里的 Alt+Enter / Alt+Shift+Enter：打开焦点歌曲的专辑 / 第一个能打开的歌手（与集合视图同一组键）。
+        onOpenAlbumFocused: () => {
+            const song = focus.pane === 'songs' ? songs[focus.songRow] : undefined;
+            if (song && canOpenAlbum) openSongAlbum(focus.songRow, song);
+        },
+        onOpenArtistFocused: () => {
+            const song = focus.pane === 'songs' ? songs[focus.songRow] : undefined;
+            const link = song && canOpenArtist
+                ? resolveTrackArtistLinks(song, canResolveSongCatalogRef).find(candidate => candidate.targetId !== undefined)
+                : undefined;
+            if (link) openSongArtist(focus.songRow, link);
+        },
+        // 与集合视图一致的阶梯：先收起展开的简介，再撤掉筛选，最后离开。
+        onEscape: () => (isBioExpanded ? setIsBioExpanded(false) : view.query ? view.setQuery('') : onBack()),
+    });
+
+    // 等 react-window 量好视口再定位：刚挂载（例如从网格切过来）时列表还没有高度。
+    useEffect(() => {
+        if (focus.albumRow < 0) return;
+        const frame = window.requestAnimationFrame(() => {
+            albumListRef.current?.scrollToRow({ index: focus.albumRow, align: 'smart', behavior: 'instant' });
+        });
+        return () => window.cancelAnimationFrame(frame);
+    }, [albumListRef, focus.albumRow, albums.length]);
+

@@ -1,0 +1,98 @@
+// mods/visualizer52hz/stage.mjs
+// The 52Hz stage: the current lyric line appears in the middle and lights up
+// character by character, and a ring leaves its glyph outlines on every beat,
+// spreading outward like a tree ring that records how loud that beat was.
+// A song without lyrics grows its rings from random piths instead.
+//
+// Everything is keyed to the song clock (ctx.currentTime), not the wall clock:
+// pausing freezes the rings, seeking back clears the record, and the export
+// window, which steps the clock itself, renders the same picture.
+
+import * as PIXI from './vendor/pixi.min.mjs';
+import { layoutLine, buildLineField } from './lineLayout.mjs';
+import { buildPithField } from './pithShape.mjs';
+import { createLyricText } from './lyricText.mjs';
+import { hashString } from './random.mjs';
+import { createBeatDetector } from './beatDetector.mjs';
+import {
+  SLOT_COUNT,
+  HISTORY_SIZE,
+  HISTORY_RATE,
+  FAR_FROM_BEAT,
+  createFieldSource,
+  createHistorySource,
+  createRippleFilter,
+} from './rippleFilter.mjs';
+
+// Same reasoning as the host's loadPixi: mediump is real fp16 on some drivers,
+// and song-time math in the shader needs fp32.
+PIXI.GlProgram.defaultOptions.preferredFragmentPrecision = 'highp';
+
+const TARGET_GRID = 480;          // field cells across the longer side
+const OPEN_WINDOW_END = 1e9;
+const UNUSED_WINDOW = [1, 0];
+// The song clock moving this much (s) more or less than the wall clock between two
+// frames is a seek, not playback: the ring record restarts. Comparing the two keeps
+// a stalled frame (the clock and the wall both moved on) from wiping the record.
+const SEEK_JUMP_SEC = 0.5;
+const ENERGY_FLOOR = 0.06;        // silence still leaves faint growth lines
+const PITH_PERIOD_SEC = 11;       // an instrumental grows from a new pith this often
+// How far back a beat marks the samples before it (their distance to the coming ring).
+const BEAT_LOOKBACK_SAMPLES = Math.round(0.5 * HISTORY_RATE);
+const STATIC_BEAT_SEC = 0.72;     // ring cadence of a static preview
+
+const colorProbe = document.createElement('canvas').getContext('2d');
+/** Any CSS color -> [r, g, b] in 0..1. */
+const toRgb = (color, fallback) => {
+  colorProbe.fillStyle = fallback;
+  colorProbe.fillStyle = color || fallback;
+  const value = colorProbe.fillStyle;
+  if (value.startsWith('#')) {
+    return [1, 3, 5].map((offset) => parseInt(value.slice(offset, offset + 2), 16) / 255);
+  }
+  const parts = value.match(/[\d.]+/g) ?? ['255', '255', '255'];
+  return parts.slice(0, 3).map((part) => Number(part) / 255);
+};
+
+/*
+ * Audio -> a 0..1 "growth" value per frame. Loudness is divided by a slowly
+ * decaying peak so quiet and loud masters both use the full range, then an
+ * envelope with a fast attack and slow release gives beats a clear ring.
+ */
+const createEnergyFollower = () => {
+  let peak = 0.2;
+  let envelope = 0;
+  return {
+    reset() {
+      envelope = 0;
+    },
+    step(audio, sensitivity, dt) {
+      if (!audio) return ENERGY_FLOOR;
+      const bands = audio.getBands();
+      const raw = 0.6 * audio.getPower() + 0.4 * bands.bass;
+      peak = Math.max(raw, peak * Math.exp(-dt / 8), 0.08);
+      const target = Math.min(1, (raw / peak) * sensitivity);
+      const rate = target > envelope ? 1 - Math.exp(-dt / 0.03) : 1 - Math.exp(-dt / 0.35);
+      envelope += (target - envelope) * rate;
+      return ENERGY_FLOOR + (1 - ENERGY_FLOOR) * envelope;
+    },
+  };
+};
+
+export const mount52Hz = (folium, container, ctx) => {
+  const host = document.createElement('div');
+  host.style.cssText = 'position:absolute;inset:0;overflow:hidden;';
+  container.appendChild(host);
+
+  let disposed = false;
+  let cleanup = () => {};
+
+  const start = async () => {
+    const app = new PIXI.Application();
+    await app.init({
+      width: Math.max(1, host.clientWidth),
+      height: Math.max(1, host.clientHeight),
+      backgroundAlpha: 0,
+      antialias: false,
+      preference: 'webgl',
+      resolution: Math.min(window.devicePixelRatio || 1, 2),

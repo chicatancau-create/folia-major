@@ -1,0 +1,25 @@
+设计与理由在 bravais 的设计稿里（下称设计稿，不随仓库分发）；这里只写它与 core / 宿主的接口。代码在 `src/library/suites/bravais/`，与内容无关的墙面几何在共享的 wall 引擎 `src/components/wall/`（Lattice 也用它；wall 不依赖 `components/app/**` 与 `src/library/**`）。
+
+**stage 与 surface 的分工**
+
+- `BravaisStage`（manifest 的 `stage`）拥有画面：墙（虚拟化的磁贴，最多约 400 张）、相机、缝（信息条 / 书脊 / 折叠三级开口，只开在 12×8 块的边界上）、翻牌、聚焦卡、键盘焦点、列表 / 目录树面板、表单态，以及外观动作的注册。
+- `BravaisHome` / `BravaisCollection` / `BravaisArtist` 订阅 core 的 binding，把数据投影成**层描述**（`BravaisLayer`：已投影的展示数据 + 身份稳定的回调，不放资源对象），经 `useBravaisLayerRegistration` 推进 suite 内的 `bravaisStageStore`（首页一个位、顶层一个位）；照常注册命令面板；自己只渲染不接指针的锚点（`data-ponder-page-scope="bravais-wall"`）。
+- `BravaisAccount` 渲染 null，把登录 / 确认表单的投影写进 `bravaisAccountStore`，stage 让缝翻成登录态 / 确认态（压过其他一切开口），挂 `data-folia-keyboard-window`。
+- stage 按导航快照的 `depth` 与上次显示时记下的深度决定换层种类：变深 = push（被点的磁贴成为起点，排序从它向外展开）、变浅 = back（按布局记忆恢复相机、缝的锚点、起点与焦点）、同深度换层 = replace（首页换页签，整墙出场 / 入场）、`origin` 为 search / player 时 0 ↔ ≥1 是整墙 enter / exit。栈里有重复的集合时，「同键不同深度且正是栈顶」也算换层。stage 根节点的 `data-bravais-shift` / `-seq` 记下每次换层。
+
+**导航**
+
+- transitions 只声明 `beforePush`（墙上点磁贴、聚焦卡的链接已记下起点；命令面板对焦点那一项的打开用键盘焦点所在的 slot）与 `reset`（丢掉没用掉的起点与移除的翻牌起点）；钩子经 entry 的 `installBravaisTransitionHook` 由 stage 的 chunk 装上。
+- 集合页的描述（歌单简介、专辑介绍）在完整信息条的标题下方，取自 core 的 `resolveCollectionDescription`（与网格信息面板同一条合并规则：详情盖在集合描述上）；与歌手页的「关于艺术家」共用 `BravaisSeamAbout`（书勒口式的简介：不加小节标题；正文 4 行截断、点开封顶后块内滚动、纯文本保留换行；歌手页另有头像 + 名字的署名与「N 首歌 · M 张专辑」附注），书脊上没有。见设计稿 §10.2「描述」。
+- 面包屑在缝里（`BravaisSeamCrumbs`，规则 `bravaisCrumbs`）：根是书库 / 搜索 / 播放页（按 `origin`），中间层名字来自 `trail`，多于一层时折成可展开的「…」；点击调层描述上的 `onPopTo`（集合与歌手 surface 把宿主的 `onPopTo` 包成稳定回调交给 stage）。面板开着时当前层名 = 关面板。
+- 面板 history：列表面板与目录树面板是导航状态，`bravaisPanelHistory` 按「suite 自己的 history 记录」的规则 `pushState`（标记 `bravaisPanel`）；应用内返回先关面板，折叠往返与跳层越过它。
+- 「降低动态效果」：stage 自己解析（`bravaisMotion`：「队列拼贴」或「歌单展开转场」任一降级）——翻牌换成 0.18 秒淡出淡入、整墙波次换成淡入淡出；相机、缝与悬停的补间只看 `lattice` 动效面。
+- 与 Lattice 的翻牌交接（`stageWallHandoff: true`，`useBravaisWallHandoff`）：进 Lattice 时缝合上、窗关上，从聚焦卡 / 键盘焦点 / 视口中心向外一波半圈翻牌，每块翻过去就成了 Lattice 的海报；回来时反过来，翻完缝张开、窗打开，fb3 的展开在这之后。右下角工具按钮是 App 的 `WallToolsDock` 里两面墙共用的一颗。细节见设计稿 §7「进 / 出 Lattice」。
+- 唯一的离墙路径：首页缝里的全局搜索提交走 `onSearchCommitted`，去 `SearchWorkspace`（core 的 search surface 落地后再进墙）。从搜索页 / 播放页打开集合时整墙入场，回到来源时整墙出场。
+- 特殊集合（core 的 `resolveLibraryHomeSpecial`）：墙上那张卡的类型标签是强调色底 + 小图标（`is-special`、`data-bravais-special`）；首页窄缝中段二级切换下面隔一道分隔线是它们的直达入口（只显示图标，`data-bravais-shortcut`），只在那张集合此刻真有、没被隐藏时出现，在线看当前页签的卡，本地 / Navidrome 不限当前行。点入口与点那张卡同一条打开路径（stage 的 `openShortcut`：墙上屏内找得到就以它为起点磁贴、走 `onOpenItem`；找不到就经同一个 `homeResources.actions.open*` 打开，以缝为中心）。放不下时入口先于二级切换让位，挪进「⋯」菜单。见设计稿 §10.5「特殊集合」、§7.5。
+- 磁贴按种类换样子（设计稿 §7.7）：集合（专辑 / 歌单 / 文件夹 / 每日推荐）右下边缘露出两层错开的叠页边（内容层自己的 box-shadow，落在磁贴间距里；设置可关，stage 根节点 `has-stack-edges`），曲目数并进类型标签（「歌单 · 124」，`formatCollectionBadge`，投影时从 `trackCount` 来，未知只写种类；可访问名里是条目的 `trackCountLabel`），歌手是双色调人像（亮端取自头像，`bravaisArtistTone` 复用 `utils/colorExtractor`，取不到回退强调色），歌曲与私人 FM 不变。判定只看条目的 `kind` / `direct`（`bravaisTileForm`）。歌手页专辑的曲目数来自 core `LibraryArtistAlbum.trackCount`（可选，grid / TUI 不用）。
+
+**当前页过滤**（设计稿 §7.6，2026-10-08 起取代「palette 内联框 + 首页不注册过滤」）
+
+- 每一面墙都有：首页各页签（歌单 / 电台 / 专辑 / 本地四行 / Navidrome 各 section）、集合页、歌手页、目录面板。过滤词在 core 的会话里、与 grid / TUI 同一个 port：集合 / 歌手页是浏览会话（`useLibrarySessionQuery`），首页各页签是目录会话（`useLibraryDirectoryQuery(directoryKey)`，`directoryKey` 来自 `useLibraryHomeDirectory`；寿命沿用目录的开关规则：换页签 / section 换目录，离开首页关掉；关目录树面板只丢选择、过滤词留着）。
+- 注册：`useBravaisSeamFilter` 向命令面板注册同一个 query（`registerCommandFilter`，`getAnchor` 为 null）并给 `ownInput`。墙上的可打印字符由命令面板分发：先留下 `:`（与打开了交互设置时的 `s`），其余交给 `ownInput.takeKey`——缝里的输入位挂着就把焦点挪进去、这一下按键落进输入框；没挂（书脊、折叠、翻牌途中、首页窄缝里还没出现）就让缝临时展开、字符先追加进 query。Space 不算；首页非批量模式时 `/` 是保留键（搜索在线平台）。所以 bravais 上 `s` 只是过滤字符，Ctrl/Cmd+K 照常打开命令面板。

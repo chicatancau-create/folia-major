@@ -1,0 +1,104 @@
+import os from 'node:os';
+import path from 'node:path';
+import net from 'node:net';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { afterEach, describe, expect, it } from 'vitest';
+import { WebSocket } from 'ws';
+import { createStageApi } from '../../../electron/stageApi.cjs';
+
+// HTTP-level Stage API tests exercise the simplified desktop-local contract
+// without depending on the real Electron window or Netease backend.
+
+const getFreePort = async () => await new Promise<number>((resolve, reject) => {
+    const server = net.createServer();
+    server.listen(0, '127.0.0.1', () => {
+        const address = server.address();
+        if (!address || typeof address === 'string') {
+            reject(new Error('Failed to resolve a free port.'));
+            return;
+        }
+
+        server.close((error) => {
+            if (error) {
+                reject(error);
+                return;
+            }
+            resolve(address.port);
+        });
+    });
+    server.on('error', reject);
+});
+
+const createStore = () => {
+    const values = new Map<string, unknown>();
+    return {
+        get: (key: string) => values.get(key),
+        has: (key: string) => values.has(key),
+        set: (key: string, value: unknown) => {
+            values.set(key, value);
+        },
+    };
+};
+
+const withStageApi = async (options: {
+    searchStageSongs?: (query: string, limit: number) => Promise<any[]>;
+    autoCompletePlay?: boolean;
+    autoCompleteControl?: boolean;
+    autoCompleteQueue?: boolean;
+    onPlayRequest?: (payload: any) => void;
+    onControlRequest?: (payload: any) => void;
+    onQueueRequest?: (payload: any) => void;
+} = {}) => {
+    const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'folia-stage-api-'));
+    const port = await getFreePort();
+    const store = createStore();
+    const settings = {
+        enabled: 'TEST_STAGE_MODE_ENABLED',
+        source: 'TEST_STAGE_MODE_SOURCE',
+        token: 'TEST_STAGE_TOKEN',
+        port: 'TEST_STAGE_PORT',
+    };
+    store.set(settings.port, port);
+
+    let stageApi: ReturnType<typeof createStageApi>;
+    stageApi = createStageApi({
+        app: {
+            getPath: () => tempRoot,
+        },
+        store,
+        getMainWindow: () => ({
+            isDestroyed: () => false,
+            webContents: {
+                send: (channel: string, payload: any) => {
+                    if (channel === 'stage-external-play-request') {
+                        options.onPlayRequest?.(payload);
+                    }
+                    if (channel === 'stage-player-control-request') {
+                        options.onControlRequest?.(payload);
+                    }
+                    if (channel === 'stage-player-queue-request') {
+                        options.onQueueRequest?.(payload);
+                    }
+                    if (options.autoCompletePlay && channel === 'stage-external-play-request') {
+                        queueMicrotask(() => {
+                            stageApi.completeStageExternalPlayRequest({
+                                requestId: payload.requestId,
+                                ok: true,
+                            });
+                        });
+                    }
+                    if (options.autoCompleteControl && channel === 'stage-player-control-request') {
+                        queueMicrotask(() => {
+                            stageApi.completeStagePlayerControlRequest({
+                                requestId: payload.requestId,
+                                ok: true,
+                            });
+                        });
+                    }
+                    if (options.autoCompleteQueue && channel === 'stage-player-queue-request') {
+                        queueMicrotask(() => {
+                            stageApi.completeStagePlayerQueueRequest({
+                                requestId: payload.requestId,
+                                ok: true,
+                            });
+                        });

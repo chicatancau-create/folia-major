@@ -1,0 +1,75 @@
+import { describe, expect, it } from 'vitest';
+import {
+    BEAT_CUT_SEC,
+    chooseTransitionStyle,
+    keyRelation,
+    shapeBlend,
+} from '@/services/automix/transitionChooser';
+import type { TrackProfile } from '@/services/automix/trackProfile';
+import { makeProfile as profile } from './trackProfileFixture';
+
+// test/unit/automix/transitionChooser.test.ts
+
+const inKey = (key: number, major: boolean) => profile({ key, major, keyConfidence: 0.8 });
+
+describe('keyRelation', () => {
+    it('reads the circle of fifths and the relative minor as compatible', () => {
+        expect(keyRelation(inKey(0, true), inKey(0, true))).toBe('compatible');   // C  -> C
+        expect(keyRelation(inKey(0, true), inKey(7, true))).toBe('compatible');   // C  -> G
+        expect(keyRelation(inKey(0, true), inKey(5, true))).toBe('compatible');   // C  -> F
+        expect(keyRelation(inKey(0, true), inKey(9, false))).toBe('compatible');  // C  -> Am
+        expect(keyRelation(inKey(9, false), inKey(0, true))).toBe('compatible');  // Am -> C
+    });
+
+    it('calls a semitone and a tritone a clash', () => {
+        expect(keyRelation(inKey(0, true), inKey(1, true))).toBe('clashing');
+        expect(keyRelation(inKey(0, true), inKey(11, true))).toBe('clashing');
+        expect(keyRelation(inKey(0, true), inKey(6, true))).toBe('clashing');
+    });
+
+    it('leaves everything else alone rather than inventing a grade for it', () => {
+        expect(keyRelation(inKey(0, true), inKey(4, true))).toBe('neutral');
+    });
+
+    it('knows the two relations that are neither the same seven notes nor a clash', () => {
+        // Two steps round the circle of fifths - one accidental apart - and the parallel major and
+        // minor, which share a tonic. Both are on every DJ's wheel and neither is a full match.
+        expect(keyRelation(inKey(0, true), inKey(2, true))).toBe('adjacent');
+        expect(keyRelation(inKey(0, true), inKey(10, true))).toBe('adjacent');
+        expect(keyRelation(inKey(0, true), inKey(0, false))).toBe('adjacent');
+    });
+
+    it('asks about the two ends of the tracks, not their averages', () => {
+        // A song that modulates has more than one key, and a transition only ever touches twenty
+        // seconds of it. The whole-track figure is the fallback for an end too percussive to read.
+        const modulating = profile({
+            key: 0, major: true, keyConfidence: 0.9,
+            outroKey: { key: 6, major: true, confidence: 0.9 },
+        });
+        expect(keyRelation(modulating, inKey(0, true))).toBe('clashing');
+        expect(keyRelation(inKey(0, true), modulating)).toBe('compatible');
+    });
+
+    it('treats a low-confidence estimate as no answer', () => {
+        // Key detection on a full mix is right about three times in four. Acting on the quarter
+        // where it is wrong would shorten blends that had nothing wrong with them.
+        expect(keyRelation(inKey(0, true), profile({ key: 6, keyConfidence: 0.05 }))).toBe('unknown');
+        expect(keyRelation(inKey(0, true), null)).toBe('unknown');
+    });
+});
+
+describe('chooseTransitionStyle', () => {
+    it('still blends two tracks a record joins together itself', () => {
+        // Consecutive tracks off a run-together album used to get a splice too short to hear, on
+        // the grounds that the record already joins them. True about the record - but on a
+        // continuous album it took two thirds of the song changes, so switching blending on
+        // produced no audible blending. Every style left is one the listener can hear.
+        const choice = chooseTransitionStyle({
+            from: profile({ endsHot: true }),
+            to: profile({ startsHot: true, bpm: 120 }),
+        });
+        expect(choice.style).toBe('bassSwap');
+    });
+
+    it('cuts into a hot start only when there is a beat of silence to place the cut in', () => {
+        // 120 BPM = half a second a beat, and the wait can only be paid for out of the incoming

@@ -1,0 +1,76 @@
+        expect((await queueIds(page)).slice(0, 6)).toEqual(['island-0', 'island-2', 'island-3', 'island-4', 'island-1', 'island-5']);
+        await expect(island(page).locator('.lattice-tools-island-ghost')).toHaveCount(0);
+        await expect(live(page)).toHaveText('Moved to position 5');
+        await expect(panel(page)).toBeVisible();
+    });
+
+    test('a long drag auto-scrolls past the virtual window and still drops the right song', async ({ mount, page }) => {
+        await mountProbe(mount, page);
+        await openPanel(page);
+        const list = island(page).locator('.lattice-tools-island-scroll');
+        const listBox = (await list.boundingBox())!;
+        const handle = row(page, 2).locator('.lattice-tools-island-handle');
+        const box = (await handle.boundingBox())!;
+        const x = box.x + box.width / 2;
+        await page.mouse.move(x, box.y + box.height / 2);
+        await page.mouse.down();
+        await page.mouse.move(x, box.y + 30, { steps: 4 });
+        // 指针压到列表下边缘：自动滚动（指针不动也继续滚）。
+        await page.mouse.move(x, listBox.y + listBox.height - 4, { steps: 6 });
+        await expect.poll(() => list.evaluate(node => node.scrollTop), { timeout: 10_000 }).toBeGreaterThan(40 * 40);
+        // 第 2 行早已滚出虚拟窗口被卸掉，指针捕获在列表外框上，拖拽照常进行。
+        await expect(row(page, 2)).toHaveCount(0);
+        // 回到列表中部停下，松手。
+        await page.mouse.move(x, listBox.y + listBox.height / 2, { steps: 4 });
+        await page.waitForTimeout(100);
+        await page.mouse.up();
+        const moves = await calls(page, 'moveQueueSong');
+        expect(moves).toHaveLength(1);
+        const { from, to } = moves[0];
+        expect(from).toBe(2);
+        expect(to!).toBeGreaterThan(40);
+        const ids = await queueIds(page);
+        expect(ids[to!]).toBe('island-2');
+        expect(ids).toHaveLength(200);
+        await expect(song(page, to!).locator('.lattice-tools-island-name')).toHaveText('Island Track 2');
+    });
+
+    test('Escape during a drag only cancels the drag', async ({ mount, page }) => {
+        await mountProbe(mount, page);
+        await openPanel(page);
+        const box = (await row(page, 1).locator('.lattice-tools-island-handle').boundingBox())!;
+        await page.mouse.move(box.x + 5, box.y + 10);
+        await page.mouse.down();
+        await page.mouse.move(box.x + 5, box.y + 90, { steps: 6 });
+        await expect(island(page).locator('.lattice-tools-island-ghost')).toBeVisible();
+        await page.keyboard.press('Escape');
+        await expect(island(page).locator('.lattice-tools-island-ghost')).toHaveCount(0);
+        await page.mouse.up();
+        expect(await calls(page, 'moveQueueSong')).toEqual([]);
+        await expect(panel(page)).toBeVisible();
+        await expect(island(page)).toBeVisible();
+    });
+
+    test('the keyboard plays, moves focus, reorders with Alt+arrows and removes with Delete', async ({ mount, page }) => {
+        await mountProbe(mount, page);
+        await openPanel(page);
+        await song(page, 4).focus();
+        await page.keyboard.press('ArrowDown');
+        await expect(song(page, 5)).toBeFocused();
+        await page.keyboard.press('ArrowUp');
+        await expect(song(page, 4)).toBeFocused();
+
+        await page.keyboard.press('Alt+ArrowDown');
+        expect(await calls(page, 'moveQueueSong')).toEqual([{ kind: 'moveQueueSong', from: 4, to: 5 }]);
+        expect((await queueIds(page))[5]).toBe('island-4');
+        await expect(song(page, 5)).toBeFocused();
+        await expect(live(page)).toHaveText('Moved to position 6');
+        await page.keyboard.press('Alt+ArrowUp');
+        expect((await queueIds(page))[4]).toBe('island-4');
+        await expect(song(page, 4)).toBeFocused();
+        await expect(live(page)).toHaveText('Moved to position 5');
+
+        await page.keyboard.press('Enter');
+        expect(await calls(page, 'playQueueSong')).toEqual([{ kind: 'playQueueSong', id: 'island-4' }]);
+
+        // island-4 现在正在播放：Delete 不删它。

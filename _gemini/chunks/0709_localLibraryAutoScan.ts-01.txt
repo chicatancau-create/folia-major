@@ -1,0 +1,103 @@
+import { getDirHandles } from './db';
+import { LOCAL_MUSIC_UPDATED_EVENT, resyncFolder } from './localMusicService';
+import { summarizeLocalLibraryChanges } from '../utils/localLibraryWatchRecords';
+import { useLocalLibrarySettingsStore } from '../stores/useLocalLibrarySettingsStore';
+import type {
+    FileSystemObserverConstructor,
+    FileSystemObserverLike,
+    LocalLibraryAutoScanRootState,
+    LocalLibraryAutoScanState,
+    LocalLibraryChangeRecordLike,
+} from '../types/localLibraryWatch';
+
+// src/services/localLibraryAutoScan.ts
+// Drives the "watch the imported folders and rescan them automatically" setting.
+//
+// Observation runs on FileSystemObserver against the very directory handles the import flow
+// persisted, so nothing has to translate a handle into an OS path - that translation is not
+// possible from a renderer, which is also why this app's transcode fallback ships local audio as
+// bytes rather than as a path. Desktop gets the observer through Electron's Chromium; browsers get
+// it wherever it has shipped.
+//
+// One observer per root, because FileSystemObserver has no `unobserve`: dropping a single root from
+// a shared observer would mean disconnecting and re-attaching all the others.
+
+/** A batch closes after this much quiet, so copying 300 files rescans once instead of 300 times. */
+const QUIET_PERIOD_MS = 1500;
+/** ...but never waits longer than this, so a still-running long copy still gets an intermediate scan. */
+const MAX_BATCH_DELAY_MS = 20000;
+/** Re-reading the handle list on every library mutation would thrash; the scans themselves fire it. */
+const ROOT_REFRESH_DEBOUNCE_MS = 1200;
+
+type PermissionAwareDirectoryHandle = FileSystemDirectoryHandle & {
+    queryPermission?: (descriptor: { mode: 'read' | 'readwrite'; }) => Promise<PermissionState>;
+};
+
+interface RootWatch {
+    rootFolderName: string;
+    handle: FileSystemDirectoryHandle;
+    observer: FileSystemObserverLike;
+    recursive: boolean;
+    pendingCount: number;
+    quietTimer: ReturnType<typeof setTimeout> | null;
+    maxTimer: ReturnType<typeof setTimeout> | null;
+}
+
+const createInitialState = (): LocalLibraryAutoScanState => ({
+    supported: false,
+    enabled: useLocalLibrarySettingsStore.getState().autoScanEnabled,
+    scanning: false,
+    attaching: false,
+    roots: [],
+    lastScanAt: null,
+    lastScanRootFolderName: null,
+    lastError: null,
+});
+
+let state: LocalLibraryAutoScanState = createInitialState();
+const listeners = new Set<() => void>();
+
+const emit = () => {
+    listeners.forEach(listener => {
+        try {
+            listener();
+        } catch (error) {
+            console.error('[LocalLibraryWatch] A state listener threw:', error);
+        }
+    });
+};
+
+const patchState = (patch: Partial<LocalLibraryAutoScanState>) => {
+    state = { ...state, ...patch };
+    emit();
+};
+
+const patchRootState = (rootFolderName: string, patch: Partial<LocalLibraryAutoScanRootState>) => {
+    let changed = false;
+    const roots = state.roots.map(root => {
+        if (root.rootFolderName !== rootFolderName) return root;
+        changed = true;
+        return { ...root, ...patch };
+    });
+
+    if (changed) patchState({ roots });
+};
+
+export const getLocalLibraryAutoScanState = (): LocalLibraryAutoScanState => state;
+
+export const subscribeLocalLibraryAutoScan = (listener: () => void): (() => void) => {
+    listeners.add(listener);
+    return () => {
+        listeners.delete(listener);
+    };
+};
+
+const getFileSystemObserverConstructor = (): FileSystemObserverConstructor | null => {
+    if (typeof window === 'undefined') return null;
+    const candidate = (window as unknown as { FileSystemObserver?: FileSystemObserverConstructor; }).FileSystemObserver;
+    return typeof candidate === 'function' ? candidate : null;
+};
+
+/** Whether this browser or desktop build ships FileSystemObserver at all. */
+export const isLocalLibraryAutoScanSupported = (): boolean => getFileSystemObserverConstructor() !== null;
+

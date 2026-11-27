@@ -1,0 +1,95 @@
+    const fontWeight = String(resolveThemeFontWeight(options.theme, 600)) as import('pixi.js').TextStyleFontWeight;
+    const wrapWidth = Math.min(width * 0.72, diagonal * 0.52);
+    const subtitle = [metadata.artist, metadata.album].filter(Boolean).join(' - ');
+    const titleLayer = new Container();
+    const titleSize = Math.max(26, Math.min(width, height) * 0.085 * options.lyricsFontScale);
+
+    const buildLine = (text: string, size: number, offsetY: number, alpha: number) => {
+        const node = new Text({
+            text,
+            style: new TextStyle({
+                fontFamily,
+                fontWeight,
+                fontSize: size,
+                fill: palette.ink,
+                align: 'center',
+                wordWrap: true,
+                wordWrapWidth: wrapWidth,
+            }),
+        });
+        node.anchor.set(0.5);
+        node.position.set(0, offsetY);
+        node.alpha = alpha;
+        titleLayer.addChild(node);
+        return node;
+    };
+
+    const title = buildLine(metadata.title?.trim() || '\u266a', titleSize, subtitle ? -titleSize * 0.35 : 0, 1);
+    if (subtitle) buildLine(subtitle, Math.max(14, titleSize * 0.34), title.height / 2 + titleSize * 0.22, 0.75);
+
+    // The title stays put while the shapes move under it, so the inversion keeps re-cutting it.
+    const titleFilter = createTemperaTextFilter(pixi, palette, options.tuning.textInversion);
+    if (titleFilter) {
+        titleLayer.filters = [titleFilter];
+        filters.push(titleFilter);
+    }
+    add(titleLayer, { enterDY: diagonal * 0.03, delay: 0.78 });
+
+    const updateTime = (elapsed: number) => {
+        const creep = creditsCreep(elapsed);
+        for (const item of items) {
+            const enter = easeTemperaEnter((elapsed - item.delay) / 1.1);
+            item.node.alpha = item.baseAlpha * enter;
+            item.node.visible = enter > 0.001;
+            item.node.position.set(
+                item.baseX + item.enterDX * (1 - enter) + item.driftX * creep,
+                item.baseY + item.enterDY * (1 - enter) + item.driftY * creep,
+            );
+            if (item.grow !== 0) item.node.scale.set(1 + item.grow * creep);
+        }
+    };
+    updateTime(0);
+    return { container, filters, updateTime };
+};
+
+// Assembles the scene post-process chain from tuning; GLSL factories are shared with sonnet.
+const applyTemperaScenePostProcess = (
+    pixi: PixiModule,
+    container: import('pixi.js').Container,
+    tuning: TemperaTuning,
+    seed: number,
+    renderResolution: number,
+) => {
+    const filters = createSonnetPostProcessFilters(pixi, {
+        lensDistortion: tuning.postProcessLensDistortion,
+        lensDispersion: 0,
+        noise: tuning.postProcessGrain * 0.35,
+        contrast: tuning.postProcessContrast * 0.5,
+        printEffects: {
+            rgbShift: tuning.postProcessRgbShift,
+            halftone: 0,
+            vignette: tuning.postProcessVignette,
+        },
+    }, seed);
+    // Every pass in the array has to carry the same resolution - Pixi keeps the minimum for the
+    // whole container - and none of the shared sonnet factories set one, so they would each
+    // default to a hard 1. See `resolveTemperaPassResolution` for why that softened the scene
+    // and why it is safe for the inversion nested below.
+    const resolution = resolveTemperaPassResolution(tuning, renderResolution);
+    filters.forEach(filter => {
+        filter.resolution = resolution;
+    });
+    if (filters.length > 0) container.filters = filters;
+    return filters;
+};
+
+export const buildTemperaScene = (
+    pixi: PixiModule,
+    options: TemperaSceneBuildOptions,
+    paragraph: TemperaParagraph,
+): TemperaSceneView => {
+    const { Container, Graphics } = pixi;
+    const width = Math.max(options.host.clientWidth, 320);
+    const height = Math.max(options.host.clientHeight, 240);
+    const container = new Container();
+    const { tuning } = options;

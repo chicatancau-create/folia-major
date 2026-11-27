@@ -1,0 +1,117 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { EMBEDDED_METADATA_VERSION, importFolder, resyncFolder } from '../../../src/services/localMusicService';
+import {
+    getDirHandles,
+    getFromCache,
+    getLocalLibrarySnapshot,
+    getLocalSongs,
+    saveDirHandles,
+    saveLocalLibrarySnapshot,
+    saveLocalSongs,
+} from '../../../src/services/db';
+import {
+    prepareLocalCoverBlob,
+} from '../../../src/services/localCoverAssetService';
+import { parseEmbeddedMetadataAsync } from '../../../src/utils/localMetadataWorkerClient';
+import type { LocalLibrarySnapshot, LocalSong } from '../../../src/types';
+
+// test/unit/services/localMusicCoverImport.test.ts
+// Verifies one-pass per-song cover hydration, folder-cover priority, and coverless retry behavior.
+
+vi.mock('../../../src/services/db', () => ({
+    deleteDirHandle: vi.fn(),
+    deleteLocalLibrarySnapshot: vi.fn(),
+    deleteLocalSong: vi.fn(),
+    deleteLocalSongs: vi.fn(),
+    getDirHandles: vi.fn(),
+    getFromCache: vi.fn(),
+    getLocalLibrarySnapshot: vi.fn(),
+    getLocalSongs: vi.fn(),
+    saveDirHandles: vi.fn(),
+    saveLocalLibrarySnapshot: vi.fn(),
+    saveLocalSong: vi.fn(),
+    saveLocalSongs: vi.fn(),
+    saveToCache: vi.fn(),
+}));
+
+vi.mock('../../../src/services/coverCache', () => ({
+    removeCachedCover: vi.fn(),
+}));
+
+vi.mock('../../../src/utils/localMetadataWorkerClient', () => ({
+    parseEmbeddedMetadataAsync: vi.fn(),
+}));
+
+vi.mock('../../../src/services/localCoverAssetService', () => ({
+    prepareLocalCoverBlob: vi.fn(),
+    stageLocalCoverAsset: vi.fn(),
+}));
+
+class FakeFileHandle {
+    kind = 'file' as const;
+    private readonly file: File;
+
+    constructor(public name: string, content = 'audio', type = 'audio/mpeg', lastModified = 1000) {
+        this.file = new File([content], name, { type, lastModified });
+    }
+
+    async getFile() {
+        return this.file;
+    }
+}
+
+class FakeDirectoryHandle {
+    kind = 'directory' as const;
+
+    constructor(public name: string, private readonly entries: Array<FakeDirectoryHandle | FakeFileHandle>) {}
+
+    async *values() {
+        for (const entry of this.entries) yield entry;
+    }
+
+    async getDirectoryHandle(name: string) {
+        const entry = this.entries.find(item => item.kind === 'directory' && item.name === name);
+        if (!entry || entry.kind !== 'directory') throw new Error(`Missing directory ${name}`);
+        return entry;
+    }
+
+    async getFileHandle(name: string) {
+        const entry = this.entries.find(item => item.kind === 'file' && item.name === name);
+        if (!entry || entry.kind !== 'file') throw new Error(`Missing file ${name}`);
+        return entry;
+    }
+
+    async queryPermission() {
+        return 'granted' as PermissionState;
+    }
+
+    async requestPermission() {
+        return 'granted' as PermissionState;
+    }
+}
+
+const createLibrary = (includeFolderCover = false) => new FakeDirectoryHandle('Music', [
+    new FakeDirectoryHandle('Album', [
+        new FakeFileHandle('01 First.mp3'),
+        new FakeFileHandle('02 Second.mp3'),
+        ...(includeFolderCover ? [new FakeFileHandle('cover.jpg', 'folder-cover', 'image/jpeg')] : []),
+    ]),
+]);
+
+const waitForHydratedSave = async (expectedSongs: number) => {
+    await vi.waitFor(() => {
+        const hydratedBatch = vi.mocked(saveLocalSongs).mock.calls.find(([songs]) => (
+            songs.length === expectedSongs && songs.every(song => song.embeddedMetadataVersion === EMBEDDED_METADATA_VERSION)
+        ));
+        expect(hydratedBatch).toBeTruthy();
+    });
+    return vi.mocked(saveLocalSongs).mock.calls.find(([songs]) => (
+        songs.length === expectedSongs && songs.every(song => song.embeddedMetadataVersion === EMBEDDED_METADATA_VERSION)
+    ))![0];
+};
+
+describe('local music cover import', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        vi.mocked(getLocalSongs).mockResolvedValue([]);
+        vi.mocked(getLocalLibrarySnapshot).mockResolvedValue(null);

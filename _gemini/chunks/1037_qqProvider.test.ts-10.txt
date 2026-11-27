@@ -1,0 +1,82 @@
+            vi.restoreAllMocks();
+        });
+
+        it('summarizes three empty play links as not-playable with one attempt per quality', async () => {
+            requestMock.mockResolvedValue(EMPTY_PLAY_LINK);
+
+            const error = await rejectionOf(qqProvider.playback!.getAudioSource(SONG, 'lossless'));
+
+            expect(error).toMatchObject({ code: 'not-playable', providerId: 'qq' });
+            expect(error.details?.attempts).toEqual([
+                { stage: 'music_play', quality: 'lossless', outcome: 'empty', detail: '暂无播放链接' },
+                { stage: 'music_play', quality: 'high', outcome: 'empty', detail: '暂无播放链接' },
+                { stage: 'music_play', quality: 'standard', outcome: 'empty', detail: '暂无播放链接' },
+            ]);
+            expect(error.details?.signInMayHelp).toBe(false);
+            expect(requestMock).toHaveBeenCalledTimes(3);
+        });
+
+        it('hints that signing in may help only when there is no session and the backend issued empty links', async () => {
+            transportState.hasSession = false;
+            requestMock.mockResolvedValue(EMPTY_PLAY_LINK);
+
+            const error = await rejectionOf(qqProvider.playback!.getAudioSource(SONG, 'high'));
+
+            expect(error).toMatchObject({ code: 'not-playable', details: { signInMayHelp: true } });
+            // 只是提示，不能断定为鉴权失败。
+            expect(error.code).not.toBe('auth-required');
+        });
+
+        it('treats a playUrl without any entry as an invalid response', async () => {
+            transportState.hasSession = false;
+            requestMock.mockResolvedValue({ data: { playUrl: {} } });
+
+            const error = await rejectionOf(qqProvider.playback!.getAudioSource(SONG, 'lossless'));
+
+            expect(error).toMatchObject({ code: 'invalid-response', providerId: 'qq' });
+            expect(error.details?.attempts).toHaveLength(3);
+            expect(error.details?.attempts?.every(attempt => attempt.code === 'invalid-response')).toBe(true);
+            // 形态坏掉的应答不是「没给链接」，登录提示无从谈起。
+            expect(error.details?.signInMayHelp).toBe(false);
+        });
+
+        it('treats a missing or non-object playUrl as an invalid response', async () => {
+            requestMock
+                .mockResolvedValueOnce({ data: {} })
+                .mockResolvedValueOnce({ data: { playUrl: 'https://audio.example.test/song.mp3' } });
+
+            await expect(qqProvider.playback!.getAudioSource(SONG, 'high')).rejects.toMatchObject({
+                code: 'invalid-response',
+            });
+            expect(requestMock).toHaveBeenCalledTimes(2);
+        });
+
+        it('rejects a song without a songmid as an invalid response before issuing any request', async () => {
+            const song = {
+                ...SONG,
+                qqMid: undefined,
+                sourceRef: { kind: 'local' as const, mediaId: 'file-1' },
+            };
+
+            await expect(qqProvider.playback!.getAudioSource(song, 'lossless')).rejects.toMatchObject({
+                code: 'invalid-response',
+                message: 'QQ song has no songmid',
+                providerId: 'qq',
+            });
+            expect(requestMock).not.toHaveBeenCalled();
+        });
+
+        it('stops at the first throttled request and keeps its cooldown', async () => {
+            const throttled = new OnlineProviderError(
+                'network', 'QQMusicApi music_play failed: HTTP 429', 'qq', { code: 429 }, 429, 25_000,
+            );
+            requestMock.mockRejectedValue(throttled);
+
+            const error = await rejectionOf(qqProvider.playback!.getAudioSource(SONG, 'lossless'));
+
+            expect(error).toMatchObject({ code: 'rate-limited', httpStatus: 429, retryAfterMs: 25_000, cause: throttled });
+            expect(requestMock).toHaveBeenCalledTimes(1);
+        });
+
+        it('stops at the first request when the backend is unavailable', async () => {
+            requestMock.mockRejectedValue(new OnlineProviderError(

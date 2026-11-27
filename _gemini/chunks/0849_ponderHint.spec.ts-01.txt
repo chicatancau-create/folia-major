@@ -1,0 +1,108 @@
+import type { Page } from '@playwright/test';
+import { expect, test } from './fixtures';
+
+// test/component/ponderHint.spec.ts
+// 思索的进入链路。这里覆盖的全是只有真实浏览器才暴露的东西：600ms/400ms 两个时间门、
+// 胶囊到底能不能被点到、G 在输入框里有没有漏进去，以及光标跟随有没有真的绕开 React。
+// 见 dev/probes/ponderHint.probe.tsx。
+
+/** mount fixture 的结构类型，照 automixTransitionSwitches.spec.ts。 */
+type Mount = (component: string) => Promise<unknown>;
+
+const STATE = '[data-probe-state]';
+const CAPSULE = '[data-testid="ponder-hint-capsule"]';
+const STAGE = '[data-testid="ponder-stage"]';
+const TOGGLE = '[data-testid="panel-toggle"]';
+
+const hoveredOf = (page: Page) => page.locator(STATE).getAttribute('data-probe-hovered');
+
+/** 把指针放到替身开关中心，并留在那里。 */
+async function hoverToggle(page: Page): Promise<{ x: number; y: number }> {
+    const box = (await page.locator(TOGGLE).boundingBox())!;
+    const point = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+    await page.mouse.move(point.x, point.y);
+    return point;
+}
+
+test.beforeEach(async ({ mount }) => {
+    await (mount as unknown as Mount)('ponderHint');
+});
+
+test.describe('悬停提示', () => {
+    test('不到 600ms 不出胶囊，满了才出', async ({ page }) => {
+        await hoverToggle(page);
+
+        await page.waitForTimeout(350);
+        await expect(page.locator(CAPSULE)).toHaveCount(0);
+        expect(await hoveredOf(page)).toBe('');
+
+        await expect(page.locator(CAPSULE)).toBeVisible({ timeout: 2000 });
+        expect(await hoveredOf(page)).toBe('panel-slide');
+    });
+
+    test('指针离开后胶囊消失', async ({ page }) => {
+        await hoverToggle(page);
+        await expect(page.locator(CAPSULE)).toBeVisible({ timeout: 2000 });
+
+        await page.mouse.move(5, 5);
+        await expect(page.locator(CAPSULE)).toHaveCount(0);
+        expect(await hoveredOf(page)).toBe('');
+    });
+
+    test('胶囊不可点击：点它命中的是底下的开关', async ({ page }) => {
+        const point = await hoverToggle(page);
+        await expect(page.locator(CAPSULE)).toBeVisible({ timeout: 2000 });
+
+        // 胶囊在光标右下 12px，所以这一点正落在它身上。
+        await page.mouse.click(point.x + 20, point.y + 20);
+
+        await expect(page.locator(CAPSULE)).toHaveCSS('pointer-events', 'none');
+        // 点击穿透到了替身开关，计数加一。
+        await expect(page.locator(STATE)).toHaveAttribute('data-probe-clicks', '1');
+    });
+
+    test('可见性设为关闭时连提示都不出', async ({ page }) => {
+        await page.locator('[data-probe-visibility="off"]').click();
+        await hoverToggle(page);
+
+        await page.waitForTimeout(900);
+        await expect(page.locator(CAPSULE)).toHaveCount(0);
+        expect(await hoveredOf(page)).toBe('');
+    });
+
+    test('帮助导航页内的悬停提示不被页面遮住', async ({ page }) => {
+        await page.locator('[data-probe-open-navigation]').click();
+
+        const navigation = page.locator('[data-testid="ponder-navigation"]');
+        await expect(navigation).toBeVisible();
+        await page.locator('[data-ponder-nav-target="panel-slide"]').hover();
+        const capsule = page.locator(CAPSULE);
+        await expect(capsule).toBeVisible({ timeout: 2000 });
+
+        const layers = await Promise.all([
+            navigation.evaluate(element => Number(getComputedStyle(element).zIndex)),
+            capsule.evaluate(element => Number(getComputedStyle(element).zIndex)),
+        ]);
+        expect(layers[1]).toBeGreaterThan(layers[0]);
+    });
+});
+
+test.describe('长按 G', () => {
+    test('不到 400ms 松手会取消', async ({ page }) => {
+        await hoverToggle(page);
+        await expect(page.locator(CAPSULE)).toBeVisible({ timeout: 2000 });
+
+        await page.keyboard.down('g');
+        await page.waitForTimeout(150);
+        await page.keyboard.up('g');
+
+        await page.waitForTimeout(500);
+        await expect(page.locator(STAGE)).toHaveCount(0);
+        expect(await page.locator(STATE).getAttribute('data-probe-session')).toBe('');
+    });
+
+    test('按满 400ms 打开教程层', async ({ page }) => {
+        await hoverToggle(page);
+        await expect(page.locator(CAPSULE)).toBeVisible({ timeout: 2000 });
+
+        await page.keyboard.down('g');

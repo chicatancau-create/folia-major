@@ -1,0 +1,128 @@
+        expect(gain()).toBeCloseTo(before, 5);
+        advance(D / 4);
+        expect(gain()).toBeLessThan(before);
+
+        advance(D);
+        expect(pause).toHaveBeenCalledTimes(1);
+    });
+
+    it('ignores a late runFadeIn once something newer has happened', () => {
+        const fade = makeController();
+        const pause = vi.fn();
+        const token = fade.prepareFadeIn();
+
+        // The listener pauses while play() is still resolving.
+        fade.fadeOutThen(pause);
+        fade.runFadeIn(token);
+        advance(D / 2);
+
+        // Still heading to silence, not yanked back up by the stale ramp.
+        expect(gain()).toBe(0);
+        advance(D);
+        expect(pause).toHaveBeenCalledTimes(1);
+    });
+
+    it('prepareFadeIn retires a pending pause instead of letting it land later', () => {
+        const fade = makeController();
+        const pause = vi.fn();
+        fade.fadeOutThen(pause);
+        advance(D / 2);
+
+        const token = fade.prepareFadeIn();
+        fade.runFadeIn(token);
+        advance(D * 3);
+
+        expect(pause).not.toHaveBeenCalled();
+        expect(fade.isFadingOut()).toBe(false);
+        expect(gain()).toBeCloseTo(1, 5);
+    });
+
+    it('a resume during the post-pause drain fades in on its own, without the drain restore cutting in', () => {
+        const fade = makeController();
+        fade.fadeOutThen(vi.fn());
+        advance(D + 0.02);
+        advance(0.05);
+
+        const token = fade.prepareFadeIn();
+        expect(gain()).toBe(0);
+        fade.runFadeIn(token);
+
+        // Past the point where the drain restore would have fired: still on the fade-in's curve.
+        advance(D / 2);
+        expect(gain()).toBeCloseTo(0.5, 5);
+        advance(D / 2);
+        expect(gain()).toBeCloseTo(1, 5);
+    });
+
+    it('abortFadeIn puts the volume back after a failed play(), but only for the current token', () => {
+        const fade = makeController();
+
+        const stale = fade.prepareFadeIn();
+        const current = fade.prepareFadeIn();
+        fade.abortFadeIn(stale);
+        expect(gain()).toBe(0);
+
+        fade.abortFadeIn(current);
+        expect(gain()).toBe(1);
+    });
+});
+
+describe('cancel (track change)', () => {
+    it('drops the pending pause and snaps back to unity', () => {
+        const fade = makeController();
+        const pause = vi.fn();
+        fade.fadeOutThen(pause);
+        advance(D / 2);
+        expect(gain()).toBeCloseTo(0.5, 5);
+
+        fade.cancel();
+        expect(gain()).toBe(1);
+        expect(fade.isFadingOut()).toBe(false);
+
+        advance(D * 3);
+        expect(pause).not.toHaveBeenCalled();
+        expect(gain()).toBe(1);
+    });
+
+    it('does not let the old pause reach the new song, and the next pause works normally', () => {
+        const fade = makeController();
+        const oldSongPause = vi.fn();
+        const newSongPause = vi.fn();
+
+        fade.fadeOutThen(oldSongPause);
+        advance(D / 2);
+        fade.cancel();
+
+        // New song is playing at full level when the old timer would have fired.
+        advance(D);
+        expect(oldSongPause).not.toHaveBeenCalled();
+        expect(gain()).toBe(1);
+
+        fade.fadeOutThen(newSongPause);
+        advance(D + 0.02);
+        expect(newSongPause).toHaveBeenCalledTimes(1);
+        expect(oldSongPause).not.toHaveBeenCalled();
+    });
+
+    it('invalidates a fade-in that was waiting on play()', () => {
+        const fade = makeController();
+        const token = fade.prepareFadeIn();
+        fade.cancel();
+        fade.runFadeIn(token);
+        advance(D);
+
+        expect(gain()).toBe(1);
+    });
+
+    it('is harmless with no graph', () => {
+        hasGraph = false;
+        expect(() => makeController().cancel()).not.toThrow();
+    });
+
+    it('leaves a drain that is still under way to finish instead of snapping to unity', () => {
+        const fade = makeController();
+        fade.fadeOutThen(vi.fn());
+        advance(D + 0.02);
+
+        fade.cancel();
+        expect(gain()).toBe(0);

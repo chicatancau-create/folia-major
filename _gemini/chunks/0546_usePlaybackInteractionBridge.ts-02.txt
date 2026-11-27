@@ -1,0 +1,89 @@
+    stageActiveEntryKind,
+    isNowPlayingStageActive,
+    audioRef,
+    isTransitionAudible,
+    seekDuringTransition,
+    stageLyricsClockRef,
+    cyclePlayerChromeVisibilityMode,
+    handleNextTrack,
+    handlePrevTrack,
+    navigateBackFromPlayer,
+    pausePlayback,
+    resumePlayback,
+    syncStageLyricsClock,
+}: UsePlaybackInteractionBridgeParams) {
+    // Read here rather than passed in: all store fields or a module-level motion signal.
+    const currentView = useAppViewStore(state => state.view);
+    const isPanelOpen = useAppViewStore(state => state.isPanelOpen);
+    const currentSong = usePlaybackStore(state => state.currentSong);
+    const audioSrc = usePlaybackStore(state => state.audioSrc);
+    const activePlaybackContext = usePlaybackStore(state => state.activePlaybackContext);
+    const isFmMode = usePlaybackStore(state => state.isFmMode);
+    const playerState = usePlaybackStore(state => state.playerState);
+    // The length of the track ON SCREEN. Mid-blend the raw duration already holds the ARRIVING
+    // track's, so clamping an arrow-key seek against it would land past the end of the one heard.
+    const duration = usePlaybackStore(selectDisplayDuration);
+    const handleToggleLoopMode = useAudioSettingsStore(state => state.handleToggleLoopMode);
+
+    // resumePlayback rethrows after showing the error toast so awaiting callers can react, but
+    // togglePlay is fire-and-forget: without this the rejection escapes as an unhandled promise
+    // rejection with no media context. Log the element state that explains why play() failed
+    // (expired online stream, ended element with an empty queue, decode error, ...).
+    const startPlaybackFromInteraction = useCallback(() => {
+        void resumePlayback().catch(error => {
+            const audioElement = audioRef.current;
+            console.error('[Playback] Resume from interaction failed', {
+                error,
+                audioSrc,
+                songId: currentSong?.id ?? null,
+                playerState,
+                paused: audioElement?.paused ?? null,
+                ended: audioElement?.ended ?? null,
+                currentTime: audioElement?.currentTime ?? null,
+                duration: audioElement?.duration ?? null,
+                readyState: audioElement?.readyState ?? null,
+                networkState: audioElement?.networkState ?? null,
+                mediaErrorCode: audioElement?.error?.code ?? null,
+                mediaErrorMessage: audioElement?.error?.message ?? null,
+            });
+        });
+    }, [audioRef, audioSrc, currentSong, playerState, resumePlayback]);
+
+    const togglePlay = useCallback((event?: React.MouseEvent | KeyboardEvent) => {
+        event?.stopPropagation();
+
+        if (isNowPlayingStageActive) {
+            return;
+        }
+
+        if (activePlaybackContext === 'stage' && stageActiveEntryKind === 'lyrics' && !audioSrc) {
+            if (playerState === PlayerState.PLAYING) {
+                pausePlayback();
+            } else {
+                startPlaybackFromInteraction();
+            }
+            return;
+        }
+
+        // The element is still playing while a pause fades out, so the check below would read it as
+        // playing and pause again. A second press during the fade is a resume.
+        if (playbackFade.isFadingOut()) {
+            startPlaybackFromInteraction();
+            return;
+        }
+
+        if (isTransitionAudible?.()) {
+            pausePlayback();
+            return;
+        }
+
+        if (audioRef.current) {
+            if (!audioRef.current.paused && !audioRef.current.ended) {
+                pausePlayback();
+            } else {
+                startPlaybackFromInteraction();
+            }
+        }
+    }, [activePlaybackContext, audioRef, audioSrc, isNowPlayingStageActive, isTransitionAudible, pausePlayback, playerState, startPlaybackFromInteraction, stageActiveEntryKind]);
+
+    const toggleLoop = useCallback((event?: React.MouseEvent) => {

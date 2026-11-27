@@ -1,0 +1,90 @@
+    const raw = sungRanges.map(range => {
+        if (time >= range.startTime && time <= range.endTime) return 1;
+        const distance = time < range.startTime ? range.startTime - time : time - range.endTime;
+        return Math.max(0, 1 - distance / blend);
+    });
+    const total = raw.reduce((s, w) => s + w, 0);
+    return total > 0 ? raw.map(w => w / total) : raw;
+};
+
+const resolveFocusTrapezoid = (time: number, blend: number) => {
+    const weights = trapezoidWeights(time, blend);
+    let x = 0;
+    let y = 0;
+    // Map sungRanges names to trackSegments focus positions
+    sungRanges.forEach((range, i) => {
+        const seg = trackSegments.find(s => s.name === range.name)!;
+        const pos = getSegmentFocus(seg, time);
+        x += pos.x * weights[i];
+        y += pos.y * weights[i];
+    });
+    return { x, y };
+};
+
+const SHOT_START = 76.5;
+const SHOT_END = 84.0;
+
+describe('type-impact focus trajectory', () => {
+    it('prints frame-to-frame focus deltas around こぼれ', () => {
+        const fps = 120;
+        let prev: { x: number; y: number } | null = null;
+        const rows: string[] = [];
+        for (let t = 80.0; t <= 83.2; t += 1 / fps) {
+            const focusTime = Math.max(SHOT_START, Math.min(t, SHOT_END));
+            const smoothed = resolveSonnetSmoothedCameraFocus(
+                focusTime, SHOT_START, SHOT_END, resolveFocusAtTime,
+            );
+            if (prev) {
+                const dx = smoothed.x - prev.x;
+                const dy = smoothed.y - prev.y;
+                const dist = Math.hypot(dx, dy);
+                if (dist > 1.5) {
+                    rows.push(`t=${t.toFixed(4)} dx=${dx.toFixed(2)} dy=${dy.toFixed(2)} |d|=${dist.toFixed(2)} focus=(${smoothed.x.toFixed(1)},${smoothed.y.toFixed(1)})`);
+                }
+            }
+            prev = smoothed;
+        }
+        // High-resolution jerk analysis around the こ boundary: gate toggling would
+        // show up as an abrupt isolated dx spike, not gradual acceleration.
+        const fine: string[] = [];
+        let pp: { x: number; y: number } | null = null;
+        let pdx = 0;
+        for (let t = 80.70; t <= 81.45; t += 1 / 240) {
+            const p = resolveSonnetSmoothedCameraFocus(t, SHOT_START, SHOT_END, resolveFocusAtTime);
+            if (pp) {
+                const dx = p.x - pp.x;
+                const jerk = Math.abs(dx - pdx);
+                if (jerk > 0.75) {
+                    fine.push(`t=${t.toFixed(4)} dx=${dx.toFixed(2)} prevDx=${pdx.toFixed(2)} jerk=${jerk.toFixed(2)}`);
+                }
+                pdx = dx;
+            }
+            pp = p;
+        }
+        console.log(`jerk spikes >0.75px/frame² @240fps near こ: ${fine.length}`);
+        console.log(fine.join('\n'));
+        // Raw (unsmoothed) focus for comparison at the same instants
+        const raw: string[] = [];
+        for (let t = 80.75; t <= 81.35; t += 0.05) {
+            const p = resolveFocusAtTime(t);
+            raw.push(`t=${t.toFixed(2)} raw=(${p.x.toFixed(1)}, ${p.y.toFixed(1)})`);
+        }
+        console.log(raw.join('\n'));
+        console.log(`jumps >1.5px/frame @120fps: ${rows.length}`);
+        // Velocity sign-reversal analysis: true jitter would flip direction constantly.
+        const vel: { t: number; vx: number; vy: number; speed: number }[] = [];
+        let prevP: { x: number; y: number } | null = null;
+        let prevT = 0;
+        for (let t = 80.0; t <= 83.2; t += 1 / fps) {
+            const p = resolveSonnetSmoothedCameraFocus(t, SHOT_START, SHOT_END, resolveFocusAtTime);
+            if (prevP) {
+                const dt = t - prevT;
+                const vx = (p.x - prevP.x) / dt;
+                const vy = (p.y - prevP.y) / dt;
+                vel.push({ t, vx, vy, speed: Math.hypot(vx, vy) });
+            }
+            prevP = p;
+            prevT = t;
+        }
+        let reversals = 0;
+        for (let i = 1; i < vel.length; i++) {

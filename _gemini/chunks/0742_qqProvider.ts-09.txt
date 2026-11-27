@@ -1,0 +1,110 @@
+        ...(data && typeof data === 'object' ? data.singer_info : undefined),
+        singer_brief: data?.singer_brief,
+        total_song: data?.total_song,
+        total_album: data?.total_album,
+    }, 'artist');
+};
+
+const getArtistSongs = async (
+    id: MediaId,
+    limit: number,
+    offset: number,
+): Promise<ProviderPage<ReturnType<typeof normalizeQqSong>>> => {
+    const pageSize = Math.max(1, limit);
+    // `/getSingerHotsong` 的 page 是从 1 起算的页码，上游会换算成 sin = (page - 1) * num。
+    const response = await requestQq<any>('artist_songs', {
+        singermid: String(id ?? '').trim(),
+        limit: pageSize,
+        page: Math.floor(Math.max(0, offset) / pageSize) + 1,
+    });
+    const data = response?.response?.singer?.data;
+    const songs = Array.isArray(data?.songlist) ? data.songlist : [];
+    const items = songs.map(normalizeQqSong);
+    const total = Number(data?.total_song);
+    const nextOffset = offset + items.length;
+    const hasTotal = Number.isFinite(total) && total >= 0;
+    return {
+        items,
+        ...(hasTotal ? { total } : {}),
+        hasMore: hasTotal ? nextOffset < total : items.length >= pageSize,
+        nextOffset,
+    };
+};
+
+const getArtistAlbums = async (
+    id: MediaId,
+    limit: number,
+    offset: number,
+): Promise<ProviderPage<ProviderCollection>> => {
+    const pageSize = Math.max(1, limit);
+    // 同名参数在两个端点语意相反：`/getSingerAlbum` 把 page 直接当 begin 偏移量用，所以原样传 offset。
+    const response = await requestQq<any>('artist_albums', {
+        singermid: String(id ?? '').trim(),
+        limit: pageSize,
+        page: Math.max(0, offset),
+    });
+    const data = response?.response?.singer?.data;
+    const albums = Array.isArray(data?.albumList) ? data.albumList : [];
+    const items = albums
+        .map((item: unknown) => normalizeQqCollection(item, 'album'))
+        .filter((collection: ProviderCollection) => collection.id !== '');
+    const total = Number(data?.total);
+    const nextOffset = offset + albums.length;
+    const hasTotal = Number.isFinite(total) && total >= 0;
+    return {
+        items,
+        ...(hasTotal ? { total } : {}),
+        hasMore: hasTotal ? nextOffset < total : albums.length >= pageSize,
+        nextOffset,
+    };
+};
+
+export const qqProvider: OnlineMusicProvider = {
+    id: 'qq',
+    displayName: 'QQ Music',
+    shortName: 'QQ音乐',
+    getAvailability,
+    capabilities: {
+        search: true,
+        playback: true,
+        lyrics: true,
+        auth: true,
+        userLibrary: true,
+        playlists: true,
+        albums: true,
+        artists: true,
+        recommendations: false,
+        mutations: false,
+        wordByWordLyrics: true,
+        likes: true,
+        userAlbums: true,
+    },
+    normalizeSong: normalizeQqSong,
+    normalizeUser: normalizeQqUser,
+    normalizeCollection: normalizeQqCollection,
+    songMetadata: {
+        getSongMetadata(song) {
+            return createProviderSongMetadata(song);
+        },
+    },
+    search: { searchSongs },
+    playback: { getSongDetail, getAudioSource },
+    lyrics: { getLyrics },
+    auth: {
+        getLoginStatus,
+        logout,
+        getQrLoginMethods,
+        resolveQrLoginMethods,
+        // 要码与生成二维码失败时，transport 的错误已带着 HTTP 状态、后端原文（含失败阶段与原因）与退避时长；
+        // 没拿到 key 或图片就直接失败：空 key 只会换来后端的 400，空图片会让界面一直转圈。
+        async getQrKey(methodId) {
+            qrKeyRequestedAt = Date.now();
+            const response = await requestQq<any>('login_qr_key', { channel: resolveQrLoginMethodId(methodId) });
+            const key = String(response?.data?.unikey || '');
+            if (key.trim()) return key;
+            throw new OnlineProviderError('invalid-response', 'QQMusicApi login_qr_key returned no key', 'qq', response);
+        },
+        async createQr(key) {
+            const response = await requestQq<any>('login_qr_create', { key });
+            const image = String(response?.data?.qrimg || '');
+            if (image.trim()) return image;

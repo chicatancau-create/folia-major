@@ -1,0 +1,113 @@
+      const workingDirectory = await createStageWorkingDirectory(nextWorkingSessionId);
+
+      let parsedPayload;
+      try {
+        if (contentType.includes('multipart/form-data')) {
+          parsedPayload = await parseStageMultipartPayload(req, workingDirectory);
+        } else {
+          const requestBody = await readRequestBodyWithLimit(req, STAGE_JSON_BODY_LIMIT_BYTES);
+          parsedPayload = parseStagePayloadFromJson(requestBody, workingDirectory);
+        }
+
+        const nextSessionResult = await createStageMediaSessionFromPayload(parsedPayload);
+        stageLyricsSession = null;
+        stageMediaSession = nextSessionResult.mediaSession;
+        stageActiveEntryKind = 'media';
+        stageActiveSessionId = nextSessionResult.activeSessionId;
+        stageActiveSessionFiles = nextSessionResult.activeSessionFiles;
+        rememberStageSessionAssets(nextSessionResult.activeSessionId, nextSessionResult.activeSessionFiles);
+        void cleanupInactiveStageSessions();
+      } catch (error) {
+        await removeStageSessionDirectory(workingDirectory);
+        throw error;
+      }
+
+      broadcastStageEvent('stage-session-updated');
+      sendStageJson(res, 200, buildStageStatus());
+      return;
+    }
+
+    if (pathname === '/stage/player/search' && req.method === 'POST') {
+      sendStageJson(res, 200, await handleStagePlayerSearchRequest(req));
+      return;
+    }
+
+    if (pathname === '/stage/search' && req.method === 'POST') {
+      sendStageJson(res, 200, await handleStagePlayerSearchRequest(req, { deprecated: true }));
+      return;
+    }
+
+    if (pathname === '/stage/player/play' && req.method === 'POST') {
+      sendStageJson(res, 200, await handleStagePlayerPlayRequest(req));
+      return;
+    }
+
+    if (pathname === '/stage/play' && req.method === 'POST') {
+      sendStageJson(res, 200, await handleStagePlayerPlayRequest(req, { deprecated: true }));
+      return;
+    }
+
+    if (pathname === '/stage/player/control' && req.method === 'POST') {
+      sendStageJson(res, 200, await handleStagePlayerControlRequest(req));
+      return;
+    }
+
+    if (pathname === '/stage/player/queue' && req.method === 'POST') {
+      sendStageJson(res, 200, await handleStagePlayerQueueRequest(req));
+      return;
+    }
+
+    logStage('warn', `Received unsupported Stage route ${req.method || 'UNKNOWN'} ${pathname}.`);
+    sendStageJson(res, 404, { error: 'Not found.' });
+  };
+
+  const stopStageServer = async () => {
+    if (!stageServer) {
+      await clearStageStateData();
+      closeStagePlayerWebSockets();
+      return;
+    }
+
+    clearPendingExternalPlayRequests('Stage server stopped.');
+    clearPendingStagePlayerRequests(pendingStagePlayerControlRequests, 'Stage server stopped.', 'STAGE_PLAYER_CONTROL_UNAVAILABLE');
+    clearPendingStagePlayerRequests(pendingStagePlayerQueueRequests, 'Stage server stopped.', 'STAGE_PLAYER_QUEUE_UNAVAILABLE');
+    closeStagePlayerWebSockets();
+
+    await new Promise((resolve) => {
+      stageServer.close((error) => {
+        if (error) {
+          logStage('warn', 'Failed to stop Stage API server cleanly.', error);
+        }
+        resolve();
+      });
+    });
+
+    stageServer = null;
+    stagePlayerSnapshot = null;
+    stagePlayerTrackKey = null;
+    stagePlayerQueueKey = null;
+    await clearStageStateData();
+  };
+
+  const startStageServerIfNeeded = async () => {
+    if (!isStageEnabled()) {
+      return;
+    }
+
+    if (stageServer) {
+      return;
+    }
+
+    await ensureStageSessionsDirectory();
+    stagePlayerWebSocketServer = new WebSocketServer({ noServer: true });
+    stageServer = http.createServer((req, res) => {
+      Promise.resolve(handleStageHttpRequest(req, res)).catch((error) => {
+        if (error instanceof StageApiError) {
+          sendStageJson(res, error.statusCode, {
+            error: error.message,
+            code: error.code,
+            details: error.details,
+          });
+          return;
+        }
+

@@ -1,0 +1,120 @@
+            ].join(' ').toLowerCase();
+            const album = [song.importedMetadata.albumName, song.onlineMetadata?.album?.name]
+                .filter(Boolean).join(' ').toLowerCase();
+            return title.includes(lowerQuery) || artist.includes(lowerQuery) || album.includes(lowerQuery);
+        })
+        .map(song => mapLocalSongToUnifiedSong(song, deps.localLibraryCatalog));
+
+    return {
+        results,
+        hasMore: false,
+        nextOffset: results.length,
+    };
+};
+
+const searchNavidromeSongs = async (query: string): Promise<SearchExecutionResult> => {
+    const config = getNavidromeConfig();
+    if (!config) {
+        return { results: [], hasMore: false, nextOffset: 0 };
+    }
+
+    const response = await navidromeApi.search(config, query, 0, 0, DEFAULT_SEARCH_LIMIT);
+    const results = (response.song || []).map(song => {
+        const navidromeSong = navidromeApi.toNavidromeSong(config, song);
+        return navidromeSong as UnifiedSong;
+    });
+
+    return {
+        results,
+        hasMore: false,
+        nextOffset: results.length,
+    };
+};
+
+const searchOnlineProviderSongs = async (
+    providerId: OnlineProviderId,
+    query: string,
+    limit: number,
+    offset: number,
+): Promise<SearchExecutionResult> => {
+    const page = await omni.searchProviderSongs(providerId, query, { limit, offset });
+    return { results: page.items, hasMore: page.hasMore, nextOffset: page.nextOffset };
+};
+
+const executeSearch = async (
+    query: string,
+    sourceTab: SearchSource,
+    offset: number,
+    limit: number,
+    deps: SearchExecutorDeps
+): Promise<SearchExecutionResult> => {
+    if (sourceTab === 'local') {
+        return searchLocalSongs(deps, query);
+    }
+
+    if (sourceTab === 'navidrome') {
+        return searchNavidromeSongs(query);
+    }
+
+    return searchOnlineProviderSongs(sourceTab, query, limit, offset);
+};
+
+const getInitialHomeViewTab = (): HomeViewTab => {
+    if (typeof window === 'undefined') {
+        return 'playlist';
+    }
+    const savedTab = localStorage.getItem(LAST_HOME_VIEW_TAB_KEY);
+    return savedTab === 'playlist' || savedTab === 'local' || savedTab === 'albums' || savedTab === 'navidrome' || savedTab === 'radio'
+        ? savedTab
+        : 'playlist';
+};
+
+export const useSearchNavigationStore = create<SearchNavigationState>((set, get) => ({
+    homeViewTab: getInitialHomeViewTab(),
+    searchQuery: '',
+    searchSourceTab: 'netease',
+    searchResults: null,
+    searchReturnView: 'home',
+    isSearchOpen: false,
+    isSearching: false,
+    isLoadingMore: false,
+    searchError: null,
+    requestId: 0,
+    offset: 0,
+    limit: DEFAULT_SEARCH_LIMIT,
+    hasMore: false,
+    scrollTop: 0,
+    searchCache: {},
+    setHomeViewTab: (tab) => {
+        if (typeof window !== 'undefined') {
+            localStorage.setItem(LAST_HOME_VIEW_TAB_KEY, tab);
+        }
+        set({ homeViewTab: tab });
+    },
+    setSearchQuery: (query) => set({ searchQuery: query }),
+    setSearchScrollTop: (scrollTop) => set(state => {
+        const cacheKey = getSearchCacheKey(state.searchQuery, state.searchSourceTab);
+        const cached = state.searchCache[cacheKey];
+        return {
+            scrollTop,
+            searchCache: cached
+                ? {
+                    ...state.searchCache,
+                    [cacheKey]: { ...cached, scrollTop },
+                }
+                : state.searchCache,
+        };
+    }),
+    restoreSearch: ({ query, sourceTab, returnView = 'home' }) => set(state => {
+        const cached = state.searchCache[getSearchCacheKey(query, sourceTab)];
+        return {
+            searchQuery: query,
+            searchSourceTab: sourceTab,
+            searchReturnView: returnView,
+            searchResults: cached?.results ?? null,
+            offset: cached?.offset ?? 0,
+            hasMore: cached?.hasMore ?? false,
+            scrollTop: cached?.scrollTop ?? 0,
+            searchError: null,
+            isSearching: false,
+            isLoadingMore: false,

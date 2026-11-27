@@ -1,0 +1,68 @@
+    test('folding back from the bravais artist page into the album below it is the same as a back', async ({ mount, page }) => {
+        await mountProbe(mount, page, 'bravais');
+        await open(page, 'online-public');
+        await waitForScope(page, expectedPlayableIndexes(fixture['online-public'].rawIndexes).length);
+        const focusCardLink = (itemKey: string, name: string) => page
+            .locator(`[data-bravais-focus-card="${itemKey}-0"]`)
+            .getByRole('button', { name, exact: true });
+        const albumKey = onlinePlaybackKey(PROBE_PROVIDER_A, onlineSongId(PROBE_ALBUM.prefix, 1));
+        const artistKey = 'online:probe-a:artist:ar-1';
+        const artistAnchor = page.locator('[data-library-surface="artist"][data-library-renderer="bravais"]');
+        /** 专辑（bravais）→ 歌手（聚焦卡上的歌手链接，也是 bravais）：换到歌手那一层。 */
+        const openArtist = async () => {
+            await focusBravaisEntry(page, albumKey);
+            await focusCardLink(albumKey, 'Probe Artist').click();
+            await expect.poll(() => stack(page)).toEqual(['Public Playlist', PROBE_ALBUM.name, 'Probe Artist']);
+            await expect(artistAnchor).toHaveCount(1);
+            await expect.poll(() => layerKey(page)).toBe(artistKey);
+            await waitForBravaisWall(page);
+            await page.waitForTimeout(400);
+        };
+        const expectAlbumBack = async (album: string) => {
+            await expect.poll(() => stack(page)).toEqual(['Public Playlist', PROBE_ALBUM.name]);
+            await expect(page.locator('[data-library-surface="collection"][data-library-renderer="bravais"]')).toHaveCount(1);
+            await waitForScope(page, PROBE_ALBUM.rawIndexes.length);
+            await waitForBravaisWall(page);
+            await page.waitForTimeout(400);
+            expect(await layerKey(page)).toBe(album);
+            return stageWatch(page);
+        };
+
+        // 歌单 → 专辑（聚焦卡上的专辑链接）。
+        const publicKey = onlinePlaybackKey(PROBE_PROVIDER_A, onlineSongId('public', 1));
+        await focusBravaisEntry(page, publicKey);
+        await focusCardLink(publicKey, PROBE_ALBUM.name).click();
+        await expect.poll(() => stack(page)).toEqual(['Public Playlist', PROBE_ALBUM.name]);
+        await waitForScope(page, PROBE_ALBUM.rawIndexes.length);
+        await waitForBravaisWall(page);
+        const album = (await layerKey(page))!;
+
+        // 参照：歌手页上普通返回一次——换回专辑那一层，反向翻一次。
+        await openArtist();
+        await watchStage(page);
+        await back(page);
+        const backWatch = await expectAlbumBack(album);
+        expect(backWatch).toEqual({ flips: 1, layers: [album] });
+
+        // 歌手页上点热门歌曲的这张专辑（正好是上一层）：折成一次返回，与上面的返回一样——不按 push 翻、不翻两次。
+        await openArtist();
+        const songEntry = `song:${onlinePlaybackKey(PROBE_PROVIDER_A, onlineSongId('artop', 22))}`;
+        await openBravaisList(page);
+        await page.locator(`[data-bravais-list-row="${songEntry}"]`).click();
+        const songCard = page.locator(`[data-bravais-focus-card="${songEntry}"]`);
+        await expect(songCard).toBeVisible();
+        await waitForBravaisWall(page);
+        await watchStage(page);
+        await songCard.getByRole('button', { name: PROBE_ALBUM.name, exact: true }).dispatchEvent('click');
+        const foldWatch = await expectAlbumBack(album);
+        expect(foldWatch).toEqual(backWatch);
+    });
+});
+
+// B11 导航与转场收尾：面包屑按位置跳层（栈里有重复的集合、面板开着）、从搜索页打开的整墙入场、降低动态效果的淡入淡出。
+// stage 根节点的 data-bravais-shift(-seq) 记下每次换层的种类；探针没有首页层，回到深度 0 的出场在 bravaisHome 里验。
+test.describe('[bravais-only] B11 navigation and transitions', () => {
+    const stageRoot = (page: Page) => page.locator('[data-library-stage="bravais"]');
+    const layerKey = (page: Page) => stageRoot(page).getAttribute('data-bravais-layer');
+    const crumbs = (page: Page) => stageRoot(page).locator('[data-bravais-crumb]');
+    const crumbKinds = (page: Page) => crumbs(page).evaluateAll(nodes => nodes.map(node => (

@@ -1,0 +1,47 @@
+        // Two audio files differing only in extension cannot both own `Song.lrc`.
+        expect(byKey.mp3.files).toEqual(['lrc/local/Music/Song.lrc']);
+        expect(byKey.flac).toMatchObject({ files: ['lrc/local/Music/Song (2).lrc'], renamedFrom: 'Music/Song' });
+    });
+
+    it('lays local songs out as sidecars inside the archive', async () => {
+        const local = { songKey: 'local:1', lyrics: lyrics('hi'), source: 'online' as const, song: { title: 'T' }, localPath: 'Music/Disc 1/01 Track' };
+        const archive = await buildLyricExportArchive([local], [], ['lrc'], { includeTranslation: true, includeRomanization: true });
+        const files = unzipSync(new Uint8Array(await archive.blob.arrayBuffer()));
+        expect(Object.keys(files)).toContain('lrc/local/Music/Disc 1/01 Track.lrc');
+    });
+});
+
+describe('buildLyricExportArchive', () => {
+    it('deduplicates names case-insensitively', () => {
+        const allocate = createUniqueNameAllocator();
+        expect(allocate('Song', 'lrc')).toBe('Song.lrc');
+        expect(allocate('song', 'lrc')).toBe('song (2).lrc');
+        expect(allocate('Song', 'fia')).toBe('Song.fia');
+    });
+
+    it('writes one folder per format plus a manifest', async () => {
+        const song = { songKey: 'online:netease:1', lyrics: lyrics('hello'), source: 'online' as const, song: { title: 'T', artist: 'A' } };
+        const archive = await buildLyricExportArchive(
+            [song, { ...song, songKey: 'online:netease:2' }],
+            [{ songKey: 'online:netease:3', reason: 'pureMusic' }],
+            ['fia', 'lrc'],
+            { includeTranslation: true, includeRomanization: true },
+            new Date(2026, 0, 2, 3, 4, 5),
+        );
+
+        expect(archive.fileName).toBe('folia-lyrics-2026-01-02-03-04-05.zip');
+        const files = unzipSync(new Uint8Array(await archive.blob.arrayBuffer()));
+        expect(Object.keys(files).sort()).toEqual([
+            'fia/online/T - A (2).fia',
+            'fia/online/T - A.fia',
+            'lrc/online/T - A (2).lrc',
+            'lrc/online/T - A.lrc',
+            'manifest.json',
+        ]);
+        expect(JSON.parse(strFromU8(files['fia/online/T - A.fia'])).format).toBe('folia-lyricdata');
+        expect(strFromU8(files['lrc/online/T - A.lrc'])).toContain('[00:01.00]<00:01.000>hello<00:02.000>');
+        const manifest = JSON.parse(strFromU8(files['manifest.json']));
+        expect(manifest.exported).toHaveLength(2);
+        expect(manifest.skipped).toEqual([{ songKey: 'online:netease:3', reason: 'pureMusic' }]);
+    });
+});

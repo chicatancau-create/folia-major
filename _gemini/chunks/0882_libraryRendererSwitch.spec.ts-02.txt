@@ -1,0 +1,69 @@
+// 起点磁贴与移除起点（宿主切 suite 的同一条路径：switchLibrarySuite 对每套 suite 调 reset）。
+test('the DEV switch moves the open collection into the bravais wall and back, and resets the unused origins', async ({ page }) => {
+    await openAllSongs(page);
+
+    await switchTo(page, 'bravais');
+    await expect(bravais(page)).toHaveCount(1);
+    await expect(grid(page)).toHaveCount(0);
+    await expect(page.locator('[data-library-stage="bravais"] [data-bravais-seam-title]').first()).toHaveText('All Songs');
+    await expect(page.locator('.bravais-tile[data-library-entry]').first()).toContainText('Midnight Train');
+
+    const origins = () => page.evaluate(async () => {
+        const stagePath = '/src/library/suites/bravais/bravaisStageStore.ts';
+        const uiPath = '/src/library/suites/bravais/bravaisUiStore.ts';
+        const { useBravaisStageStore } = await import(/* @vite-ignore */ stagePath);
+        const { useBravaisUiStore } = await import(/* @vite-ignore */ uiPath);
+        return {
+            pending: useBravaisStageStore.getState().pendingOrigin as unknown,
+            removal: useBravaisUiStore.getState().removalOrigin as unknown,
+        };
+    });
+    // 模拟「点了一张磁贴、还没换层」与「⋯ → 移出、还没翻」留下的起点。
+    await page.evaluate(async () => {
+        const stagePath = '/src/library/suites/bravais/bravaisStageStore.ts';
+        const uiPath = '/src/library/suites/bravais/bravaisUiStore.ts';
+        const { setBravaisPendingOrigin } = await import(/* @vite-ignore */ stagePath);
+        const { useBravaisUiStore } = await import(/* @vite-ignore */ uiPath);
+        setBravaisPendingOrigin({ fromLayerKey: 'stale-layer', slotKey: '0,0,0' });
+        useBravaisUiStore.setState({ removalOrigin: { layerKey: 'stale-layer', slotKey: '0,0,1' } });
+    });
+    expect(await origins()).not.toEqual({ pending: null, removal: null });
+
+    await switchTo(page, 'grid');
+    await expect(grid(page)).toHaveCount(1);
+    await expect(bravais(page)).toHaveCount(0);
+    await expect(page.locator('[data-library-stage="bravais"]')).toHaveCount(0);
+    await expect(page.getByText('Midnight Train').first()).toBeVisible();
+    expect(await origins()).toEqual({ pending: null, removal: null });
+});
+
+test('grid to TUI and back preserves the playing queue and current song identities', async ({ page }) => {
+    await installBaseState(page, { neteaseMode: 'logged-in', navidromeEnabled: true });
+    await mockNeteaseApi(page, 'logged-in');
+    await mockNavidromeApi(page);
+    // 服务器歌词由真实 loader 解析；避免这条身份回归走在线自动匹配与外部请求。
+    await page.route(`${NAVIDROME_SERVER}/rest/getLyrics?**`, route => route.fulfill({
+        json: { 'subsonic-response': { status: 'ok', lyrics: { value: '[00:00.00]Starboard Lights\n[00:04.00]Fixture lyrics' } } },
+    }));
+    await openApp(page);
+    await page.getByRole('button', { name: 'Navi' }).last().click();
+    await page.getByRole('tab', { name: 'Playlists' }).click();
+    const favoritesCard = page.locator('[data-grid3d-index="1"]');
+    await expect(favoritesCard.getByRole('heading', { name: 'Favorites', exact: true })).toBeVisible();
+    await favoritesCard.click();
+    // 首页卡片先聚焦再打开；等标题与实际卡片位置都提交，再只发出一次打开（与 homeCardPosition 的居中判据一致）。
+    await expect(page.locator('[data-grid3d-slider] + div h3')).toHaveText('Favorites');
+    await expect.poll(() => favoritesCard.evaluate(card => {
+        const viewport = card.closest('[data-grid3d-slider]')!.getBoundingClientRect();
+        const bounds = card.getBoundingClientRect();
+        return Math.abs(bounds.x + bounds.width / 2 - viewport.x - viewport.width / 2);
+    })).toBeLessThan(5);
+    await favoritesCard.click();
+    await expect(grid(page)).toHaveCount(1);
+    await expect(grid(page).getByText('Starboard Lights').first()).toBeVisible();
+
+    await typeUntilFilterOpens(page, 's');
+    await filterInput(page).fill('starboard --play');
+    await page.keyboard.press('Enter');
+    // Navidrome 播放先完成歌词/元数据加载，再一次提交歌曲、队列与播放页导航；不把加载期替换误算作 suite 切换。
+    await expect.poll(async () => page.evaluate(async () => {

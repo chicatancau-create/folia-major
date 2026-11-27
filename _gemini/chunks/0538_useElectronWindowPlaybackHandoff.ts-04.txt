@@ -1,0 +1,101 @@
+        setPlayQueue(restoredQueue);
+        setIsFmMode(snapshot.isFmMode);
+        setIsLyricsLoading(false);
+        setPlayerState(snapshot.playerState);
+        setCurrentLineIndex(snapshot.currentLineIndex);
+        currentTime.set(Math.max(0, snapshot.currentTime));
+        setDuration(snapshot.duration);
+
+        if (isStagePlaybackSong(snapshot.currentSong)) {
+            if (snapshot.audioSrc && !snapshot.audioSrc.startsWith('blob:')) {
+                setAudioSrc(snapshot.audioSrc);
+            }
+            return;
+        }
+
+        // The snapshot URL was playing moments ago: falling back to it beats seconds of silence spent on retries.
+        const fallbackAudioSrc = snapshot.audioSrc && !snapshot.audioSrc.startsWith('blob:') ? snapshot.audioSrc : null;
+        const restored = await restorePlaybackSourceForSong(snapshot.currentSong, {
+            audioQuality,
+            userId,
+            blobUrlRef,
+            currentOnlineAudioUrlFetchedAtRef,
+            setPlayQueue,
+            setLyrics,
+            restoreCachedThemeForSong,
+            persistLastPlaybackCache,
+            queue: restoredQueue,
+            hasFallbackSource: fallbackAudioSrc !== null,
+        }).catch((error): RestorePlaybackSourceOutcome => {
+            console.warn('[Electron] Failed to restore window playback handoff source', error);
+            // A throw for a song the listener has since left is stale too: the snapshot URL must not land on their deck.
+            return currentSongRef.current === handedOffSongKey ? 'failed' : 'stale';
+        });
+
+        // Only a failed restore falls back to the snapshot's URL; a stale one means another song now owns the deck.
+        if (restored === 'failed' && fallbackAudioSrc) {
+            setAudioSrc(fallbackAudioSrc);
+        }
+    }, [
+        audioQuality,
+        blobUrlRef,
+        currentOnlineAudioUrlFetchedAtRef,
+        currentSongRef,
+        currentTime,
+        lastAudioRecoverySourceRef,
+        mainPlaybackSnapshotRef,
+        pendingResumeTimeRef,
+        persistLastPlaybackCache,
+        playbackGenerationRef,
+        restoreCachedThemeForSong,
+        setAudioSrc,
+        setCachedCoverUrl,
+        setCurrentLineIndex,
+        setCurrentSong,
+        setDuration,
+        setIsFmMode,
+        setIsLyricsLoading,
+        setLyrics,
+        setPlayQueue,
+        setPlayerState,
+        setStatusMsg,
+        shouldAutoPlayRef,
+        userId,
+    ]);
+
+    const restoreWindowPlaybackHandoff = useCallback(async (handoff: WindowPlaybackHandoff) => {
+        if (!handoff || handoff.version !== 1) {
+            return false;
+        }
+
+        setIsPlayerChromeHidden(handoff.ui.playerChromeHidden);
+        setShowTransparentWindowBorder(handoff.ui.mainWindowBorderVisible);
+        if (handoff.ui.currentView === 'player') {
+            navigateToPlayer();
+        }
+
+        if (handoff.activePlaybackContext === 'stage') {
+            mainPlaybackSnapshotRef.current = handoff.mainPlayback;
+            await restoreStagePlaybackHandoff(handoff);
+            return true;
+        }
+
+        setActivePlaybackContext('main');
+        await restoreMainPlaybackSnapshot(handoff.mainPlayback ?? handoff.activePlayback);
+        return true;
+    }, [
+        mainPlaybackSnapshotRef,
+        navigateToPlayer,
+        restoreMainPlaybackSnapshot,
+        restoreStagePlaybackHandoff,
+        setActivePlaybackContext,
+        setIsPlayerChromeHidden,
+        setShowTransparentWindowBorder,
+    ]);
+    restoreWindowPlaybackHandoffRef.current = restoreWindowPlaybackHandoff;
+
+    const toggleTransparentModeWithHandoff = useCallback(async (enabled: boolean) => {
+        if (isElectronWindow && window.electron?.setWindowTransparentMode) {
+            const handoff = captureWindowPlaybackHandoff();
+            const applied = await window.electron.setWindowTransparentMode(enabled, handoff);
+            // Main refuses the enable toggle when the current desktop cannot present a

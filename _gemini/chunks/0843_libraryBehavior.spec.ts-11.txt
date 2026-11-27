@@ -1,0 +1,65 @@
+        await waitForScope(page, 10);
+        expect(await requests(page, 'dailySongs')).not.toEqual([]);
+        await removeEntry(page, renderer, onlinePlaybackKey(PROBE_PROVIDER_A, 'daily-0'));
+
+        await expect.poll(() => requests(page, 'dislikeSong')).toHaveLength(1);
+        await expect.poll(async () => (await playFilteredIds(page))[0]).toBe(onlinePlaybackKey(PROBE_PROVIDER_A, 'daily-r-0'));
+        expect(await scopeCount(page)).toBe(10);
+    });
+
+    test('subscribing to a public playlist goes upstream and refreshes the account', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await open(page, 'online-public');
+        await waitForScope(page, expectedPlayableIndexes(fixture['online-public'].rawIndexes).length);
+        await showSubscribeButton(page, renderer);
+
+        await page.getByTitle('Subscribe Playlist').click();
+        await expect.poll(() => requests(page, 'subscribePlaylist')).toHaveLength(1);
+        await expect(page.getByTitle('Unsubscribe Playlist')).toBeVisible();
+        await expect.poll(() => calls(page, 'refreshUser')).not.toEqual([]);
+    });
+
+    // 命令面板的 toggle-subscribe 与星标是同一个控制器动作：一次切换只发一次上游请求，状态随之翻转。
+    test('toggle-subscribe from the command surface goes upstream once and flips the state', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await open(page, 'online-public');
+        await waitForScope(page, expectedPlayableIndexes(fixture['online-public'].rawIndexes).length);
+        await expect.poll(async () => (await surface(page))?.availableActions ?? []).toContain('toggle-subscribe');
+
+        expect(await runSurface(page, 'toggle-subscribe')).toBe(true);
+        await expect.poll(() => requests(page, 'subscribePlaylist')).toHaveLength(1);
+        await showSubscribeButton(page, renderer);
+        await expect(page.getByTitle('Unsubscribe Playlist')).toBeVisible();
+        await expect.poll(() => calls(page, 'refreshUser')).not.toEqual([]);
+
+        // 再切一次回到未订阅：同样只发一次，前一次的请求不重发。
+        await expect.poll(async () => (await surface(page))?.availableActions ?? []).toContain('toggle-subscribe');
+        expect(await runSurface(page, 'toggle-subscribe')).toBe(true);
+        await expect.poll(() => requests(page, 'unsubscribePlaylist')).toHaveLength(1);
+        await expect(page.getByTitle('Subscribe Playlist')).toBeVisible();
+        expect(await requests(page, 'subscribePlaylist')).toHaveLength(1);
+    });
+
+    // 订阅状态在控制器里（宿主持有，换 suite 不重建）：在一边切换，另一边立刻是同一个状态，不再查询。
+    test('the subscription state carries across a suite switch without asking upstream again', async ({ mount, page }) => {
+        const other: Renderer = renderer === 'grid' ? 'tui' : 'grid';
+        await mountProbe(mount, page, renderer);
+        await open(page, 'online-public');
+        await waitForScope(page, expectedPlayableIndexes(fixture['online-public'].rawIndexes).length);
+        await expect.poll(async () => (await surface(page))?.availableActions ?? []).toContain('toggle-subscribe');
+        expect(await runSurface(page, 'toggle-subscribe')).toBe(true);
+        await expect.poll(() => requests(page, 'subscribePlaylist')).toHaveLength(1);
+        const statusQueries = (await requests(page, 'subscriptionStatus')).length;
+
+        await setRenderer(page, other);
+        await waitForRenderer(page, other);
+        await showSubscribeButton(page, other);
+        await expect(subscribeButton(page, other, 'Unsubscribe Playlist')).toBeVisible();
+        expect(await requests(page, 'subscriptionStatus')).toHaveLength(statusQueries);
+
+        // 在另一边切回去：同一个控制器，只发一次取消订阅。
+        await subscribeButton(page, other, 'Unsubscribe Playlist').click();
+        await expect.poll(() => requests(page, 'unsubscribePlaylist')).toHaveLength(1);
+        await setRenderer(page, renderer);
+        await waitForRenderer(page, renderer);
+        await showSubscribeButton(page, renderer);

@@ -1,0 +1,79 @@
+    // A shape mismatch would reach the runner as a wrong-sized file, so the one thing that would
+    // cause it is checked here rather than assumed - same guard the in-process version had.
+    if (!left || !right || left.length !== right.length) {
+        return decline('htdemucs', `channels are ${left?.length ?? 'missing'} and ${right?.length ?? 'missing'}`);
+    }
+    if (!left.length || left.length > MAX_SAMPLES) {
+        return decline('htdemucs', `${left.length} samples, outside 1..${MAX_SAMPLES}`);
+    }
+
+    const paths = htdemucsPaths();
+    if (!paths) return null;
+
+    try {
+        // One at a time is guaranteed by the queue below, so only one sidecar is ever alive - which is
+        // what keeps the memory win real: its peak is one process's, and it is gone when that process exits.
+        return await sidecar.separate({ ...paths, left, right });
+    } catch (error) {
+        return decline('htdemucs', error?.message || String(error));
+    }
+};
+
+// ---------------------------------------------------------------------------- dispatch
+
+const HANDLERS = { 'beat-this': runBeatThis, htdemucs: runHtdemucs };
+
+/** Which model each request kind loads. The sweep counts that model's idleness from this request. */
+const MODEL_OF = { 'beat-this': 'beat_this', htdemucs: 'htdemucs' };
+
+/**
+ * One at a time, across BOTH models.
+ *
+ * The pool above is already sized to leave the machine usable; two inferences at once would double
+ * that share and hold two models' weights at once.
+ */
+let queue = Promise.resolve();
+
+process.parentPort.on('message', ({ data }) => {
+    const { id, kind, payload } = data || {};
+    const handler = HANDLERS[kind];
+    const run = queue.then(async () => {
+        if (!handler) return decline(kind, 'no handler for this kind');
+        const started = Date.now();
+        let result;
+        // Held across the whole request, not just the model call: a separation is many `run`s on
+        // one session and the sweep must not release it between two of them.
+        running += 1;
+        try {
+            try {
+                result = await handler(payload);
+            } catch (error) {
+                if (error !== DEMOTED) throw error;
+                // The GPU session is gone and the model is pinned to the CPU. Nothing about the
+                // request changed, so it is simply asked again - see makeRunner.
+                result = await handler(payload);
+            }
+        } finally {
+            running -= 1;
+            // Idleness is counted from the END of the work rather than from `load`, so a separation
+            // that takes twenty seconds does not spend two thirds of its own budget running.
+            const entry = sessions.get(MODEL_OF[kind]);
+            if (entry) entry.usedAt = Date.now();
+        }
+        if (result) {
+            // RSS alongside the duration, because the memory is the half that has surprised us. A worker
+            // with both models resident and working measures 650-680MB - no path here grows with the
+            // number of runs, models loaded, or input shapes; all three were measured. It no longer STAYS
+            // there across tracks: htdemucs is released thirty seconds after the last separation, so
+            // between transitions this line should read a few hundred MB lower. See IDLE_RELEASE_MS. A live
+            // worker was once observed at 2663MB anyway, and the idle timer reclaimed it whole a few
+            // minutes later - the design working but not an explanation. If it happens again this line says
+            // when it started and which kind of request was running, which is what was missing the first time.
+            const rssMb = Math.round(process.memoryUsage().rss / 1048576);
+            console.log(`[${kind}] done in ${((Date.now() - started) / 1000).toFixed(1)}s, rss ${rssMb}MB`);
+        }
+        return result;
+    }).catch((error) => {
+        console.warn(`[${kind}] failed`, error);
+        return null;
+    });

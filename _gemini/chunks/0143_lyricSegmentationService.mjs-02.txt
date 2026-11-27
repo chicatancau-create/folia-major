@@ -1,0 +1,102 @@
+    if (error && typeof error.message === 'string') return error.message;
+    if (typeof parsed?.message === 'string') return parsed.message;
+  } catch {
+    // Leave non-JSON responses as-is.
+  }
+  return rawText.trim();
+};
+
+const extractContentText = (message) => {
+  if (!message) return null;
+  if (typeof message.refusal === 'string' && message.refusal.trim()) {
+    throw new SegmentationRequestError(`Model refused request: ${message.refusal}`, 502);
+  }
+  if (typeof message.content === 'string') return message.content;
+  if (Array.isArray(message.content)) {
+    const text = message.content
+      .filter((part) => part && typeof part === 'object' && part.type === 'text' && typeof part.text === 'string')
+      .map((part) => part.text)
+      .join('');
+    return text || null;
+  }
+  return null;
+};
+
+/** Remembers the working request shape per endpoint+model, so probing is paid once per instance. */
+const reasoningAttemptCache = new Map();
+
+const exhaustedByReasoning = (choice, usage) => {
+  const reasoningTokens = usage?.completion_tokens_details?.reasoning_tokens;
+  const hasReasoning = Boolean(reasoningTokens || choice?.message?.reasoning_content);
+  return hasReasoning && choice?.finish_reason === 'length';
+};
+
+const describeEmpty = (choice, usage, model) => {
+  const reasoningTokens = usage?.completion_tokens_details?.reasoning_tokens;
+  if (exhaustedByReasoning(choice, usage)) {
+    return `Model "${model}" used its entire output budget on reasoning (${reasoningTokens} tokens)`
+      + ' and returned no answer. Configure a non-reasoning model for this deployment.';
+  }
+  return `Model "${model}" returned an empty response`
+    + `${choice?.finish_reason ? ` (finish_reason: ${choice.finish_reason})` : ''}.`;
+};
+
+/**
+ * Sends one request, returning the outcome rather than throwing, so the ladder can decide.
+ * Mirrors sendOpenAICompatible in electron/aiTextClient.cjs.
+ */
+const sendOpenAICompatible = async (apiUrl, apiKey, body, fetchImpl) => {
+  let response;
+  try {
+    response = await sendOpenAICompatibleRequest({
+      apiUrl,
+      provider: detectOpenAICompatibleProvider(apiUrl),
+      body,
+      init: {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+        signal: timeoutSignal(DEFAULT_AI_TIMEOUT_MS),
+      },
+      fetchImpl,
+    });
+  } catch (error) {
+    if (isAbort(error)) {
+      throw new SegmentationRequestError(`Request to ${apiUrl} timed out`, 504);
+    }
+    throw error;
+  }
+
+  if (!response.ok) {
+    const detail = await readErrorDetail(response);
+    return {
+      ok: false,
+      status: response.status,
+      errorText: `OpenAI compatible API error (${response.status})${detail ? `: ${detail}` : ''}`,
+    };
+  }
+
+  const data = await response.json();
+  const choice = data.choices && data.choices[0];
+  return { ok: true, choice, usage: data.usage, content: extractContentText(choice && choice.message) };
+};
+
+/**
+ * Walks REASONING_SUPPRESSION_ATTEMPTS instead of assuming what the deployment configured. The
+ * base URL and model are env, so they can name anything; the working shape is discovered and then
+ * cached. See the ladder's definition for the measurements behind it.
+ */
+const runOpenAICompatible = async (lines, env, fetchImpl) => {
+  const apiUrl = normalizeOpenAIChatCompletionsUrl(env.OPENAI_API_URL);
+  const model = resolveOpenAICompatibleModel(apiUrl, env.OPENAI_API_MODEL);
+  const provider = detectOpenAICompatibleProvider(apiUrl);
+  const temperature = resolveTemperature(env.OPENAI_API_TEMPERATURE);
+
+  const messages = [
+    { role: 'system', content: buildSegmentationSystemPrompt() },
+    { role: 'user', content: buildSegmentationSourcePrompt(lines) },
+  ];
+
+  // Only OpenAI itself accepts json_schema; everyone else rejects it and gets plain JSON mode.
+  const responseFormat = provider === 'openai'
+    ? {
+      type: 'json_schema',

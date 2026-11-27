@@ -1,0 +1,121 @@
+    intensity: number;
+    streaks: number;
+    streakFreq: number;
+    streakPhase: number;
+    core: number;
+    r: number;
+    g: number;
+    b: number;
+    /** 窗影：图样编号（0 = 没有）、密度、透光比例、滚动相位；色散程度。 */
+    goboPattern: number;
+    goboFreq: number;
+    goboDuty: number;
+    goboPhase: number;
+    spectrum: number;
+    /** 射程（高度单位），0 = 一直延伸。 */
+    reach: number;
+}
+
+export interface LightDrive {
+    /** 0..1，整体亮度倍率（光位的进场 / 退场、tuning 的光强都乘在这里）。 */
+    intensity: number;
+    /** 音频低频 0..1（已乘过 tuning 的音频响应），推光束亮度，见 audioLift。 */
+    bass: number;
+    /** 光色（0..1）。 */
+    color: [number, number, number];
+    /** 镜头开始后的秒数（光束的 reveal 按它算）；不给视为早已开始。 */
+    local?: number;
+}
+
+/** 低频把光束抬亮的上限（低频打满时亮 15%）。 */
+export const AUDIO_GAIN = 0.15;
+
+/** 低频 → 光束亮度倍率：取 1.5 次方，弱的起伏几乎不动，只有重拍才抬起来。 */
+export const audioLift = (bass: number) => 1 + AUDIO_GAIN * Math.max(0, bass) ** 1.5;
+
+const oscillate = (osc: Oscillation | undefined, time: number) => (
+    osc ? osc.amplitude * Math.sin((time / Math.max(osc.period, 0.001) + osc.phase) * Math.PI * 2) : 0
+);
+
+export const resolveBeams = (rig: LightRig, time: number, aspect: number, drive: LightDrive): ResolvedBeam[] => (
+    rig.beams.slice(0, MAX_BEAMS).map(beam => {
+        const angle = beam.angle + oscillate(beam.sway, time);
+        const pulse = 1 + oscillate(beam.pulse, time);
+        const tint = beam.tint ?? [1, 1, 1];
+        const reveal = beam.reveal && drive.local !== undefined
+            ? 0.06 + 0.94 * smoothstep(0, 1, drive.local / beam.reveal)
+            : 1;
+        return {
+            ox: beam.x * aspect,
+            oy: beam.y,
+            dx: Math.cos(angle),
+            dy: Math.sin(angle),
+            halfWidth: (beam.width ?? 0) / 2,
+            tanSpread: Math.tan(beam.spread),
+            softness: beam.softness,
+            length: beam.length * reveal,
+            intensity: beam.intensity * pulse * drive.intensity * audioLift(drive.bass),
+            streaks: beam.streaks,
+            streakFreq: beam.streakFreq,
+            streakPhase: time * beam.streakSpeed,
+            core: beam.core ?? 0.5,
+            r: tint[0] * drive.color[0],
+            g: tint[1] * drive.color[1],
+            b: tint[2] * drive.color[2],
+            goboPattern: beam.gobo ? GOBO_PATTERN_ID[beam.gobo.pattern] : 0,
+            goboFreq: beam.gobo?.frequency ?? 0,
+            goboDuty: beam.gobo?.duty ?? 1,
+            goboPhase: (beam.gobo?.drift ?? 0) * time,
+            spectrum: beam.spectrum ?? 0,
+            reach: beam.reach ?? 0,
+        };
+    })
+);
+
+// ---------------------------------------------------------------------------------------------
+// 与 GLSL 一致的噪声（Dave Hoskins 的 hash11，不用 sin，单精度下两边差得不多）
+
+const fract = (value: number) => value - Math.floor(value);
+
+export const hash11 = (input: number) => {
+    let p = fract(input * 0.1031);
+    p *= p + 33.33;
+    p *= p + p;
+    return fract(p);
+};
+
+export const valueNoise1 = (x: number) => {
+    const i = Math.floor(x);
+    const f = x - i;
+    const u = f * f * (3 - 2 * f);
+    return hash11(i) * (1 - u) + hash11(i + 1) * u;
+};
+
+const smoothstep = (edge0: number, edge1: number, x: number) => {
+    const t = Math.min(1, Math.max(0, (x - edge0) / (edge1 - edge0)));
+    return t * t * (3 - 2 * t);
+};
+
+/** GLSL 的 hash12（Dave Hoskins）。 */
+export const hash12 = (x: number, y: number) => {
+    let a = fract(x * 0.1031);
+    let b = fract(y * 0.1031);
+    let c = fract(x * 0.1031);
+    const d = a * (b + 33.33) + b * (c + 33.33) + c * (a + 33.33);
+    a += d;
+    b += d;
+    c += d;
+    return fract((a + b) * c);
+};
+
+export const valueNoise2 = (x: number, y: number) => {
+    const ix = Math.floor(x);
+    const iy = Math.floor(y);
+    const fx = x - ix;
+    const fy = y - iy;
+    const ux = fx * fx * (3 - 2 * fx);
+    const uy = fy * fy * (3 - 2 * fy);
+    const a = hash12(ix, iy);
+    const b = hash12(ix + 1, iy);
+    const c = hash12(ix, iy + 1);
+    const d = hash12(ix + 1, iy + 1);

@@ -1,0 +1,62 @@
+                    const overlayAnchorX = drawX + placement.width / 2;
+                    const overlayAnchorY = drawBaselineY - placement.height * 0.42;
+                    const overlayOffsetX = textX;
+                    const placementText = glyphsOf(placement);
+                    // Measured once per placement: the canvas font is the prepared line's font on every frame.
+                    placementText.ascent ??= textContext.measureText(placement.text).actualBoundingBoxAscent;
+                    const measuredAscent = placementText.ascent || preparedState.fontPx * 0.78;
+                    const overlayOffsetY = textY - measuredAscent;
+                    const glyphs = placementText.glyphs;
+                    const shouldSplitGlow = wordRevealMode === 'normal' && !placementText.cjk && glyphs.length > 1;
+                    const blurScale = 1 + energy * 0.22;
+                    let overlayWord = overlayNodes.get(placement.id);
+                    if (!overlayWord) {
+                        overlayWord = createOverlayWordNodes();
+                        overlayNodes.set(placement.id, overlayWord);
+                        overlay.appendChild(overlayWord.outer);
+                    }
+                    overlayWord.frame = frameNumber;
+
+                    writeOverlayWord(overlayWord, {
+                        outerTransform: `translate3d(${overlayAnchorX}px, ${overlayAnchorY}px, 0) rotate(${animatedState.rotation}deg) scale(${animatedState.scale})`,
+                        // Own compositing layer while Lab > Fix lyric animation freeze on Linux is on: otherwise every
+                        // new scale re-rasterizes the word and its 40px text-shadow at a new device size, and Chromium's
+                        // glyph cache leaks shared memory for each one. See utils/glowBlurQuantize.ts.
+                        willChange: isGlowBlurQuantized() ? 'transform' : '',
+                        font: preparedState.font,
+                        innerTransform: `translate3d(${overlayOffsetX}px, ${overlayOffsetY}px, 0)`,
+                        text: placement.text,
+                        color: textColor,
+                        opacity: animatedState.bodyAlpha.toString(),
+                        filter: animatedState.blur > 0.05 ? `blur(${animatedState.blur.toFixed(2)}px)` : 'none',
+                    });
+
+                    const glowTexts = shouldSplitGlow ? glyphs : [placement.text];
+                    syncOverlayGlyphSpans(overlayWord, glowTexts);
+
+                    if (shouldSplitGlow) {
+                        for (let glyphIndex = 0; glyphIndex < overlayWord.glyphSpans.length; glyphIndex += 1) {
+                            const absoluteIndex = placement.fragmentStartInWord + glyphIndex;
+                            const intensity = getClassicCharGlow(
+                                time,
+                                placement.word,
+                                absoluteIndex,
+                                Math.max(placement.wordGraphemeCount, glyphs.length),
+                                placement.wordGraphemeTimings,
+                            ) * clamp(animatedState.glowAlpha, 0, 1) * Math.max(tuning.glowIntensity, 0);
+
+                            writeOverlayGlyphShadow(overlayWord, glyphIndex, buildDomTextShadow(placement.color, intensity, blurScale));
+                        }
+                    } else if (overlayWord.glyphSpans[0]) {
+                        const intensity = getClassicGlowEnvelope(time, lineTiming, placement.word)
+                            * clamp(animatedState.glowAlpha, 0, 1)
+                            * Math.max(tuning.glowIntensity, 0);
+                        writeOverlayGlyphShadow(overlayWord, 0, buildDomTextShadow(placement.color, intensity, blurScale));
+                    }
+
+                }
+            }
+
+            overlayNodes.forEach((nodes, key) => {
+                if (nodes.frame !== frameNumber) {
+                    nodes.outer.remove();

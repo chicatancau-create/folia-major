@@ -1,0 +1,67 @@
+    it('rides a note that releases just before the window closes', () => {
+        // The same transition as above with the window it actually got - 13.62s, not 14.4s - and
+        // this is the shape the bound was written blind to. The window is PLACED against where the
+        // outgoing track stops singing, so its last held note ends near its end by construction:
+        // here the singer lets go at 13.45s with 0.15s of window behind her. Asking for a full
+        // half-second cut plus a guard after that refused the ride on the commonest case there is
+        // and fell back to a recede beginning at 5.37s, which is the report of a voice leaving one
+        // to two seconds early. The cut is clamped to the window instead.
+        const exit = planVocalExit(heldTail(13.62, 2.85, 13.45), flat(13.62, 1), 8.03, 5.37);
+        expect(exit.kind).toBe('release');
+        expect(exit.from).toBeCloseTo(13.45, 2);
+        expect(exit.to).toBeLessThanOrEqual(13.6 + 1e-9);
+        expect(exit.to).toBeGreaterThan(exit.from);
+    });
+
+    it('does not ride a note out over a track in a clashing key', () => {
+        // A held vowel is a sustained PITCH, and this is the one gesture that leaves a bare
+        // interval hanging in front of the listener for seconds. A semitone or a tritone against
+        // the incoming harmony beats, and no fader shape hides it - so the ride is the one place
+        // the key has to be able to say no. Evidence AGAINST only: an unknown key still rides.
+        const held = heldTail(14.4, 2.85, 13.45);
+        expect(planVocalExit(held, flat(14.4, 1), 8.03, 5.37, CELL_SEC, false).kind)
+            .not.toBe('release');
+        expect(planVocalExit(held, flat(14.4, 1), 8.03, 5.37, CELL_SEC, true).kind)
+            .toBe('release');
+    });
+
+    it('takes the last painless rest, not the deepest one', () => {
+        // Two real holes in range, the earlier one deeper. Both are under the threshold, so both
+        // are equally invisible AS AN EDIT - what separates them is the line sung in between, and
+        // choosing the deeper one deletes it. That is the 吞了一句歌词 report.
+        const vocals = withRest(withRest(12, 1, 2.0, 3.2, 1e-9), 1, 6.0, 7.2, 1e-4);
+        const exit = planVocalExit(vocals, flat(12, 1), 9);
+        expect(exit.kind).toBe('rest');
+        expect(exit.from).toBeGreaterThanOrEqual(6.0 - 1e-9);
+    });
+
+    it('still finds the rest when the singer does not come back', () => {
+        // The other half of the same bound: a voice that genuinely finishes early leaves every
+        // later half-second at least as quiet, so nothing is given up by starting the search late.
+        const vocals = withRest(24, 1, 5.35, 24, 1e-6);
+        const exit = planVocalExit(vocals, flat(24, 1), 20.65, 16.65);
+        expect(exit.kind).toBe('rest');
+        expect(exit.loudDb).toBeLessThanOrEqual(REST_DB);
+    });
+});
+
+describe('planStemHandover', () => {
+    const bars = [0.5, 2.5, 4.5, 6.5];
+
+    it('puts the drum swap on a bar line when one is in reach', () => {
+        const plan = planStemHandover(8, 2, 2, bars, flat(8, 1), flat(8, 1));
+        expect(bars).toContain(plan.swap);
+        // The 42% target is 3.36s, and 2.5 is 0.86 from it against 4.5's 1.14.
+        expect(plan.swap).toBe(2.5);
+    });
+
+    it('hands the bass over a bar after the drums, never at the same moment', () => {
+        const plan = planStemHandover(8, 2, 2, bars, flat(8, 1), flat(8, 1));
+        expect(plan.bassAt - plan.swap).toBeCloseTo(2, 6);
+    });
+
+    it('does not leave a long blend trailing behind its own handover', () => {
+        // The 16.64s blend from a real session, at 115 BPM - a 2.08s bar. On the plain 42% target
+        // the drums swapped at 6.99s and the bass at 9.07s, leaving 7.57s in which the outgoing
+        // track had already given up its drums, its bass and its voice and was only residue. Every
+        // blend in that session that sounded right left at most 1.1 bars behind the handover.

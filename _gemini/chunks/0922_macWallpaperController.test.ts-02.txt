@@ -1,0 +1,87 @@
+    userDataPath: () => tempDir,
+    execFile,
+    execFileSync,
+    fsModule: fs,
+    env: {},
+    platform: overrides.platform ?? 'darwin',
+    testMode: false,
+    logWarn: () => undefined,
+  });
+
+  return { controller, execCalls, execSyncCalls, markerFile, tempDir };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe('classifyMacTapEventType', () => {
+  it('maps the observed CGEventTypes to forwarding kinds', () => {
+    expect(classifyMacTapEventType(1)).toBe('down');   // leftMouseDown
+    expect(classifyMacTapEventType(2)).toBe('up');     // leftMouseUp
+    expect(classifyMacTapEventType(6)).toBe('drag');   // leftMouseDragged
+    expect(classifyMacTapEventType(3)).toBe('rdown');  // rightMouseDown
+    expect(classifyMacTapEventType(4)).toBe('rup');    // rightMouseUp
+    expect(classifyMacTapEventType(7)).toBe('rdrag');  // rightMouseDragged
+    expect(classifyMacTapEventType(5)).toBe('move');   // mouseMoved
+    expect(classifyMacTapEventType(22)).toBe('scroll'); // scrollWheel
+  });
+
+  it('keeps the uint32 tap-disabled sentinels distinguishable from real events', () => {
+    // The koffi callback prototype types CGEventType as uint32, so the system-disabled sentinels
+    // arrive as their unsigned values and must still be recognised (never re-interpreted as
+    // signed ints, which would leave a system-disabled tap dead forever).
+    expect(classifyMacTapEventType(0xfffffffe)).toBe('disabled-timeout');
+    expect(classifyMacTapEventType(0xffffffff)).toBe('disabled-userinput');
+  });
+
+  it('returns null for unobserved event types', () => {
+    expect(classifyMacTapEventType(0)).toBeNull();
+    expect(classifyMacTapEventType(14)).toBeNull(); // keyDown
+    expect(classifyMacTapEventType(21)).toBeNull(); // otherMouseDown
+  });
+});
+
+describe('computeDesktopLevel', () => {
+  it('sits one level below the desktop-icon layer', () => {
+    expect(computeDesktopLevel(100)).toBe(99);
+    expect(computeDesktopLevel(-2147483603)).toBe(-2147483604);
+  });
+
+  it('places the wallpaper below the measured Finder desktop layer', () => {
+    // FINDER_DESKTOP_LAYER is the machine-measured icon layer; our level must be strictly lower
+    // so icons stay clickable/visible while the window above the wallpaper picture.
+    const desktopLevel = computeDesktopLevel(FINDER_DESKTOP_LAYER);
+    expect(desktopLevel).toBeLessThan(FINDER_DESKTOP_LAYER);
+    expect(desktopLevel).toBe(FINDER_DESKTOP_LAYER - 1);
+  });
+});
+
+describe('isTransparentDesktopSurface', () => {
+  it('ignores fully transparent windows only at desktop-adjacent layers', () => {
+    // Desktop-widget containers macOS keeps above the Finder desktop layer are alpha 0.
+    expect(isTransparentDesktopSurface(-2147483602, 0)).toBe(true);
+    expect(isTransparentDesktopSurface(-2147483601, 0)).toBe(true);
+  });
+
+  it('keeps visible or normal-layer windows covering', () => {
+    // A visible desktop icon/widget has a positive alpha and must still block forwarding.
+    expect(isTransparentDesktopSurface(-2147483602, 1)).toBe(false);
+    // A normal-layer (>= 0) overlay stays covering even when invisible — it can own clicks.
+    expect(isTransparentDesktopSurface(0, 0)).toBe(false);
+    expect(isTransparentDesktopSurface(20, 0)).toBe(false);
+    expect(isTransparentDesktopSurface(24, 0)).toBe(false);
+  });
+});
+
+describe('isFullDisplaySurface', () => {
+  const displayFrame: Rect = { x: 0, y: 0, width: 1470, height: 956 };
+
+  it('recognises the full-display Finder backdrop / Dock surfaces', () => {
+    expect(isFullDisplaySurface({ x: 0, y: 0, width: 1470, height: 956 }, displayFrame)).toBe(true);
+    // Menu-bar / Dock overlap and WindowServer rounding leave a couple of pixels of slop.
+    expect(isFullDisplaySurface({ x: 0, y: 1, width: 1470, height: 955 }, displayFrame)).toBe(true);
+  });
+
+  it('keeps smaller real windows (icon windows, a visible Dock bar) distinct', () => {
+    expect(isFullDisplaySurface({ x: 0, y: 0, width: 1470, height: 90 }, displayFrame)).toBe(false);

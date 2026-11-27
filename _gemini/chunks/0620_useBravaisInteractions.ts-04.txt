@@ -1,0 +1,73 @@
+     * Tab 进缝相同。等待中焦点被放到了别处（不是 body、也不是那颗标签）就作罢；最多等 2 秒。
+     */
+    const focusSeamWhenOpen = useCallback(() => {
+        const startedAt = performance.now();
+        const step = () => {
+            const active = document.activeElement;
+            if (active && active !== document.body && active !== seamTabRef.current) return;
+            const seam = seamRef.current;
+            if (!seam?.isConnected || performance.now() - startedAt > 2000) return;
+            const content = seam.querySelector<HTMLElement>('.bravais-seam-content');
+            const open = content !== null && Number(content.style.opacity || '1') >= 1
+                && !seam.querySelector(`[${BRAVAIS_SEAM_FLIP_ATTRIBUTE}]`);
+            const entry = open ? resolveSeamEntry(seam, lastSeamFocusRef.current) : null;
+            if (entry) entry.focus({ preventScroll: true });
+            else requestAnimationFrame(step);
+        };
+        requestAnimationFrame(step);
+    }, [seamRef, seamTabRef]);
+
+    /** 缝里的方向键：在控件之间走（文本输入与 select 里的方向键归它们自己，到不了这里）。 */
+    const moveInSeam = useCallback((target: EventTarget | null, direction: WallDirection) => {
+        const next = resolveSeamStep(seamRef.current, target instanceof Element ? target : null, direction);
+        next?.focus({ preventScroll: true });
+        return true;
+    }, [seamRef]);
+
+    const handleAction = useCallback((action: BravaisWallKeyAction, target: EventTarget | null): boolean => {
+        const display = displayRef.current;
+        const layer = display?.layer;
+        if (!layer) return false;
+        // Tab / Shift+Tab 都是「换到另一站」（只有两站，反向也是同一个去处）。
+        if (action.type === 'tab') return handleTab(target);
+        if (action.type === 'escape') {
+            const step = resolveEscapeStep({
+                hasForm: Boolean(layer.entries?.hasForm),
+                hasFocusCard: expandedRef.current !== null,
+                hasKeyboardFocus: focusedRef.current !== null,
+                hasPanel: useBravaisUiStore.getState().panelFor === layer.key,
+                hasViewMode: Boolean(layer.entries?.hasViewMode),
+                hasQuery: Boolean(layer.entries?.hasQuery),
+                canGoBack: Boolean(layer.onBack),
+            });
+            if (step === 'form') layer.entries?.cancelForm?.();
+            else if (step === 'focus-card') collapse();
+            else if (step === 'keyboard-focus') focusSlot(null);
+            else if (step === 'panel') closeBravaisPanel();
+            else if (step === 'view') layer.entries?.exitViewMode?.();
+            else if (step === 'query') layer.entries?.clearQuery?.();
+            else if (step === 'back') layer.onBack!();
+            return step !== null;
+        }
+        // B9 首页：F6 切页签；批量模式的 Ctrl+A / Ctrl+Enter / Delete（不在首页、不在批量模式时不接，按键照常放行）。
+        if (action.type === 'cycle-tab') return layer.home?.cycleTab?.(action.delta) ?? false;
+        if (action.type === 'open-search') {
+            // 目录树面板开着（批量模式）时 `/` 是过滤字符（命令面板经 ownInput 交给缝里的输入位），不开搜索。
+            if (!layer.seam.home || useBravaisUiStore.getState().panelFor === layer.key) return false;
+            if (useBravaisSeamStore.getState().level === 'hidden') useBravaisSeamStore.getState().restore();
+            setBravaisSearchOpen(true);
+            return true;
+        }
+        const batch = layer.home?.batch;
+        if (action.type === 'batch-select-all' || action.type === 'batch-play' || action.type === 'batch-remove') {
+            if (!batch) return false;
+            if (action.type === 'batch-select-all') batch.selectAll();
+            else if (action.type === 'batch-play') batch.play(action.enqueue);
+            else batch.requestRemove();
+            return true;
+        }
+        if (action.type === 'move' && isInSeam(target)) return moveInSeam(target, action.direction);
+        // 缝里的按钮、页面上别的控件保留自己的按键（Enter 激活按钮）。
+        if (isControlTarget(target)) return false;
+        const focusedKey = focusedRef.current;
+        const focused = bravaisSlotFromKey(focusedKey);

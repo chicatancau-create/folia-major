@@ -1,0 +1,80 @@
+            headTempo.periodSec,
+            modulo((tempoFrames - 1 - headTempo.beatOffsetHops) * hopSec, headTempo.periodSec),
+            BEATS_PER_BAR,
+            chromaEnvelope.slice(0, tempoFrames),
+        )
+        : null;
+
+    // The two ends, in the units they are compared in. Bin indices rather than seconds because the
+    // per-second accumulators are what both answers come out of.
+    const firstBin = Math.max(0, Math.floor(edges.leadIn / NOVELTY_BIN_SEC));
+    const lastBin = Math.min(binCount, Math.ceil(edges.soundingEnd / NOVELTY_BIN_SEC));
+    const overBins = (from: number, to: number, read: (bin: number) => void) => {
+        for (let index = Math.max(0, from); index < Math.min(binCount, to); index += 1) read(index);
+    };
+    const chromaOver = (from: number, to: number) => {
+        const total = new Array<number>(12).fill(0);
+        overBins(from, to, bin => {
+            for (let pitchClass = 0; pitchClass < 12; pitchClass += 1) {
+                total[pitchClass] += sectionBins[bin][pitchClass];
+            }
+        });
+        return keyFromChroma(total);
+    };
+    const toneOver = (from: number, to: number) => {
+        const total = [0, 0, 0];
+        overBins(from, to, bin => {
+            for (let band = 0; band < 3; band += 1) total[band] += toneBins[bin][band];
+        });
+        const all = total[0] + total[1] + total[2];
+        // An even split is the honest answer for a window with nothing in it: it says "no tilt",
+        // which is what a tone match should do when it cannot see a difference.
+        return all > 0 ? total.map(value => value / all) : [1 / 3, 1 / 3, 1 / 3];
+    };
+    const endpointBins = ENDPOINT_CHROMA_SEC / NOVELTY_BIN_SEC;
+    const toneWindow = EDGE_WINDOW_SEC / NOVELTY_BIN_SEC;
+
+    const sections = findBoundaries(sectionBins, NOVELTY_BIN_SEC);
+
+    return {
+        version: TRACK_PROFILE_VERSION,
+        partial,
+        gridless: options.gridless === true,
+        duration,
+        leadIn: edges.leadIn,
+        vocalStart: side ? firstSustained(centre, hopSec) : null,
+        sectionStart: sections[0] ?? null,
+        sections,
+        leadOut: partial ? null : Math.max(0, duration - edges.soundingEnd),
+        bodyOut: partial ? null : Math.max(0, duration - edges.bodyEnd),
+        startsHot: edges.startsHot,
+        endsHot: partial ? null : edges.endsHot,
+        introSlope: edges.introSlope,
+        outroSlope: partial ? null : edges.outroSlope,
+        loudness: edges.loudness,
+        headDb: edges.headDb,
+        tailDb: partial ? null : edges.tailDb,
+        introTone: toneOver(firstBin, firstBin + toneWindow),
+        outroTone: partial ? null : toneOver(lastBin - toneWindow, lastBin),
+        bpm: measured?.bpm ?? tempo?.bpm ?? null,
+        outroBpm: measured ? measured.outroBpm : outroTempo?.bpm ?? null,
+        beatOffset: measured?.beatOffset ?? beatOffset,
+        downbeatOffset: measured
+            ? measured.downbeatOffset
+            : downbeat === null ? null : modulo(downbeat + envelopeStartSec, barSec),
+        // Folded against the whole-track bar because that is the unit `barGrid` walks in. When the two
+        // ends really do run at different tempos the fold can shift the answer by the difference between
+        // the two bar lengths - a few hundredths of a second, against a walk of one or two bars.
+        // ponytail: good enough at entry range; store the head period too if anything ever needs the
+        // head grid further in than that.
+        headDownbeatOffset: measured
+            ? measured.headDownbeatOffset
+            : headDownbeat === null
+                ? null
+                : modulo(headDownbeat + envelopeStartSec, barSec),
+        beatsPerBar: measured?.beatsPerBar ?? BEATS_PER_BAR,
+        key: key.key,
+        major: key.major,
+        keyConfidence: key.confidence,
+        introKey: chromaOver(firstBin, firstBin + endpointBins),
+        outroKey: partial ? null : chromaOver(lastBin - endpointBins, lastBin),

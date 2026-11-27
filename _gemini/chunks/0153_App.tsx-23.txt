@@ -1,0 +1,51 @@
+     * cost a visible hitch. `adoptActiveDeckSource` is what stops the audio bridge reloading the
+     * deck out from under us. (Touching that deck at all depends on its blob URL still being live -
+     * see `retireBlobUrl`, which is why the source outlives the advance now.)
+     *
+     * Returns the deck now carrying that track, for the caller to move or to stop. `resume` says
+     * which way the transport is going afterwards, and it is the only difference between the two
+     * callers.
+     */
+    const cancelBlendToDisplayedTrack = (resume: boolean): HTMLAudioElement | null => {
+        if (!automix.isTransitionAudible()) return null;
+        // The whole frozen picture, not just the song. A blend deliberately runs two sets of these:
+        // the visible ones (this snapshot, the OUTGOING track) and the live state, which `playSong`
+        // moved to the incoming track at the arm. Cancelling clears the snapshot, so every value in
+        // it has to be handed back to the live state or the app keeps the incoming track's copy
+        // under the outgoing track's name. `duration` is the one that breaks playback rather than
+        // just looking wrong: the progress bar would rescale to the OTHER song's length, so the next
+        // drag maps to a time past the real end of this one and the deck stops there - "I dragged
+        // and it went silent". The old re-play fix got this back for free, because reloading the
+        // song fired `onLoadedMetadata` again; keeping the deck means nothing refires it.
+        const frozen = automix.transitionDisplay;
+        const exitingSong = frozen?.song ?? currentSong;
+        if (!exitingSong) return null;
+        // The deck still playing the outgoing track - the one the frozen picture reads from.
+        const tailElement = automix.getDisplayElement();
+        if (!tailElement) return null;
+        // The exact string that deck is rendering, so re-pointing `audioSrc` at it below changes no
+        // src attribute and reloads nothing. Falls back to the element's own URL, then to `audioSrc`.
+        const keepSrc = automix.tailSrc ?? tailElement.currentSrc ?? audioSrc;
+        // Tell the bridge the active deck already holds this source, THEN cancel onto it: the cancel
+        // repoints the audio ref at that deck, and the setAudioSrc below must not trigger a reload.
+        if (keepSrc) adoptActiveDeckSource(keepSrc);
+        const wasArmed = automix.cancelBlendKeepingTail();
+        if (keepSrc) setAudioSrc(keepSrc);
+        // Put the display and the queue pointer back on the outgoing song (both key off currentSong).
+        setCurrentSong(exitingSong);
+        if (resume) {
+            // Force PLAYING: the advance dropped the transport to IDLE and only the incoming deck
+            // starting would have cleared it - but that deck is the one being discarded.
+            setPlayerState(PlayerState.PLAYING);
+        } else if (wasArmed) {
+            // Stopping, and the advance is already in flight: the incoming deck is loading with an
+            // autoplay intent standing behind it, and cancelling cannot recall that. The intent now
+            // points at the deck we just kept, so left alone the audio bridge presses play on the
+            // very track this pause meant to stop. Same knob the ordinary mid-blend pause uses (the
+            // playerState effect in useAutomixDecks), set here because by the time that effect runs
+            // the session is already idle and it can no longer tell an armed blend was interrupted.
+            automix.suppressAutoplayRef.current = true;
+        }
+        // The rest of the frozen picture - every field of it, which is the point: `TransitionDisplay`
+        // is exactly the set of values a blend holds back, so handing all four to the live state is
+        // what makes cancelling a no-op rather than a half-move. Without the length the deck reads

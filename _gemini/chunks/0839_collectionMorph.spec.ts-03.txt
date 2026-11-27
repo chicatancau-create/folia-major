@@ -1,0 +1,88 @@
+                && Math.hypot(box.x - targetRect.x, box.y - targetRect.y) < 8
+                && Math.abs(box.w - targetRect.width) < 8
+                && Math.abs(box.h - targetRect.height) < 8) {
+                landed = elapsed;
+            }
+            // 封锁层可能在采样开始前就挂上了，所以要求合成层先出现过再消失。
+            if (blockerGone === null && startBox
+                && !document.querySelector('[data-folia-collection-morph="input-blocker"]')) {
+                blockerGone = elapsed;
+            }
+            if (layersGone === null && startBox && !document.querySelector('[data-folia-collection-morph]')) {
+                layersGone = elapsed;
+            }
+            const heroCover = document.querySelector<HTMLImageElement>('[data-probe-detail-cover]');
+            if (heroCoverReady === null && heroCover?.complete && heroCover.naturalWidth > 0) {
+                heroCoverReady = elapsed;
+            }
+            if (layersGone !== null) break;
+            await new Promise(resolve => requestAnimationFrame(() => resolve(null)));
+        }
+        return { firstMove, landed, blockerGone, layersGone, heroCoverReady };
+    }, timeoutMs)
+);
+
+/**
+ * 页内 rAF 采样：嵌套返回时，形变外框从出现到「位置和比例都落到卡片外框上」用了多少毫秒。
+ * 落点就是探针里那张卡的外框：(620,420) 尺寸 200×260，中心 (720,550)。
+ *
+ * 不能在测试进程里用 expect.poll 读 boundingBox：外框落定之后只停留约 400ms 就随整层卸载，
+ * 而 expect.poll 的默认间隔是 100/250/500/1000ms，1.2s 里只有四次采样 —— 第三次（约 350ms）
+ * 常常还在落定之前，第四次（约 850ms）时层已经卸载，boundingBox 会一直等元素重新出现直到超时。
+ * 那样量到的是「采样碰巧有没有踩进那个窗口」，不是落点本身。
+ */
+const measureNestedLanding = async (page: Page, timeoutMs = 6000) => (
+    page.evaluate(async (limit: number) => {
+        const start = performance.now();
+        let appearedAt: number | null = null;
+        let landedAt: number | null = null;
+        let maxFrames = 0;
+        while (performance.now() - start < limit) {
+            const frames = document.querySelectorAll('[data-folia-collection-morph="frame"]');
+            maxFrames = Math.max(maxFrames, frames.length);
+            const element = frames[0];
+            const now = performance.now();
+            if (element) {
+                if (appearedAt === null) appearedAt = now;
+                const box = element.getBoundingClientRect();
+                const centerDistance = Math.hypot(box.x + box.width / 2 - 720, box.y + box.height / 2 - 550);
+                if (centerDistance < 8 && Math.abs(box.width / box.height - 200 / 260) < 0.03) {
+                    landedAt = now;
+                    break;
+                }
+            } else if (appearedAt !== null) {
+                // 没落定就卸载了：整层收掉之前一直没到卡片外框上。
+                break;
+            }
+            await new Promise(resolve => requestAnimationFrame(() => resolve(null)));
+        }
+        return {
+            appeared: appearedAt !== null,
+            maxFrames,
+            landedAfterMs: appearedAt !== null && landedAt !== null ? landedAt - appearedAt : null,
+        };
+    }, timeoutMs)
+);
+
+test('a cold hero cover must not stretch the open animation', async ({ mount, page }) => {
+    // hero 封面延迟 1.2s 才到达 —— 就是「首次打开」时那张还没解码的封面。
+    await page.route('**/slow-cover.png', async (route) => {
+        await new Promise(resolve => setTimeout(resolve, 1200));
+        await route.fulfill({
+            status: 200,
+            contentType: 'image/svg+xml',
+            body: '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><rect width="200" height="200" fill="#2f9e44"/></svg>',
+        });
+    });
+
+    const root = await mount('collectionMorph');
+    await root.locator('[data-probe-action="cold-cover"]').click();
+    await expect(root.locator('[data-probe-detail-cover]')).toHaveCount(0);
+    await root.locator('[data-probe-home-card]').click();
+
+    const milestones = await measureOpenMilestones(page);
+    // eslint-disable-next-line no-console
+    console.log('MILESTONES cold', JSON.stringify(milestones));
+
+    expect(milestones.firstMove).not.toBeNull();
+    expect(milestones.landed).not.toBeNull();

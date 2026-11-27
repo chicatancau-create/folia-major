@@ -1,0 +1,64 @@
+        await tuiRowOf(page, BETA).click();
+        await blur(page);
+        await clearLog(page);
+        await page.keyboard.press('Control+Enter');
+        await expect.poll(() => playAllIds(page)).toEqual([localKeys(homeLocalSongsIn('Music/Beta'))]);
+        // 批量动作同一时间只做一个：等播放做完（批量控制器不再忙）再入队。
+        await expect(tuiHome(page).locator('[data-tui-busy]')).toHaveCount(0);
+        await page.keyboard.press('Control+Shift+Enter');
+        await expect.poll(async () => (await calls(page, 'addAllToQueue')).map(call => call.ids)).toEqual([localKeys(homeLocalSongsIn('Music/Beta'))]);
+    });
+
+    test('the folder tree folds with arrows; Enter opens the TUI collection and Back returns with the focus kept', async ({ mount, page }) => {
+        await mountHome(mount, page, 'tui');
+        await showList(page, 'local');
+        await tuiRowOf(page, ALPHA).click();
+        await blur(page);
+        await page.keyboard.press('ArrowLeft');
+        await expect(tuiRowOf(page, LIVE)).toHaveCount(0);
+        await page.keyboard.press('ArrowRight');
+        await expect(tuiRowOf(page, LIVE)).toHaveCount(1);
+
+        await page.keyboard.press('Enter');
+        await expect.poll(async () => (await lastOpened(page))?.key).toBe(`local:folder:${ALPHA}`);
+        await expect(page.locator('[data-library-renderer="tui"]')).toHaveCount(1);
+        await page.waitForTimeout(250);
+        await page.locator('[data-library-renderer="tui"]').getByRole('button', { name: /Back/ }).click();
+        await expect(page.locator('[data-library-renderer]')).toHaveCount(0);
+        await expect(focusedTuiRow(page)).toHaveAttribute('data-library-entry', ALPHA);
+        await blur(page);
+        await page.keyboard.press('ArrowDown');
+        await expect(focusedTuiRow(page)).toHaveAttribute('data-library-entry', LIVE);
+    });
+
+    test('commands on the focused row: hide a playlist, rescan or remove a root, restore an ignored folder; removals ask first', async ({ mount, page }) => {
+        await mountHome(mount, page, 'tui');
+        await tuiRowOf(page, 'owned').click();
+        await expect.poll(() => directoryCommands(page)).toEqual(['directory-manage-hidden', 'directory-toggle-hidden']);
+        expect(await runDirectoryCommand(page, 'directory-toggle-hidden')).toBe(true);
+        await expect.poll(() => storedHidden(page)).toEqual({ [`online:${A}`]: ['owned'] });
+        await expect(tuiRowOf(page, 'owned')).toHaveCount(0);
+
+        await showList(page, 'local');
+        const musicRow = tuiHome(page).locator('[data-tui-home-key^="node:"]', { hasText: 'Music' }).first();
+        await musicRow.click();
+        await expect.poll(() => directoryCommands(page)).toEqual(['directory-select-all', 'directory-rescan-root', 'directory-remove-root']);
+        await clearLog(page);
+        expect(await runDirectoryCommand(page, 'directory-rescan-root')).toBe(true);
+        await expect.poll(() => serviceCalls(page)).toEqual([{ name: 'resyncFolder', args: ['Music'] }]);
+
+        await tuiRows(page).filter({ hasText: 'Hidden' }).click();
+        await expect.poll(() => directoryCommands(page)).toContain('directory-clear-ignore');
+        await clearLog(page);
+        expect(await runDirectoryCommand(page, 'directory-clear-ignore')).toBe(true);
+        await expect.poll(() => serviceCalls(page)).toEqual([{ name: 'clearFolderIgnore', args: [HOME_LOCAL_IGNORED_FOLDER] }]);
+
+        // 新建歌单的行内输入；从曲库删除选中的先确认。
+        await tuiRowOf(page, BETA).click();
+        await blur(page);
+        await page.keyboard.press('Insert');
+        await expect.poll(async () => (await batchScope(page))?.itemIds).toEqual([BETA]);
+        await tuiHome(page).locator('[data-tui-create-playlist]').click();
+        await page.locator('[data-tui-prompt="create-playlist"] input').fill('Inline Mix');
+        await page.keyboard.press('Enter');
+        await expect.poll(async () => (await localPlaylists(page)).find(playlist => playlist.name === 'Inline Mix')?.songIds)

@@ -1,0 +1,105 @@
+    const song = folium.playback.getState().song;
+    return song ? `bookmarks:${song.source ?? 'x'}:${song.id ?? song.title}` : null;
+  };
+  const loadBookmarks = async () => {
+    const key = bookmarkKey();
+    const saved = key ? await folium.storage.get(key) : null;
+    shared.set({ bookmarks: Array.isArray(saved) ? saved.filter(Number.isFinite) : [] });
+  };
+  const addBookmark = async (seconds) => {
+    const key = bookmarkKey();
+    if (!key) return;
+    const next = [...shared.get().bookmarks, seconds].sort((a, b) => a - b);
+    shared.set({ bookmarks: next });
+    await folium.storage.set(key, next);
+    folium.ui.toast(`Bookmark ${formatTime(seconds)}`, { type: 'success', durationMs: 1500 });
+  };
+
+  // ---- external dynamic data
+  let timer = null;
+  let generation = 0;
+  const resolveUrl = (template) => {
+    const song = folium.playback.getState().song;
+    return template
+      .replaceAll('{songId}', encodeURIComponent(song?.id ?? ''))
+      .replaceAll('{title}', encodeURIComponent(song?.title ?? ''))
+      .replaceAll('{artist}', encodeURIComponent(song?.artist ?? ''));
+  };
+  const fetchFeed = async () => {
+    const { feedUrl } = settings.params.get();
+    if (!feedUrl) {
+      shared.set({ feed: [], error: null });
+      return;
+    }
+    const mine = ++generation;
+    try {
+      const response = await folium.net.fetch(resolveUrl(feedUrl), { timeoutMs: 8000 });
+      if (mine !== generation) return;
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      shared.set({ feed: normalizeFeed(response.json()), error: null });
+    } catch (error) {
+      if (mine !== generation) return;
+      shared.set({ error: String(error?.message ?? error) });
+      folium.log.warn('marker feed failed', error);
+    }
+  };
+  const restartPolling = () => {
+    if (timer !== null) clearInterval(timer);
+    const { refreshSec } = settings.params.get();
+    timer = setInterval(fetchFeed, Math.max(2, Number(refreshSec) || 5) * 1000);
+    void fetchFeed();
+  };
+
+  // ---- styles, toggled by the setting
+  let styleHandle = null;
+  const syncStyle = () => {
+    const enabled = Boolean(settings.params.get().styleEnabled);
+    if (enabled && !styleHandle) {
+      styleHandle = folium.registries.styles.register({ id: 'progress-look', css: STYLE_CSS });
+    } else if (!enabled && styleHandle) {
+      styleHandle.unregister();
+      styleHandle = null;
+    }
+  };
+
+  // ---- the button
+  folium.registries.controlButtons.register({
+    id: 'bookmark',
+    slot: 'progress.trailing',
+    mount(container, ctx) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.title = 'Bookmark this moment';
+      button.innerHTML = BOOKMARK_ICON;
+      button.style.cssText = 'all:unset;cursor:pointer;display:flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:6px;opacity:0.7;';
+      const paint = () => { button.style.color = ctx.getColors().text; };
+      paint();
+      button.addEventListener('mouseenter', () => { button.style.opacity = '1'; });
+      button.addEventListener('mouseleave', () => { button.style.opacity = '0.7'; });
+      button.addEventListener('click', (event) => {
+        event.stopPropagation();
+        void addBookmark(ctx.currentTime.get());
+      });
+      container.appendChild(button);
+      const off = ctx.subscribe(paint);
+      return () => {
+        off();
+        button.remove();
+      };
+    },
+  });
+
+  // ---- the layer over the track
+  folium.registries.progressLayers.register({
+    id: 'markers',
+    mount(container, ctx) {
+      const root = document.createElement('div');
+      root.style.cssText = 'position:absolute;inset:0;';
+      container.appendChild(root);
+
+      const tick = (seconds, color, title, shape) => {
+        const element = document.createElement('div');
+        const size = shape === 'dot' ? 8 : 3;
+        element.title = title;
+        element.style.cssText = [
+          'position:absolute',

@@ -1,0 +1,74 @@
+    const palette = resolveTemperaPalette(options.theme, tuning, options.coverColors);
+    const sceneSeed = hashTemperaSeed(`${options.programSeed}:${paragraph.id}`);
+    const fontFamily = resolveThemeFontStack(options.theme);
+    const fontWeight = resolveThemeFontWeight(options.theme, 600);
+
+    // A translucent paper wash unifies the block colors with the shell background, and the
+    // dot lattice on top gives the whole frame its printed-paper grain. Both are built once
+    // per paragraph scene and never touched again during playback.
+    const paperWash = new Graphics()
+        .rect(0, 0, width, height)
+        .fill({ color: pixi.Color.shared.setValue(palette.paper).toNumber(), alpha: 0.35 });
+    paperWash.visible = tuning.showBlocks;
+    container.addChild(paperWash);
+    if (tuning.showBlocks) {
+        // Spacing grows with the viewport so the lattice stays around 3k dots on any display.
+        const toneSpacing = Math.max(26, Math.sqrt((width * height) / 6000));
+        const screentone = drawSquareMarks(pixi, buildDotGrid(width, height, toneSpacing, 1.6), palette.tone4, 0.05);
+        container.addChild(screentone);
+    }
+
+    const postProcessFilters: import('pixi.js').Filter[] = [];
+    // Tempera deliberately has no glow layer: a screen-blend halo washes the glyph toward
+    // white and, wherever it lands, becomes backdrop the inversion filter has to read.
+    //
+    // The inversion is NOT a post-process pass: it is how this mode colors type, so it has its
+    // own `textInversion` switch (default on) rather than riding `postProcessEnabled`, which
+    // defaults to false and once left the effect dead for everyone.
+
+    // 关键字着色: the theme's wordColors are matched once per line and handed to the typesetter
+    // as per-segment colours. Matched glyphs opt out of the inversion filter so the hue lands.
+    const wordColorMatchers = prepareWordColorMatchers(options.theme.wordColors);
+    const colorRangesByLine = new Map(paragraph.lines.map(line => [
+        line.sourceIndex,
+        wordColorMatchers.length > 0
+            ? buildWordColorRangesFromMatchers(line.line.fullText, wordColorMatchers)
+            : [],
+    ]));
+
+    // Threaded so two neighbouring shots do not land on the same picture.
+    let lastImageId: string | null = null;
+    const shots = paragraph.shots.map((shot, shotIndex) => {
+        const shotContainer = new Container();
+        // A shot normally shows one half-phrase slice; whole-line mode deliberately trades
+        // some of that type scale for keeping the source lyric line together.
+        const sliceSegments = shot.slices.map(slice => ({
+            slice,
+            segments: paragraph.lines.find(item => item.sourceIndex === slice.lineIndex)
+                ?.segments.slice(slice.segmentStart, slice.segmentEnd)
+                .filter(isTemperaLayoutSegment) ?? [],
+        })).filter(entry => entry.segments.length > 0);
+        const linesSegments = sliceSegments.map(entry => entry.segments);
+        const segmentColors = sliceSegments.map(entry => {
+            const ranges = colorRangesByLine.get(entry.slice.lineIndex) ?? [];
+            return entry.segments.map(segment => ranges.find(range => (
+                range.startOffset < segment.endOffset && segment.startOffset < range.endOffset
+            ))?.color ?? null);
+        });
+
+        const maxGraphemes = Math.max(3, ...linesSegments.map(
+            segments => segments.reduce((sum, segment) => sum + segment.graphemes.length, 0),
+        ));
+        const baseFontSize = Math.max(34, Math.min(150, (
+            width / Math.max(5, maxGraphemes * 1.05)
+        ) * 1.5)) * options.lyricsFontScale;
+
+        const shotSeed = sceneSeed + shotIndex * 97;
+        const blocks = buildTemperaBlocks(pixi, {
+            kind: shot.kind,
+            decor: shot.decor,
+            palette,
+            width,
+            height,
+            seed: shotSeed,
+            showDecor: tuning.showDecor,

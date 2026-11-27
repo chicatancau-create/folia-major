@@ -1,0 +1,75 @@
+            result = await readVideoLayerFileHandle(handle, request);
+        } catch (error) {
+            console.warn('[VideoLayer] Failed to read the stored video handle:', error);
+            return;
+        }
+        if (revision !== fileRevision) return;
+        if (result.status === 'ready') {
+            showFile(result.file);
+        } else if (result.status === 'needs-permission') {
+            set({ localFileName: handle.name, localFileStatus: 'needs-permission' });
+        } else {
+            // The file was moved or deleted; forget the handle rather than retrying every start.
+            await clearVideoLayerFileHandle();
+            if (revision === fileRevision) dropFile();
+        }
+    };
+
+    return {
+        videoLayerEnabled: getStoredBoolean(VIDEO_LAYER_ENABLED_KEY, false),
+        videoLayerUrl: getStoredString(VIDEO_LAYER_URL_KEY, ''),
+        videoLayerOpacity: clampVideoLayerOpacity(Number(getStoredString(VIDEO_LAYER_OPACITY_KEY, String(VIDEO_LAYER_OPACITY_DEFAULT)))),
+        videoLayerFit: getStoredString(VIDEO_LAYER_FIT_KEY, 'cover') === 'contain' ? 'contain' : 'cover',
+        localFileUrl: null,
+        localFileName: null,
+        localFileStatus: 'none',
+        canPersistLocalFile: canPersistVideoLayerFile(),
+        setVideoLayerEnabled: (enabled) => {
+            set({ videoLayerEnabled: enabled });
+            setStoredBoolean(VIDEO_LAYER_ENABLED_KEY, enabled);
+        },
+        setVideoLayerUrl: (url) => {
+            const normalized = url.trim();
+            set({ videoLayerUrl: normalized });
+            persistString(VIDEO_LAYER_URL_KEY, normalized);
+        },
+        setVideoLayerOpacity: (opacity) => {
+            const normalized = clampVideoLayerOpacity(opacity);
+            set({ videoLayerOpacity: normalized });
+            persistString(VIDEO_LAYER_OPACITY_KEY, String(normalized));
+        },
+        setVideoLayerFit: (fit) => {
+            set({ videoLayerFit: fit });
+            persistString(VIDEO_LAYER_FIT_KEY, fit);
+        },
+        pickLocalFile: async () => {
+            const picked = await pickVideoLayerFile();
+            if (!picked) return null;
+            fileRevision += 1;
+            restoreStarted = true;
+            if (picked.handle) await saveVideoLayerFileHandle(picked.handle);
+            else await clearVideoLayerFileHandle();
+            showFile(picked.file);
+            get().setVideoLayerEnabled(true);
+            return picked.file.name;
+        },
+        clearLocalFile: async () => {
+            fileRevision += 1;
+            restoreStarted = true;
+            dropFile();
+            await clearVideoLayerFileHandle();
+        },
+        restoreLocalFile: () => loadStoredFile(false),
+        regrantLocalFile: () => loadStoredFile(true),
+    };
+});
+
+/**
+ * Restores the pick from an earlier session, once. Called lazily by the layer and the settings
+ * section rather than at import time, so windows that never show the layer never touch IndexedDB.
+ */
+export const ensureVideoLayerFileRestored = () => {
+    if (restoreStarted) return;
+    restoreStarted = true;
+    void useVideoLayerSettingsStore.getState().restoreLocalFile();
+};

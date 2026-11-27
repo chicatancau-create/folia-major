@@ -1,0 +1,93 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { SongResult } from '../../../types';
+import {
+    getLatticeGeometry,
+    layoutExpandedBlock,
+    layoutLattice,
+    overlaps,
+    toBounds,
+    type Bounds,
+    type ReflowTile,
+    type WallMetrics,
+} from '../../wall/layout';
+import { useWallCameraPan, type LatticeCamera } from '../../wall/useWallCameraPan';
+import { useLatticePosterSelection } from './useLatticePosterSelection';
+import { useWallKeyboardFocus } from './useWallKeyboardFocus';
+import { useWallPointerPan } from '../../wall/useWallPointerPan';
+import { formatWorldTransform } from '../../wall/wallView';
+import type { LatticeTile } from './latticeModel';
+import LatticePoster from './LatticePoster';
+import { countRender } from '../../../dev/renderCount';
+import {
+    useLatticePlaybackFocus,
+} from './useLatticePlaybackFocus';
+import { setLatticeCurrentSongPosterVisible } from '../../../stores/useLatticeControlsStore';
+import { getPlaybackSongKey } from '../../../utils/appPlaybackGuards';
+import { useDevicePixelRatio } from '../../../hooks/useMediaQuery';
+import { useReducedMotionFor } from '../../../hooks/useReducedMotionFor';
+import { EXPANSION_SPAN } from '../../wall/blockTemplates';
+import { useLatticeSettingsStore } from '../../../stores/useLatticeSettingsStore';
+import { resolveWallHandoffRole, useWallHandoffStore } from '../../../stores/useWallHandoffStore';
+import { useLatticeWallHandoff } from './useLatticeWallHandoff';
+
+// Draggable poster field: one greedily packed block template repeats over the queue.
+// 翻牌交接（设计稿 §7「进入队列」）：从资料库墙进来时不跑自己的入场波次，海报侧立着等资料库墙翻出、再按到起点的距离翻进；
+// 回资料库墙时海报按距离翻出（useLatticeWallHandoff）。
+
+type PosterWallProps = {
+    tiles: LatticeTile[];
+    /** Only for playback focus and visibility tracking; the chrome reads transport state from context. */
+    currentSong: SongResult | null;
+    onPlay: (tile: LatticeTile) => void;
+    onTogglePlayback: () => void;
+    onSeek: (time: number) => void;
+    onOpenPlayer: () => void;
+    onBack: () => void;
+};
+
+
+const CELL_SIZE = 128;
+const GAP = 8;
+const OVERSCAN = 500;
+// How much of the flight path may stay rendered while the camera travels, in viewports.
+const MAX_RESERVED_VIEWPORTS = 3;
+// Metro tile landing: the wave starts at the top-left of the viewport and runs down the diagonal.
+const ENTRANCE_STAGGER = 0.03;
+const ENTRANCE_MAX_DELAY = 0.34;
+const ENTRANCE_WINDOW = 1100;
+const METRICS: WallMetrics = { cellSize: CELL_SIZE, gap: GAP };
+// Longest edge a card can reach, which is the gear expansion hands it.
+const EXPANDED_SIZE = EXPANSION_SPAN.cols * (CELL_SIZE + GAP) - GAP;
+
+
+const getScale = (width: number) => width < 640 ? 0.52 : width < 1100 ? 0.64 : 0.76;
+
+const getWorldBounds = (camera: LatticeCamera, viewport: { width: number; height: number }): Bounds => ({
+    left: -camera.x / camera.scale,
+    top: -camera.y / camera.scale,
+    right: (viewport.width - camera.x) / camera.scale,
+    bottom: (viewport.height - camera.y) / camera.scale,
+});
+
+export default function PosterWall({
+    tiles,
+    currentSong,
+    onPlay,
+    onTogglePlayback,
+    onSeek,
+    onOpenPlayer,
+    onBack,
+}: PosterWallProps) {
+    countRender('PosterWall');
+    const containerRef = useRef<HTMLDivElement>(null);
+    const worldRef = useRef<HTMLDivElement>(null);
+    const cameraRef = useRef<LatticeCamera>({ x: 34, y: 80, scale: 0.76 });
+    const viewportRef = useRef({ width: 1280, height: 720 });
+    const frameRef = useRef<number | null>(null);
+    const trackedCurrentPosterRef = useRef<{
+        enabled: boolean;
+        rect: Omit<ReflowTile, 'instanceId'> | null;
+    }>({ enabled: false, rect: null });
+    const currentPosterVisibleRef = useRef(true);
+    const [bounds, setBounds] = useState<Bounds>(() => getWorldBounds(cameraRef.current, viewportRef.current));
+    // Nothing is drawn until the field reports its size: the seeded camera and the default

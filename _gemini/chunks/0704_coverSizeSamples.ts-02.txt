@@ -1,0 +1,80 @@
+        delivered: null,
+        probed: false,
+        durationMs,
+        at: Date.now(),
+    });
+    while (samples.size > MAX_TRACKED_URLS) {
+        const oldest = samples.keys().next().value as string | undefined;
+        if (oldest === undefined) break;
+        samples.delete(oldest);
+    }
+    invalidate();
+};
+
+/**
+ * Fills in the dimensions of everything still unresolved.
+ *
+ * Every URL here has already been fetched by the page, so each <img> is a memory-cache hit rather
+ * than a second request. The element is dropped as soon as its header has been read; `decode()` is
+ * deliberately not called, since the numbers wanted are in the header and a decode would allocate a
+ * bitmap the audit has no use for.
+ */
+export const resolveCoverSizeSamples = async (): Promise<void> => {
+    if (resolving || typeof Image === 'undefined') return;
+    const pending = [...samples.values()].filter(sample => !sample.probed);
+    if (pending.length === 0) return;
+
+    resolving = true;
+    let done = 0;
+    const queue = [...pending];
+    const probe = async () => {
+        for (let next = queue.shift(); next; next = queue.shift()) {
+            const sample = next;
+            const delivered = await new Promise<{ width: number; height: number } | null>(resolve => {
+                const image = new Image();
+                image.onload = () => resolve({ width: image.naturalWidth, height: image.naturalHeight });
+                image.onerror = () => resolve(null);
+                image.src = sample.url;
+            });
+            const current = samples.get(sample.url);
+            if (!current) continue;
+            // Marked probed either way: a URL that will not decode - a redirect to an error page,
+            // an asset since evicted - would otherwise be retried on every refresh, forever.
+            samples.set(sample.url, {
+                ...current,
+                probed: true,
+                delivered: delivered && delivered.width > 0 ? delivered : null,
+            });
+            done += 1;
+            if (done % PUBLISH_EVERY === 0) invalidate();
+        }
+    };
+
+    try {
+        await Promise.all(Array.from({ length: Math.min(PROBE_CONCURRENCY, queue.length) }, probe));
+        invalidate();
+    } finally {
+        resolving = false;
+    }
+};
+
+/**
+ * Starts watching resource timing for cover requests. Covers reach the page as CSS backgrounds and
+ * as <img>, and both surface here; `getEntriesByType` would not do, because a dev session fills the
+ * 250-entry resource buffer with module requests long before the first cover.
+ */
+export const installCoverSizeAudit = () => {
+    if (installed || typeof PerformanceObserver === 'undefined') return;
+    installed = true;
+
+    try {
+        new PerformanceObserver(list => {
+            for (const entry of list.getEntries()) {
+                record(entry.name, (entry as PerformanceResourceTiming).initiatorType ?? '', entry.duration);
+            }
+        }).observe({ type: 'resource', buffered: true });
+    } catch {
+        // Resource timing is absent in some embedded webviews; the audit is optional everywhere.
+        installed = false;
+    }
+};

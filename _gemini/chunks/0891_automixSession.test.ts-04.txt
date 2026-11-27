@@ -1,0 +1,83 @@
+    it('silences the incoming deck before it is allowed to make a sound', () => {
+        const harness = createHarness();
+
+        harness.arm();
+
+        expect(finalTarget(harness.chains.B.fadeNode)).toBe(0);
+    });
+
+    it('never starts the next track early when there is no fade to schedule', () => {
+        const harness = createHarness();
+
+        // A stream of unknown length: there is no end to place a fade before.
+        const plan = harness.arm({ from: { duration: Infinity, lines: [line(10, 94)] } });
+
+        expect(plan?.kind).toBe('hardCut');
+        expect(harness.session.getPhase()).toBe('idle');
+        expect(harness.session.getActiveDeck()).toBe('A');
+        expect(harness.advanceTrack).not.toHaveBeenCalled();
+    });
+
+    it('arms two tracks that sing end to end rather than declining them', () => {
+        const harness = createHarness();
+
+        const plan = harness.arm({
+            from: { duration: 100, lines: [line(10, 99.9)] },
+            to: { duration: 100, lines: [line(0.1, 90)] },
+        });
+
+        expect(plan?.kind).toBe('fade');
+        expect(harness.session.getPhase()).toBe('armed');
+        expect(harness.advanceTrack).toHaveBeenCalledTimes(1);
+    });
+
+    // The bug this replaces was invisible for the stems' entire life: the gesture asked the React
+    // shell for "the current song's tail", but a gesture is scheduled AFTER the app advances, so
+    // `currentSong` was already the incoming track by then. Every transition asked for the tail of
+    // a track that had not ended and the head of one that was not playing, got null for both, and
+    // fell back to the master crossfade without a word. Naming the armed pair is the fix, so the
+    // names are what this pins.
+    it('asks for stems by the pair it armed with, not by whatever is current when it fires', () => {
+        const harness = createHarness();
+        harness.arm();
+
+        harness.session.handleActiveDeckPlaying('local:next-song');
+
+        // Four asks, two moments, and the same PAIR at both. The first two are the PLANNER's: where
+        // the outgoing track stops singing is read off its vocal stem, and whether either voice can
+        // be held at all decides how long a blend is allowed - so both windows are looked up while
+        // the plan is being made as well as when the gesture is scheduled. Same keys both times,
+        // which is the property under test: a second identity resolved at a second moment is
+        // exactly the bug above.
+        expect(harness.stemAsks).toEqual([
+            { key: 'local:this-song', role: 'tail' },
+            { key: 'local:next-song', role: 'head' },
+            { key: 'local:this-song', role: 'tail' },
+            { key: 'local:next-song', role: 'head' },
+        ]);
+    });
+
+    it('schedules complementary curves over the planned overlap once the incoming deck plays', () => {
+        const harness = createHarness();
+        harness.arm();
+
+        harness.session.handleActiveDeckPlaying('local:next-song');
+
+        expect(harness.session.getPhase()).toBe('fading');
+        const outgoing = lastCurve(harness.chains.A.fadeNode);
+        const incoming = lastCurve(harness.chains.B.fadeNode);
+        expect(outgoing?.duration).toBe(5);
+        expect(incoming?.duration).toBe(5);
+        expect(outgoing?.curve[0]).toBeCloseTo(1, 6);
+        expect(outgoing?.curve.at(-1)).toBeCloseTo(0, 6);
+        expect(incoming?.curve[0]).toBeCloseTo(0, 6);
+        expect(incoming?.curve.at(-1)).toBeCloseTo(1, 6);
+    });
+
+    it('holds the outgoing track down when it is measurably the louder of the two', () => {
+        // Equal power is not equal loudness: masters differ by up to 10dB across a library, and
+        // that difference is exactly what "the old song sits on top of the new one" sounds like.
+        const harness = createHarness({ A: { loudnessDb: -10 }, B: { loudnessDb: -20 } });
+        harness.arm();
+        harness.session.handleActiveDeckPlaying('local:next-song');
+

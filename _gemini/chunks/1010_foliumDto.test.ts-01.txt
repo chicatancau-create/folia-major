@@ -1,0 +1,88 @@
+import { describe, expect, it } from 'vitest';
+import type { Line, SongResult, Theme } from '@/types';
+import { fromFoliumLines, toFoliumLines, toFoliumSong, toFoliumTheme } from '@/mods/folium/dto';
+import { FOLIUM_LYRICS_HELPERS, FOLIUM_THEME_HELPERS } from '@/mods/folium/sharedHelpers';
+import { buildLineRenderHints, getLineRenderEndTime, getLineRenderHints } from '@/utils/lyrics/renderHints';
+import { resolveThemeFontStack } from '@/utils/fontStacks';
+
+// test/unit/mod-system/foliumDto.test.ts
+// The DTO projections are the only place that knows host types and Folium
+// types at once. These pin that lines and themes mirror the host shapes field
+// for field, that nothing else leaks, that edited lines come back validated,
+// and that the shared helpers answer exactly as the host functions do.
+
+const line = (overrides: Partial<Line> = {}): Line => ({
+    words: [{ text: 'hi', startTime: 1, endTime: 2 }],
+    startTime: 1,
+    endTime: 2,
+    fullText: 'hi',
+    ...overrides,
+});
+
+describe('toFoliumLines', () => {
+    it('mirrors the host line field for field', () => {
+        const vocal = { text: 'ooh', startTime: 1.2, endTime: 1.8, words: [{ text: 'ooh', startTime: 1.2, endTime: 1.8 }], agentId: 'v2' };
+        const source = line({
+            words: [{ text: 'hi', startTime: 1, endTime: 2, syllables: [{ text: 'hi', startTime: 1, endTime: 2, ruby: [{ text: 'ひ', startTime: 1, endTime: 2 }] }] }],
+            translation: 'salut',
+            romanization: 'hai',
+            alternateTexts: [{ role: 'translation', language: 'fr', text: 'salut' }],
+            id: 'L1',
+            agentId: 'v1',
+            songPart: 'Chorus',
+            blockIndex: 3,
+            isChorus: true,
+            chorusEffect: 'bars',
+            backgroundVocals: [vocal],
+            wordSegments: ['h', 'i'],
+        });
+        const [projected] = toFoliumLines([source]);
+        expect(projected).toEqual({
+            words: source.words,
+            startTime: 1,
+            endTime: 2,
+            fullText: 'hi',
+            renderHints: getLineRenderHints(source),
+            translation: 'salut',
+            romanization: 'hai',
+            alternateTexts: source.alternateTexts,
+            id: 'L1',
+            agentId: 'v1',
+            songPart: 'Chorus',
+            blockIndex: 3,
+            isChorus: true,
+            chorusEffect: 'bars',
+            backgroundVocals: [vocal],
+            wordSegments: ['h', 'i'],
+        });
+    });
+
+    it('omits absent optional fields and always fills render hints', () => {
+        const source = line();
+        const [projected] = toFoliumLines([source]);
+        expect(Object.keys(projected).sort()).toEqual(['endTime', 'fullText', 'renderHints', 'startTime', 'words']);
+        expect(projected.endTime).toBe(2);
+        expect(projected.renderHints.renderEndTime).toBe(getLineRenderEndTime(source));
+    });
+
+    it('folds the legacy single background vocal into backgroundVocals', () => {
+        const vocal = { text: 'ah', startTime: 1, endTime: 2, words: [] };
+        expect(toFoliumLines([line({ backgroundVocal: vocal })])[0].backgroundVocals).toEqual([vocal]);
+    });
+
+    it('never leaks host-only fields', () => {
+        const [projected] = toFoliumLines([line({ extra: 1 } as unknown as Partial<Line>)]);
+        expect(projected).not.toHaveProperty('extra');
+        expect(projected).not.toHaveProperty('backgroundVocal');
+    });
+
+    it('caches by array identity and freezes deeply', () => {
+        const lines = [line({ words: [{ text: 'hi', startTime: 1, endTime: 2, syllables: [{ text: 'hi', startTime: 1, endTime: 2 }] }] })];
+        const first = toFoliumLines(lines);
+        expect(toFoliumLines(lines)).toBe(first);
+        expect(Object.isFrozen(first)).toBe(true);
+        expect(Object.isFrozen(first[0])).toBe(true);
+        expect(Object.isFrozen(first[0].renderHints)).toBe(true);
+        expect(Object.isFrozen(first[0].words[0].syllables![0])).toBe(true);
+    });
+

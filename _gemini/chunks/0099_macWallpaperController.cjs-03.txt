@@ -1,0 +1,87 @@
+// Headless self-test / unit probes must not restart the real Dock or pop the Input Monitoring
+// prompt. An explicit `override` (from options.testMode) wins over the env switch.
+function isMacWallpaperTestMode(env, override) {
+  if (typeof override === 'boolean') return override;
+  return env.FOLIA_MAC_WALLPAPER_SELFTEST === '1';
+}
+
+// --- FFI state (lazily initialised once per process) ---
+let windowLevelState = null;
+let eventTapState = null;
+
+function initWindowLevel() {
+  if (windowLevelState) return windowLevelState;
+  if (process.platform !== 'darwin') {
+    windowLevelState = { ok: false, reason: 'not-darwin' };
+    return windowLevelState;
+  }
+  try {
+    // objc_msgSend must be declared once per concrete prototype (arm64 requires exact sigs).
+    const koffi = require('koffi');
+    const objc = koffi.load('/usr/lib/libobjc.A.dylib');
+    const sel_registerName = objc.func('void* sel_registerName(const char*)');
+    const objc_getClass = objc.func('void* objc_getClass(const char*)');
+    const msgSend_ptr = objc.func('objc_msgSend', 'void*', ['void*', 'void*']);
+    const msgSend_long = objc.func('objc_msgSend', 'long', ['void*', 'void*']);
+    const msgSend_ulong = objc.func('objc_msgSend', 'unsigned long', ['void*', 'void*']);
+    const msgSend_v_long = objc.func('objc_msgSend', 'void', ['void*', 'void*', 'long']);
+    const msgSend_v_ulong = objc.func('objc_msgSend', 'void', ['void*', 'void*', 'unsigned long']);
+    const cg = koffi.load('/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics');
+    const CGWindowLevelForKey = cg.func('int32 CGWindowLevelForKey(int32)');
+    const kCGDesktopIconWindowLevelKey = 18;
+    const desktopLevel = computeDesktopLevel(CGWindowLevelForKey(kCGDesktopIconWindowLevelKey));
+
+    const selCache = new Map();
+    const SEL = (s) => {
+      let v = selCache.get(s);
+      if (!v) {
+        v = sel_registerName(s);
+        selCache.set(s, v);
+      }
+      return v;
+    };
+
+    windowLevelState = {
+      ok: true,
+      koffi,
+      SEL,
+      objc_getClass,
+      msgSend_ptr,
+      msgSend_long,
+      msgSend_ulong,
+      msgSend_v_long,
+      msgSend_v_ulong,
+      desktopLevel,
+    };
+  } catch (e) {
+    console.warn('[WallpaperMac] level FFI init failed:', e && e.message);
+    windowLevelState = { ok: false, reason: e && e.message };
+  }
+  return windowLevelState;
+}
+
+function initEventTap() {
+  if (eventTapState) return eventTapState;
+  if (process.platform !== 'darwin') {
+    eventTapState = { ok: false, reason: 'not-darwin' };
+    return eventTapState;
+  }
+  try {
+    const koffi = require('koffi');
+    const cg = koffi.load('/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics');
+    const cf = koffi.load('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation');
+    const libc = koffi.load('/usr/lib/libSystem.B.dylib');
+
+    koffi.struct('FOLIA_CGPoint', { x: 'double', y: 'double' });
+    // Display-frame queries: the Finder desktop backdrop and the Dock's full-display surface are
+    // recognised by comparing their bounds against the display that contains the probe point.
+    koffi.struct('FOLIA_CGRect', { x: 'double', y: 'double', width: 'double', height: 'double' });
+
+    const fn = {
+      CGEventGetLocation: cg.func('FOLIA_CGPoint CGEventGetLocation(void *event)'),
+      CGEventGetIntegerValueField: cg.func('int64 CGEventGetIntegerValueField(void *event, uint32 field)'),
+      CGEventTapCreate: cg.func('void *CGEventTapCreate(uint32 tap, uint32 place, uint32 options, uint64 mask, void *cb, void *userInfo)'),
+      CGEventTapEnable: cg.func('void CGEventTapEnable(void *port, bool enable)'),
+      CGPreflightListenEventAccess: cg.func('bool CGPreflightListenEventAccess(void)'),
+      CGRequestListenEventAccess: cg.func('void CGRequestListenEventAccess(void)'),
+      CGWindowListCopyWindowInfo: cg.func('void *CGWindowListCopyWindowInfo(uint32 option, uint32 rel)'),

@@ -1,0 +1,91 @@
+        request.op === requestOp && (requestTarget === undefined || request.target === requestTarget)
+    ))
+), [op, target] as const);
+const distinctPages = async (page: Page, op: string, target: string) => (
+    [...new Set((await requests(page, op, target)).map(request => `${request.offset}+${request.limit}`))]
+);
+const localSongIds = (page: Page) => page.evaluate(() => window.__homeProbe!.localSongIds());
+const localPlaylists = (page: Page) => page.evaluate(() => window.__homeProbe!.localPlaylists());
+
+/**
+ * 关掉打开的集合，并等集合 surface 真正卸载（AnimatePresence 退场期间同一个 key 再进场会复用旧实例）。
+ * 集合层一挂上就可以关（打开后马上关掉不会再留下卡住的透明层，见「closing a collection right after it opened」）。
+ */
+const closeCollection = async (page: Page) => {
+    await expect(page.locator('[data-library-renderer]')).toHaveCount(1);
+    await page.evaluate(() => window.__homeProbe!.closeCollection());
+    await expect(page.locator('[data-library-renderer]')).toHaveCount(0);
+};
+
+/** 打开某个页签 / section 并等列表到位。 */
+const showList = async (page: Page, tab: HomeTabKey, section?: string) => {
+    await setTab(page, tab);
+    if (section) {
+        await expect.poll(() => setSection(page, section)).toBe(true);
+        await expect.poll(() => activeSection(page)).toBe(section);
+    }
+    await expect.poll(async () => (await items(page)).length).toBeGreaterThan(0);
+};
+
+/** 打开 GridMap 并等它在场；有批量配置时再打开批量面板。 */
+const showMap = async (page: Page) => {
+    await expect.poll(() => openMap(page)).toBe(true);
+    await expect.poll(() => isMapOpen(page)).toBe(true);
+    await expect.poll(() => getQuery(page)).toBe('');
+};
+const showBatch = async (page: Page) => {
+    await showMap(page);
+    expect(await openPanel(page)).toBe(true);
+    await expect.poll(async () => (await batchScope(page))?.itemIds).toEqual([]);
+};
+
+/**
+ * 关闭目录：网格是关掉 GridMap（地图退场、会话丢掉，getQuery 变成 null）；TUI 的目录视图一直开着，
+ * 关闭就是丢掉会话再打开一个空的（getQuery 是 ''）。bravais 与 TUI 一样（墙一直是目录），另外收起目录树面板。
+ */
+const hideMap = async (page: Page) => {
+    expect(await closeMap(page)).toBe(true);
+    await expectDirectoryClosed(page);
+};
+const expectDirectoryClosed = async (page: Page) => {
+    if (await page.evaluate(() => window.__homeProbe!.homeSuite()) !== 'grid') {
+        await expect.poll(() => getQuery(page)).toBe('');
+        expect(await isMapOpen(page)).toBe(true);
+        return;
+    }
+    await expect.poll(() => isMapOpen(page)).toBe(false);
+    await expect.poll(() => getQuery(page)).toBeNull();
+};
+
+/**
+ * 只作用于焦点那一项的目录命令（隐藏焦点歌单、导入根上的重扫 / 移除、恢复忽略目录）：只有有焦点的目录（TUI）
+ * 发布，取决于焦点落在哪一行。语义用例比的是其余的命令（两套 suite 一样）。
+ */
+const FOCUSED_DIRECTORY_COMMANDS = ['directory-toggle-hidden', 'directory-rescan-root', 'directory-remove-root', 'directory-clear-ignore'];
+const scopeCommands = async (page: Page) => (await directoryCommands(page)).filter(id => !FOCUSED_DIRECTORY_COMMANDS.includes(id));
+
+for (const suite of SUITES) {
+test.describe(`[${suite}] online tabs`, () => {
+    test('the playlist tab lists the account playlists with the cloud drive second', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        const list = await items(page);
+        expect(list.map(item => [item.id, item.type])).toEqual([
+            ['public', 'playlist'],
+            ['cloud', 'cloud'],
+            ['owned', 'playlist'],
+            ['big', 'playlist'],
+            ['same', 'playlist'],
+        ]);
+        expect(list.every(item => item.hideable && !item.hidden)).toBe(true);
+        expect(await scope(page)).toBe(`online:${A}`);
+        expect(await distinctPages(page, 'userPlaylists', `${A}:userPlaylists`)).toEqual(['0+50']);
+        expect((await requests(page, 'cloudCollection', `${A}:cloud`)).length).toBeGreaterThan(0);
+        expect(await page.evaluate(() => window.__homeProbe!.tabs().map(tab => [tab.key, tab.disabled]))).toEqual([
+            ['playlist', false],
+            ['radio', false],
+            ['albums', false],
+            ['local', false],
+            ['navidrome', false],
+        ]);
+    });
+

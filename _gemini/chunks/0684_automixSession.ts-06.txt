@@ -1,0 +1,64 @@
+            || offset + length > fromStems.buffers.vocals.length
+            || inOffset + length > toStems.buffers.vocals.length) {
+            // With the numbers, because this line is the only evidence that STEM_WINDOW_SEC is set
+            // too short: the blend it names would have had a stem gesture under a longer window.
+            console.log(`[Automix] stems do not cover this ${wall.toFixed(2)}s window`
+                + ` (${fromStems.duration.toFixed(0)}s separated, needing from ${(startMedia - fromStems.from).toFixed(2)}s`
+                + ` out and ${(args.inAt - toStems.from).toFixed(2)}s in), using the master crossfade`);
+            return false;
+        }
+
+        const slice = (buffer: AudioBuffer, at: number) => Array.from(
+            { length: buffer.numberOfChannels },
+            (_, channel) => buffer.getChannelData(channel).subarray(at, at + length),
+        );
+        // Measured off the SUM of the four stems rather than off any one of them: "quiet" for a
+        // vocal exit means quiet against everything else that is playing, which is what makes the
+        // same threshold work on a ballad and on a wall of guitars.
+        const mixEnvelope = (stems: TrackStems, at: number, span: number) => envelopeOf(
+            Array.from(
+                { length: stems.buffers.vocals.numberOfChannels },
+                (_, channel) => {
+                    const out = new Float32Array(span);
+                    for (const name of ['vocals', 'drums', 'bass', 'other'] as const) {
+                        const data = stems.buffers[name].getChannelData(channel);
+                        for (let i = 0; i < span; i += 1) out[i] += data[at + i];
+                    }
+                    return out;
+                },
+            ),
+            rate,
+        );
+        const vocals = envelopeOf(slice(fromStems.buffers.vocals, offset), rate);
+        const mix = mixEnvelope(fromStems, offset, length);
+        /**
+         * Whether the incoming track's vocal stem finds any singing in this window. Only the
+         * NEGATIVE is usable - see `singsInWindow` and the conjunction below. The entry itself is
+         * still placed on the choreography; see `planStemHandover`.
+         *
+         * The reference is the whole separated head rather than the blend window, and that is what the
+         * first attempt got wrong: the relative floor both ends share lands where a voice lives in a
+         * full-band outro and down among htdemucs's leakage in a quiet intro, so the window's own median
+         * reported a voice at 0.00s on tracks whose intros run 15, 21 and 46 seconds. Thirty separated
+         * seconds contain the first verse of essentially any song, which puts this end back on the same
+         * measurement as the other.
+         */
+        const stemFindsVoice = singsInWindow(
+            envelopeOf(slice(toStems.buffers.vocals, inOffset), rate),
+            mixEnvelope(toStems, 0, toStems.buffers.vocals.length),
+        );
+
+        // The outgoing track's bar lines inside the window, so the drums change hands on the count.
+        //
+        // Built from `downbeatOffset` and the track's own `beatsPerBar`, NOT from the beat grid the rest
+        // of this function uses. They are different questions: `beatGrid.offset` is a phase in the BEAT
+        // grid, so feeding it to `barGrid` would space the lines a bar apart and put them at the wrong
+        // place inside the bar - which looks like a bar line and is one three times in four. Null
+        // downbeats means no bar lines, and `planStemHandover` then places the swap on the plain fraction,
+        // the honest answer rather than a guessed line.
+        const bars: number[] = [];
+        const barLines = barGrid(
+            args.outgoingBpm, args.outgoingDownbeat, args.outgoingBeatsPerBar ?? BEATS_PER_BAR,
+        );
+        if (barLines) {
+            const first = Math.ceil((startMedia - barLines.offset) / barLines.period);

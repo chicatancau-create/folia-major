@@ -1,0 +1,63 @@
+        expect(LIBRARY_ACCOUNT_REQUIRED_ACTION_IDS).toEqual(['account-login', 'account-login-method', 'account-switch-confirm']);
+        expect(() => buildLibrarySuiteIndex([gridLike(), listLike(accountSurface(['account-login', 'account-switch-confirm']))]))
+            .toThrow(/account surface without the required action\(s\) account-login-method/);
+        expect(() => buildLibrarySuiteIndex([gridLike(), listLike(accountSurface(['account-select', 'account-logout']))]))
+            .toThrow(/required action\(s\) account-login, account-login-method, account-switch-confirm/);
+        // 默认 suite 同样受这条约束（它是所有回退的落点）。
+        const grid = gridLike();
+        expect(() => buildLibrarySuiteIndex([{
+            ...grid,
+            surfaces: { ...grid.surfaces, account: { component: component('grid-account'), actions: ['account-login'] } },
+        }])).toThrow(/Suite "grid" declares the account surface without/);
+    });
+
+    it('checks account declarations against the account action list', () => {
+        expect(() => buildLibrarySuiteIndex([gridLike(), listLike(accountSurface([
+            ...LIBRARY_ACCOUNT_REQUIRED_ACTION_IDS,
+            'play' as LibraryAccountActionId,
+        ]))])).toThrow(/unknown action "play" on account/);
+        expect(() => buildLibrarySuiteIndex([gridLike(), listLike({
+            surfaces: { collection: { component: component('x'), actions: ['account-login' as LibraryActionId] } },
+        })])).toThrow(/unknown action "account-login" on collection/);
+        expect(new Set(LIBRARY_ACCOUNT_ACTION_IDS).size).toBe(7);
+    });
+});
+
+describe('declared actions and core capabilities', () => {
+    it('keeps only the actions the suite declared, in the order core reports them', () => {
+        const declared = { actions: ['play-scope', 'reload', 'sort'] as LibraryActionId[], extraActions: [] };
+        expect(intersectDeclaredActions(declared, ['sort', 'play-scope', 'enqueue-scope', 'remove-entry'])).toEqual(['sort', 'play-scope']);
+    });
+
+    it('maps every mutation capability except the renderer-owned edit mode to an action id', () => {
+        const capabilityKeys = Object.keys(EMPTY_COLLECTION_MUTATION_SNAPSHOT.capabilities).filter(key => key !== 'editCollection');
+        expect(Object.values(LIBRARY_ACTION_MUTATION_CAPABILITY).sort()).toEqual(capabilityKeys.sort());
+        for (const action of Object.keys(LIBRARY_ACTION_MUTATION_CAPABILITY)) {
+            expect(LIBRARY_ACTION_IDS).toContain(action);
+        }
+        expect(new Set(LIBRARY_ACTION_IDS).size).toBe(LIBRARY_ACTION_IDS.length);
+    });
+
+    it('offers a mutation action only when the suite declares it and the collection supports it', () => {
+        const supported = { supported: true, enabled: false, pending: true } as const;
+        const capabilities: CollectionMutationCapabilities = {
+            ...EMPTY_COLLECTION_MUTATION_SNAPSHOT.capabilities,
+            removeEntry: supported,
+            subscribe: supported,
+            rename: supported,
+        };
+        const declared = { actions: ['play', 'remove-entry', 'rename', 'export-playlist'] as LibraryActionId[], extraActions: [] };
+        // 进行中（enabled=false）仍然出现；声明了但不支持的（export-playlist）、支持但没声明的（subscribe）不出现。
+        expect(resolveDeclaredMutationActions(declared, capabilities)).toEqual(['remove-entry', 'rename']);
+    });
+});
+
+describe('initial choice and the effective suite (B0)', () => {
+    it('keeps the fallback suite and the initial choice apart', () => {
+        expect(DEFAULT_LIBRARY_SUITE_ID).toBe('grid');
+        // 测试配置用 VITE_LIBRARY_INITIAL_SUITE=grid 钉住；没有覆盖时是开发阶段的 bravais。
+        expect(LIBRARY_SUITE_INITIAL_CHOICE).toBe('grid');
+        expect(resolveLibrarySuiteInitialChoice(undefined)).toBe('bravais');
+        expect(resolveLibrarySuiteInitialChoice('')).toBe('bravais');
+        expect(resolveLibrarySuiteInitialChoice('  ')).toBe('bravais');
+        expect(resolveLibrarySuiteInitialChoice(' tui ')).toBe('tui');

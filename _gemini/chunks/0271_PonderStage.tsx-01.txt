@@ -1,0 +1,86 @@
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { motion } from 'framer-motion';
+import { X } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import { usePonderStore } from '../../stores/usePonderStore';
+import { resolveReducedMotion, useMotionSettingsStore } from '../../stores/useMotionSettingsStore';
+import { OVERLAY_CALM_TRANSITION, OVERLAY_TRANSITION, overlayBackdropMotion, overlayPanelMotionFor } from '../shared/overlayEntranceMotion';
+import { usePonderSessionKeys } from '../../hooks/usePonderSessionKeys';
+import { compilePonderScene, sceneAnchorNames } from '../../utils/ponder/compilePonderTimeline';
+import { keyframeTicks } from '../../utils/ponder/ponderKeyframes';
+import { resolvePonderAnchors } from '../../utils/ponder/resolvePonderAnchors';
+import { fitRectsToStage } from '../../utils/ponder/fitRectsToStage';
+import { refreshPonderDomRectSnapshot, type PonderDomRectSnapshot } from '../../utils/ponder/ponderDomRectSnapshot';
+import { findPonderTarget } from './ponderRegistry';
+import { type SettingsAnchorId } from '../modal/settings/navigation/settingsAnchorModel';
+import { openSettingsFromPonder, openVisualizerSettingsFromPonder } from '../../services/ponder/pagePonderTarget';
+import type { VisualizerSettingsSection } from '../../stores/useSettingsModalStore';
+import { openPonderActionUrl } from '../../services/ponder/ponderActionUrl';
+import { createPonderStageNodes } from './ponderStageNodes';
+import { usePonderTimeline, type PonderTimelineControls } from './usePonderTimeline';
+import PonderActors from './PonderActors';
+import PonderChrome from './PonderChrome';
+import PonderSkeletonLayer from './PonderSkeletonLayer';
+import PonderNextChapterCue from './PonderNextChapterCue';
+import PonderRelatedTargets from './PonderRelatedTargets';
+import { PONDER_AUTO_ADVANCE_MS, type PonderRect } from '../../types/ponder';
+import type { Theme } from '../../types';
+
+// src/components/ponder/PonderStage.tsx
+// 教程层本体。这是懒加载 chunk 的根 —— animejs 只经由 usePonderTimeline 进到这条链里。
+//
+// 矩形在进入瞬间采一次就定住，不订阅任何东西：底栏基线是 React 之外的 MotionValue、
+// Lattice 相机也绕过 React，订阅既拿不到正确值也违反 guardrails。窗口尺寸变了才重采一次。
+//
+// 退场那 240ms 里 store 的 session 已经是 null 了，这一层却还要留在屏幕上。所以这里存一份
+// 最后的 session 快照，整棵树在退场期间继续按它渲染 —— 少了这一步，关闭时会先整屏闪成空白
+// 再淡出，等于没有退场动画。
+
+/** resize 后等这么久再重采，避免拖动窗口时连续重建时间线。 */
+const RESAMPLE_DEBOUNCE_MS = 250;
+
+/** 上下外框占掉的高度，骨架要整体装进它们之间。与 PonderActors 里字幕避让用的是同一组数。 */
+const CHROME_BANDS = { top: 84, bottom: 156 };
+
+/** 「本页可单独思索的组件」那张浮层卡占掉的右侧宽度（卡宽 224 + 右边距）。 */
+const RELATED_PANEL_GUTTER_PX = 248;
+
+type PonderStageProps = {
+    theme?: Theme;
+    isDaylight: boolean;
+};
+
+const readRect = (selector: string): PonderRect | null => {
+    const element = document.querySelector(selector);
+    if (!element) {
+        return null;
+    }
+    const rect = element.getBoundingClientRect();
+    if (rect.width <= 0 && rect.height <= 0) {
+        return null;
+    }
+    // 圆角照量：真实界面里是圆按钮，骨架就该是圆的。
+    const radius = window.getComputedStyle(element).borderRadius;
+    return {
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height,
+        ...(radius && radius !== '0px' ? { radius } : {}),
+    };
+};
+
+const PonderStage: React.FC<PonderStageProps> = ({ theme, isDaylight }) => {
+    const { t } = useTranslation();
+    const calm = useMotionSettingsStore(state => resolveReducedMotion(state, 'uiMicroMotion'));
+    const liveSession = usePonderStore(state => state.session);
+    const isPaused = usePonderStore(state => state.isPaused);
+    const closePonder = usePonderStore(state => state.closePonder);
+    const stepScene = usePonderStore(state => state.stepScene);
+    const setPaused = usePonderStore(state => state.setPaused);
+
+    // 退场期间 liveSession 已经是 null，但这一层还要按最后那次会话继续渲染完这 240ms。
+    const lastSessionRef = useRef(liveSession);
+    if (liveSession) {
+        lastSessionRef.current = liveSession;
+    }

@@ -1,0 +1,141 @@
+    'KG-CLIENTTIMEMS': String(clientTimeMs),
+    'mid': mid,
+    ...headers,
+  };
+
+  const response = await fetch(requestUrl, {
+    method: 'GET',
+    credentials: 'omit',
+    headers: finalHeaders,
+  });
+
+  if (!response.ok) {
+    throw new Error(`Kugou request failed: ${response.status}`);
+  }
+
+  const resData = await response.json();
+  if (resData.error_code !== undefined && resData.error_code !== 0 && resData.error_code !== 200) {
+    throw new Error(`Kugou API error: code ${resData.error_code}, msg ${resData.error_msg}`);
+  }
+
+  return resData;
+}
+
+/**
+ * Searches songs on Kugou.
+ */
+export async function searchKugouLyrics(keyword: string, page = 1, pageSize = 20): Promise<SongResult[]> {
+  const pagesize = pageSize;
+  const searchKeyword = buildKugouLyricSearchQuery(keyword);
+  if (!searchKeyword) return [];
+  const params = {
+    sorttype: '0',
+    keyword: searchKeyword,
+    pagesize: pagesize,
+    page: page,
+  };
+
+  try {
+    const data = await requestKugou(
+      'http://complexsearch.kugou.com/v2/search/song',
+      params,
+      'SearchSong',
+      { 'x-router': 'complexsearch.kugou.com' }
+    );
+    const lists = data?.data?.lists || [];
+    
+    return lists.map((info: any) => {
+      const singers = info.Singers || [];
+      const artists = singers.map((s: any, idx: number) => ({
+        id: idx,
+        name: s.name || 'Unknown Artist',
+      }));
+
+      const hash = String(info.FileHash || '').toUpperCase();
+      const catalogLookupId = info.album_audio_id ?? info.MixSongID;
+      return {
+        id: hash,
+        name: info.SongName || 'Unknown Song',
+        artists,
+        album: {
+          id: Number(info.AlbumID || 0),
+          name: info.AlbumName || 'Unknown Album',
+        },
+        duration: (info.Duration || 0) * 1000,
+        kgHash: hash,
+        sourceRef: {
+          kind: 'online' as const,
+          providerId: 'kugou',
+          mediaId: hash,
+          providerData: {
+            hash,
+            ...(catalogLookupId !== undefined ? { catalogLookupId } : {}),
+          },
+        },
+      };
+    }).filter((song: SongResult) => Boolean(song.kgHash));
+  } catch (error) {
+    console.error('[Kugou] Search failed, trying old API:', error);
+    return await searchKugouLyricsOld(searchKeyword, page, pageSize);
+  }
+}
+
+/**
+ * Old/fallback search API for Kugou.
+ */
+async function searchKugouLyricsOld(keyword: string, page = 1, pageSize = 20): Promise<SongResult[]> {
+  const pagesize = pageSize;
+  const url = 'http://mobiles.kugou.com/api/v3/search/song';
+  const params = {
+    showtype: '14',
+    highlight: '',
+    pagesize: String(pagesize),
+    tag_aggr: '1',
+    plat: '0',
+    sver: '5',
+    keyword: keyword,
+    correct: '1',
+    api_ver: '1',
+    version: '9108',
+    page: String(page),
+  };
+
+  const urlObj = new URL(url);
+  Object.keys(params).forEach(key => {
+    urlObj.searchParams.set(key, params[key as keyof typeof params]);
+  });
+
+  const finalUrl = urlObj.toString();
+  const requestUrl = isElectron ? finalUrl : `/api/lyric-proxy?url=${encodeURIComponent(finalUrl)}`;
+
+  try {
+    const response = await fetch(requestUrl, {
+      method: 'GET',
+      credentials: 'omit',
+      headers: {
+        'User-Agent': 'Android14-1070-11070-201-0-SearchSong-wifi',
+      },
+    });
+
+    if (!response.ok) {
+      throw new Error(`Kugou fallback request failed: ${response.status}`);
+    }
+
+    const resData = await response.json();
+    const lists = resData?.data?.info || [];
+
+    return lists.map((info: any) => {
+      const artistNames = (info.singername || '').split('、');
+      const artists = artistNames.map((name: string, idx: number) => ({
+        id: idx,
+        name: name.trim(),
+      }));
+
+      const hash = String(info.hash || '').toUpperCase();
+      const catalogLookupId = info.album_audio_id ?? info.mixsongid;
+      return {
+        id: hash,
+        name: info.songname || 'Unknown Song',
+        artists,
+        album: {
+          id: Number(info.album_id || 0),

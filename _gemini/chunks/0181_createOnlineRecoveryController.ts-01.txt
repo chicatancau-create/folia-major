@@ -1,0 +1,89 @@
+import type { Dispatch, MutableRefObject, RefObject, SetStateAction } from 'react';
+import { applyOnlineAudioSourceMetadata, loadOnlineSongAudioSource } from '../../../services/onlinePlayback';
+import { classifyPlaybackError } from '../../../services/playbackRecovery/onlinePlaybackFailure';
+import type { SongResult } from '../../../types';
+import type { AudioQualityPreference } from '../../../types/onlineMusic';
+import type { OnlineRecoveryOptions, OnlineRecoveryResult } from '../../../types/playbackFailure';
+import {
+    getOnlineProviderIdForSong,
+    getPlaybackSongKey,
+    isLocalPlaybackSong,
+    isNavidromePlaybackSong,
+    isSamePlaybackSong,
+    isStagePlaybackSong,
+    replacePlaybackSongInQueue,
+} from '../../../utils/appPlaybackGuards';
+import { setAudioSrc, setCurrentSong, setPlayQueue, usePlaybackStore } from '../../../stores/usePlaybackStore';
+
+// src/components/app/playback/createOnlineRecoveryController.ts
+
+type RecoveryControllerParams = {
+    audioQuality: AudioQualityPreference;
+    currentSong: SongResult | null;
+    audioSrc: string | null;
+    audioRef: RefObject<HTMLAudioElement | null>;
+    currentSongRef: MutableRefObject<string | number | null>;
+    /** Bumped on every commit of the current song, a replay of the same song included (see usePlaybackRuntimeRefs). */
+    playbackGenerationRef: MutableRefObject<number>;
+    blobUrlRef: MutableRefObject<string | null>;
+    shouldAutoPlayRef: MutableRefObject<boolean>;
+    pendingResumeTimeRef: MutableRefObject<number | null>;
+    /** In-flight refreshes keyed by playback song key plus generation, so a recovery for one playback never answers for another. */
+    onlinePlaybackRecoveryRef: MutableRefObject<Map<string, Promise<OnlineRecoveryResult>>>;
+    lastAudioRecoverySourceRef: MutableRefObject<string | null>;
+    currentOnlineAudioUrlFetchedAtRef: MutableRefObject<number | null>;
+    persistLastPlaybackCache: (song: SongResult | null, queue: SongResult[]) => Promise<void>;
+    /** Queue at creation. No longer read: a successful refresh replaces the song inside the store's live queue. */
+    playQueue: SongResult[];
+    onlineAudioUrlTtlMs: number;
+    onlineAudioUrlRefreshBufferMs: number;
+};
+
+// Provider stream URLs carry a per-request token in the query (QQ mints a fresh `vkey`/`guid`
+// every call), so comparing whole URLs never matches and the error -> refresh -> error cycle
+// runs unbounded. The origin+path identifies the media file itself, which is what "we already
+// refreshed this and it still failed" actually means. Cleared again once playback succeeds.
+export const getOnlineRecoveryKey = (src: string | null | undefined): string | null => {
+    if (!src) {
+        return null;
+    }
+
+    try {
+        const parsedUrl = new URL(src);
+        // Only remote streams carry a token in the query; blob: and friends have no meaningful origin.
+        if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+            return src;
+        }
+        return `${parsedUrl.origin}${parsedUrl.pathname}`;
+    } catch {
+        return src;
+    }
+};
+
+// Creates online-stream refresh and recovery helpers without tying them to a React hook.
+export const createOnlineRecoveryController = ({
+    audioQuality,
+    currentSong,
+    audioSrc,
+    audioRef,
+    currentSongRef,
+    playbackGenerationRef,
+    blobUrlRef,
+    shouldAutoPlayRef,
+    pendingResumeTimeRef,
+    onlinePlaybackRecoveryRef,
+    lastAudioRecoverySourceRef,
+    currentOnlineAudioUrlFetchedAtRef,
+    persistLastPlaybackCache,
+    onlineAudioUrlTtlMs,
+    onlineAudioUrlRefreshBufferMs,
+}: RecoveryControllerParams) => {
+    const shouldRefreshCurrentOnlineAudioSource = () => {
+        if (!currentSong || isLocalPlaybackSong(currentSong) || isNavidromePlaybackSong(currentSong) || isStagePlaybackSong(currentSong)) {
+            return false;
+        }
+
+        if (!audioSrc || audioSrc.startsWith('blob:')) {
+            return false;
+        }
+

@@ -1,0 +1,90 @@
+            handleSaveSyncConfig();
+        }
+        setSyncAction('syncing');
+        setSyncSummaryMsg(null);
+        try {
+            const summary = await syncNow({ syncThemes: true, applyRemoteSettings: false, pushSettings: false });
+            if (summary) {
+                setSyncSummaryMsg(t('ui.storage.syncThemesComplete', { uploaded: summary.uploadedThemeCount, downloaded: summary.downloadedThemeCount, local: summary.checkedLocalThemeCount, diff: summary.diffBucketCount }));
+            }
+        } finally {
+            setSyncAction('idle');
+        }
+    };
+
+    const handleSyncSettings = async () => {
+        if (syncConfigDirty) {
+            handleSaveSyncConfig();
+        }
+        setSyncAction('syncingSettings');
+        setSyncSummaryMsg(null);
+        try {
+            const summary = await syncNow({ syncThemes: false, applyRemoteSettings: true, pushSettings: true });
+            if (summary) {
+                const parts = [];
+                if (summary.appliedRemoteSettings) parts.push(t('ui.storage.syncAppliedRemote'));
+                if (summary.pushedLocalSettings) parts.push(t('ui.storage.syncPushedLocal'));
+                setSyncSummaryMsg(parts.length > 0 ? t('ui.storage.syncSettingsComplete', { details: parts.join(', ') }) : t('ui.storage.syncSettingsNoChange'));
+            }
+        } finally {
+            setSyncAction('idle');
+        }
+    };
+
+    const handleExportSyncLibrary = async () => {
+        setSyncAction('exporting');
+        try {
+            const bundle = await exportSyncLibraryBundle();
+            const blob = createSyncLibraryZipBlob(bundle);
+            const url = createSafeObjectUrl(blob);
+            if (!url) throw new TypeError('Sync export must produce a Blob');
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = `folia-sync-${formatLocalDateTimeStamp()}.zip`;
+            link.click();
+            URL.revokeObjectURL(url);
+        } finally {
+            setSyncAction('idle');
+        }
+    };
+
+    const handleImportSyncLibrary = async (file: File | null) => {
+        if (!file) {
+            return;
+        }
+
+        setSyncAction('importing');
+        try {
+            const parsed = file.name.toLowerCase().endsWith('.zip')
+                ? await readSyncLibraryZipFile(file)
+                : JSON.parse(await file.text()) as unknown;
+            if (!isSyncLibraryExportBundle(parsed)) {
+                throw new Error('Invalid Folia sync export');
+            }
+            const shouldImport = window.confirm(t('options.r2SyncImportConfirm') || 'Import this sync library and overwrite local sync cache?');
+            if (!shouldImport) {
+                return;
+            }
+            await importSyncLibraryBundle(parsed, {
+                pushRemote: draftSyncConfig.enabled && syncConfigured,
+            });
+        } catch (error) {
+            setSyncStatus({ state: 'error', lastError: error instanceof Error ? error.message : String(error) });
+        } finally {
+            setSyncAction('idle');
+            if (syncImportInputRef.current) {
+                syncImportInputRef.current.value = '';
+            }
+        }
+    };
+
+    return (
+        <>
+            <SettingsAnchor anchorId="cacheDetails" label={t('options.cacheDetails') || 'Cache Details'}>
+                <h3 className="text-sm font-bold uppercase tracking-wider opacity-50 mb-4 flex items-center gap-2" style={{ color: 'var(--text-secondary)' }}>
+                    <Database size={14} /> {t('options.cacheDetails') || 'Cache Storage'}
+                    <button
+                        onClick={onClearAll}
+                        disabled={isCleaning === 'all'}
+                        className={`ml-auto text-xs font-normal normal-case tracking-normal px-2 py-1 hover:bg-white/10 rounded-lg ${errorTextColor} opacity-60 hover:opacity-100 transition-all disabled:opacity-20 flex items-center gap-1`}
+                    >

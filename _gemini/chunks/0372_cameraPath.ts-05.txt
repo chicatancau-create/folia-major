@@ -1,0 +1,95 @@
+    /** Per-line extra scale on top of the frame-fit scale (0.82..1.28). */
+    scale: number;
+    /** In-plane roll tilt (radians) - staged typography, not a level teleprompter. */
+    roll: number;
+    /** Slight yaw so some lines face the camera a touch obliquely (perspective feel). */
+    yaw: number;
+    /** Compositional look offset: the camera aims this far to the side of the text, so the line sits
+     * off-centre in frame (rule of thirds) with the formation filling the rest. */
+    lookR: number;
+}
+
+/**
+ * Where and how a lyric line sits relative to its path frame. Low-frequency sines of the index keep
+ * consecutive lines flowing (the weave reads as intentional layout) with a seeded per-line jitter on
+ * top; scale/roll/yaw/look are per-line seeded. All variety scales with `weave` (sub-mode/slider) and
+ * is deterministic per line/seed. weave=0 collapses to a centered, straight, uniform layout.
+ */
+export const getDioramaTextPlacement = (
+    lineIndex: number,
+    seed: string | number | undefined,
+    weave = 1
+): DioramaTextPlacement => {
+    const base = hashSeed(seed);
+    const i = Math.max(lineIndex, 0);
+    const jitterR = (seededUnit(base + i * 11 + 2) - 0.5) * 0.6;
+    const jitterU = (seededUnit(base + i * 11 + 4) - 0.5) * 0.6;
+    const wanderR = Math.sin(i * 0.47 + base * 0.019) * 0.7 + jitterR;
+    const wanderU = Math.sin(i * 0.29 + base * 0.027 + 0.9) * 0.7 + jitterU;
+    return {
+        offsetR: wanderR * DIORAMA_TEXT_OFFSET_R * weave,
+        offsetU: wanderU * DIORAMA_TEXT_OFFSET_U * weave,
+        scale: 0.82 + seededUnit(base + i * 11 + 5) * 0.46,
+        roll: (seededUnit(base + i * 11 + 6) - 0.5) * 2 * DIORAMA_TEXT_ROLL * weave,
+        yaw: (seededUnit(base + i * 11 + 7) - 0.5) * 2 * DIORAMA_TEXT_YAW * weave,
+        lookR: (seededUnit(base + i * 11 + 8) - 0.5) * 2 * DIORAMA_TEXT_LOOK * weave,
+    };
+};
+
+// ─── Shot language: distinct cinematic moves ("运镜手法") ──────────────────────────────────────
+
+export type DioramaShotKind =
+    | 'pushIn'
+    | 'pullBack'
+    | 'orbit'
+    | 'track'
+    | 'crane'
+    | 'hold'
+    | 'swell'
+    | 'spiral'
+    | 'pendulum'
+    | 'flyby'
+    | 'arc'
+    | 'float'
+    | 'glide';
+
+const SHOT_KINDS: DioramaShotKind[] = [
+    'pushIn', 'pullBack', 'orbit', 'track', 'crane', 'hold', 'swell', 'spiral', 'pendulum', 'flyby',
+    'arc', 'float', 'glide',
+];
+
+// Smoothstep 0..1 - eases a shot's arc in and out so even linear progress reads as a hand-operated move
+// (accelerate off the mark, settle onto it) rather than a constant-velocity mechanical slide.
+const easeInOut = (p: number): number => {
+    const c = clamp01(p);
+    return c * c * (3 - 2 * c);
+};
+
+type ShotWeights = Record<DioramaShotKind, number>;
+
+const CHORUS_PART = /chorus|hook|refrain|drop/i;
+
+// The left/right handedness of a line's shot (which side an orbit swings, a flyby passes, ...). Shared
+// by resolveShotOffset AND buildFormation so the set-piece is built on the side the camera will use.
+const getShotDir = (lineIndex: number, seed: string | number | undefined): 1 | -1 =>
+    seededUnit(hashSeed(seed) + lineIndex * 7 + 3) < 0.5 ? -1 : 1;
+
+// Longest / average sung-note duration on a line, from its word timings. A long held note wants a grand
+// slow move (swell/spiral); a run of short staccato notes wants a snappy track/flyby. Zeros when no
+// per-word timing exists so note features stay neutral.
+const getLineNoteProfile = (line: Line | undefined): { maxNote: number; avgNote: number; noteCount: number } => {
+    let maxNote = 0;
+    let sum = 0;
+    let noteCount = 0;
+    for (const word of line?.words ?? []) {
+        const d = word.endTime - word.startTime;
+        if (d > 0) {
+            maxNote = Math.max(maxNote, d);
+            sum += d;
+            noteCount += 1;
+        }
+    }
+    return { maxNote, avgNote: noteCount > 0 ? sum / noteCount : 0, noteCount };
+};
+
+// Weight each archetype by the line's character so the KIND of move suits the moment. Never lets a

@@ -1,0 +1,76 @@
+    await field.dispatchEvent('pointerdown', { pointerId: 99, isPrimary: false, pointerType: 'touch', button: 0, clientX: 100, clientY: 100 });
+    // The first finger keeps moving after the secondary pointer, which also keeps the release
+    // sample fresh: the hook ignores samples older than 80ms, and on a loaded machine a single CDP
+    // round trip can exceed that. So the last move and the release are pipelined, not awaited in
+    // turn, and the camera is measured only after the release.
+    await session.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: 620, y: 250, id: 0 }] });
+    await page.waitForTimeout(16);
+    await Promise.all([
+        session.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: 640, y: 250, id: 0 }] }),
+        session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }),
+    ]);
+    const released = await cameraX(wall);
+    expect(released - before).toBeGreaterThan(75);
+    await page.waitForTimeout(100);
+    expect(await cameraX(wall)).toBeGreaterThan(released + COAST_MIN_PX);
+    await session.detach();
+});
+
+test('Shift and line-mode wheels pan horizontally with normalized distance', async ({ mount, page }) => {
+    const wall = await mount('lattice');
+    await settle(page);
+    const before = await cameraX(wall);
+    await wall.locator('.lattice-field').dispatchEvent('wheel', { shiftKey: true, deltaY: 3, deltaMode: 1 });
+    // 按行的是鼠标滚轮：平滑地走过去，落定后正好 3 行。
+    await expect.poll(() => cameraX(wall)).toBeCloseTo(before - 48, 1);
+});
+
+test('Tab adopts the actual poster for arrow navigation without stealing nested focus', async ({ mount, page }) => {
+    const wall = await mount('lattice');
+    await settle(page);
+    await wall.locator('.lattice-field').press('Escape');
+    await page.keyboard.press('Tab');
+    const tabbed = await page.evaluate(() => document.activeElement?.getAttribute('data-instance-id'));
+    expect(tabbed).toBeTruthy();
+    await expect(wall.locator(`.lattice-poster[data-instance-id="${tabbed}"]`)).toHaveClass(/is-focused/);
+    await page.keyboard.press('ArrowRight');
+    await expect(wall.locator('.lattice-poster.is-focused')).toBeFocused();
+    expect(await wall.locator('.lattice-poster.is-focused').getAttribute('data-instance-id')).not.toBe(tabbed);
+    await page.keyboard.press('Enter');
+    const button = wall.locator('.lattice-transport-button');
+    await button.focus();
+    await wall.locator('.lattice-field').dispatchEvent('wheel', { deltaX: 500 });
+    await page.waitForTimeout(100);
+    await expect(button).toBeFocused();
+});
+
+test('Escape returns only after card focus has been cleared', async ({ mount, page }) => {
+    const wall = await mount('lattice');
+    await settle(page);
+    const state = wall.locator('[data-backs]');
+    await wall.locator('.lattice-field').press('Escape');
+    await expect(wall.locator('.lattice-poster.is-expanded')).toHaveCount(0);
+    await expect(wall.locator('.lattice-poster.is-focused')).toHaveCount(0);
+    await expect(state).toHaveAttribute('data-backs', '0');
+    await wall.locator('.lattice-field').press('Escape');
+    await expect(state).toHaveAttribute('data-backs', '1');
+});
+
+test('primary modifier B exits Lattice immediately', async ({ mount, page }) => {
+    const wall = await mount('lattice');
+    const state = wall.locator('[data-backs]');
+
+    await page.keyboard.press('Control+b');
+
+    await expect(state).toHaveAttribute('data-backs', '1');
+});
+
+test('Enter expands first, then plays the focused card or toggles the current song', async ({ mount, page }) => {
+    const wall = await mount('lattice');
+    await settle(page);
+    const state = wall.locator('[data-toggles]');
+    const current = wall.locator('.lattice-poster.is-current').first();
+    await current.focus();
+    await current.press('Enter');
+    await expect(state).toHaveAttribute('data-toggles', '1');
+

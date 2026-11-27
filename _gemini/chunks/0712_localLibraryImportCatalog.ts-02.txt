@@ -1,0 +1,64 @@
+          current?.artistEntityIds.length ? current.artistEntityIds : albumArtistContext,
+        );
+    nextAssignments.push({
+      songId: song.id,
+      artistEntityIds: artistIds,
+      artistOrigin: preserveArtist ? current?.artistOrigin || 'import' : 'import',
+      albumEntityId: albumId,
+      albumOrigin: preserveAlbum ? current?.albumOrigin || 'import' : 'import',
+      updatedAt: Date.now(),
+    });
+  });
+
+  const songsForStorage = songs.map(song => {
+    const persisted = sanitizeLocalSongForStorage(song);
+    const existing = existingSongById.get(song.id) as (LocalSong & { embeddedCover?: unknown }) | undefined;
+    return isBlob(existing?.embeddedCover) && (!song.localCoverAssetId || song.localCoverNeedsAssetMigration)
+      ? { ...persisted, embeddedCover: existing.embeddedCover }
+      : persisted;
+  });
+
+  await Promise.all([
+    appDatabase.local_music.bulkPut(songsForStorage),
+    appDatabase.local_library_entities.bulkPut(entities),
+    appDatabase.local_library_assignments.bulkPut(nextAssignments),
+  ]);
+  return replacedCoverAssetIds;
+};
+
+export const assignImportedSongs = async (
+  songs: LocalSong[],
+  options: { preserveNonImportAssignments?: boolean } = {},
+): Promise<void> => {
+  const songsWithValidatedCovers = await prepareLocalSongsCoverAssets(songs);
+  let replacedCoverAssetIds: string[];
+  try {
+    replacedCoverAssetIds = await appDatabase.transaction(
+      'rw',
+      [
+        appDatabase.local_music,
+        appDatabase.local_library_entities,
+        appDatabase.local_library_assignments,
+        appDatabase.local_cover_assets,
+      ],
+      () => assignImportedSongsInTransaction(songsWithValidatedCovers, options.preserveNonImportAssignments ?? true),
+    );
+  } catch (error) {
+    await deleteUnreferencedLocalCoverAssets(songsWithValidatedCovers.flatMap(song => (
+      song.localCoverAssetId ? [song.localCoverAssetId] : []
+    )));
+    throw error;
+  }
+  await deleteUnreferencedLocalCoverAssets(replacedCoverAssetIds);
+};
+
+// Repairs only genuinely missing assignments; the v0.8 upgrade owns legacy conversion.
+export const ensureLocalLibraryInitialized = async (): Promise<void> => {
+  const [songs, assignments] = await Promise.all([
+    appDatabase.local_music.toArray(),
+    appDatabase.local_library_assignments.toArray(),
+  ]);
+  const assignedIds = new Set(assignments.map(assignment => assignment.songId));
+  const missing = songs.filter(song => !assignedIds.has(song.id));
+  if (missing.length > 0) await assignImportedSongs(missing, { preserveNonImportAssignments: false });
+};

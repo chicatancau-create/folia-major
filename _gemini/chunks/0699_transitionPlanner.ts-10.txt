@@ -1,0 +1,53 @@
+    const length = `${beat === null ? 'default' : `${round(overlap / beat)} beats`}`
+        + (overlap >= wanted - 0.05 ? ''
+            : ceiling < wanted - 0.05
+                ? ceiling === left
+                    ? `, wanted ${round(wanted)}s, capped by the ${round(left)}s left of this track`
+                    : `, wanted ${round(wanted)}s, capped by what the pair has room for (${round(ceiling)}s)`
+                : `, wanted ${round(wanted)}s, rounded down to the grid`);
+    // Three clauses, and the order between them is the whole decision.
+    //
+    // Latest: where the blend sits when the track just stops - flush against the last sounding moment.
+    // Body: the top of the decay, taken instead when the decay starts earlier, so the handover happens
+    // while the outgoing track is still carrying the song rather than fifteen dB into its own fade-out.
+    // Floor: never before the singing stopped, because two vocal lines stacked on each other is the one
+    // thing that makes an overlap sound wrong, and moving the anchor earlier is exactly the way to cause it.
+    const latest = end - overlap;
+    // `at` for the same reason it bounds the ceiling: a handover cannot be placed in the part of
+    // the track that has already played. Safe against `latest` because the ceiling has already
+    // kept the overlap inside what is left, so `latest` is never behind the playhead either.
+    const anchor = Math.min(latest, Math.max(body, lastSung ?? 0, at));
+    const rode = latest - anchor;
+    const fadeOut = rode > 0.05 ? `, started ${round(rode)}s early to ride the fade-out` : '';
+
+    // Everything above decides WHERE a handover belongs by level and by voice. The two below move
+    // it onto a line the music itself draws, but only within a beat or two - past that it would no
+    // longer be the handover the evidence chose, only the one the grid preferred.
+    const lowest = Math.min(anchor, latest);
+    const withinRange = (value: number) => value >= lowest - 1e-6 && value <= latest + 1e-6;
+
+    // A structural boundary first, because it is the stronger claim: a bar line says the count
+    // restarts, a section edge says the music does.
+    const boundary = nearestWithin(from.profile?.sections, anchor, SECTION_SNAP_SEC, withinRange);
+    const grid = entryGrid(bpm, from.profile?.beatOffset);
+    const snapped = snapToGrid(boundary ?? anchor, grid, beat === null ? 0 : beat * GRID_SNAP_BEATS);
+    const outStart = withinRange(snapped) ? snapped : boundary ?? anchor;
+    const placed = boundary !== null
+        ? ', on a section edge'
+        : Math.abs(outStart - anchor) > 0.01 ? ', on a beat' : '';
+
+    // Where the incoming track is started from. Two separate reasons to move it off zero, and they
+    // compose: its own leading silence is not music and should not be faded through, and once that is
+    // skipped the entry can be walked forward to whichever of its beats lands on one of the outgoing
+    // track's. That second half is the part a gain curve can never stand in for - two tracks a third of a
+    // beat apart stay a third of a beat apart however the levels move.
+    const inStart = alignEntry(
+        entryFloor,
+        // The SAME phase estimator as the outgoing side above, and that is the whole point.
+        //
+        // A head-measured phase is a better description of the incoming track's first thirty seconds -
+        // graded against Beat This! it is 18 of 28 inside an eighth of a beat against 13 of 30 for the
+        // whole-track one extrapolated there. Substituting it here makes the ENTRY worse, 0.246 against
+        // 0.118, and that is not a contradiction: `alignEntry` returns a DIFFERENCE between two grids, and
+        // a difference is blind to any bias the two share. Two estimates made the same way carry the same
+        // bias and it cancels; mixing in a better one on a single side breaks the cancellation and leaves

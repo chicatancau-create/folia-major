@@ -1,0 +1,93 @@
+            .mockImplementationOnce(() => first.promise)
+            .mockResolvedValueOnce({ key: 'qr-key-2', imageUrl: 'qr-2.png' });
+        const session = createSession();
+
+        const superseded = session.start('qq');
+        const latest = session.start('qq');
+        await manual.flush();
+        // 第一轮的要码还在路上：第二轮先等它，不同时向后端要码（后端会以 409 session-busy 拒掉第二个）。
+        expect(auth.createQrLogin).toHaveBeenCalledTimes(1);
+
+        first.resolve({ key: 'qr-key-1', imageUrl: 'qr-1.png' });
+        await superseded.settled;
+        await latest.settled;
+
+        // 连点刷新时第一轮的 key 从没成为活跃会话，不还回去就会一直占着后端到 TTL 到期。
+        expect(auth.cancelQrLogin).toHaveBeenCalledExactlyOnceWith('qq', 'qr-key-1');
+        expect(auth.createQrLogin).toHaveBeenCalledTimes(2);
+        expect(session.getSnapshot().qrImageUrl).toBe('qr-2.png');
+    });
+
+    it('[hook] clears the TTL timer on a terminal state so it cannot fire behind a closed dialog', async () => {
+        auth.checkQrLogin.mockResolvedValue({ state: 'error', message: 'QR login failed' });
+        const session = createSession();
+        await session.start('qq').settled;
+
+        await manual.advance(QR_POLL_INTERVAL_MS);
+        expect(session.getSnapshot().phase).toBe('error');
+
+        await manual.advance(2 * QR_TTL_MS);
+
+        // 计时器要是还活着，就会把一个可重试的错误改写成「已过期」，还多发一次取消。
+        expect(session.getSnapshot().phase).toBe('error');
+        expect(auth.cancelQrLogin).not.toHaveBeenCalled();
+        expect(manual.pendingTimers()).toBe(0);
+    });
+
+    it('[hook] never cancels a confirmed session, because a poll in flight still has to read 803', async () => {
+        auth.checkQrLogin.mockResolvedValue({ state: 'confirmed' });
+        const session = createSession();
+        const { sessionId } = session.start('qq', 'wechat');
+        await manual.flush();
+
+        await manual.advance(QR_POLL_INTERVAL_MS);
+        expect(onConfirmed).toHaveBeenCalledExactlyOnceWith({ sessionId, providerId: 'qq', methodId: 'wechat' });
+
+        session.stop();
+
+        expect(auth.cancelQrLogin).not.toHaveBeenCalled();
+        expect(manual.pendingTimers()).toBe(0);
+    });
+
+    it('[hook] reports no failure when a QR nobody scanned simply expires', async () => {
+        const session = createSession();
+        await session.start('qq').settled;
+
+        await manual.advance(QR_TTL_MS);
+
+        expect(session.getSnapshot().phase).toBe('expired');
+        expect(session.getSnapshot().failure).toBeNull();
+    });
+
+    it('[hook] treats a QR that expires after being scanned as a failed login', async () => {
+        auth.checkQrLogin.mockResolvedValue({ state: 'scanned' });
+        const session = createSession();
+        await session.start('qq').settled;
+
+        await manual.advance(QR_TTL_MS);
+
+        // 扫过码却一直等不到确认，多半是手机端的确认被拒了，用户需要诊断入口。
+        expect(session.getSnapshot()).toMatchObject({ phase: 'expired', failure: 'expired-after-scan' });
+    });
+
+    it('[hook] marks a confirmed login whose account cannot be loaded as failed', async () => {
+        auth.checkQrLogin.mockResolvedValue({ state: 'confirmed' });
+        onConfirmed.mockResolvedValue(false);
+        const session = createSession();
+        await session.start('netease').settled;
+
+        await manual.advance(QR_POLL_INTERVAL_MS);
+
+        expect(session.getSnapshot()).toMatchObject({ phase: 'error', failure: 'account-refresh-failed' });
+    });
+
+    it('[hook] builds a report from this session only and clears the failure on retry', async () => {
+        auth.checkQrLogin.mockResolvedValue({ state: 'error', message: 'code 404: Not Found' });
+        const session = createSession();
+        await session.start('netease').settled;
+        await manual.advance(QR_POLL_INTERVAL_MS);
+
+        expect(session.getSnapshot().failure).toBe('check-error');
+        const report = await session.buildDiagnosticReport();
+        expect(report).toContain('app: 9.9.9-test');
+        expect(report).toContain('user agent: vitest agent');

@@ -1,0 +1,147 @@
+    if (!isMainWindowVisible()) {
+      focusMainWindow();
+    }
+  });
+  refreshTrayMenu();
+  return appTray;
+}
+
+// Retries the single-instance lock for a short window during a relaunch race
+// (FOLIA_RELAUNCH=1): the old instance has just called app.exit() and is about to
+// release the lock, so a fresh process may need a few attempts before it wins it.
+function acquireSingleInstanceLock() {
+  if (app.requestSingleInstanceLock()) {
+    return true;
+  }
+  if (process.env.FOLIA_RELAUNCH !== '1') {
+    return false; // ordinary second launch: behave as before (focus existing instance and quit)
+  }
+  const deadline = Date.now() + 10_000;
+  return new Promise((resolve) => {
+    const attempt = () => {
+      if (app.requestSingleInstanceLock()) {
+        return resolve(true);
+      }
+      if (Date.now() >= deadline) {
+        return resolve(false);
+      }
+      setTimeout(attempt, 500);
+    };
+    attempt();
+  });
+}
+
+async function ensureSystemProxySession() {
+  const ses = session.defaultSession;
+  await ses.setProxy({ mode: 'system' });
+  await ses.forceReloadProxyConfig();
+  await ses.closeAllConnections();
+  return ses;
+}
+
+function isFileSystemPermission(permission) {
+  return permission === 'fileSystem' || permission === 'filesystem';
+}
+
+function isFontAccessPermission(permission) {
+  return permission === 'local-fonts';
+}
+
+function isClipboardWritePermission(permission) {
+  return permission === 'clipboard-sanitized-write';
+}
+
+function isSpeakerSelectionPermission(permission) {
+  return permission === 'speaker-selection';
+}
+
+function isAudioMediaPermission(permission, details) {
+  if (permission !== 'media') {
+    return false;
+  }
+
+  const mediaType = details?.mediaType;
+  return mediaType === 'audio' || mediaType === 'unknown' || typeof mediaType === 'undefined';
+}
+
+function isAllowedMainWindowPermission(permission, details) {
+  return (
+    isFileSystemPermission(permission) ||
+    isFontAccessPermission(permission) ||
+    isClipboardWritePermission(permission) ||
+    isSpeakerSelectionPermission(permission) ||
+    isAudioMediaPermission(permission, details) ||
+    permission === 'unknown'
+  );
+}
+
+function isTrustedMainWindowContents(webContents) {
+  return Boolean(
+    mainWindow &&
+    !mainWindow.isDestroyed() &&
+    webContents &&
+    webContents.id === mainWindow.webContents.id
+  );
+}
+
+function isTrustedRemoteControlContents(webContents) {
+  return Boolean(
+    remoteControlWindow &&
+    !remoteControlWindow.isDestroyed() &&
+    webContents &&
+    webContents.id === remoteControlWindow.webContents.id
+  );
+}
+
+function getMainWindowUrl() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return '';
+  }
+
+  return mainWindow.webContents.getURL() || '';
+}
+
+function normalizeOrigin(value) {
+  if (!value) {
+    return '';
+  }
+
+  try {
+    return new URL(value).origin;
+  } catch {
+    return '';
+  }
+}
+
+function isTrustedMainWindowRequest(webContents, requestingOrigin, details) {
+  if (isTrustedMainWindowContents(webContents)) {
+    return true;
+  }
+
+  const mainWindowUrl = getMainWindowUrl();
+  const mainWindowOrigin = normalizeOrigin(mainWindowUrl);
+  const requestOrigin = normalizeOrigin(requestingOrigin);
+  const requestUrlOrigin = normalizeOrigin(details?.requestingUrl);
+
+  if (!mainWindowOrigin) {
+    return false;
+  }
+
+  return requestOrigin === mainWindowOrigin || requestUrlOrigin === mainWindowOrigin;
+}
+
+function setupFileSystemAccessPermissionHandlers() {
+  const ses = session.defaultSession;
+
+  ses.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) => {
+    const trustedMainWindow = isTrustedMainWindowRequest(webContents, requestingOrigin, details);
+    const allowedPermission = isAllowedMainWindowPermission(permission, details);
+
+    if (!trustedMainWindow || !allowedPermission) {
+      return false;
+    }
+
+    return true;
+  });
+
+  ses.setPermissionRequestHandler((webContents, permission, callback, details) => {

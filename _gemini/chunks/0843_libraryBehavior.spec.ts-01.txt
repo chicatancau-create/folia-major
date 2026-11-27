@@ -1,0 +1,87 @@
+import type { Page } from '@playwright/test';
+import { expect, test } from './fixtures';
+import type { GridSurfaceActionId } from '../../src/types/gridCommandSurface';
+import { GRID_SURFACE_ACTION_SOURCES } from '../../src/library/core/model/collectionSurface';
+import type { ProbeCallKind } from '../../dev/probes/libraryBehavior/probeLog';
+import type { ProbeFixtureId } from '../../dev/probes/libraryBehavior/fixtureRules';
+import {
+    expectedLoadedIndexes,
+    expectedPlayableIndexes,
+    hasSecondAlbum,
+    LOCAL_ALBUM_NAMES,
+    LOCAL_ARTIST_NAME,
+    LOCAL_SORT_ORDERS,
+    localSongId,
+    ONLINE_FIXTURES,
+    onlinePlaybackKey,
+    onlineSearchText,
+    onlineSongId,
+    PROBE_ALBUM,
+    PROBE_FIRST_PAGE,
+    PROBE_LONG_DESCRIPTION,
+    PROBE_PROVIDER_A,
+    PROBE_PROVIDER_B,
+    PROBE_SECOND_ALBUM,
+    PROBE_SHORT_DESCRIPTION,
+    PROBE_WORDS,
+} from '../../dev/probes/libraryBehavior/fixtureRules';
+import '../../dev/probes/libraryBehavior/probeApi';
+
+// test/component/libraryBehavior.spec.ts
+// 集合详情的行为回归闸门（Library Core 重构期间每一步都跑）。
+//
+// 断言的是语义，不是像素：上游请求账（假 provider / Navidrome 垫片）、宿主收到的播放与入队回调、
+// 以及命令面板同一条通道读到的 surface 状态。这样换 renderer 时，同一批场景可以原样再跑一遍。
+//
+// 探针页开着 StrictMode，挂载 effect 会跑两遍，所以首页请求可能出现两次：分页断言看「去重后的
+// offset 序列」，不数总次数。test.fixme 记录的是已知缺陷，修它的那一步把它转正。
+//
+// 与渲染形态无关的场景对网格和 TUI 各跑一遍（标题前缀 [grid] / [tui]）：两套 UI 共享同一份请求、
+// 结果、筛选和动作，这批用例就是验收。只有网格才有的交互（卡片按钮、侧栏、编辑、嵌套专辑）只跑网格。
+// B7 起 bravais 也在参数化的列表里（[bravais]）：它的墙是虚拟化、无限拼贴（同一条目有好几份副本），用例经列表面板
+// 或键盘焦点把条目带进视口；聚焦卡上第一次 Enter 展开、第二次才播放；Esc 是逐级的阶梯。
+
+const fixture = ONLINE_FIXTURES;
+const keysOf = (providerId: string, prefix: string, indexes: number[]) => (
+    indexes.map(index => onlinePlaybackKey(providerId, onlineSongId(prefix, index)))
+);
+const bigKeys = (query = '') => keysOf(
+    PROBE_PROVIDER_A,
+    'big',
+    expectedPlayableIndexes(expectedLoadedIndexes(fixture['online-big'].rawIndexes), query),
+);
+const localKey = (index: number) => `local:${localSongId(index)}`;
+const cardSelector = (itemKey: string, occurrence = 0) => `[data-folia-grid-item-id="${itemKey}-${occurrence}"]`;
+/** 一个条目在任一 renderer 里的 DOM：网格卡片或 TUI 行（条目键是同一种格式）。 */
+const entrySelector = (itemKey: string, occurrence = 0) => (
+    `${cardSelector(itemKey, occurrence)}, [data-library-entry="${itemKey}-${occurrence}"]`
+);
+
+/**
+ * 参数化用的 suite 列表（R3 之前叫 renderer）。Node 侧的用例 import 不了 registry（eager glob + React），
+ * 所以写成常量，由下面「suites」里的用例与探针页里真实 registry 的列表核对。
+ */
+const RENDERERS = ['grid', 'tui', 'bravais'] as const;
+type Renderer = typeof RENDERERS[number];
+
+const mountProbe = async (mount: (id: string) => Promise<unknown>, page: Page, renderer: Renderer = 'grid') => {
+    await mount('libraryBehavior');
+    await expect.poll(() => page.evaluate(() => window.__libraryProbe?.ready() ?? false)).toBe(true);
+    if (renderer !== 'grid') {
+        await page.evaluate(id => window.__libraryProbe!.setSuite(id), renderer);
+    }
+};
+const setRenderer = (page: Page, renderer: Renderer) => page.evaluate(id => window.__libraryProbe!.setSuite(id), renderer);
+const waitForRenderer = (page: Page, renderer: Renderer) => (
+    expect(page.locator(`[data-library-renderer="${renderer}"]`)).toHaveCount(1)
+);
+
+const open = (page: Page, id: ProbeFixtureId) => page.evaluate(fixtureId => window.__libraryProbe!.open(fixtureId), id);
+const back = (page: Page) => page.evaluate(() => window.__libraryProbe!.back());
+const stack = (page: Page) => page.evaluate(() => window.__libraryProbe!.stack());
+const topDescriptor = async (page: Page) => (await page.evaluate(() => window.__libraryProbe!.stackDescriptors())).at(-1);
+const surface = (page: Page) => page.evaluate(() => window.__libraryProbe!.surface());
+const scopeCount = async (page: Page) => (await surface(page))?.filteredTrackCount ?? -1;
+const runSurface = (page: Page, action: GridSurfaceActionId) => (
+    page.evaluate(id => window.__libraryProbe!.runSurface(id), action)
+);

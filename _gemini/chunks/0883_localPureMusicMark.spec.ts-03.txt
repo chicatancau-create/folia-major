@@ -1,0 +1,70 @@
+    const before = (await playbackSnapshot(page)).audioSrc;
+    await page.goBack();
+    await expect(page.locator('[data-library-renderer="grid"]')).toHaveCount(1);
+    await expect(page.getByText('Midnight Train').first()).toBeVisible();
+    const filterBox = page.getByTestId('command-palette-filter');
+    await expect.poll(async () => {
+        await page.keyboard.press('m');
+        return filterBox.count();
+    }).toBeGreaterThan(0);
+    await page.evaluate(async () => {
+        const { usePlaybackStore } = await (window as unknown as AppModuleWindow).__appModule('/src/stores/usePlaybackStore.ts');
+        const w = window as unknown as { __songUpdates: number; __stopSongUpdates?: () => void };
+        w.__stopSongUpdates?.();
+        w.__songUpdates = 0;
+        w.__stopSongUpdates = usePlaybackStore.subscribe((state: { currentSong: unknown }, previous: { currentSong: unknown }) => {
+            if (state.currentSong !== previous.currentSong) w.__songUpdates += 1;
+        });
+    });
+    await filterBox.getByRole('combobox').fill('midnight --play');
+    await page.keyboard.press('Enter');
+    await expect.poll(async () => (await playbackSnapshot(page)).audioSrc).not.toBe(before);
+    await expect.poll(() => page.evaluate(() => (window as unknown as { __songUpdates: number }).__songUpdates)).toBeGreaterThanOrEqual(2);
+    expect((await playbackSnapshot(page)).song).toBe('Midnight Train');
+};
+
+test('the player lyric match window marks the playing song as instrumental in place and unmarks it again', async ({ page }) => {
+    await boot(page);
+    await playFromGrid(page);
+    await openLocalTab(page);
+    await expect(panel(page).getByTitle('Local', { exact: true })).toBeVisible();
+    await expect(panel(page).getByRole('button', { name: 'Instrumental', exact: true })).toHaveCount(0);
+    const playing = await playbackSnapshot(page);
+
+    await panel(page).getByRole('button', { name: 'Match Online' }).click();
+    await expect(lyricMatchModal(page)).toBeVisible();
+    const markButton = lyricMatchModal(page).getByRole('button', { name: 'Mark as instrumental', exact: true });
+    await expect(markButton).toHaveAttribute('aria-pressed', 'false');
+    await markButton.click();
+
+    // 关窗，不重新播放（同一首、同一个音频 URL、还在播放页），当前歌词就地清空。
+    await expect(lyricMatchModal(page)).toHaveCount(0);
+    await expect(page.getByText(MARKED_TOAST)).toBeVisible();
+    await expectLyricsCleared(page);
+    const marked = await playbackSnapshot(page);
+    expect({ song: marked.song, audioSrc: marked.audioSrc, view: marked.view })
+        .toEqual({ song: playing.song, audioSrc: playing.audioSrc, view: 'player' });
+    expect(await storedSong(page)).toEqual({ markedPureMusic: true, matchedIsPureMusic: true, lyricsSource: 'online' });
+
+    // 本地页签：歌词状态与来源都读作「纯音乐」，选中的是它。
+    await openLocalTab(page);
+    await expect(panel(page).getByTitle('Local / Instrumental', { exact: true })).toBeVisible();
+    await expect(panel(page).getByRole('button', { name: 'Instrumental', exact: true })).toBeVisible();
+
+    // 再打开窗口：按钮变成取消，歌词来源标签读作「纯音乐」。
+    await panel(page).getByRole('button', { name: 'Match Online' }).click();
+    await expect(lyricMatchModal(page)).toBeVisible();
+    const unmarkButton = lyricMatchModal(page).getByRole('button', { name: 'Unmark instrumental', exact: true });
+    await expect(unmarkButton).toHaveAttribute('aria-pressed', 'true');
+    await expect(lyricMatchModal(page).getByText('Instrumental', { exact: true })).toBeVisible();
+    await unmarkButton.click();
+
+    await expect(lyricMatchModal(page)).toHaveCount(0);
+    await expect(page.getByText(UNMARKED_TOAST)).toBeVisible();
+    await expectLocalLyricsShown(page);
+    expect((await playbackSnapshot(page)).audioSrc).toBe(playing.audioSrc);
+    expect(await storedSong(page)).toEqual({ markedPureMusic: false, matchedIsPureMusic: false, lyricsSource: null });
+    await openLocalTab(page);
+    await expect(panel(page).getByTitle('Local', { exact: true })).toBeVisible();
+});
+

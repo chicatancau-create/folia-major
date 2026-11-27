@@ -1,0 +1,82 @@
+    directoryKey,
+    declaredHomeActions,
+    onOpenGridView,
+    directoryActions,
+    theme,
+    isDaylight,
+    hasFloatingPlayer = false,
+    isInteractive = true,
+}) => {
+    const { t } = useTranslation();
+    const playlistFileInputRef = useRef<HTMLInputElement>(null);
+    const directoryTrees = useLocalDirectoryTrees(directoryTreesResource, localSongs);
+    const local = useLibraryHomeLocal({ localSongs, localPlaylists, catalog: localLibraryCatalog, activeRow });
+    const { snapshot: actionState, importBusy } = useLibraryHomeActions(homeActions);
+
+    const [localFolderIndex, setLocalFolderIndex] = useDebouncedFocusSync(focusedFolderIndex, setFocusedFolderIndex);
+    const [localAlbumIndex, setLocalAlbumIndex] = useDebouncedFocusSync(focusedAlbumIndex, setFocusedAlbumIndex);
+    const [localArtistIndex, setLocalArtistIndex] = useDebouncedFocusSync(focusedArtistIndex, setFocusedArtistIndex);
+    const [localPlaylistIndex, setLocalPlaylistIndex] = useDebouncedFocusSync(focusedPlaylistIndex, setFocusedPlaylistIndex);
+    const focus: Record<LocalHomeSectionKey, [number, (index: number) => void]> = {
+        folders: [localFolderIndex, setLocalFolderIndex],
+        albums: [localAlbumIndex, setLocalAlbumIndex],
+        artists: [localArtistIndex, setLocalArtistIndex],
+        playlists: [localPlaylistIndex, setLocalPlaylistIndex],
+    };
+
+    const activeSection = local.activeSection;
+    const [activeFocusedIndex, setActiveFocusedIndex] = focus[activeSection.key];
+
+    // 批量配置只装配 section 与目录树；动作的规则（路径规则、刷新顺序、pending 与重复提交）在 core 的控制器里。
+    // 删除与恢复忽略目录之后重读目录树（core/bindings 的 useLocalHomeBatchConfig，TUI 的目录列表用同一个）。
+    const { trees } = directoryTrees;
+    const localBatchConfig: GridMapBatchConfig | undefined = useLocalHomeBatchConfig({
+        controller: directoryActions,
+        selectionType: local.batchSelectionType,
+        trees,
+        reloadTrees: directoryTrees.reload,
+        reloadAllTrees: directoryTrees.reloadAll,
+    });
+
+    const tabs: DesktopGrid3DAction[] = local.sections.map(section => ({
+        id: section.key,
+        label: section.label,
+        icon: SECTION_ICONS[section.key],
+        active: activeSection.row === section.row,
+        onClick: () => setActiveRow(section.row),
+    }));
+
+    const runAction = (id: string) => {
+        if (id === 'import-folder') void homeActions.importFolder();
+        else if (id === 'refresh-folders') void homeActions.refreshFolders();
+        else if (id === 'import-playlist') playlistFileInputRef.current?.click();
+    };
+
+    const localActions = resolveLocalHomeActions(actionState);
+    const actions: DesktopGrid3DAction[] = localActions.map(action => ({
+        id: action.id,
+        label: t(action.labelKey),
+        icon: action.pending ? <Loader2 size={13} className="animate-spin" /> : ACTION_ICONS[action.id],
+        disabled: action.disabled,
+        onClick: () => runAction(action.id),
+        title: t(action.titleKey ?? action.labelKey),
+    }));
+
+    const isEmptyLibrary = directoryTrees.loaded && localSongs.length === 0 && trees.length === 0;
+
+    // 首页模型交给 core 的首页 surface 句柄（探针与以后的命令面板读它，不读组件树）。
+    useLibraryHomeListRegistration({
+        enabled: !isEmptyLibrary,
+        getState: (): LibraryHomeListState => ({
+            tab: 'local',
+            directoryKey,
+            hiddenScope: 'local',
+            sections: local.sections.map(section => ({ id: section.key, label: section.label, active: section.key === activeSection.key })),
+            items: activeSection.cards,
+            isLoading: false,
+            actions: localActions.map(action => ({ id: action.id, label: t(action.labelKey), disabled: action.disabled })),
+            batchSelectionType: localBatchConfig ? localBatchConfig.selectionType : null,
+            ...(activeSection.key === 'folders' ? { directoryTrees: trees } : {}),
+        }),
+        setSection: id => {
+            const section = local.sections.find(candidate => candidate.key === id);

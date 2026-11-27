@@ -1,0 +1,84 @@
+import { describe, expect, it } from 'vitest';
+import type { LocalSong, SongResult } from '@/types';
+import type { LocalLibraryAssignment, LocalLibraryEntity } from '@/types/localLibrary';
+import type { LibraryArtistLocalLibrary } from '@/library/core/contracts/artist';
+import {
+    appendArtistAlbums,
+    artistAlbumCoverUrl,
+    artistAlbumLink,
+    deriveLocalArtist,
+    filterArtistAlbums,
+    localArtistEntityId,
+    mapNavidromeArtist,
+    mapOnlineArtistDetail,
+    toHttpsCoverUrl,
+    UNKNOWN_LOCAL_ALBUM_KEY,
+} from '@/library/core/model/artistModel';
+import {
+    resolveLocalCatalogEntity,
+    resolveLocalCatalogLink,
+    resolveLocalEntitySongIds,
+    resolveLocalSongEntityId,
+    buildLocalCatalogIndex,
+} from '@/library/core/model/localCatalogLinks';
+
+// test/unit/library/core/artistModel.test.ts
+// 歌手页的纯变换（原 ArtistGridView 的加载分支与 useMemo）以及三处共用的本地专辑 / 歌手解析
+// （宿主的嵌套打开、播放器面板、歌手页的本地分支）。
+
+const t = (key: string, options?: Record<string, unknown>) => (options ? `${key}:${JSON.stringify(options)}` : key);
+
+const entity = (id: string, kind: 'artist' | 'album', displayName: string, mergedInto?: string): LocalLibraryEntity => ({
+    id, kind, displayName, aliases: [displayName], normalizedAliases: [displayName.toLowerCase()], mergedInto, createdAt: 0, updatedAt: 0,
+});
+const assignment = (songId: string, artistEntityIds: string[], albumEntityId?: string): LocalLibraryAssignment => ({
+    songId, artistEntityIds, albumEntityId, artistOrigin: 'import', albumOrigin: 'import', updatedAt: 0,
+});
+const song = (id: string, cover?: string): LocalSong => ({ id, fileName: `${id}.mp3`, cover } as unknown as LocalSong);
+
+// 歌手 ar1（ar-old 已合并进它），两张专辑 al1、al2（al-old 合并进 al1），s5 没有专辑归属，s9 属于另一位歌手。
+const catalog = {
+    ready: true,
+    entities: [
+        entity('ar1', 'artist', 'Artist One'),
+        entity('ar-old', 'artist', 'Old Name', 'ar1'),
+        entity('ar2', 'artist', 'Someone Else'),
+        entity('al1', 'album', 'Alpha'),
+        entity('al-old', 'album', 'Alpha (old)', 'al1'),
+        entity('al2', 'album', 'Beta'),
+    ],
+    assignments: [
+        assignment('s1', ['ar1'], 'al1'),
+        assignment('s2', ['ar-old'], 'al-old'),
+        assignment('s3', ['ar1', 'ar2'], 'al2'),
+        assignment('s5', ['ar1']),
+        assignment('s9', ['ar2'], 'al2'),
+    ],
+};
+const songs = ['s1', 's2', 's3', 's5', 's9'].map(id => song(id, id === 's1' ? undefined : `cover-${id}`));
+const local: LibraryArtistLocalLibrary = { catalog, songs };
+
+const localDeps = {
+    resolveCoverUrl: (localSong: LocalSong) => (localSong as unknown as { cover?: string }).cover,
+    toTracks: (input: LocalSong[]) => input.map(item => ({ id: item.id, name: item.id, artists: [], album: { id: 0, name: '' } } as unknown as SongResult)),
+    applyCover: (track: SongResult, coverUrl: string) => ({ ...track, album: { ...track.album, coverUrl } } as SongResult),
+    t,
+};
+
+describe('local catalog links (shared by the host, the player panel and the artist page)', () => {
+    it('follows merge redirects and matches members through them', () => {
+        const link = resolveLocalCatalogLink(catalog, songs, { kind: 'artist', entityId: 'ar-old' });
+        expect(link?.entity.id).toBe('ar1');
+        expect(link?.songs.map(item => item.id)).toEqual(['s1', 's2', 's3', 's5']);
+        expect([...resolveLocalEntitySongIds(catalog, catalog.entities[3])]).toEqual(['s1', 's2']);
+    });
+
+    it('falls back to the name only when the id resolves to nothing, and checks the kind', () => {
+        expect(resolveLocalCatalogEntity(catalog, { kind: 'album', entityId: 'missing', name: 'Beta' })?.id).toBe('al2');
+        // 合并掉的实体不按名字匹配。
+        expect(resolveLocalCatalogEntity(catalog, { kind: 'album', name: 'Alpha (old)' })).toBeNull();
+        // id 找到了但类型不对：不再按名字兜底。
+        expect(resolveLocalCatalogEntity(catalog, { kind: 'album', entityId: 'ar1', name: 'Beta' })).toBeNull();
+        expect(resolveLocalCatalogEntity(catalog, { kind: 'artist' })).toBeNull();
+    });
+

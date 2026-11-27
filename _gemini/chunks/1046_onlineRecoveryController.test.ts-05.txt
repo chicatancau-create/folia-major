@@ -1,0 +1,42 @@
+        expect(setAudioSrcMock).toHaveBeenCalledTimes(1);
+        expect(setAudioSrcMock).toHaveBeenCalledWith('https://cdn.example/other-fresh.mp3');
+        expect(recoveryRef.current.size).toBe(0);
+    });
+
+    it('shares one in-flight recovery between callers for the same song', async () => {
+        const { controller } = createController(streamUrl('one'));
+        const load = pendingLoad();
+        loadAudioSourceMock.mockImplementation(() => load.promise);
+
+        const first = controller.recoverOnlinePlaybackSource({ autoplay: true, force: true });
+        const second = controller.recoverOnlinePlaybackSource({ autoplay: true, force: true });
+        load.finish({ kind: 'ok', audioSrc: streamUrl('two') });
+
+        await expect(first).resolves.toEqual({ status: 'recovered' });
+        await expect(second).resolves.toEqual({ status: 'recovered' });
+        expect(loadAudioSourceMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('commits a refreshed ReplayGain into the queue as it is now, not as it was at creation', async () => {
+        const { controller, persistLastPlaybackCache } = createController(streamUrl('one'));
+        // The queue was edited after the controller was built (it captured [song]).
+        const editedQueue = [otherSong, song];
+        playbackState.playQueue = editedQueue;
+        const replayGain = { trackGain: -6 };
+        loadAudioSourceMock.mockResolvedValue({ kind: 'ok', audioSrc: streamUrl('two'), replayGain });
+
+        await expect(controller.recoverOnlinePlaybackSource({ failedSrc: streamUrl('one'), autoplay: true, force: true }))
+            .resolves.toEqual({ status: 'recovered' });
+        const expectedQueue = [otherSong, { ...song, replayGain }];
+        expect(setPlayQueueMock).toHaveBeenCalledWith(expectedQueue);
+        expect(persistLastPlaybackCache).toHaveBeenCalledWith({ ...song, replayGain }, expectedQueue);
+    });
+
+    it('does not attempt a recovery for a non-online song', async () => {
+        const localSong = { ...song, id: 'local-1', sourceRef: undefined, isLocal: true, localRef: { songId: 'local-1' } } as unknown as SongResult;
+        const { controller } = createController('blob:folia/local', { currentSong: localSong });
+
+        await expect(controller.recoverOnlinePlaybackSource({ autoplay: true })).resolves.toEqual({ status: 'not-attempted' });
+        expect(loadAudioSourceMock).not.toHaveBeenCalled();
+    });
+});

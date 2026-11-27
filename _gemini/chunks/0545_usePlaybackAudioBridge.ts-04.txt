@@ -1,0 +1,60 @@
+            // on it, so when the real source lands there is nothing left to press play with: the
+            // deck sits fully buffered at currentTime 0 in silence.
+            //
+            // The deck's own src attribute is written from `audioSrc`, so an exact match is the
+            // whole test. Bail WITHOUT spending the intent - this effect runs again on the commit
+            // that gives the deck its real source, and that run is the one meant to start it.
+            if (audioRef.current.getAttribute('src') !== audioSrc) return;
+
+            // The deck has already failed on this exact source and something else - the transcode
+            // fallback - is off resolving it. play() on an element in error state cannot start
+            // anything; it rejects with NotSupportedError. Pressing it here only spends the intent,
+            // so when the recovered source lands there is nothing left to start the deck with.
+            // Bail WITHOUT spending it, the same way the autoplay hold below does: replacing the
+            // source runs this effect again, and that run is the one meant to start it.
+            if (audioRef.current.error) return;
+
+            if (shouldAutoPlayRef.current && !isLyricsLoading) {
+                // The deck has its source and is buffering, but its blend is not due yet. Bail
+                // WITHOUT spending the intent - this effect runs again when the hold lifts, and
+                // that run is the one meant to start it.
+                //
+                // This is what keeps the load out of the blend. Pressing play here instead starts
+                // the fade wherever loading happened to finish, which took the same second or two
+                // off every transition and capped an eight second plan at three.
+                if (isAutoplayHeld) {
+                    // The outgoing deck is still sounding. playSong dropped the state to IDLE on
+                    // its way past and nothing else puts it back until this deck starts, so left
+                    // alone the transport reads "stopped" for the whole lead - and the play button
+                    // it offers would start this deck early and take the blend with it.
+                    setPlayerState(PlayerState.PLAYING);
+                    return;
+                }
+
+                shouldAutoPlayRef.current = false;
+
+                // Automix starts the next track seconds early, so a pause can land after the
+                // advance is already in flight and too late to recall. Honour the pause instead:
+                // without this the listener presses pause and the next song starts anyway.
+                if (suppressAutoplayRef.current) {
+                    suppressAutoplayRef.current = false;
+                    setPlayerState(PlayerState.PAUSED);
+                    return;
+                }
+
+                syncOutputGain(getTargetPlaybackVolume(), 0);
+                const playPromise = audioRef.current.play();
+                if (playPromise !== undefined) {
+                    playPromise
+                        .then(() => {
+                            setPlayerState(PlayerState.PLAYING);
+                            setupAudioAnalyzer();
+                            // Playback has really started. The transport hands a refreshed source (its TTL
+                            // refresh, or the recovery after a rejected play()) to this effect to start, so a
+                            // leftover retry / skip failure toast, which has no close control, is cleared here
+                            // too. Countdowns and every other toast stay.
+                            setStatusMsg(prev => (isPlaybackFailureStatus(prev) ? null : prev));
+                        })
+                        .catch(error => {
+                            if (audioRef.current && !audioRef.current.paused && !audioRef.current.ended) {
+                                setPlayerState(PlayerState.PLAYING);

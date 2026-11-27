@@ -1,0 +1,117 @@
+import React, { useMemo, useRef, useLayoutEffect, useCallback } from 'react';
+import { MotionValue } from 'framer-motion';
+import { type Line, type Theme } from '../../../types';
+import { buildLineGraphemeTimeline } from '../../../utils/lyrics/graphemeTiming';
+import { resolveThemeFontStack, resolveThemeFontWeight } from '../../../utils/fontStacks';
+import { colorWithAlpha, mixColors } from '../colorMix';
+import { isGlowBlurQuantized, quantizeShadowBlur } from '../../../utils/glowBlurQuantize';
+import { buildWordColorRanges } from '../wordColoring';
+import {
+    adjustCladdaghTimeline,
+    clamp,
+    getLinePlaybackProgress,
+    getLineWordOffset,
+    getVisualLength,
+    shouldHoldCladdaghFrameForPlaybackReset,
+} from './claddaghTimeline';
+import {
+    CLADDAGH_BACK_FOLLOW_RATIO,
+    CLADDAGH_BACK_ORBIT_FOLLOW_RATIO,
+    CLADDAGH_LETTER_SPACING_EM,
+    CLADDAGH_NEXT_LINE_ENTRY_LEAD_SECONDS,
+    buildMeasuredSpacingInfo,
+    normalizeReadableAngle,
+} from './claddaghLayout';
+import { buildCladdaghGlowFilter } from './claddaghGlow';
+
+// src/components/visualizer/claddagh/CladdaghRingLine.tsx
+// 投影到 3D 椭圆环上的一行歌词：在 useLayoutEffect 里直接写每个字素 span 的变换与样式。
+
+/** The per-frame style of one glyph span, as strings ready to assign. */
+interface GlyphStyle {
+    transform: string;
+    opacity: string;
+    color: string;
+    textShadow: string;
+    filter: string;
+}
+
+interface RingLineProps {
+    line: Line;
+    lineIndex: number;
+    centerLineIndex: number;
+    currentTime: MotionValue<number>;
+    lineOffset: MotionValue<number>;
+    theme: Theme;
+    lyricsFontScale?: number;
+    Rx: number;
+    Ry: number;
+    audioPower: MotionValue<number>;
+    containerWidth: number;
+    containerHeight: number;
+    activeSpacingInfo: Array<{ nominalAngle: number; startTime: number; endTime: number; }>;
+    renderBaseIndex: number;
+    lines: Line[];
+    focusScaleRatio?: number;
+    ellipseTiltDeg?: number;
+    textSpacingScale?: number;
+    letterSpacingOffset?: number;
+}
+
+/**
+ * Component representing a single line of lyrics projected onto a portion of the 3D ring.
+ */
+export const RingLine: React.FC<RingLineProps> = ({
+    line,
+    lineIndex,
+    centerLineIndex,
+    currentTime,
+    lineOffset,
+    theme,
+    lyricsFontScale = 1.0,
+    Rx,
+    Ry,
+    audioPower,
+    containerWidth,
+    containerHeight,
+    activeSpacingInfo,
+    renderBaseIndex,
+    lines,
+    focusScaleRatio,
+    ellipseTiltDeg,
+    textSpacingScale = 1,
+    letterSpacingOffset = 0,
+}) => {
+    const fontStack = resolveThemeFontStack(theme);
+    const baseFontSize = 72 * lyricsFontScale;
+    const fontWeight = resolveThemeFontWeight(theme, 700);
+    const fontSpec = `${fontWeight} ${baseFontSize}px ${fontStack}`;
+
+    const baseColor = useMemo(() => colorWithAlpha(theme.primaryColor, 0.55), [theme.primaryColor]);
+    const highlightColor = theme.accentColor || theme.primaryColor;
+
+    const isRawScaleRef = useRef(false);
+    const normalizePower = useCallback((power: number) => {
+        if (!Number.isFinite(power)) return 0;
+        if (power > 1.0) {
+            isRawScaleRef.current = true;
+        }
+        return Math.max(0, Math.min(1, isRawScaleRef.current ? power / 255 : power));
+    }, []);
+
+    // Calculate layout positioning and angles for each character/grapheme.
+    const spacingInfo = useMemo(() => {
+        const timeline = adjustCladdaghTimeline(buildLineGraphemeTimeline(line), line);
+        const wordColorRanges = buildWordColorRanges(line.fullText, theme.wordColors);
+
+        let codeUnitCursor = 0;
+        const data = timeline.map(t => {
+            const charLength = t.char.length;
+            const startOffset = codeUnitCursor;
+            const endOffset = codeUnitCursor + charLength;
+            codeUnitCursor = endOffset;
+
+            // Find if this character overlaps with any wordColor range
+            const matchedRange = wordColorRanges.find(
+                range => startOffset < range.endOffset && range.startOffset < endOffset
+            );

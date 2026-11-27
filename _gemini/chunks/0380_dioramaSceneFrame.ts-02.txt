@@ -1,0 +1,75 @@
+    visibleLines, globalIndex, transitionOutgoingIndex, meshes, materials, rasters, camPos, fov, aspect, lyricsFontScale, damped,
+}: DioramaNeighborLinesInput) => {
+    visibleLines.forEach(({ index, placement, isOutgoing }) => {
+        if (index === globalIndex) return;
+        const mesh = meshes.get(index);
+        const mat = materials.get(index);
+        const raster = rasters.get(index);
+        if (!mesh || !mat || !raster) return;
+        const worldWidth = raster.advancePx * (LINE_FONT_SIZE / raster.fontPx);
+        const fit = resolveFrameFitScale(worldWidth, DIORAMA_HERO_DISTANCE, fov, aspect) * placement.scale * lyricsFontScale;
+        mesh.scale.setScalar(fit);
+        const life = resolveTextLife(mesh.position.distanceTo(camPos));
+        if (isOutgoing) {
+            // Departing corridor: a soft primary-toned cluster the camera is flying away from; `life`
+            // fades it out as it recedes, the fog dresses the way down (see resolveOutgoingLineOpacity).
+            mat.opacity = resolveOutgoingLineOpacity(index - (transitionOutgoingIndex ?? index)) * life;
+            mat.color.copy(damped.primary);
+        } else {
+            const offset = index - globalIndex;
+            mat.opacity = resolveNeighborLineOpacity(offset) * life;
+            // Past (already-sung) lines glow in the primary/bright tone as a lit trail; upcoming lines
+            // sit in the dim secondary tone, waiting in the dark.
+            mat.color.copy(offset < 0 ? damped.primary : damped.secondary);
+        }
+    });
+};
+
+/** The active line's per-unit planes, filled by ref callbacks: base, additive glow, additive soul ghost. */
+export interface DioramaUnitPlanes {
+    baseMats: Array<THREE.MeshBasicMaterial | null>;
+    glowMats: Array<THREE.MeshBasicMaterial | null>;
+    glowMeshes: Array<THREE.Mesh | null>;
+    soulMats: Array<THREE.MeshBasicMaterial | null>;
+    soulMeshes: Array<THREE.Mesh | null>;
+}
+
+export interface DioramaActiveUnitsInput {
+    activeLineUnits: readonly LyricUnit[];
+    planes: DioramaUnitPlanes;
+    lightVals: Float32Array | null;
+    soulVals: Float32Array | null;
+    now: number;
+    delta: number;
+    life: number;
+    breath: number;
+    powerEnv: number;
+    damped: DampedThemeColors;
+    keywordUnitColors: ReadonlyMap<number, THREE.Color>;
+    glowIntensity: number;
+    soulIntensity: number;
+    soulActiveEnabled: boolean;
+    gradientIntensity: number;
+}
+
+/**
+ * Per-unit reveal + the three INDEPENDENT follow-sing effects. The base reveal always runs; 普通辉光
+ * lights the glow plane, 灵魂出窍 drives the ghost plane, 渐变 tints the base fill. Only material
+ * colour/opacity and mesh transforms are written - nothing re-rasterises during a line.
+ */
+export const updateDioramaActiveUnits = ({
+    activeLineUnits, planes, lightVals, soulVals, now, delta, life, breath, powerEnv, damped,
+    keywordUnitColors, glowIntensity, soulIntensity, soulActiveEnabled, gradientIntensity,
+}: DioramaActiveUnitsInput) => {
+    // 渐变跟唱 strength tier. There is deliberately no line-level gate: each unit owns its own
+    // wake (resolveGradientEnergy), so a line hands over to the next simply by its units running
+    // out of wake, and nothing at line scope can re-tint a word that has already settled.
+    const gradientStrength = Math.min(1.5, gradientIntensity);
+    // Sung-tint axis for this frame, from the theme's damped colours: normally the accent as
+    // is. When the palette is DEGENERATE (accent ~= primary - e.g. the built-in 墨染/素白
+    // themes ship the SAME colour for both, so any accent<->primary blend is mathematically
+    // invisible), the accent is blended toward a NEUTRAL grey offset in VALUE from the primary
+    // (darker on light-text themes, brighter on dark-text). Neutral, never a hue: amplifying
+    // the accent's sub-perceptual channel noise would tint a greyscale theme.
+    const tintSeparation = Math.abs(damped.accent.r - damped.primary.r)
+        + Math.abs(damped.accent.g - damped.primary.g)

@@ -1,0 +1,116 @@
+    // 拖手和退出按钮都不在场了，状态留着会把胶囊永久钉在展开且不可交互的样子上。
+    useEffect(() => {
+        if (isPositioning && (currentView !== 'player' || hideControlBar)) {
+            cancelPositioning();
+        }
+    }, [cancelPositioning, currentView, hideControlBar, isPositioning]);
+
+    // 卸载时兜底：当前歌曲被清空会让整条控制条不再渲染，上面那个 effect 也就没机会跑，
+    // 定位状态会残留成一个谁也退不出的模式。用 getState 读，避免把 cleanup 绑到回调身份上。
+    const isPositioningRef = useRef(isPositioning);
+    isPositioningRef.current = isPositioning;
+    useEffect(() => () => {
+        if (isPositioningRef.current) {
+            usePlayerBottomBarLayoutStore.getState().cancelPositioning();
+        }
+    }, []);
+
+    const handleCommitPositioning = useCallback(() => {
+        onCommitBottomBarOffset(commitPositioning());
+    }, [commitPositioning, onCommitBottomBarOffset]);
+
+    // Esc 取消回滚，Enter 确认。定位模式是个全屏态，键盘出口是必须的。
+    useEffect(() => {
+        if (!isPositioning) {
+            return;
+        }
+
+        const onKeyDown = (event: KeyboardEvent) => {
+            if (event.key === 'Escape') {
+                event.preventDefault();
+                cancelPositioning();
+            } else if (event.key === 'Enter') {
+                event.preventDefault();
+                handleCommitPositioning();
+            }
+        };
+
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+    }, [cancelPositioning, handleCommitPositioning, isPositioning]);
+
+    // 命中区补丁按离底距离收敛。抬高后胶囊下面不再是屏幕边缘，多出来的 padding
+    // 只会变成一块吃掉指针事件的死区。
+    //
+    // 读的是已保存值而不是拖动中的 MotionValue：这个数要参与 padding/margin 的布局计算，
+    // 跟着每帧变就得每帧 setState。拖动过程中 hover 展开本来也不起作用，落定后自然就对了。
+    const savedBottomBarOffset = usePlayerChromeSettingsStore(state => state.playerBottomBarOffset);
+    const hoverHitboxBufferPx = Math.max(
+        0,
+        Math.round(HOVER_HITBOX_BOTTOM_BUFFER_PX - (savedBottomBarOffset - PLAYER_BOTTOM_BAR_BASE_OFFSET_PX)),
+    );
+
+    // 槽位上下文：调用方给的那份，加上胶囊自己掌握的循环模式、歌词时间轴和相邻曲目可用性。
+    const resolvedSlotContext = useMemo<PlayerControlSlotContext>(() => ({
+        ...slotContext,
+        loopMode,
+        onToggleLoop,
+        onToggleTimeline: () => setIsTimelineOpen(true),
+        hasLyrics: !!lyrics,
+        canPrev: !!trackNavigation?.canPrev,
+        canNext: !!trackNavigation?.canNext,
+        onPrev: trackNavigation?.onPrev ?? (() => { }),
+        onNext: trackNavigation?.onNext ?? (() => { }),
+    }), [lyrics, loopMode, onToggleLoop, slotContext, trackNavigation]);
+
+    useEffect(() => {
+        return () => {
+            if (expandTimeoutRef.current !== null) {
+                window.clearTimeout(expandTimeoutRef.current);
+            }
+            if (collapseTimeoutRef.current !== null) {
+                window.clearTimeout(collapseTimeoutRef.current);
+            }
+        };
+    }, []);
+
+    const handleMouseEnter = () => {
+        if (collapseTimeoutRef.current !== null) {
+            window.clearTimeout(collapseTimeoutRef.current);
+            collapseTimeoutRef.current = null;
+        }
+
+        if (expandTimeoutRef.current !== null) {
+            return;
+        }
+
+        expandTimeoutRef.current = window.setTimeout(() => {
+            setIsHovered(true);
+            expandTimeoutRef.current = null;
+        }, HOVER_EXPAND_DELAY_MS);
+    };
+
+    const handleMouseLeave = () => {
+        if (expandTimeoutRef.current !== null) {
+            window.clearTimeout(expandTimeoutRef.current);
+            expandTimeoutRef.current = null;
+        }
+
+        if (!isHovered || collapseTimeoutRef.current !== null) {
+            return;
+        }
+
+        collapseTimeoutRef.current = window.setTimeout(() => {
+            setIsHovered(false);
+            collapseTimeoutRef.current = null;
+        }, HOVER_COLLAPSE_DELAY_MS);
+    };
+
+    const handleClick = () => {
+        if (isPositioning) {
+            return;
+        }
+        if (currentView !== 'lattice') {
+            onNavigateToPlayer();
+        } else {
+            onFocusLatticeCurrentSong?.();

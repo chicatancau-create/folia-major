@@ -1,0 +1,108 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL, fileURLToPath } from 'node:url';
+import { resolveTsgoExe } from './exePath.mjs';
+// dev/mcp/ts-code-map/lsp/client.mjs
+
+const REQUEST_TIMEOUT_MS = 30_000;
+const MAX_OPEN_DOCS = 40;
+/** 没有任何 didOpen 之前 workspace/symbol 恒返回 []，启动时必须先拿一个文件把 project 拉起来。 */
+const SEED_FILES = ['src/types.ts', 'src/App.tsx', 'index.ts'];
+
+const languageIdFor = file =>
+    file.endsWith('.tsx') ? 'typescriptreact'
+    : file.endsWith('.jsx') ? 'javascriptreact'
+    : /\.(js|cjs|mjs)$/.test(file) ? 'javascript'
+    : 'typescript';
+
+export class TsgoClient {
+    constructor(root) {
+        this.root = root;
+        this.proc = null;
+        this.buffer = Buffer.alloc(0);
+        this.nextId = 0;
+        this.pending = new Map();
+        /** relPath -> { version, mtimeMs } —— agent 边查边改，靠 mtime 决定是否重推全文。 */
+        this.open = new Map();
+        this.starting = null;
+    }
+
+    uriFor(relPath) {
+        return pathToFileURL(path.resolve(this.root, relPath)).href;
+    }
+
+    relFor(uri) {
+        return path.relative(this.root, fileURLToPath(uri)).split(path.sep).join('/');
+    }
+
+    async start() {
+        if (this.starting) return this.starting;
+        this.starting = this.#boot();
+        return this.starting;
+    }
+
+    async #boot() {
+        this.proc = spawn(resolveTsgoExe(this.root), ['--lsp', '-stdio'], {
+            cwd: this.root,
+            stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        this.proc.stdout.on('data', chunk => this.#onData(chunk));
+        this.proc.stderr.resume();
+        this.proc.on('exit', () => {
+            for (const { reject } of this.pending.values()) reject(new Error('tsgo 进程已退出'));
+            this.pending.clear();
+        });
+
+        const rootUri = pathToFileURL(this.root).href;
+        await this.request('initialize', {
+            processId: process.pid,
+            rootUri,
+            workspaceFolders: [{ uri: rootUri, name: path.basename(this.root) }],
+            capabilities: {
+                workspace: {
+                    workspaceFolders: true,
+                    symbol: { dynamicRegistration: false },
+                    didChangeWatchedFiles: { dynamicRegistration: true },
+                    configuration: true,
+                },
+                textDocument: {
+                    synchronization: { dynamicRegistration: false },
+                    documentSymbol: { hierarchicalDocumentSymbolSupport: true },
+                    definition: { linkSupport: false },
+                    references: {},
+                    hover: { contentFormat: ['markdown', 'plaintext'] },
+                    documentHighlight: {},
+                    callHierarchy: {},
+                },
+            },
+        });
+        this.notify('initialized', {});
+
+        const seed = SEED_FILES.find(f => fs.existsSync(path.join(this.root, f)));
+        // 直接同步文档，不能走 ensureOpen —— 那个会 await start()，而我们就在 start() 里。
+        if (seed) this.#syncDoc(seed);
+    }
+
+    #onData(chunk) {
+        this.buffer = Buffer.concat([this.buffer, chunk]);
+        for (;;) {
+            const headerEnd = this.buffer.indexOf('\r\n\r\n');
+            if (headerEnd < 0) return;
+            const header = this.buffer.subarray(0, headerEnd).toString('ascii');
+            const match = /content-length:\s*(\d+)/i.exec(header);
+            if (!match) {
+                this.buffer = this.buffer.subarray(headerEnd + 4);
+                continue;
+            }
+            const length = Number(match[1]);
+            const bodyStart = headerEnd + 4;
+            if (this.buffer.length < bodyStart + length) return;
+            const body = this.buffer.subarray(bodyStart, bodyStart + length).toString('utf8');
+            this.buffer = this.buffer.subarray(bodyStart + length);
+            try {
+                this.#dispatch(JSON.parse(body));
+            } catch {
+                /* 单条消息解析失败不该拖垮整个连接 */
+            }
+        }

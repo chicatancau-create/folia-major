@@ -1,0 +1,64 @@
+        expect(resolveBravaisHomeKey(key({ key: 'F6' }))).toEqual({ type: 'cycle-tab', delta: 1 });
+        expect(resolveBravaisHomeKey(key({ key: 'F6', shiftKey: true }))).toEqual({ type: 'cycle-tab', delta: -1 });
+        expect(resolveBravaisHomeKey(key({ key: 'Insert' }))).toEqual({ type: 'batch-toggle' });
+        expect(resolveBravaisHomeKey(key({ key: 'a', ctrlKey: true }))).toEqual({ type: 'batch-select-all' });
+        expect(resolveBravaisHomeKey(key({ key: 'A', metaKey: true }))).toEqual({ type: 'batch-select-all' });
+        expect(resolveBravaisHomeKey(key({ key: 'Enter', ctrlKey: true }))).toEqual({ type: 'batch-play', enqueue: false });
+        expect(resolveBravaisHomeKey(key({ key: 'Enter', ctrlKey: true, shiftKey: true }))).toEqual({ type: 'batch-play', enqueue: true });
+        expect(resolveBravaisHomeKey(key({ key: 'Delete' }))).toEqual({ type: 'batch-remove' });
+        expect(resolveBravaisHomeKey(key({ key: 'Delete', repeat: true }))).toBeNull();
+        expect(resolveBravaisHomeKey(key({ key: 'a' }))).toBeNull();
+        expect(resolveBravaisHomeKey(key({ key: 'Insert', altKey: true }))).toBeNull();
+    });
+
+    it('leaves the hidden view after the panel and before the query on the Escape ladder', () => {
+        const base = { hasFocusCard: false, hasKeyboardFocus: false, canGoBack: false };
+        expect(resolveEscapeStep({ ...base, hasViewMode: true, hasQuery: true })).toBe('view');
+        expect(resolveEscapeStep({ ...base, hasPanel: true, hasViewMode: true })).toBe('panel');
+        expect(resolveEscapeStep({ ...base, hasKeyboardFocus: true, hasViewMode: true })).toBe('keyboard-focus');
+    });
+});
+
+describe('planWallWave', () => {
+    const slots = [getWallSlot(0, 0, 0, metrics), getWallSlot(0, 0, 5, metrics), getWallSlot(3, 2, 0, metrics), getWallSlot(9, 9, 0, metrics)]
+        .map(slot => slot!);
+    const viewport = { left: 0, top: 0, right: 9000, bottom: 4000 };
+
+    it('lifts the far tiles first and lands the near ones first, after the whole wall has left', () => {
+        const plan = planWallWave({
+            changes: slots.map(slot => ({ slot, from: 'a', to: 'b' })),
+            viewport,
+            visible: viewport,
+            metrics,
+        });
+        expect(plan.swaps.map(swap => swap.key)).toEqual([slots[3].key]);
+        const [corner, ...rest] = plan.steps;
+        expect(corner.key).toBe(slots[0].key);
+        expect(corner.outDelay).toBe(WALL_WAVE_MAX_DELAY_MS);
+        expect(corner.inDelay).toBe(WALL_WAVE_EXIT_TOTAL_MS);
+        for (const step of rest) {
+            expect(step.outDelay).toBeLessThan(corner.outDelay);
+            expect(step.inDelay).toBeGreaterThan(corner.inDelay);
+        }
+        for (const step of plan.steps) expect(step.inDelay).toBeGreaterThanOrEqual(step.outDelay + WALL_WAVE_OUT_MS);
+        expect(plan.durationMs).toBe(Math.max(...plan.steps.map(step => step.inDelay)) + WALL_WAVE_IN_MS);
+    });
+
+    it('leaves unchanged slots alone and keeps the tiles nearest the corner within the budget', () => {
+        const plan = planWallWave({
+            changes: [{ slot: slots[0], from: null, to: null }, ...slots.slice(1, 3).map(slot => ({ slot, from: 'a', to: 'b' }))],
+            viewport,
+            visible: viewport,
+            metrics,
+            maxTiles: 1,
+        });
+        expect(plan.steps.map(step => step.key)).toEqual([slots[1].key]);
+        expect(plan.swaps.map(swap => swap.key)).toEqual([slots[2].key]);
+        expect(planWallWave({ changes: [], viewport, visible: viewport, metrics }).durationMs).toBe(0);
+    });
+});
+
+describe('home seam target', () => {
+    it('widens the narrow home seam into the search box, folded excepted, and opens the directory panel', () => {
+        const base = { surface: 'home' as const, level: 'full' as const, viewportWidth: 1440 };
+        expect(resolveSeamTarget(base)).toEqual({ width: 120, variant: 'home' });

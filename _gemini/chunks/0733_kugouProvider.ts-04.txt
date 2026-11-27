@@ -1,0 +1,101 @@
+const KUGOU_RECOMMENDATION_PAGE_SIZE = 30;
+const KUGOU_MAX_PAGE_SIZE = 100;
+const KUGOU_RECOMMENDATION_CARDS = [
+    { id: 3006, name: 'VIP 专属推荐' },
+    { id: 3001, name: '私人专属好歌' },
+    { id: 3004, name: '小众宝藏佳作' },
+    { id: 3014, name: '喜欢这首歌的 TA 也喜欢' },
+    { id: 3101, name: '概念 er 新推' },
+    { id: 3005, name: '潮流尝鲜' },
+] as const;
+
+const kugouRecommendationTrackCache = new Map<number, UnifiedSong[]>();
+
+// Loads one KuGou recommendation card and keeps its normalized songs for the virtual playlist.
+const getKugouRecommendationCard = async (cardId: number, pagesize = KUGOU_RECOMMENDATION_PAGE_SIZE) => {
+    const response = await requestKugou('top_card_youth', { card_id: cardId, pagesize });
+    const songs = songListOf(response)
+        .map(normalizeKugouSong)
+        .filter(song => song.id);
+    kugouRecommendationTrackCache.set(cardId, songs);
+    return { response, songs };
+};
+
+const getKugouRecommendationCardId = (collection: ProviderCollection | undefined, id?: MediaId): number | undefined => {
+    const providerCardId = collection?.providerData?.cardId;
+    const cardId = Number(providerCardId ?? String(id ?? '').match(/^kugou-card-(\d+)$/u)?.[1]);
+    return Number.isInteger(cardId) && cardId > 0 ? cardId : undefined;
+};
+
+const isKugouVirtualRecommendation = (collection: ProviderCollection | undefined): boolean => (
+    collection?.providerId === 'kugou' && collection.providerData?.virtualRecommendation === true
+);
+
+// Builds the Omni playlist object used by the radio surface for song-card recommendations.
+const createKugouRecommendationCollection = (
+    card: (typeof KUGOU_RECOMMENDATION_CARDS)[number],
+    response: any,
+    songs: UnifiedSong[],
+): ProviderCollection => {
+    const data = dataOf(response);
+    const name = String(valueOf(data, 'card_name', 'cardName', 'module_name', 'moduleName', 'title', 'name') || card.name);
+    const description = valueOf(data, 'description', 'desc', 'subtitle', 'sub_title');
+
+    return {
+        providerId: 'kugou',
+        id: `kugou-card-${card.id}`,
+        name,
+        type: 'playlist',
+        ...(songs[0]?.album.coverUrl ? { coverUrl: songs[0].album.coverUrl } : {}),
+        ...(description ? { description: String(description) } : {}),
+        trackCount: songs.length,
+        providerData: {
+            virtualRecommendation: true,
+            cardId: card.id,
+        },
+    };
+};
+
+const getKugouRecommendationPage = async (
+    collection: ProviderCollection | undefined,
+    limit: number,
+    offset: number,
+): Promise<ProviderPage<UnifiedSong> | null> => {
+    const cardId = getKugouRecommendationCardId(collection);
+    if (!isKugouVirtualRecommendation(collection) || cardId === undefined) return null;
+
+    const songs = kugouRecommendationTrackCache.get(cardId)
+        ?? (await getKugouRecommendationCard(cardId)).songs;
+    const items = songs.slice(offset, offset + limit);
+    return {
+        items,
+        total: songs.length,
+        hasMore: offset + items.length < songs.length,
+        nextOffset: offset + items.length,
+    };
+};
+
+const kugouCatalogMetadataRequests = new Map<string, Promise<any | null>>();
+
+const getKugouCatalogLookupId = (song: SongResult): string => {
+    const sourceRef = song.sourceRef?.kind === 'online' && song.sourceRef.providerId === 'kugou'
+        ? song.sourceRef
+        : null;
+    return String(sourceRef?.providerData?.catalogLookupId || '');
+};
+
+const requestKugouCatalogMetadata = (lookupId: string): Promise<any | null> => {
+    const cached = kugouCatalogMetadataRequests.get(lookupId);
+    if (cached) return cached;
+
+    const request = requestKugou('krm_audio', {
+        album_audio_id: lookupId,
+        fields: 'album_info,authors.base,base,audio_info',
+    }).then(
+        response => {
+            if (kugouCatalogMetadataRequests.get(lookupId) === request) {
+                kugouCatalogMetadataRequests.delete(lookupId);
+            }
+            return listOf(response)[0] ?? null;
+        },
+        error => {

@@ -1,0 +1,78 @@
+        await expect.poll(() => isMapOpen(page)).toBe(true);
+        await expect.poll(async () => (await batchScope(page))?.itemIds).toEqual([ALPHA, BETA]);
+        expect(await getQuery(page)).toBe('music');
+        expect(await mapIds(page)).toEqual([ALPHA, LIVE, BETA]);
+        expect(await page.evaluate(() => window.__homeProbe!.requests())).toEqual([]);
+    });
+
+    test('switching suites on the home requests nothing again: favorite albums, radio feed, Navidrome overview', async ({ mount, page }) => {
+        await mountHome(mount, page);
+        for (const tab of ['albums', 'radio', 'navidrome'] as const) {
+            await showList(page, tab);
+            await expect.poll(() => page.evaluate(() => window.__homeProbe!.isLoading())).toBe(false);
+            const before = await itemIds(page);
+            await page.waitForTimeout(200);
+            await clearLog(page);
+
+            await setSuite(page, 'tui');
+            await expect.poll(() => itemIds(page)).toEqual(before);
+            await setSuite(page, 'grid');
+            await expect.poll(() => itemIds(page)).toEqual(before);
+            await page.waitForTimeout(200);
+            expect(await page.evaluate(() => window.__homeProbe!.requests()), tab).toEqual([]);
+        }
+    });
+
+    test('closing the directory drops the query and the selection in both suites', async ({ mount, page }) => {
+        await mountHome(mount, page, 'tui');
+        await showList(page, 'local');
+        expect(await setQuery(page, 'alpha')).toBe(true);
+        await expect.poll(() => mapIds(page)).toEqual([ALPHA, LIVE]);
+        await batchSelect(page, [ALPHA]);
+        await expect.poll(async () => (await batchScope(page))?.itemIds).toEqual([ALPHA]);
+        await hideMap(page);
+        expect((await batchScope(page))?.itemIds).toEqual([]);
+
+        // 关掉之后还是空会话：切到网格时地图不会自己打开。
+        await setSuite(page, 'grid');
+        await page.waitForTimeout(200);
+        expect(await isMapOpen(page)).toBe(false);
+
+        await showMap(page);
+        expect(await setQuery(page, 'beta')).toBe(true);
+        await expect.poll(() => mapIds(page)).toEqual([BETA]);
+        await hideMap(page);
+        await setSuite(page, 'tui');
+        await expect.poll(() => getQuery(page)).toBe('');
+        expect(await mapIds(page)).toEqual(HOME_LOCAL_FOLDER_IDS);
+    });
+});
+
+test.describe('[tui-only] directory keys', () => {
+    test('Insert selects and moves down, Ctrl+A selects the filtered rows, Ctrl+Enter plays the selection or the focused row', async ({ mount, page }) => {
+        await mountHome(mount, page, 'tui');
+        await showList(page, 'local');
+        await expect(tuiRowOf(page, EXTRA)).toHaveCount(1);
+        await tuiRowOf(page, EXTRA).click();
+        await expect(tuiRowOf(page, EXTRA)).toHaveAttribute('aria-selected', 'true');
+        await blur(page);
+
+        await page.keyboard.press('Insert');
+        await expect.poll(async () => (await batchScope(page))?.itemIds).toEqual([EXTRA]);
+        // 下一行是没有直属歌曲的 Music：Insert 选中它下面显示着的全部文件夹。
+        await expect(focusedTuiRow(page)).toHaveAttribute('data-tui-home-key', /^node:/);
+        await page.keyboard.press('Insert');
+        await expect.poll(async () => (await batchScope(page))?.itemIds).toEqual([EXTRA, ALPHA, LIVE, BETA]);
+
+        await clearLog(page);
+        await page.keyboard.press('Control+Enter');
+        await expect.poll(() => playAllIds(page)).toEqual([localKeys([
+            ...homeLocalSongsIn('Extra'), ...homeLocalSongsIn('Music/Alpha'), ...homeLocalSongsIn('Music/Alpha/Live'), ...homeLocalSongsIn('Music/Beta'),
+        ])]);
+
+        await page.keyboard.press('Control+a');
+        await expect.poll(async () => (await batchScope(page))?.itemIds).toEqual(HOME_LOCAL_FOLDER_IDS);
+
+        // Esc（没有筛选词时）关闭目录：选择丢掉。之后 Ctrl+Enter 播放焦点那一行，Ctrl+Shift+Enter 入队。
+        await page.keyboard.press('Escape');
+        await expect.poll(async () => (await batchScope(page))?.itemIds).toEqual([]);

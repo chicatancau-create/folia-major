@@ -1,0 +1,83 @@
+import { createServer, type Server } from 'node:http';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readFileSync, readdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { zipSync } from 'fflate';
+
+// test/unit/electron/modelStore.test.ts
+// The two ways weights reach a listener - downloaded, or found on their own disk - and the one rule
+// both obey: nothing lands under the real filename until its sha256 matches. A truncated or
+// substituted ONNX does not fail loudly; it loads and answers confidently and wrongly, which for a
+// beat grid means every transition is off the beat with nothing in the log to say why.
+//
+// Run against a real local HTTP server rather than a mocked fetch, because everything worth testing
+// here is something a mock would have to be TOLD to do: 404, serve the wrong bytes, work. A mock
+// that returns what I told it to return proves only that I can write a mock.
+
+const require = createRequire(import.meta.url);
+const { createModelStore } = require('../../../electron/analysis/modelStore.cjs');
+const manifest = require('../../../shared/modelManifest.json');
+
+const sha256 = (buffer: Buffer) => createHash('sha256').update(buffer).digest('hex');
+
+// Stand-in weights. Small on purpose - the real 83MB would make this suite slow to prove nothing
+// extra, since every rule under test is about bytes matching a hash, not about how many there are.
+const goodBytes = Buffer.alloc(4096, 7);
+const wrongBytes = Buffer.alloc(4096, 9);
+
+/**
+ * The runtime's stand-in: a real zip, because unpacking it is the behaviour under test.
+ *
+ * Two files and a nested one, which is the shape that matters - the interpreter lives at a path
+ * the extractor has to create directories for, and getting that wrong yields a runtime folder with
+ * no interpreter in it, which is precisely the state resolveRuntimeDir exists to refuse.
+ */
+const RUNTIME_EXE = require('../../../electron/analysis/modelPaths.cjs').RUNTIME_BIN.join('/');
+const archiveBytes = Buffer.from(zipSync({
+    [RUNTIME_EXE]: new Uint8Array([1, 2, 3]),
+    'lib/thing.py': new Uint8Array([4, 5]),
+}));
+
+const model = manifest.models[0];
+/** Downloaded and verified exactly like a model, then unpacked instead of renamed into place. */
+const runtime = {
+    name: 'runtime',
+    file: 'runtime.zip',
+    unpack: 'runtime',
+    enables: 'stems',
+    license: 'test',
+    bytes: archiveBytes.length,
+    sha256: sha256(archiveBytes),
+};
+
+let root: string;
+let downloadDir: string;
+let elsewhere: string;
+let server: Server;
+/** What each mirror path should do on the next request, so one server covers every behaviour. */
+let serve: Record<string, 'good' | 'wrong' | 'missing'>;
+
+const makeStore = (overrides: Record<string, unknown> = {}) => createModelStore({
+    getModelsDirs: () => [downloadDir],
+    getDownloadDir: () => downloadDir,
+    ...overrides,
+});
+
+beforeAll(async () => {
+    // The manifest describes the real weights; this rewrites the loaded copy to describe the
+    // stand-ins, so the store is tested against a manifest of exactly the shape it reads in
+    // production - one whose hash and size are simply the ones the server will really send.
+    manifest.models.length = 1;
+    model.bytes = goodBytes.length;
+    model.sha256 = sha256(goodBytes);
+    manifest.models.push(runtime);
+
+    server = createServer((request, response) => {
+        const mode = serve[request.url?.split('/')[1] ?? ''] ?? 'missing';
+        if (mode === 'missing') { response.writeHead(404); response.end(); return; }
+        const wanted = request.url?.split('/').pop();
+        const body = mode !== 'good' ? wrongBytes : (wanted === runtime.file ? archiveBytes : goodBytes);
+        response.writeHead(200, { 'content-length': String(body.length) });

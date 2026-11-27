@@ -1,0 +1,104 @@
+"use strict";
+
+const { REASONING_SUPPRESSION_ATTEMPTS } = require('../shared/lyricSegmentationPrompt.cjs');
+
+// electron/aiTextClient.cjs
+// Provider-agnostic "send a system + user prompt, get JSON back" client for the main process.
+//
+// Every one of these helpers already existed inline in main.cjs, written for the single AI feature
+// the app had (theme generation). Segmentation needs the same plumbing with a different schema, so
+// it moves here rather than being copied: main.cjs is ~5400 lines and is explicitly off-limits for
+// new feature logic (skills/file-modularization).
+//
+// The one behavioural rule worth restating: only `openai` itself accepts
+// `response_format: json_schema`. DeepSeek and the long tail of OpenAI-compatible endpoints reject
+// it, so they get `{ type: 'json_object' }` and the caller validates the shape instead.
+
+const DEFAULT_OPENAI_CHAT_COMPLETIONS_URL = 'https://api.openai.com/v1/chat/completions';
+const DEFAULT_OPENAI_MODEL = 'gpt-5.6-luna';
+const DEEPSEEK_DEFAULT_MODEL = 'deepseek-v4-flash';
+const DEFAULT_OPENAI_TEMPERATURE = 0.7;
+const GEMINI_ENDPOINT =
+  'https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent';
+
+// Nothing on this path had a deadline before. A base URL pointing at something unreachable — a
+// local server that is not running, a proxy that black-holes the connection — left the renderer
+// spinning forever with no error and no log, which is exactly how it presented in the wild.
+const DEFAULT_AI_TIMEOUT_MS = 120_000;
+
+/** AbortSignal that fires after `timeoutMs`, so a stalled request fails instead of hanging. */
+const timeoutSignal = (timeoutMs) => {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return AbortSignal.timeout(timeoutMs);
+  }
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), timeoutMs).unref?.();
+  return controller.signal;
+};
+
+/** Turns an abort into a message that names the deadline rather than a bare "aborted". */
+const describeFetchFailure = (error, timeoutMs, label) => {
+  const name = error && error.name;
+  if (name === 'TimeoutError' || name === 'AbortError') {
+    return new Error(`${label} timed out after ${Math.round(timeoutMs / 1000)}s`);
+  }
+  return error instanceof Error ? error : new Error(String(error));
+};
+
+function normalizeOpenAIChatCompletionsUrl(rawUrl) {
+  const trimmedUrl = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmedUrl) {
+    return DEFAULT_OPENAI_CHAT_COMPLETIONS_URL;
+  }
+
+  try {
+    const parsed = new URL(trimmedUrl);
+    const normalizedPath = parsed.pathname.replace(/\/+$/, '');
+
+    if (!normalizedPath || normalizedPath === '/') {
+      parsed.pathname = '/v1/chat/completions';
+      return parsed.toString();
+    }
+
+    if (/\/v\d+$/.test(normalizedPath)) {
+      parsed.pathname = `${normalizedPath}/chat/completions`;
+      return parsed.toString();
+    }
+
+    parsed.pathname = normalizedPath;
+    return parsed.toString();
+  } catch {
+    return trimmedUrl.replace(/\/+$/, '');
+  }
+}
+
+function resolveOpenAICompatibleModel(apiUrl, configuredModel) {
+  const trimmedModel = typeof configuredModel === 'string' ? configuredModel.trim() : '';
+  if (trimmedModel) {
+    return trimmedModel;
+  }
+
+  try {
+    const hostname = new URL(apiUrl).hostname.toLowerCase();
+    if (hostname === 'api.deepseek.com' || hostname.endsWith('.deepseek.com')) {
+      return DEEPSEEK_DEFAULT_MODEL;
+    }
+  } catch {
+    // Fall back to the generic OpenAI default when URL parsing fails.
+  }
+
+  return DEFAULT_OPENAI_MODEL;
+}
+
+function detectOpenAICompatibleProvider(apiUrl) {
+  try {
+    const hostname = new URL(apiUrl).hostname.toLowerCase();
+    if (hostname === 'api.deepseek.com' || hostname.endsWith('.deepseek.com')) {
+      return 'deepseek';
+    }
+    if (hostname === 'api.openai.com' || hostname.endsWith('.openai.com')) {
+      return 'openai';
+    }
+  } catch {
+    // Fall through to generic provider handling.
+  }

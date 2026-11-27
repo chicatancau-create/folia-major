@@ -1,0 +1,110 @@
+import React, { useEffect, useMemo, useState, useRef } from 'react';
+import { ChevronLeft, Heart, Lock, LockOpen, Pause, Pin, PinOff, Play, Repeat, Repeat1, RepeatOff, SkipBack, SkipForward, Video, MirrorRectangular, X, Check, Sliders, Palette } from 'lucide-react';
+import { motion, AnimatePresence } from 'framer-motion';
+import { PlayerState } from '../../types';
+import RemoteVideoExportPanel from './RemoteVideoExportPanel';
+import RemoteLyricOverlay from './RemoteLyricOverlay';
+import type { RemoteControlCommand, RemoteControlSnapshot } from '../../types/remoteControl';
+import {
+    createVideoExportPresets,
+    DEFAULT_VIDEO_EXPORT_PRESET_ID,
+    DEFAULT_VIDEO_EXPORT_PRESET_VALUES,
+    idleVideoExportState,
+    sanitizeVideoExportPresetValues,
+    VIDEO_EXPORT_PRESET_MAX,
+    VIDEO_EXPORT_PRESET_MIN,
+} from '../../types/videoExport';
+import type { VideoExportPresetValues, VideoExportStartMode } from '../../types/videoExport';
+import { useRemoteCoverArt } from './useRemoteCoverArt';
+import { useRemoteTrackHandoff } from './useRemoteTrackHandoff';
+import { useTranslation } from 'react-i18next';
+import {
+    DEFAULT_REMOTE_WINDOW_PRESENTATION,
+    shouldRevealRemoteTitlebar,
+} from './remoteTitlebarReveal';
+import type { RemoteWindowPresentation } from './remoteTitlebarReveal';
+
+// src/components/remote/RemoteControlApp.tsx
+// Electron-only companion window for controlling the single real player instance.
+const formatTime = (seconds: number) => {
+    if (!Number.isFinite(seconds) || seconds <= 0) {
+        return '0:00';
+    }
+
+    const totalSeconds = Math.floor(seconds);
+    const minutes = Math.floor(totalSeconds / 60);
+    const rest = totalSeconds % 60;
+    return `${minutes}:${String(rest).padStart(2, '0')}`;
+};
+
+const REMOTE_CONTROL_DOCUMENT_TITLE = 'Folia Remote';
+const REMOTE_VIDEO_EXPORT_PRESET_VALUES_STORAGE_KEY = 'remote_video_export_preset_values';
+const REMOTE_BACKGROUND_MODE_STORAGE_KEY = 'remote_background_mode';
+
+type BackgroundMode = 'default' | 'cover' | 'transparent';
+
+const sendCommand = (command: RemoteControlCommand) => {
+    void window.electron?.sendRemoteControlCommand(command);
+};
+
+const readStoredVideoExportPresetValues = (): VideoExportPresetValues => {
+    if (typeof window === 'undefined') {
+        return DEFAULT_VIDEO_EXPORT_PRESET_VALUES;
+    }
+
+    const raw = window.localStorage.getItem(REMOTE_VIDEO_EXPORT_PRESET_VALUES_STORAGE_KEY);
+    if (!raw) {
+        return DEFAULT_VIDEO_EXPORT_PRESET_VALUES;
+    }
+
+    try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed)
+            ? sanitizeVideoExportPresetValues(parsed)
+            : DEFAULT_VIDEO_EXPORT_PRESET_VALUES;
+    } catch {
+        return DEFAULT_VIDEO_EXPORT_PRESET_VALUES;
+    }
+};
+
+const emptySnapshot: RemoteControlSnapshot = {
+    hasTrack: false,
+    trackKey: null,
+    title: null,
+    artist: null,
+    coverUrl: null,
+    currentTime: 0,
+    duration: 0,
+    playerState: PlayerState.IDLE,
+    loopMode: 'off',
+    canGoPrevious: false,
+    canGoNext: false,
+    prevTrackKey: null,
+    prevTrackTitle: null,
+    prevTrackArtist: null,
+    prevTrackCoverUrl: null,
+    nextTrackKey: null,
+    nextTrackTitle: null,
+    nextTrackArtist: null,
+    nextTrackCoverUrl: null,
+    trackTransition: null,
+    controlsDisabled: true,
+    isStageActive: false,
+    transparentModeEnabled: false,
+    mainWindowClickThroughEnabled: false,
+    mainWindowAlwaysOnTop: false,
+    mainWindowBorderVisible: false,
+    playerChromeHidden: false,
+    playerChromeVisibilityMode: 'auto-hide',
+    exportState: idleVideoExportState(),
+    isDaylight: false,
+    lyrics: null,
+    isLiked: false,
+    canLike: false,
+    updatedAt: 0,
+};
+
+type RemotePanelMode = 'playback' | 'export' | 'transparent-controls';
+
+const HANDOFF_FACE_TRANSITION = { duration: 0.55, ease: 'linear' } as const;
+const SWITCH_FACE_TRANSITION = { duration: 0.42, ease: [0.22, 1, 0.36, 1] } as const;

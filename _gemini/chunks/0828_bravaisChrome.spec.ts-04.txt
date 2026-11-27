@@ -1,0 +1,71 @@
+        const before = await page.evaluate(() => window.__homeProbe!.paletteRequest().seq);
+        const box = (await tools(page).boundingBox())!;
+        const x = box.x + box.width / 2;
+        const y = box.y + box.height / 2;
+        await page.mouse.move(x, y);
+        await page.mouse.down();
+        for (let step = 1; step <= 6; step++) await page.mouse.move(x - step * 9, y);
+        await page.mouse.up();
+        await expect.poll(() => page.evaluate(() => window.__homeProbe!.paletteRequest())).toEqual({ seq: before + 1, kind: 'root' });
+        await expect(panel(page)).toHaveCount(0);
+    });
+
+    test('the tools panel groups one-shot actions on top, the volume below them and the wall appearance last', async ({ mount, page }) => {
+        await mountBravais(mount, page);
+        await page.evaluate(() => window.__homeProbe!.setLattice(true));
+        await tools(page).click();
+        const menu = panel(page);
+        await expect(menu).toBeVisible();
+
+        // 顺序：快捷格一排（六格）→ 音量 → 「墙面外观」小标题 → 透光 → 叠色 → 灯与帮助。
+        const order = await menu.evaluate(node => [...node.children].map(child => {
+            if (child.classList.contains('lattice-tools-quick')) {
+                return `quick:${[...child.querySelectorAll<HTMLElement>('[data-wall-tools-quick]')].map(button => button.dataset.wallToolsQuick).join(',')}`;
+            }
+            if (child.classList.contains('lattice-tools-slider')) return 'slider';
+            if (child.classList.contains('lattice-tools-heading')) return 'heading';
+            if (child.classList.contains('lattice-tools-help-section')) return 'lights+help';
+            return child.textContent?.trim().split(/\s/)[0] ?? '';
+        }));
+        expect(order).toEqual([
+            'quick:locate-playing,shuffle-queue,generate-theme,queue,open-lattice,open-player',
+            'slider',
+            'heading',
+            'Wall',
+            'Poster',
+            'lights+help',
+        ]);
+        await expect(menu.getByRole('separator', { name: 'Wall appearance', exact: true })).toBeAttached();
+        // 快捷格是纯图标：可访问名是全名，格子里没有字，tooltip 带按键提示。
+        await expect(quick(page, 'locate-playing')).toHaveAccessibleName('Locate the playing song');
+        await expect(quick(page, 'locate-playing')).toHaveText('');
+        await expect(quick(page, 'locate-playing')).toHaveAttribute('title', /: \+ C/);
+        await expect(quick(page, 'shuffle-queue')).toHaveAccessibleName('Shuffle the queue');
+        await expect(quick(page, 'shuffle-queue')).toHaveAttribute('title', /: \+ R/);
+        await expect(quick(page, 'generate-theme')).toHaveAccessibleName('Generate a theme for this song');
+        await expect(quick(page, 'open-lattice')).toHaveAccessibleName('Go to Lattice');
+        await expect(quick(page, 'open-lattice')).toHaveAttribute('title', /Ctrl \+ B/);
+        await expect(quick(page, 'queue')).toHaveAccessibleName('Play queue');
+        await expect(quick(page, 'open-player')).toHaveAccessibleName('Open the player');
+
+        // 面板整个在屏内（不顶出顶部、不出右边）；窄屏同样放得下。
+        const inside = async () => {
+            const box = (await menu.boundingBox())!;
+            const viewport = page.viewportSize()!;
+            expect(box.y).toBeGreaterThanOrEqual(0);
+            expect(box.x).toBeGreaterThanOrEqual(0);
+            expect(box.x + box.width).toBeLessThanOrEqual(viewport.width);
+        };
+        await inside();
+        await page.setViewportSize({ width: 390, height: 760 });
+        await expect(menu).toBeVisible();
+        await inside();
+    });
+
+    test('without a playable song the theme and the shuffle are disabled with a reason; with one they reach the host and keep the panel open', async ({ mount, page }) => {
+        await mountBravais(mount, page);
+        await tools(page).click();
+        const menu = panel(page);
+        // 探针的宿主缺省没给 onOpenLattice：没有那一格。
+        await expect(quick(page, 'open-lattice')).toHaveCount(0);
+

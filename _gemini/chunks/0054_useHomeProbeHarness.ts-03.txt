@@ -1,0 +1,74 @@
+const summarizeDescriptor = (collection: GridViewCollectionDescriptor): HomeProbeDescriptor => {
+    const raw = collection as unknown as Record<string, unknown>;
+    return {
+        key: collectionKey(collection),
+        source: collection.source,
+        ...(collection.source === 'online' ? { providerId: collection.providerId } : {}),
+        type: String(collection.type),
+        id: String(collection.id),
+        name: String(collection.name),
+        ...(Array.isArray(raw.songIds) ? { songIds: raw.songIds as string[] } : {}),
+        ...(raw.isVirtual !== undefined ? { isVirtual: Boolean(raw.isVirtual) } : {}),
+        ...(raw.editable !== undefined ? { editable: Boolean(raw.editable) } : {}),
+        ...(typeof raw.entityId === 'string' ? { entityId: raw.entityId } : {}),
+    };
+};
+
+/** 首页模型（交给真实的 Home）与 Home 的挂载 key（remount 时变）。 */
+export const useHomeProbeModel = (initial: HomeProbeLibrary): { model: HomeViewModel; mountKey: number } => {
+    const [localSongs, setLocalSongs] = useState<LocalSong[]>(initial.songs);
+    const [localPlaylists, setLocalPlaylists] = useState<LocalPlaylist[]>(initial.playlists);
+    const [localMusicState, setLocalMusicState] = useState<HomeLocalMusicState>(INITIAL_LOCAL_STATE);
+    const [navidromeFocusedAlbumIndex, setNavidromeFocusedAlbumIndex] = useState(0);
+    const [mountKey, setMountKey] = useState(0);
+    const [stage, setStage] = useState<{ enabled: boolean; active?: boolean }>({ enabled: false });
+    const localLibraryCatalog = useLocalLibraryCatalog(localSongs);
+    const account = useLibraryAccountController(PROBE_ACCOUNT_TABLES);
+    const { providers, activeProviderId } = useLibraryAccountProviders(account);
+    const activeProvider = resolveActiveProviderSummary(providers, activeProviderId);
+
+    const refreshLocal = useCallback(async () => {
+        recordProbeCall({ kind: 'refreshLocalSongs', ids: [] });
+        await probeRefreshGate('refreshLocalSongs').wait();
+        const { songs, playlists } = await readHomeLibrary();
+        setLocalSongs(songs);
+        setLocalPlaylists(playlists);
+    }, []);
+
+    const refreshUser = useCallback(async () => {
+        recordProbeCall({ kind: 'refreshUser', ids: [] });
+        await probeRefreshGate('refreshUser').wait();
+        await loadProbeAccounts();
+    }, []);
+
+    const onOpenCollection = useCallback((collection: GridViewCollectionDescriptor) => {
+        const summary = summarizeDescriptor(collection);
+        recordProbeCall({ kind: 'openCollection', ids: summary.songIds ?? [], key: summary.key, detail: summary });
+        useCollectionNavigationStore.getState().openRoot(collection, 'home');
+    }, []);
+    const onPushCollection = useCallback((collection: GridViewCollectionDescriptor) => {
+        onProbePushCollection(collection);
+    }, []);
+
+    const activeCollections = activeProvider?.collections;
+    // 前往 Lattice（首页工具格「队列拼贴」、bravais 工具面板）：只记账。缺省不给（首页工具格与原来一样），用例经 setLattice 打开。
+    const [latticeEnabled, setLatticeEnabled] = useState(false);
+    const openLattice = useCallback(() => recordProbeCall({ kind: 'openLattice', ids: [] }), []);
+    const surfaceProps = useMemo<HomeSurfaceProps>(() => ({
+        ...PROBE_SURFACE_CALLBACKS,
+        onRefreshUser: () => void refreshUser(),
+        onRefreshLocalSongs: refreshLocal,
+        user: activeProvider?.user ?? null,
+        playlists: activeCollections?.filter(collection => collection.type !== 'cloud') ?? [],
+        cloudPlaylist: activeCollections?.find(collection => collection.type === 'cloud') ?? null,
+        localSongs,
+        localLibraryCatalog,
+        localPlaylists,
+        localMusicState,
+        setLocalMusicState,
+        navidromeEnabled: true,
+        navidromeFocusedAlbumIndex,
+        setNavidromeFocusedAlbumIndex,
+        onSearchCommitted: (query, sourceTab) => recordProbeCall({ kind: 'searchCommitted', ids: [], text: query, key: String(sourceTab) }),
+        onOpenSettings: () => {},
+        stageEnabled: stage.enabled,

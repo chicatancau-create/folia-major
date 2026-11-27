@@ -1,0 +1,106 @@
+// its cover image and title line, the counterparts the home card morphs into.
+// Shared by the overlay (flight target) and the host (reverse-flight source).
+//
+// 每张卡的矩形只读一次：这个函数在飞行期间每 70ms 跑一次，而大歌单的渲染环里有几十张卡，
+// 多读一遍就是每帧多几十次强制布局。选中的那张复用已经读到的矩形，不再重读。
+export const probeHeroTargets = (): CollectionMorphHeroMeasured | null => {
+    const root = activeGridRoot();
+    if (!root) {
+        return null;
+    }
+    const viewport = viewportOf();
+    const cx = viewport.width / 2;
+    const cy = viewport.height / 2;
+    let hero: HTMLElement | null = null;
+    let heroFrame: CollectionMorphRect | null = null;
+    let bestDistSq = Infinity;
+    for (const el of root.querySelectorAll<HTMLElement>(`[${GRID_CARD_ITEM_ID_ATTR}]`)) {
+        const rect = rectOfElement(el);
+        if (!rect) {
+            continue;
+        }
+        const dX = rect.x + rect.width / 2 - cx;
+        const dY = rect.y + rect.height / 2 - cy;
+        const distSq = dX * dX + dY * dY;
+        if (distSq < bestDistSq) {
+            bestDistSq = distSq;
+            hero = el;
+            heroFrame = rect;
+        }
+    }
+    if (!hero || !heroFrame) {
+        return null;
+    }
+    const frame = heroFrame;
+    const heroImg = hero.querySelector<HTMLImageElement>('img');
+    const cover = rectOfElement(heroImg) ?? frame;
+    const coverUrl = heroImg?.getAttribute('src') ?? null;
+    const titleEl = resolveCardTitleElement(hero);
+    const title = titleOrFrame(hero, frame);
+    const titleText = (titleEl?.textContent ?? '').trim();
+    return {
+        frame,
+        cover,
+        coverUrl,
+        title,
+        titleText,
+        key: hero.getAttribute(GRID_CARD_ITEM_ID_ATTR) ?? '',
+        coverReady: !heroImg || heroImg.complete,
+    };
+};
+
+// Probes the artist page's intro cluster — the circular avatar (the hero the
+// clicked song card morphs onto) and the bio card's big title line. Used when
+// the navigation's ACTIVE collection is an artist detail: the generic hero
+// probe would instead latch onto a random song/album card somewhere off-centre.
+// `round: true` tells the overlay to animate its cover's border radius toward
+// a circle for this landing.
+export const probeArtistIntroTargets = (): CollectionMorphHeroMeasured | null => {
+    const root = activeGridRoot();
+    if (!root) {
+        return null;
+    }
+    const avatarEl = root.querySelector<HTMLElement>(`[${ARTIST_AVATAR_ATTR}]`);
+    if (!avatarEl) {
+        return null;
+    }
+    const avatarImg = avatarEl.querySelector<HTMLImageElement>('img');
+    const frame = rectOfElement(avatarEl);
+    const cover = rectOfElement(avatarImg) ?? frame;
+    const coverUrl = avatarImg?.getAttribute('src') ?? null;
+    const titleEl = root.querySelector<HTMLElement>(`[${ARTIST_BIO_TITLE_ATTR}]`);
+    const title = rectOfElement(titleEl) ?? frame;
+    const titleText = (titleEl?.textContent ?? '').trim();
+    if (!frame || !cover || !title) {
+        return null;
+    }
+    return {
+        frame,
+        cover,
+        coverUrl,
+        title,
+        titleText,
+        key: 'artist-intro',
+        coverReady: !avatarImg || avatarImg.complete,
+        round: true,
+    };
+};
+
+// Snapshots the nearest visible cards (except the centered hero, and except the
+// artist page's intro cluster) — with cover url and title — the instant the user
+// backs out. The detail grid unmounts right after, so these ghosts are what the
+// exit animation scatters outward. Capped at SQUAD_GHOST_LIMIT nearest cards and
+// sorted by distance: blurred scatter layers are the reason exits jank, so
+// fewer, cheaper ghosts keep the dissolve smooth while the backdrop handles the
+// rest.
+export const SQUAD_GHOST_LIMIT = 16;
+
+export const probeGridSquadRects = (): CollectionMorphSquadGhost[] => {
+    const root = activeGridRoot();
+    if (!root) {
+        return [];
+    }
+    const wrappers = Array.from(
+        root.querySelectorAll<HTMLElement>(`[${GRID_CARD_ITEM_ID_ATTR}]`),
+    );
+    const viewport = viewportOf();

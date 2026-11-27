@@ -1,0 +1,71 @@
+        expect(keys(plan({ showHarmonySubtitle: false }, { showHarmonySubtitle: true }, unpinned)))
+            .toContain('showHarmonySubtitle');
+    });
+
+    // subtitleContentMode is enum-guarded in applyImportedConfig (only translation/romanization/none
+    // land), so an empty incoming value is skipped there and must not be promised here.
+    it('skips an empty subtitleContentMode the apply path would not set', () => {
+        expect(keys(plan({ subtitleContentMode: '' }, { subtitleContentMode: 'translation' }, unpinned)))
+            .not.toContain('subtitleContentMode');
+    });
+
+    // Now that buildVisualSettingsConfig carries the font weights they round-trip, so the plan must
+    // diff them. null is a real value ("use the mode default"), not "the exporter carried none", so
+    // it is diffed too and can reset a weight rather than being dropped.
+    it('plans the custom font weights, including a reset to the mode default', () => {
+        expect(keys(plan({ lyricsFontWeight: 700 }, { lyricsFontWeight: 400 }, unpinned)))
+            .toContain('lyricsFontWeight');
+        expect(keys(plan({ subtitleFontWeight: null }, { subtitleFontWeight: 700 }, unpinned)))
+            .toContain('subtitleFontWeight');
+    });
+
+    // The weight setters clamp+round, but the codec carries the raw value, so the plan diffs against
+    // the normalized value apply will store: the row shows what actually happens and a re-import of a
+    // non-canonical weight converges instead of re-appearing forever.
+    it('normalizes an incoming weight to what apply will store', () => {
+        expect(plan({ lyricsFontWeight: 555 }, { lyricsFontWeight: null }, unpinned)
+            .changes.find(c => c.key === 'lyricsFontWeight')?.to).toBe(560);
+        expect(keys(plan({ lyricsFontWeight: 555 }, { lyricsFontWeight: 560 }, unpinned)))
+            .not.toContain('lyricsFontWeight');
+    });
+
+    // Tunings are nested objects; a structural compare keeps an unchanged tuning out of the plan.
+    it('compares nested tunings structurally', () => {
+        const tuning = { cameraSpeed: 1, motionAmount: 1 };
+        expect(plan({ dioramaTuning: { ...tuning } }, { dioramaTuning: tuning }, unpinned).changes).toEqual([]);
+        expect(keys(plan({ dioramaTuning: { ...tuning, cameraSpeed: 2 } }, { dioramaTuning: tuning }, unpinned)))
+            .toEqual(['dioramaTuning']);
+    });
+
+    // The import applies the bundle instead of the individual tunings, so listing both would promise
+    // a change that never lands.
+    it('drops the per-renderer tunings when the bundle is present', () => {
+        const incoming = {
+            visualizerTunings: { classic: { wordSpacing: 0.9 } },
+            classicTuning: { wordSpacing: 0.9 },
+            dioramaTuning: { cameraSpeed: 2 },
+            monetTuning: { fontScale: 1.5 },
+            monetBackgroundTuning: { backgroundBlurPx: 9 },
+        };
+        expect(keys(plan(incoming, {}, unpinned))).toEqual(['visualizerTunings', 'monetBackgroundTuning']);
+    });
+
+    it('keeps the per-renderer tunings when there is no bundle', () => {
+        const p = plan({ classicTuning: { wordSpacing: 0.9 }, dioramaTuning: { cameraSpeed: 2 } }, {}, unpinned);
+        expect(keys(p)).toEqual(['classicTuning', 'dioramaTuning']);
+    });
+
+    // buildVisualSettingsConfig reports null for an uploaded font, so without the label the row
+    // would claim the user has no font while the picker shows one.
+    it('names the font the picker shows as the from-value', () => {
+        const p = buildImportPlan({
+            incoming: { lyricsCustomFontFamily: 'Comic Sans MS' },
+            current: { lyricsCustomFontFamily: null },
+            switches: unpinned,
+            customFontSource: 'uploaded',
+            customFontLabel: 'DFGKaiSho-XB',
+        });
+        expect(p.changes.find(c => c.key === 'lyricsCustomFontFamily'))
+            .toMatchObject({ from: 'DFGKaiSho-XB', to: 'Comic Sans MS' });
+    });
+

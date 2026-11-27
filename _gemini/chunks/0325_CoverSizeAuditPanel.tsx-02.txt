@@ -1,0 +1,70 @@
+ * asset arrived at the full 512 and a couple of old ones were small, or almost none of them reached
+ * it - and those two say opposite things about whether the step is buying anything. So the counts
+ * lead. `ignored` is the finding worth acting on: a size was asked for and something bigger came
+ * back, which means the ladder is paying for nothing on that host.
+ */
+const verdictOf = (group: ProviderGroup): { label: string; tone: 'ok' | 'warn' | 'info' } => {
+    if (group.measured === 0) return { label: '…', tone: 'info' };
+    if (group.requested === null) {
+        return { label: `original ${group.smallestEdge}-${group.largestEdge}`, tone: 'info' };
+    }
+
+    const parts: string[] = [];
+    if (group.exact > 0) parts.push(`${group.exact} exact`);
+    if (group.capped > 0) parts.push(`${group.capped} capped, down to ${group.smallestEdge}`);
+    if (group.ignored > 0) parts.push(`${group.ignored} ignored, up to ${group.largestEdge}`);
+    return { label: parts.join(' · '), tone: group.ignored > 0 ? 'warn' : 'ok' };
+};
+
+const formatMb = (bytes: number) => `${(bytes / 1048576).toFixed(1)}MB`;
+
+const CoverSizeAuditPanel: React.FC<{ isDaylight: boolean; panelClass: string }> = ({ isDaylight, panelClass }) => {
+    const samples = useSyncExternalStore(subscribeToCoverSizeSamples, getCoverSizeSamples);
+    const [onlyNetease, setOnlyNetease] = useState(false);
+
+    // Dimensions are read only while this panel is mounted, so a session nobody is auditing never
+    // pays for the probes at all. Installing here too is a safety net rather than the normal path:
+    // the app arms the collector at startup so the whole session is covered, but a host that only
+    // renders this panel - the probe gallery, a settings page - would otherwise show nothing.
+    useEffect(() => {
+        installCoverSizeAudit();
+        void resolveCoverSizeSamples();
+        const timer = window.setInterval(() => { void resolveCoverSizeSamples(); }, REFRESH_MS);
+        return () => window.clearInterval(timer);
+    }, []);
+
+    const groups = useMemo(
+        () => groupSamples(onlyNetease ? samples.filter(sample => sample.provider === 'netease') : samples),
+        [onlyNetease, samples],
+    );
+    // Flattened across rows: an offender is worth seeing whatever bucket it landed in.
+    const ignored = useMemo(() => groups.flatMap(group => group.ignoredSamples), [groups]);
+    const totals = useMemo(() => ({
+        urls: groups.reduce((sum, group) => sum + group.count, 0),
+        measured: groups.reduce((sum, group) => sum + group.measured, 0),
+        decodedBytes: groups.reduce((sum, group) => sum + group.decodedBytes, 0),
+    }), [groups]);
+
+    const cellClass = isDaylight ? 'border-black/10 bg-white/40' : 'border-white/10 bg-white/[0.03]';
+    const toneClass = { ok: 'opacity-80', warn: 'text-amber-400', info: 'opacity-55' };
+
+    return (
+        <section className={panelClass}>
+            <div className="flex items-center justify-between gap-2 px-3 pt-3">
+                <div className="text-[10px] uppercase tracking-[0.16em] opacity-60">Cover Sizes</div>
+                <div className="flex items-center gap-2 text-[10px]">
+                    <label className="flex items-center gap-1 opacity-70">
+                        <input type="checkbox" checked={onlyNetease} onChange={event => setOnlyNetease(event.target.checked)} />
+                        netease only
+                    </label>
+                    <button type="button" className="underline opacity-70" onClick={clearCoverSizeSamples}>reset</button>
+                </div>
+            </div>
+
+            {groups.length === 0 ? (
+                <div className="px-3 py-3 text-[11px] opacity-70">
+                    No cover requests seen yet. Browse the grid or the poster wall with an online provider signed in.
+                </div>
+            ) : (
+                <div className="px-3 pb-3">
+                    <div className="mt-2 overflow-x-auto">

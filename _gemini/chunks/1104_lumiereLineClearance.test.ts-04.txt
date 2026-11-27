@@ -1,0 +1,63 @@
+            // 漂移 = 同一个窗口开 / 关漂移时行心之差（槽位、错落、放进画框都一样）。只看落定的帧。
+            const moving = buildWindow(0, typography, MIXED, 0).window;
+            const still = buildWindow(0, typography, MIXED, 0, 0).window;
+            const vertical = typography === 'vertical';
+            for (let time = MIXED[0]!.startTime; time < MIXED[MIXED.length - 1]!.endTime; time += 0.25) {
+                const { current } = resolveWindowCursor(MIXED, time);
+                if (current < 0 || time < MIXED[current]!.startTime + 0.9) continue;
+                for (const index of [current - 2, current - 1, current, current + 1, current + 2]) {
+                    if (index < 0 || index >= MIXED.length) continue;
+                    const a = moving.lineAnchor(index, time);
+                    const b = still.lineAnchor(index, time);
+                    const dx = (a.x - b.x) / HEIGHT;
+                    const dy = (a.y - b.y) / HEIGHT;
+                    const label = `${typography} ${time.toFixed(2)} ${current}/${index}`;
+                    if (index === current) {
+                        // 小圆的直径 + 绕行幅度（x 0.03、y 0.021）。
+                        expect(Math.abs(dx), label).toBeLessThanOrEqual(2 * HOLD + 0.03 + 1e-6);
+                        expect(Math.abs(dy), label).toBeLessThanOrEqual(2 * HOLD + 0.021 + 1e-6);
+                    } else {
+                        // 横排与纵横交错：上一行在上、下一行在下；竖排右起：上一行在右、下一行在左。
+                        const away = (index < current ? -1 : 1) * (vertical ? -1 : 1);
+                        expect((vertical ? dx : dy) * away, label).toBeGreaterThanOrEqual(-1e-6);
+                    }
+                }
+            }
+            moving.destroy();
+            still.destroy();
+        });
+
+        it('落进当前行框里的邻字压暗到 PROTECT_FLOOR，当前行自己不压', () => {
+            let protectedSamples = 0;
+            for (const typography of TYPOGRAPHIES) {
+                for (const profileIndex of PROFILES) {
+                    // 崩解加倍：邻字散进当前行的情况多一些。
+                    const { window, heroPx, decay } = buildWindow(profileIndex, typography, SONGS[1]!, 2);
+                    const lines = SONGS[1]!;
+                    for (let time = lines[0]!.startTime; time < lines[lines.length - 1]!.endTime; time += 0.2) {
+                        const { current } = resolveWindowCursor(lines, time);
+                        if (current < 0 || time < lines[current]!.startTime + 0.9) continue;
+                        window.update(frameAt(time));
+                        const ink = readInk(window, heroPx);
+                        const starts = new Map(window.glyphTimes(current).map(({ glyphIndex, start }) => [glyphIndex, start]));
+                        // 还没开始崩解的当前字一定在墨迹框里。
+                        const hero = ink.filter(glyph => glyph.line === current && time < (starts.get(glyph.glyph) ?? 0) + decay.delay);
+                        for (const other of ink) {
+                            if (other.line === current || !hero.some(glyph => overlapFraction(glyph, other) >= 0.25)) continue;
+                            const lineAlpha = window.lineAnchor(other.line, time).alpha;
+                            expect(other.alpha, `${typography} ${profileIndex} ${time.toFixed(1)}`).toBeLessThanOrEqual(lineAlpha * (PROTECT_FLOOR + 0.02));
+                            protectedSamples += 1;
+                        }
+                        // 当前行的字不被自己的框压暗：唱过的字至少是整行透明度 × 0.55 × 聚合完成的 1。
+                        for (const glyph of ink) {
+                            if (glyph.line !== current || !starts.has(glyph.glyph) || time < starts.get(glyph.glyph)! + 0.5) continue;
+                            if (time > starts.get(glyph.glyph)! + decay.delay) continue;
+                            expect(glyph.alpha).toBeGreaterThan(0.5 * window.lineAnchor(current, time).alpha);
+                        }
+                    }
+                    window.destroy();
+                }
+            }
+            expect(protectedSamples).toBeGreaterThan(10);
+        }, 60_000);
+

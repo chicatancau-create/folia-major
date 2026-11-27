@@ -1,0 +1,82 @@
+        expect(entry).toBeDefined();
+        if (step === 'state') {
+            expect(entry![2]).toMatchObject({
+                providerId,
+                state: 'error',
+                message: 'code 800: QR login failed (stage credential-exchange, reason upstream-rejected)',
+                detail: { failureStage: 'credential-exchange', failureReason: 'upstream-rejected', upstreamCode: 1000 },
+            });
+            expect(report).toContain('"failureReason":"upstream-rejected"');
+        } else {
+            expect(entry![2]).toMatchObject({
+                providerId,
+                name: 'OnlineProviderError',
+                message: 'QQMusicApi login_qr_check failed: HTTP 502 (upstream unreachable)',
+                code: 'network',
+                httpStatus: 502,
+                cause: { failureReason: 'network-error' },
+            });
+            if (step !== 'cancel') expect(report).toContain('message="QQMusicApi login_qr_check failed: HTTP 502 (upstream unreachable)"');
+        }
+        if (failure) expect(session.getSnapshot()).toMatchObject({ phase: 'error', failure });
+    });
+
+    // ─── 要码串行与冷却（PR #501 之后的修复） ───────────────────────────
+
+    it('sends only the latest of several quick starts, after the one already in flight settles', async () => {
+        const first = deferred<{ key: string; imageUrl: string }>();
+        auth.createQrLogin
+            .mockImplementationOnce(() => first.promise)
+            .mockResolvedValueOnce({ key: 'qr-key-3', imageUrl: 'qr-3.png' });
+        const session = createSession();
+
+        const a = session.start('qq', 'qq');
+        const b = session.start('qq', 'wechat');
+        const c = session.start('qq', 'qq');
+        await manual.flush();
+        expect(auth.createQrLogin.mock.calls).toEqual([['qq', 'qq']]);
+
+        first.resolve({ key: 'qr-key-1', imageUrl: 'qr-1.png' });
+        await Promise.all([a.settled, b.settled, c.settled]);
+
+        // b 在等待时已被 c 取代，不再要码；只有最后一轮真正发出请求。
+        expect(auth.createQrLogin.mock.calls).toEqual([['qq', 'qq'], ['qq', 'qq']]);
+        expect(auth.cancelQrLogin).toHaveBeenCalledExactlyOnceWith('qq', 'qr-key-1');
+        expect(session.getSnapshot()).toMatchObject({ sessionId: c.sessionId, phase: 'waiting', qrImageUrl: 'qr-3.png' });
+    });
+
+    it('waits for a failed request too, and a stop while waiting sends nothing', async () => {
+        const first = deferred<{ key: string; imageUrl: string }>();
+        auth.createQrLogin.mockImplementationOnce(() => first.promise);
+        const session = createSession();
+
+        const a = session.start('qq');
+        const b = session.start('qq');
+        session.stop();
+        first.reject(new Error('boom'));
+        await Promise.all([a.settled, b.settled]);
+
+        expect(auth.createQrLogin).toHaveBeenCalledTimes(1);
+        expect(auth.cancelQrLogin).not.toHaveBeenCalled();
+    });
+
+    it('marks a login canceled on the phone and holds the retry for the backend cooldown', async () => {
+        auth.checkQrLogin.mockResolvedValueOnce({
+            state: 'error', message: 'QR login failed', reason: 'canceled-on-device', retryAfterMs: 29_500,
+        } satisfies QrLoginState);
+        const session = createSession();
+        await session.start('qq', 'wechat').settled;
+        await manual.advance(QR_POLL_INTERVAL_MS);
+
+        expect(session.getSnapshot()).toMatchObject({
+            phase: 'error', failure: 'canceled-on-device', retryCooldownSeconds: 30,
+        });
+
+        await manual.advance(29_499);
+        expect(session.getSnapshot().retryCooldownSeconds).toBe(30);
+        await manual.advance(1);
+        expect(session.getSnapshot()).toMatchObject({ phase: 'error', failure: 'canceled-on-device', retryCooldownSeconds: null });
+    });
+
+    it('marks a poll the upstream reset as connection-reset, still a failure worth diagnosing', async () => {
+        auth.checkQrLogin.mockResolvedValueOnce({

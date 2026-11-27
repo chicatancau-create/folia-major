@@ -1,0 +1,93 @@
+ * curve - and a running setValueCurveAtTime owns its parameter outright: anything else writing to the
+ * same param during a blend throws, and folding them together would let a discrete gain change scale
+ * the curve.
+ *
+ * The three tone filters sit between the trim and the fade and are exactly transparent at rest: a
+ * shelf or bell at 0dB reduces to unity, not an approximation of it - which matters because this chain
+ * carries every second of playback, not only the transitions.
+ */
+export const connectAutomixDeck = (
+    context: AudioContext,
+    element: HTMLAudioElement,
+    output: AudioNode,
+): AutomixDeckChain => {
+    const source = context.createMediaElementSource(element);
+    const replayGain = context.createGain();
+    const trim = context.createGain();
+    const fade = context.createGain();
+
+    const band = (type: BiquadFilterType, frequency: number, q?: number) => {
+        const filter = context.createBiquadFilter();
+        filter.type = type;
+        filter.frequency.value = frequency;
+        filter.gain.value = 0;
+        if (q !== undefined) filter.Q.value = q;
+        return filter;
+    };
+    const tone: AutomixToneStack = {
+        low: band('lowshelf', TONE_EDGE_HZ[0]),
+        mid: band('peaking', TONE_MID_HZ, MID_BELL_Q),
+        high: band('highshelf', TONE_EDGE_HZ[1]),
+    };
+
+    source.connect(replayGain).connect(trim)
+        .connect(tone.low).connect(tone.mid).connect(tone.high)
+        .connect(fade).connect(output);
+
+    // Fed from BEFORE the fade on purpose. The whole point of a throw is that the outgoing track
+    // scatters instead of stopping, so what is thrown has to survive the curve that is removing it.
+    const send = context.createGain();
+    send.gain.value = 0;
+    const delay = context.createDelay(2);
+    delay.delayTime.value = DEFAULT_THROW_DELAY_SEC;
+    const feedback = context.createGain();
+    feedback.gain.value = THROW_FEEDBACK;
+    tone.high.connect(send).connect(delay).connect(output);
+    delay.connect(feedback).connect(delay);
+
+    // Tapped off replayGain: the reading has to include the track's own loudness compensation and
+    // exclude our trim, or the balance correction would be measuring its own effect.
+    return {
+        source,
+        replayGain,
+        trim,
+        tone,
+        fade,
+        throw: { send, delay, feedback },
+        analyser: createDeckAnalyser(context, replayGain, output),
+        output,
+    };
+};
+
+/**
+ * Clears a parameter's schedule, including a curve that is already running.
+ *
+ * `cancelScheduledValues` only removes events that have not STARTED. A setValueCurveAtTime part way
+ * through survives it, and the next write inside that curve's span is a NotSupportedError - thrown from
+ * settle, the one path every ending shares. `cancelAndHoldAtTime` truncates the curve and holds its
+ * current value, exactly what a cancelled blend wants; the fallback is only for engines that predate it.
+ */
+const releaseParam = (param: AudioParam, now: number) => {
+    if (typeof param.cancelAndHoldAtTime === 'function') param.cancelAndHoldAtTime(now);
+    else param.cancelScheduledValues(now);
+};
+
+/** Moves a gain to a value, instantly when seconds is 0 and over a short ramp otherwise. */
+export const rampGain = (context: AudioContext, gain: GainNode, value: number, seconds = 0) => {
+    const now = context.currentTime;
+    releaseParam(gain.gain, now);
+    if (seconds <= 0) {
+        gain.gain.setValueAtTime(value, now);
+        return;
+    }
+    gain.gain.setValueAtTime(gain.gain.value, now);
+    gain.gain.linearRampToValueAtTime(value, now + seconds);
+};
+
+/** Same as rampGain, in the unit the balance correction is actually reasoning in. */
+export const rampGainDb = (context: AudioContext, gain: GainNode, db: number, seconds: number) =>
+    rampGain(context, gain, dbToGain(db), seconds);
+
+/**
+ * Puts a deck's tone back where it belongs. Runs on every settle, like the trim does.
+ *

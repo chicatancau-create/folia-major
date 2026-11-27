@@ -1,0 +1,86 @@
+    // Off is the only state where the profile itself is never wanted, so that is what gates the
+    // call. The mode does not: the crossfade planner reads the profile's SILENCE EDGES - `leadIn`
+    // and `leadOut` - so a master with eight seconds of padding does not spend the whole fade
+    // blending into nothing. Gating the analysis on `transitionMode` would take the silence trim
+    // away from crossfade.
+    //
+    // The BEAT MODEL is a different question, and it is not this file's to answer. Which modes read
+    // a grid is a property of the planners, so it is asked of them - `modeNeedsBeatGrid` - rather
+    // than restated here. It was restated here once: crossfade ran the model on every prefetched
+    // track and threw the answer away, because a comment in this file said crossfade did "beat
+    // alignment" and nothing next to the planner could contradict it.
+    if (!settingsAutomixSettings.automixEnabled) return;
+    void ensureTrackProfile({
+        song,
+        audioUrl: audioUrl === 'CACHED_IN_DB' ? null : audioUrl ?? null,
+        enableMediaCache: settingsAudioSettings.enableMediaCache,
+        wantGrid: modeNeedsBeatGrid(settingsAutomixSettings.transitionMode),
+    });
+};
+
+export interface PrefetchedSongData {
+    songKey: string;
+    songId: MediaId;
+    audioUrl: string | null;
+    audioUrlFetchedAt: number;
+    audioUrlQuality: string | null; // Track which quality the URL was fetched for
+    replayGain?: ReplayGainInfo;
+    lyrics: LyricData | null;
+    lyricRaw: {
+        mainLrc: string | null;
+        yrcLrc: string | null;
+        transLrc: string | null;
+        isPureMusic: boolean;
+    } | null;
+    lyricPreferenceSource: LyricProviderSource | null;
+    coverUrl: string | null;
+}
+
+// In-memory prefetch cache (not persisted to IndexedDB to avoid stale URLs)
+const prefetchCache = new Map<string, PrefetchedSongData>();
+
+const getPrefetchSongKey = (song: SongResult): string => getSongResourceCacheKey('audio', song);
+
+const touchPrefetchCacheEntry = (songKey: string, data: PrefetchedSongData): PrefetchedSongData => {
+    prefetchCache.delete(songKey);
+    prefetchCache.set(songKey, data);
+    return data;
+};
+
+// Track current prefetch operation to cancel on queue change
+let currentPrefetchAbortController: AbortController | null = null;
+/**
+ * Check if a prefetched URL is still valid (not expired)
+ */
+export const isUrlValid = (fetchedAt: number): boolean => {
+    return Date.now() - fetchedAt < URL_TTL_MS;
+};
+
+/**
+ * Get prefetched data for a song
+ * @param songId - The song ID to get prefetched data for
+ * @param requiredQuality - The audio quality to validate against (optional)
+ */
+export const getPrefetchedData = (song: SongResult, requiredQuality?: AudioQualityPreference): PrefetchedSongData | null => {
+    const songKey = getPrefetchSongKey(song);
+    const songId = song.id;
+    const cached = prefetchCache.get(songKey);
+    if (!cached) return null;
+
+    if (cached.audioUrl && cached.audioUrl !== 'CACHED_IN_DB') {
+        cached.audioUrl = toSafePlaybackUrl(cached.audioUrl) ?? null;
+    }
+
+    // 'CACHED_IN_DB' is not a URL. It says the bytes are already in the media cache, so it has no
+    // expiry to run out and no quality to match against - `audioUrlQuality` stays null for one.
+    // Both checks below fired on it anyway (null never equals the required quality), and each one
+    // ANSWERED by nulling the sentinel. So the first read of a media-cached track threw away the
+    // fact that it was cached, and the next prefetch pass rediscovered it from scratch - which is
+    // the "Starting prefetch for X" / "Audio already cached for X" pair repeating for the same
+    // song every time the queue moves.
+    const hasUrl = Boolean(cached.audioUrl) && cached.audioUrl !== 'CACHED_IN_DB';
+
+    // Check if URL is expired
+    if (hasUrl && !isUrlValid(cached.audioUrlFetchedAt)) {
+        console.log(`[Prefetch] URL expired for song ${songId}, will refetch`);
+        cached.audioUrl = null;

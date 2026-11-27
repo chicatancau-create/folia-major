@@ -1,0 +1,102 @@
+                        cover[row * BLOCK_COLS + column] += 1;
+                    }
+                }
+            }
+
+            expect(cover.filter(count => count !== 1)).toHaveLength(0);
+        }
+    });
+
+    it('keeps real size contrast inside every block', () => {
+        for (const slots of orientations) {
+            const areas = slots.map(slot => slot.cols * slot.rows);
+            expect(Math.max(...areas)).toBeGreaterThanOrEqual(16);
+            expect(areas.filter(area => area === 4).length).toBeGreaterThanOrEqual(2);
+            expect(new Set(slots.map(slot => `${slot.cols}x${slot.rows}`)).size).toBeGreaterThanOrEqual(5);
+        }
+    });
+
+    it('does not hand neighbouring blocks the same orientation', () => {
+        const key = (column: number, row: number) => JSON.stringify(getBlockTemplate(column, row));
+        let repeats = 0;
+        for (let row = 0; row < 8; row += 1) {
+            for (let column = 0; column < 8; column += 1) {
+                if (column > 0 && key(column, row) === key(column - 1, row)) repeats += 1;
+                if (row > 0 && key(column, row) === key(column, row - 1)) repeats += 1;
+            }
+        }
+
+        expect(repeats).toBe(0);
+    });
+});
+
+describe('infinite lattice', () => {
+    const metrics = { cellSize: 128, gap: 8 };
+    const TOTAL = 30;
+    const geometry = getLatticeGeometry(TOTAL, metrics);
+
+    const viewport = (left: number, top: number) => ({
+        left, top, right: left + 2400, bottom: top + 1400,
+    });
+
+    it('seats at least the whole queue in one cell', () => {
+        expect(geometry.cellSlots).toBeGreaterThanOrEqual(TOTAL);
+        expect(geometry.cellSlots % SLOTS_PER_BLOCK).toBe(0);
+    });
+
+    it('fills the viewport no matter how far it travels', () => {
+        for (const [left, top] of [[0, 0], [50_000, 0], [-90_000, 40_000], [0, -250_000]]) {
+            const instances = layoutLattice(geometry, TOTAL, viewport(left, top), 0, metrics);
+
+            expect(instances.length).toBeGreaterThan(0);
+            expect(instances.every(instance => instance.queueIndex >= 0 && instance.queueIndex < TOTAL)).toBe(true);
+        }
+    });
+
+    it('never overlaps two posters, including across cell seams', () => {
+        const instances = layoutLattice(geometry, TOTAL, {
+            left: geometry.cellWidth - 400,
+            right: geometry.cellWidth + 2000,
+            top: geometry.cellHeight - 400,
+            bottom: geometry.cellHeight + 1400,
+        }, 0, metrics);
+
+        expect(instances.length).toBeGreaterThan(0);
+        for (let i = 0; i < instances.length; i += 1) {
+            for (let j = i + 1; j < instances.length; j += 1) {
+                expect(overlaps(instances[i], instances[j])).toBe(false);
+            }
+        }
+    });
+
+    it('repeats by pure translation of the cell', () => {
+        for (let slotIndex = 0; slotIndex < SLOTS_PER_BLOCK; slotIndex += 1) {
+            const base = locateInstanceAt(geometry, TOTAL, 0, 0, slotIndex, metrics)!;
+            const shifted = locateInstanceAt(
+                geometry,
+                TOTAL,
+                3 * geometry.blocksPerRow,
+                -2 * geometry.blockRows,
+                slotIndex,
+                metrics,
+            )!;
+
+            expect(shifted.cellSlot).toBe(base.cellSlot);
+            expect(shifted.queueIndex).toBe(base.queueIndex);
+            expect(shifted.x).toBe(base.x + 3 * geometry.cellWidth);
+            expect(shifted.y).toBe(base.y - 2 * geometry.cellHeight);
+        }
+    });
+
+    it('gives every song at least one seat per cell', () => {
+        const seats = new Set<number>();
+        for (let cellSlot = 0; cellSlot < geometry.cellSlots; cellSlot += 1) {
+            seats.add(cellSlot % TOTAL);
+        }
+
+        expect(seats.size).toBe(TOTAL);
+    });
+
+    it('keeps instance ids unique per drawn copy', () => {
+        const instances = layoutLattice(geometry, TOTAL, viewport(-3000, -2000), 500, metrics);
+

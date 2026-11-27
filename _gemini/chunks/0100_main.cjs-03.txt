@@ -1,0 +1,81 @@
+  app.commandLine.appendSwitch(
+    'enable-features',
+    enabledFeatures ? `${enabledFeatures},${featureName}` : featureName,
+  );
+}
+
+if (process.platform === 'win32' || process.platform === 'darwin') {
+  appendChromiumFeature('ReleaseVideoSourceProviderIfNotInUse');
+}
+
+// macOS: GPU 加速优化，解决 Intel Mac + AMD 独显在 Retina 屏幕下的渲染卡顿
+if (process.platform === 'darwin' && process.arch === 'x64') {
+  app.commandLine.appendSwitch('ignore-gpu-blocklist');
+  app.commandLine.appendSwitch('use-angle', 'gl');
+  app.commandLine.appendSwitch('enable-gpu-rasterization');
+}
+
+const store = new Store({ projectName: 'Folia' });
+const transcodeService = createTranscodeService({
+  app,
+  protocol,
+  net: electronNet,
+  onCacheWrite: pruneMediaCache,
+});
+// KuGou credentials stay inside the main process and are encrypted lazily after Electron is ready.
+// The bridge refuses Linux's plaintext `basic_text` fallback and degrades to an in-memory session.
+const kugouApiBridge = createKugouApiBridge({ store, safeStorage });
+const bodianMediaPolicy = createBodianMediaPolicy();
+const bodianApiBridge = createBodianApiBridge({ store, safeStorage,
+  onAudioSource: url => bodianMediaPolicy.register(url),
+  requestFactory: (options, onResponse) => {
+    const request = electronNet.request(options);
+    request.on('response', onResponse);
+    return request;
+  },
+});
+const qqAuthSessionRepository = createQqAuthSessionRepository({ store, safeStorage });
+// AI API keys are sealed with safeStorage instead of sitting in config.json as plaintext, and never
+// leave the main process: the renderer only sees AI_API_KEYS_CONFIGURED (#586).
+const aiCredentials = createAiCredentialStore({ store, safeStorage });
+
+// --- Desktop wallpaper mode (Wayland layer-shell via windowtolayer / X11 desktop window) ---
+// Settings keys follow the existing electron-store key/value chain; values are normalized here in
+// the main process so stale or dirty stored values never reach the windowtolayer CLI.
+const WALLPAPER_MODE_SETTING_KEY = 'wallpaper_mode';
+// Windows-only helper switches; both default to on (missing = enabled).
+const WALLPAPER_FORWARD_MOUSE_SETTING_KEY = 'wallpaper_forward_mouse';
+const WALLPAPER_ZGUARD_SETTING_KEY = 'wallpaper_zguard';
+// macOS-only: auto-hide the Dock while a wallpaper session is active. Hiding only ever applies to a
+// bottom-edge Dock (side Docks stay untouched); the on/off switch is the override — turning it off
+// disables even a bottom Dock. Exiting wallpaper mode or quitting restores the user's original Dock
+// state either way.
+const WALLPAPER_MAC_AUTOHIDE_DOCK_SETTING_KEY = 'wallpaper_mac_autohide_dock';
+
+// Thin wrappers over electron/wallpaperWatchdog.cjs so the call sites across the file keep their
+// existing signatures while the predicates stay a single source of truth in the module.
+function isWallpaperModeEnabled() {
+  return wallpaperWatchdogModule.isWallpaperModeEnabled(store);
+}
+
+// Wallpaper mode ships only where the window can be sunk into a desktop layer
+// (X11/Wayland/Windows/macOS desktop-level sink); tray/settings surfaces gate on this.
+function isWallpaperModeSupportedPlatform() {
+  return process.platform === 'linux' || process.platform === 'win32' || process.platform === 'darwin';
+}
+
+// X11 wallpaper mode: the main window is a _NET_WM_WINDOW_TYPE_DESKTOP window. It shares the
+// desktop layer with the KDE desktop window, and because desktop windows are rendered unredirected
+// there is no composited backdrop behind them. Click-through is therefore unavailable there: it
+// would let clicks reach the KDE desktop window, which KWin then raises above Folia (both are
+// desktop-type, the topmost wins), covering the wallpaper.
+function isX11WallpaperMode() {
+  return wallpaperWatchdogModule.isX11WallpaperMode({
+    platform: process.platform,
+    env: process.env,
+    store,
+  });
+}
+
+// The wrapped child keeps FOLIA_WRAPPED_BY_WINDOWTOLAYER=1; it must never wrap itself again.
+function isWallpaperWrapped() {

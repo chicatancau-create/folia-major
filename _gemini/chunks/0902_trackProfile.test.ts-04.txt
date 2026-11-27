@@ -1,0 +1,76 @@
+                samples[start + index] += level * (1 - index / length)
+                    * Math.sin((2 * Math.PI * hz * index) / RATE);
+            }
+        }
+        return samples;
+    };
+
+    /** Distance to the nearest line of a grid, which is a distance on a circle. */
+    const offBy = (offset: number, target: number, bar: number) => {
+        const gap = ((offset - target) % bar + bar) % bar;
+        return Math.min(gap, bar - gap);
+    };
+
+    it('reads the head bar line off the head instead of walking one back from the end', async () => {
+        // Four minutes at 128, dead steady - no ritardando, nothing exotic. The whole-track answer
+        // is still wrong here, and that is the point: it is anchored on the last beat in the file
+        // and folded back to zero through a period known to about a thousandth, so its error is
+        // whatever a thousandth of the track's length comes to. Measured across this same groove at
+        // 60s, 150s and 240s it went 0.10s, 0.24s, 0.38s - four fifths of a beat by the end, on the
+        // one number the incoming side of every transition is entered on.
+        const profile = await analyseTrack(groove(240, 128, 0.6), RATE);
+        const beat = 60 / profile!.bpm!;
+
+        expect(profile!.headDownbeatOffset).not.toBeNull();
+        const head = offBy(profile!.headDownbeatOffset!, 0.6, beat * profile!.beatsPerBar);
+        // A quarter beat is the loosest this can be and still mean anything; the head reading comes
+        // in at about a sixth of one, and it does not grow with the track.
+        expect(head).toBeLessThan(beat / 4);
+        expect(head).toBeLessThan(offBy(profile!.downbeatOffset!, 0.6, beat * profile!.beatsPerBar));
+    }, 30000);
+
+    it('has nothing to say about a head with no bar line in it', async () => {
+        expect((await analyseTrack(join(silence(0.5), tone(40, 220), silence(0.5)), RATE))!
+            .headDownbeatOffset).toBeNull();
+    });
+});
+
+describe('analyseTrack', () => {
+    it('finds the silence at each end without being told what silence is', () => {
+        // The threshold is relative to the track's own peak: an absolute dBFS floor would call a
+        // quiet master silent from end to end.
+        return analyseTrack(join(silence(1), tone(6, 220), silence(1)), RATE).then(profile => {
+            expect(profile).not.toBeNull();
+            expect(profile!.duration).toBeCloseTo(8, 1);
+            expect(profile!.leadIn).toBeGreaterThan(0.8);
+            expect(profile!.leadIn).toBeLessThan(1.1);
+            expect(profile!.leadOut).toBeGreaterThan(0.8);
+            expect(profile!.leadOut).toBeLessThan(1.1);
+        });
+    });
+
+    it('calls a track that runs at one level from end to end hot at both ends', async () => {
+        const profile = await analyseTrack(tone(8, 220), RATE);
+        expect(profile!.startsHot).toBe(true);
+        expect(profile!.endsHot).toBe(true);
+        expect(profile!.outroSlope).toBeCloseTo(0, 1);
+    });
+
+    it('sees a fade-out as a fade-out', async () => {
+        const fading = tone(12, 220);
+        const from = Math.round(4 * RATE);
+        for (let index = from; index < fading.length; index += 1) {
+            fading[index] *= 1 - (index - from) / (fading.length - from);
+        }
+        const profile = await analyseTrack(fading, RATE);
+        expect(profile!.endsHot).toBe(false);
+        // Steep enough that the chooser reads it as produced rather than as a musical ending.
+        expect(profile!.outroSlope).toBeLessThan(-1.5);
+    });
+
+    it('reads the tempo off a click track', async () => {
+        // 120 BPM: one impulse every half second.
+        const clicks = new Float32Array(24 * RATE);
+        for (let beat = 0; beat * 0.5 < 24; beat += 1) {
+            const at = Math.round(beat * 0.5 * RATE);
+            for (let index = 0; index < 220 && at + index < clicks.length; index += 1) {

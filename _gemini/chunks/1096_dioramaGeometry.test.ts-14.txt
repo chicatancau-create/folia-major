@@ -1,0 +1,72 @@
+            worstRise = Math.max(worstRise, energy - minSoFar);
+        }
+        expect(worstRise).toBe(0);
+    });
+
+    it('settles every unit back to exactly its base colour, bounded in time', () => {
+        // The old floor was 0.35 + 0.25 * lineProgress, released only when a LINE-level gate dropped, so
+        // a finished word never reached its own base colour and the line un-tinted all at once.
+        for (const unit of units) {
+            expect(resolveGradientEnergy(unit.endTime + 2.15, unit)).toBe(0);
+            expect(resolveGradientEnergy(unit.endTime + 60, unit)).toBe(0);
+        }
+    });
+
+    it('runs 出现 / 保持 / 衰减 for each unit off its OWN timing', () => {
+        const unit = units[3];
+        expect(resolveGradientEnergy(unit.startTime - 0.01, unit)).toBe(0);       // 未唱: untouched
+        expect(resolveGradientEnergy(unit.startTime + 0.75, unit)).toBeCloseTo(0.5, 5); // 出现
+        expect(resolveGradientEnergy(unit.endTime, unit)).toBe(1);                // peak
+        expect(resolveGradientEnergy(unit.endTime + 0.2, unit)).toBe(1);          // 保持
+        const decaying = resolveGradientEnergy(unit.endTime + 1.0, unit);
+        expect(decaying).toBeGreaterThan(0);
+        expect(decaying).toBeLessThan(1);                                          // 衰减
+    });
+
+    it('is monotonic: rises only while sung, falls only after', () => {
+        const unit = units[2];
+        const rise = sample(unit, unit.startTime, unit.endTime);
+        for (let i = 1; i < rise.length; i += 1) {
+            expect(rise[i].energy).toBeGreaterThanOrEqual(rise[i - 1].energy - 1e-9);
+        }
+        const fall = sample(unit, unit.endTime, unit.endTime + 4);
+        for (let i = 1; i < fall.length; i += 1) {
+            expect(fall[i].energy).toBeLessThanOrEqual(fall[i - 1].energy + 1e-9);
+        }
+    });
+
+    it('holds still while paused and recomputes from the clock alone after a seek', () => {
+        // Purity is what buys both. The gate this replaced was an envelope advanced by real frame delta,
+        // so with the clock frozen at a pause it kept fading the tint for seconds (measured 1.0 -> 0.008
+        // over 3 paused seconds). And with no accumulated state there is nothing a seek can leave stale:
+        // scrubbing anywhere yields the same value as playing there.
+        const unit = units[1];
+        const paused = 3.1;
+        for (let i = 0; i < 240; i += 1) {
+            expect(resolveGradientEnergy(paused, unit)).toBe(resolveGradientEnergy(paused, unit));
+        }
+        for (const now of [0, 1.7, 3.4, 6.9, 12, 50]) {
+            expect(resolveGradientEnergy(now, unit)).toBe(resolveGradientEnergy(now, unit));
+        }
+        // Seeking BACK to before the unit was sung must give a clean, untinted word - not a leftover.
+        expect(resolveGradientEnergy(0.2, unit)).toBe(0);
+    });
+
+    it('never lets one unit\'s wake depend on how long the line or its neighbours are', () => {
+        // Same unit timing, wildly different line context: identical energy. This is the property the
+        // line-progress term broke.
+        const shortLineUnit = { startTime: 4, endTime: 5.5 };
+        const longLineUnit = { startTime: 4, endTime: 5.5 };
+        for (const now of [4.5, 5.5, 6.0, 7.0, 8.0]) {
+            expect(resolveGradientEnergy(now, shortLineUnit)).toBe(resolveGradientEnergy(now, longLineUnit));
+        }
+    });
+
+    it('survives a zero-length unit without dividing by zero', () => {
+        // Timelines do emit these: buildLineGraphemeTimeline gives gap graphemes startTime === endTime.
+        const degenerate = { startTime: 2, endTime: 2 };
+        for (const now of [1.9, 2, 2.0001, 2.5, 10]) {
+            expect(Number.isFinite(resolveGradientEnergy(now, degenerate))).toBe(true);
+        }
+        expect(resolveGradientEnergy(1.9, degenerate)).toBe(0);   // unsung
+        expect(resolveGradientEnergy(2, degenerate)).toBe(0);     // the start instant is not yet sung

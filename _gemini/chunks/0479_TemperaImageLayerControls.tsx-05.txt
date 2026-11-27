@@ -1,0 +1,82 @@
+            && !window.confirm(t('options.temperaImportConfirmReplace', {
+                defaultValue: '替换导入会先清空当前 {{count}} 张图片，确定继续？',
+                count: draft.layerImages.length,
+            }))) {
+            return;
+        }
+
+        const abortController = new AbortController();
+        activeWriteAbortRef.current = abortController;
+        setBusy('importing');
+        try {
+            const result = await readTemperaImageArchiveFile(file, {
+                existing: mode === 'append' ? draft.layerImages : [],
+                signal: abortController.signal,
+            });
+            if (abortController.signal.aborted || !isMountedRef.current) {
+                await Promise.all(result.layerImages.map(image => (
+                    clearTemperaLayerImage(image.id).catch(() => undefined)
+                )));
+                return;
+            }
+            // A backup that yields nothing is a failure the user has to hear about, but there are
+            // two very different reasons for it: a pool that was already full when the zip landed
+            // (every entry was counted as left out) and a zip that simply held no picture worth
+            // restoring. Saying "no usable image" for the first would send the user looking for a
+            // better backup when the fix is to make room.
+            if (result.layerImages.length === 0) {
+                console.warn('[Tempera] canvas image pool import added nothing', {
+                    file: file.name,
+                    skipped: result.skipped,
+                    truncated: result.truncated,
+                });
+                // `truncated > 0` picks the wording - the cap is a "make room" problem, missing
+                // bytes a "bad backup" one - but the count is every row that failed to land.
+                const notAdded = result.skipped + result.truncated;
+                setStatusMessage({
+                    type: 'error',
+                    text: result.truncated > 0
+                        ? t('options.temperaPoolImportNotAdded', {
+                            defaultValue: '未导入 {{count}} 张图片',
+                            count: notAdded,
+                        })
+                        : (t('options.temperaPoolImportEmpty') || '这份备份里没有可用的图片'),
+                });
+                return;
+            }
+
+            if (mode === 'replace') {
+                // Old files stay intact until the new draft is committed. This makes replacing
+                // transactional across the React boundary too: an outer unmount can abandon the
+                // draft without breaking the live tuning's existing ids.
+                setRemovedIds(current => Array.from(new Set([
+                    ...current,
+                    ...draft.layerImages.map(image => image.id),
+                ])));
+            }
+
+            // Only the pool travels in the zip: depth and frequency are pool-wide tuning the user
+            // is looking at, and restoring a backup must not move them.
+            setDraft(current => ({
+                ...current,
+                layerImages: (mode === 'append' ? current.layerImages : []).concat(result.layerImages),
+            }));
+
+            // `skipped` is manifest rows whose bytes are missing and `truncated` entries the cap
+            // refused - disjoint, so together they are every backup row that did not land.
+            reportPoolResult(
+                'import',
+                result.layerImages.length,
+                result.skipped + result.truncated,
+                {
+                    file: file.name,
+                    mode,
+                    skipped: result.skipped,
+                    truncated: result.truncated,
+                },
+            );
+        } catch (error) {
+            if ((error as Error)?.name === 'AbortError') return;
+            console.error('[Tempera] canvas image pool import failed:', error);
+            setStatusMessage({
+                type: 'error',

@@ -1,0 +1,96 @@
+            opacity: tuning.echo,
+            keywords,
+        })
+        : null;
+    graphics.addChild(
+        field.view,
+        ...(echo ? [echo.view] : []),
+        ...(starfall ? [starfall.view] : []),
+        lineArtHolder,
+        iconHolder,
+        motes.view,
+    );
+    graphics.filterArea = new pixi.Rectangle(-overscan, -overscan, width + overscan * 2, height + overscan * 2);
+
+    // 素材插入层
+    const mid = new pixi.Container();
+
+    // 文字组。第 i 行成为当前行时，用它所在镜头的排版（不在任何镜头里的行跟随前一个镜头）。
+    const typographyOfLine = lumiereTypographyOfLine(shots);
+    const window = createLyricWindow(pixi, {
+        width,
+        height,
+        lines: options.lines,
+        font: resolveThemeFontStack(options.theme),
+        weight: resolveThemeFontWeight(options.theme, 500),
+        resolution: options.resolution,
+        region: {
+            cx: lead.region.cx * aspect,
+            cy: lead.region.cy,
+            w: lead.region.w * aspect,
+            h: lead.region.h,
+        },
+        heroPx: lead.heroSize * height,
+        neighbors: tuning.windowNeighbors,
+        typography: options.typography ?? lead.typography,
+        typographyOf: options.typography ? undefined : typographyOfLine,
+        decay: { ...lead.decay, strength: lead.decay.strength * tuning.decay },
+        alwaysFly: tuning.trails,
+        seed: options.seed,
+        sprites,
+        letterSpacing: 0.04,
+        keywords,
+    });
+    // 十字爆闪在字的下面（字压在光上才读得清），与字共用文字组的 bloom。只在声明了 burst 的镜头覆盖的行里引爆。
+    const burstTriggers = shots.flatMap((shot, shotIndex) => {
+        const spec: BurstSpec | null = shot.profile.burst ?? null;
+        if (!spec) return [];
+        const covered = new Set(shot.lines);
+        const color = mixRgb(palette.light, spec.tint, 0.85);
+        return planBursts(
+            spec,
+            options.lines.map((_, lineIndex) => ({ glyphs: covered.has(lineIndex) ? window.glyphTimes(lineIndex) : [] })),
+            `${options.seed}:${shotIndex}`,
+        ).map(trigger => {
+            // 落在关键字上的十字用关键字的颜色。
+            const keyword = window.glyphKeyword(trigger.lineIndex, trigger.glyphIndex);
+            return { ...trigger, size: trigger.size * spec.size, color: keyword ? keywordBurstColor(color, palette.light, keyword) : color };
+        });
+    }).sort((a, b) => a.time - b.time);
+    const burst = burstTriggers.length > 0 ? createCrossBurst(pixi, { sprites }) : null;
+    const text = new pixi.Container();
+    if (burst) text.addChild(burst.view);
+    text.addChild(window.view);
+
+    // 前景
+    const front = new pixi.Container();
+    let frontMotes: MotesLayer | null = null;
+    if (lead.front && tuning.frontBokeh && !tuning.textOnly) {
+        frontMotes = createMotes(pixi, {
+            width, height, seed: `${options.seed}:front`, texture: sprites.bokeh, spec: lead.front,
+        });
+        front.addChild(frontMotes.view);
+    }
+
+    stage.addChild(graphics, mid, text, front);
+    // 仅显示歌词文字：图形组整个不画（光束只在 CPU 上算，给字定明暗）。
+    graphics.renderable = !tuning.textOnly;
+
+    const bloomOf = (preset: BloomPreset, multiplier: number, padding: number): BloomFilter => createBloomFilter(pixi, {
+        ...preset,
+        strength: preset.strength * multiplier,
+        padding,
+        tint: [1, 1, 1],
+    });
+    const graphicsBloom = bloomOf(LUMIERE_BLOOM.graphics, tuning.bloom, 0);
+    const textBloom = bloomOf(LUMIERE_BLOOM.text, tuning.textBloom, 0);
+    // 文字组的 bloom 区域必须固定在画面上：不给 filterArea 时 Pixi 每帧按内容包围盒取区域（取整到像素），
+    // 字一动，降采样金字塔的网格原点与纹理尺寸就跟着跳，1/32 级的光晕相对字来回错位，看起来一直在抖。
+    // 给一块远大于画面的区域，经运镜变换后被视口裁剪，结果每帧都正好是整个视口。区域已覆盖全画面，所以不再加 padding。
+    text.filterArea = new pixi.Rectangle(-width, -height, width * 3, height * 3);
+    graphics.filters = tuning.bloom > 0 ? [graphicsBloom] : [];
+    text.filters = tuning.textBloom > 0 ? [textBloom] : [];
+
+    const lightHex = hexOf(palette.light);
+    const rest: TransformParams = { x: width / 2, y: height / 2, pivotX: width / 2, pivotY: height / 2, scale: 1, rotation: 0 };
+

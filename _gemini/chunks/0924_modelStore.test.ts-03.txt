@@ -1,0 +1,86 @@
+    // interpreter in it some of the time, so "the folder is there" would report installed on a
+    // download that never finished. The staging name is what keeps that from being reachable.
+    it('leaves no runtime directory behind when the archive does not verify', async () => {
+        serve = { down: 'wrong', up: 'wrong' };
+
+        const result = await makeStore().download('runtime');
+
+        expect(result.ok).toBe(false);
+        expect(readdirSync(downloadDir)).toEqual([]);
+    });
+
+    // The listener's own copy off a netdisk. Unpacked where it lies, and NOT consumed: the file is
+    // theirs, they may want it for another machine, and installing must not take it away.
+    it('installs an archive the listener already has without eating it', async () => {
+        const carried = path.join(elsewhere, 'runtime (1).zip');
+        writeFileSync(carried, archiveBytes);
+
+        const found = await makeStore().scan([elsewhere]);
+        expect(found.found.map((hit: { name: string }) => hit.name)).toContain('runtime');
+
+        const result = await makeStore().installLocal('runtime', carried);
+
+        expect(result.ok).toBe(true);
+        expect(existsSync(path.join(downloadDir, 'runtime', ...RUNTIME_EXE.split('/')))).toBe(true);
+        expect(existsSync(carried)).toBe(true);
+    });
+});
+
+describe('finding a model already on the machine', () => {
+    // The netdisk route in one test. Browsers and netdisk clients rename downloads, so matching on
+    // filename would miss the exact case this feature exists for.
+    it('recognises the weights under a completely different name', async () => {
+        writeFileSync(path.join(elsewhere, 'beat_this (1).onnx.download'), goodBytes);
+
+        const { found } = await makeStore().scan([elsewhere]);
+
+        expect(found).toHaveLength(1);
+        expect(found[0]).toMatchObject({ name: model.name });
+        expect(path.basename(found[0].path)).toBe('beat_this (1).onnx.download');
+    });
+
+    it('is not fooled by a wrong file wearing the right name', async () => {
+        writeFileSync(path.join(elsewhere, model.file), wrongBytes);
+
+        expect((await makeStore().scan([elsewhere])).found).toEqual([]);
+    });
+
+    it('looks one level down, which is where a netdisk client puts things', async () => {
+        const nested = path.join(elsewhere, 'BaiduNetdiskDownload');
+        mkdirSync(nested);
+        writeFileSync(path.join(nested, 'anything.bin'), goodBytes);
+
+        expect((await makeStore().scan([elsewhere])).found).toHaveLength(1);
+    });
+
+    it('installs by copying, so the listener keeps their own download', async () => {
+        const source = path.join(elsewhere, 'downloaded.onnx');
+        writeFileSync(source, goodBytes);
+
+        const result = await makeStore().installLocal(model.name, source);
+
+        expect(result.ok).toBe(true);
+        expect(existsSync(source)).toBe(true);
+        expect(sha256(readFileSync(installed()))).toBe(model.sha256);
+    });
+
+    it('refuses to install a file that is not this model', async () => {
+        const source = path.join(elsewhere, 'wrong.onnx');
+        writeFileSync(source, wrongBytes);
+
+        const result = await makeStore().installLocal(model.name, source);
+
+        expect(result.ok).toBe(false);
+        expect(readdirSync(downloadDir)).toEqual([]);
+    });
+
+    // Nothing missing, so nothing is walked - not one stat. The runtime has to be installed too
+    // for that to hold: the scan looks for whatever is absent, and it is absent one entry at a time.
+    it('does not go looking once everything is already installed', async () => {
+        writeFileSync(installed(), goodBytes);
+        const exe = path.join(downloadDir, 'runtime', ...RUNTIME_EXE.split('/'));
+        mkdirSync(path.dirname(exe), { recursive: true });
+        writeFileSync(exe, 'not really python');
+        writeFileSync(path.join(elsewhere, 'spare.onnx'), goodBytes);
+
+        expect(await makeStore().scan([elsewhere])).toEqual({ found: [], scanned: 0 });

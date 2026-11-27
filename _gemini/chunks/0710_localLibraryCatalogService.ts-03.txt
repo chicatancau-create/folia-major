@@ -1,0 +1,62 @@
+  deletedAssignments: LocalLibraryAssignment[],
+  remainingAssignments: LocalLibraryAssignment[],
+  entities: LocalLibraryEntity[],
+): string[] => {
+  const { entitiesById } = buildLocalLibraryIndex(entities);
+  const resolveEntityId = (entityId: string) => followEntityRedirect(entityId, entitiesById) || entityId;
+  const affectedEntityIds = new Set(
+    deletedAssignments.flatMap(getAssignmentEntityIds).map(resolveEntityId),
+  );
+  const referencedEntityIds = new Set(
+    remainingAssignments.flatMap(getAssignmentEntityIds).map(resolveEntityId),
+  );
+
+  return entities
+    .filter(entity => {
+      const resolvedId = resolveEntityId(entity.id);
+      return affectedEntityIds.has(resolvedId) && !referencedEntityIds.has(resolvedId);
+    })
+    .map(entity => entity.id);
+};
+
+// Deletes songs and assignments atomically, then removes only entity families with no remaining members.
+const deleteSongRecords = async (songIds: string[]): Promise<void> => {
+  const uniqueSongIds = Array.from(new Set(songIds));
+  if (uniqueSongIds.length === 0) return;
+  let deletedCoverAssetIds: string[] = [];
+
+  await appDatabase.transaction(
+    'rw',
+    [
+      appDatabase.local_music,
+      appDatabase.local_library_entities,
+      appDatabase.local_library_assignments,
+    ],
+    async () => {
+      const deletedSongIdSet = new Set(uniqueSongIds);
+      const [deletedSongs, deletedAssignments, assignments, entities] = await Promise.all([
+        appDatabase.local_music.bulkGet(uniqueSongIds),
+        appDatabase.local_library_assignments.bulkGet(uniqueSongIds),
+        appDatabase.local_library_assignments.toArray(),
+        appDatabase.local_library_entities.toArray(),
+      ]);
+      const orphanedEntityIds = collectOrphanedEntityIds(
+        deletedAssignments.filter((assignment): assignment is LocalLibraryAssignment => Boolean(assignment)),
+        assignments.filter(assignment => !deletedSongIdSet.has(assignment.songId)),
+        entities,
+      );
+      deletedCoverAssetIds = deletedSongs.flatMap(song => song?.localCoverAssetId ? [song.localCoverAssetId] : []);
+
+      await Promise.all([
+        appDatabase.local_music.bulkDelete(uniqueSongIds),
+        appDatabase.local_library_assignments.bulkDelete(uniqueSongIds),
+        appDatabase.local_library_entities.bulkDelete(orphanedEntityIds),
+      ]);
+    },
+  );
+  await deleteUnreferencedLocalCoverAssets(deletedCoverAssetIds);
+};
+
+export const deleteSongAssignment = async (songId: string): Promise<void> => deleteSongRecords([songId]);
+
+export const deleteSongAssignments = async (songIds: string[]): Promise<void> => deleteSongRecords(songIds);

@@ -1,0 +1,62 @@
+        expect(files).toEqual(expect.arrayContaining(['src/components/app/Home.tsx', 'src/library/app/GridViewOverlayHost.tsx']));
+        expect(offenders).toEqual([]);
+    });
+
+    it('keeps the account host suite-agnostic: it resolves the account surface through the registry (A5)', () => {
+        // 登录弹窗、确认框与它们的展示组件属于渲染 account surface 的那套 suite；宿主只经 registry 解析，
+        // 不 import 任何组件（包括通用对话框与 provider 图标）。
+        const HOST = 'src/library/app/LibraryAccountHost.tsx';
+        const specifiers = allSpecifiersOf(HOST).map(specifier => resolveSpecifier(HOST, specifier));
+        expect(specifiers).toContain('src/library/registry');
+        expect(specifiers.filter(target => /^src\/(components|assets)\//.test(target) || target === 'framer-motion')).toEqual([]);
+    });
+
+    it('keeps the registry to discovery: only core contracts, pure rules and React types', () => {
+        const offenders = offendersOf(['src/library/registry.ts'], target => (
+            !/^(react|src\/library\/core\/(contracts|model)\/)/.test(target)
+        ), allSpecifiersOf);
+        expect(offenders).toEqual([]);
+    });
+
+    it('keeps the directory rules in core: the grid holds no copy of search, batch or visibility', () => {
+        expect(MODEL).toEqual(expect.arrayContaining([
+            `${CORE}/model/directoryBatch.ts`,
+            `${CORE}/model/directorySearch.ts`,
+            `${CORE}/model/directoryVisibility.ts`,
+        ]));
+        // 旧位置不留转发文件：网格直接用 core 的纯规则（契约旧名 GridMapItem / GridMapBatch* 在 GridMap.tsx 里是别名）。
+        expect(listSources('src/library/suites/grid/directory').filter(file => (
+            /\/(gridMapBatch|gridMapSearch|gridItemVisibility)\.ts$/.test(file)
+        ))).toEqual([]);
+        // 隐藏表只有一个持有者：core 的隐藏 store（网格滑条与 GridMap 都经它读写）。
+        expect(listSources('src').filter(file => read(file).includes("'hidden_grid_playlists'")))
+            .toEqual([`${CORE}/state/useHiddenCollectionsStore.ts`]);
+    });
+
+    it('keeps the home orchestration in core: the grid home views call no library or Navidrome service', () => {
+        // P3.3：来源 / 页签、在线首页数据、导入、Navidrome 概览、文件夹树都在 core（model / services / bindings），
+        // 网格的首页视图只做展示（omni 只剩 Grid3D 的二维码登录与账户切换在用）。
+        const HOME_VIEWS = ['Grid3D.tsx', 'LocalGrid3DView.tsx', 'NavidromeGrid3DView.tsx'].map(name => `src/library/suites/grid/home/${name}`);
+        const offenders = offendersOf(HOME_VIEWS, target => (
+            /^src\/services\/(localMusicService|localPlaylistFileService|localLibraryDirectoryTree|localLibraryAvailability|navidromeService)$/.test(target)
+            || /^src\/hooks\/useLocalLibraryCatalog$/.test(target)
+        ), allSpecifiersOf);
+        expect(offenders).toEqual([]);
+        expect(listSources('src/library/suites/grid/home').filter(file => /\/(localGrid3DModel|useNavidromeGridLibrary)\.ts$/.test(file))).toEqual([]);
+        // Navidrome section 记忆只有一个持有者：core 的 store。
+        expect(listSources('src').filter(file => read(file).includes("'folia_navidrome_last_section'")))
+            .toEqual([`${CORE}/state/useNavidromeHomeSectionStore.ts`]);
+    });
+
+    it('keeps the artist data in core: the grid artist page loads nothing itself', () => {
+        // P4.1：歌手页的数据是宿主持有的歌手资源（core/services/artistResource），本地歌手由宿主的 catalog 派生；
+        // 网格歌手页不再自己调 omni / Navidrome，也不再自带第二个本地曲库 catalog。
+        const ARTIST_VIEWS = listSources('src/library/suites/grid/artist');
+        const offenders = offendersOf(ARTIST_VIEWS, target => (
+            /^src\/services\/(onlineMusic\/omni|navidromeService|localCoverAssetUrl|playbackAdapters)$/.test(target)
+            || /^src\/hooks\/useLocalLibraryCatalog$/.test(target)
+        ), allSpecifiersOf);
+        expect(ARTIST_VIEWS).toContain('src/library/suites/grid/artist/ArtistGridView.tsx');
+        expect(offenders).toEqual([]);
+        // 歌手资源同样只用注入的上游：默认装配集中在 artistResourceDeps。
+        expect(importsOf(`${CORE}/services/artistResource.ts`)

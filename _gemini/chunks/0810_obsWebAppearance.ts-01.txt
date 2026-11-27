@@ -1,0 +1,82 @@
+import type { SubtitleContentMode, Theme, VisualizerMode } from '../types';
+import type { VisualizerTuningBundle } from '../components/visualizer/tuningRegistry';
+import type { VisualizerBackgroundConfig } from '../components/visualizer/backgrounds/definition';
+// OBS 覆盖层不加载 mods（initModVisualizers 需要 Electron 桥接，web 上是 no-op），
+// 所以短码里的模式只可能是内建的。
+import { DEFAULT_VISUALIZER_MODE, isBuiltinVisualizerMode } from '../types/visualizerModes';
+import { decompressConfig } from './appearanceCodec';
+import type { ObsAiConfig } from '../services/gemini';
+import { getWebAiProvider } from '../services/runtimeConfig';
+
+// src/utils/obsWebAppearance.ts
+// Parse the OBS URL params (including the appearance cfg shortcode) into the appearance
+// props consumed by ObsWebSourceApp. cfg reuses the app's compressConfig/decompressConfig
+// (the appearance source of truth); with no cfg it falls back to renderer defaults + a
+// cover-color theme. Note decompressConfig emits store field names, so this maps them to
+// VisualizerRenderer prop names (e.g. visualizerMode -> mode).
+
+// How the copied link asks the overlay to resolve its theme: burn in the cfg theme, derive a
+// builtin palette per song, or regenerate one per song with AI.
+export type ObsThemeMode = 'static' | 'builtin' | 'ai';
+
+// Whitelist read: an absent or hand-mangled value is null, i.e. "no mode stated", never an error.
+const readObsThemeMode = (params: URLSearchParams): ObsThemeMode | null => {
+  const value = params.get('obsTheme');
+  return value === 'static' || value === 'builtin' || value === 'ai' ? value : null;
+};
+
+export interface ObsWebParams {
+  host: string;
+  cfg: string | null;
+  isDaylight: boolean;
+  transparent: boolean;
+  visualizer: string; // single-mode override (empty = use the cfg's mode)
+  themeMode: ObsThemeMode | null; // null = link predates the marker; infer from cfg instead
+}
+
+export interface ObsWebAppearance {
+  mode: VisualizerMode;
+  isDaylight: boolean;
+  transparent: boolean;
+  theme: Theme | null; // cfg theme (side picked by daylight); null -> shell uses cover colors
+  visualizerTunings?: VisualizerTuningBundle;
+  visualizerOpacity?: number;
+  lyricsFontScale?: number;
+  subtitleFontScale?: number;
+  lyricsFontWeight?: number | null;
+  staticMode?: boolean;
+  hideTranslationSubtitle?: boolean;
+  showSubtitleTranslation?: boolean;
+  subtitleContentMode?: SubtitleContentMode;
+  subtitleOverlayBackground?: boolean;
+  subtitleUpcomingLyricsBlur?: boolean;
+  subtitleOverlayOpacity?: number;
+  showHarmonySubtitle?: boolean;
+  harmonySubtitleBackground?: boolean;
+  // Font stack (raw store fields; overlaid onto the theme in ObsWebSourceApp so fonts match the
+  // main window). Only a system custom font's family transfers (uploaded fonts do not).
+  lyricsFontStyle?: Theme['fontStyle'];
+  lyricsCustomFontFamily?: string | null;
+  lyricsFontFallbackFamilies?: string[];
+  subtitleFontInheritsLyrics?: boolean;
+  subtitleFontStyle?: Theme['fontStyle'];
+  subtitleFontWeight?: number | null;
+  subtitleFontFamily?: string | null;
+  subtitleFontFallbackFamilies?: string[];
+  background: VisualizerBackgroundConfig;
+}
+
+export function parseObsWebParams(search: string): ObsWebParams {
+  const params = new URLSearchParams(search);
+  return {
+    // Sanitize host to host:port characters only; an untrusted '#'/space would otherwise
+    // produce a malformed ws:// URL that throws in the WebSocket constructor.
+    host: (params.get('host')?.trim() || '').replace(/[^\w.\-:[\]]/g, ''),
+    cfg: params.get('cfg'),
+    // OBS overlay defaults to the dark theme; only daylight=1 picks the light side.
+    isDaylight: params.get('daylight') === '1',
+    // Absent and transparent=0 both show the opaque theme background — matching the
+    // transparent-player-background toggle's default (off); only transparent=1 makes it transparent.
+    transparent: params.get('transparent') === '1',
+    visualizer: params.get('visualizer')?.trim() || '',
+    themeMode: readObsThemeMode(params),

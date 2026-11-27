@@ -1,0 +1,81 @@
+        expect(result.skipped).toEqual([{ songKey: 'online:netease:2', label: undefined, reason: 'pureMusic' }]);
+    });
+
+    it('prefers the provider-prefixed entry over a legacy NetEase one', async () => {
+        serveCache([
+            entry('lyric_online:netease:5', lyrics('current')),
+            entry('lyric_5', lyrics('legacy')),
+        ]);
+        const result = await collectOnlineLyrics();
+        expect(result.entries).toHaveLength(1);
+        expect(result.entries[0].lyrics.lines[0].fullText).toBe('current');
+    });
+
+    it('ignores legacy state keys, which playback never reads', async () => {
+        serveCache([
+            entry('lyric_online:netease:6', lyrics('shown by playback')),
+            entry('lyric_online:netease:6_state', { lyricsSource: 'online', hasOnlineOverride: false }),
+            entry('lyric_6_state', { lyricsSource: 'online', hasOnlineOverride: true, onlineOverrideLyrics: null }),
+            entry('lyric_cloud_6_state', { lyricsSource: 'imported', importedLyrics: lyrics('stale import') }),
+        ]);
+        const result = await collectOnlineLyrics();
+        expect(result.skipped).toEqual([]);
+        expect(result.entries[0].lyrics.lines[0].fullText).toBe('shown by playback');
+        expect(result.entries[0].source).toBe('online');
+    });
+
+    it('keys the offset by the song id the sidecar recorded, not the cache key', async () => {
+        serveCache([
+            entry('lyric_online:qq:songMid', lyrics('qq')),
+            entry('lyric_online:qq:songMid_meta', { title: 'T', artist: 'A', songId: 12345 }),
+        ]);
+        const [collected] = (await collectOnlineLyrics()).entries;
+        expect(collected.offsetKey).toBe(12345);
+        expect(collected.song).not.toHaveProperty('songId');
+    });
+
+    it('trusts a recorded instrumental verdict the way playback does', async () => {
+        serveCache([
+            entry('lyric_online:netease:7', lyrics('纯音乐，请欣赏')),
+            entry('lyric_online:netease:7_state', { lyricsSource: 'online', hasOnlineOverride: true, onlineOverrideLyrics: lyrics('纯音乐，请欣赏'), matchedIsPureMusic: false }),
+        ]);
+        const result = await collectOnlineLyrics();
+        expect(result.entries).toHaveLength(1);
+        expect(result.skipped).toEqual([]);
+    });
+
+    it('does not take names from the lyrics\' own [ti:] tag', async () => {
+        serveCache([entry('lyric_online:netease:8', lyrics('x', { title: 'Tag Title' }))]);
+        const [collected] = (await collectOnlineLyrics()).entries;
+        expect(collected.song.title).toBeUndefined();
+    });
+
+    it('does not export lyrics that are nothing but interludes', async () => {
+        serveCache([entry('lyric_online:netease:9', { lines: [{ startTime: 0.5, endTime: 3, fullText: '......', words: [] }] })]);
+        const result = await collectOnlineLyrics();
+        expect(result.entries).toEqual([]);
+        expect(result.skipped).toEqual([expect.objectContaining({ songKey: 'online:netease:9', reason: 'noLyrics' })]);
+    });
+
+    it('lets a failed cache read surface instead of reporting nothing to export', async () => {
+        cacheEntriesMock.mockRejectedValue(new Error('IndexedDB unavailable'));
+        await expect(collectOnlineLyrics()).rejects.toThrow('IndexedDB unavailable');
+    });
+});
+
+describe('resolveExportMetadata', () => {
+    const base = (songKey: string, mediaId: string) => ({
+        songKey,
+        lyrics: lyrics('x'),
+        source: 'online' as const,
+        song: { key: songKey },
+        providerRef: { providerId: 'netease', mediaId },
+    });
+
+    it('uses cached song lists before asking the provider', async () => {
+        serveCache([
+            entry('last_queue', [{ id: 7, name: 'Cached Name', artists: [{ id: 1, name: 'Cached Artist' }], album: { id: 0, name: '' }, durationMs: 0 }]),
+        ]);
+
+        const [resolved] = await resolveExportMetadata([base('online:netease:7', '7')], { resolveOnline: true });
+

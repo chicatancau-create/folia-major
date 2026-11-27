@@ -1,0 +1,77 @@
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
+import { PlayerState, type StatusMessage, type UnifiedSong } from '@/types';
+import { OnlineProviderError } from '@/types/onlineMusic';
+import type { OnlineAudioSourceResult, PlaybackFailureReason } from '@/types/playbackFailure';
+
+// test/unit/playback/onlinePlaybackStop.test.ts — exercise the queue's error branch without a browser or network.
+
+const stateSetters = vi.hoisted(() => [] as Mock[]);
+// 按调用顺序在多次“渲染”（多次调用 controller()）之间保留 ref，和 React 一样。
+const hookRefs = vi.hoisted(() => ({ list: [] as { current: unknown }[], index: 0 }));
+
+vi.mock('react', () => ({
+    useCallback: (callback: unknown) => callback,
+    useMemo: (factory: () => unknown) => factory(),
+    useRef: (current: unknown) => (hookRefs.list[hookRefs.index++] ??= { current }),
+    // 记下每个 useState 的 setter：替代版本弹窗只能从这里观察到。
+    useState: (value: unknown) => {
+        const setter = vi.fn();
+        stateSetters.push(setter);
+        return [value, setter];
+    },
+    useEffect: vi.fn(),
+}));
+vi.mock('react-i18next', () => ({
+    initReactI18next: { type: '3rdParty', init: vi.fn() },
+    useTranslation: () => ({ t: (key: string) => key }),
+}));
+vi.mock('@/stores/usePlaybackStore', async importOriginal => {
+    const actual = await importOriginal<typeof import('@/stores/usePlaybackStore')>();
+    return { ...actual, usePlaybackStore: Object.assign(
+        (selector: (state: unknown) => unknown) => selector(actual.usePlaybackStore.getState()), actual.usePlaybackStore) };
+});
+vi.mock('@/stores/useAudioSettingsStore', () => ({
+    useAudioSettingsStore: (selector: (state: unknown) => unknown) => selector({ audioQuality: 'high', loopMode: 'all' }),
+}));
+vi.mock('@/stores/useSearchNavigationStore', () => ({
+    useSearchNavigationStore: (selector: (state: unknown) => unknown) => selector({}),
+}));
+vi.mock('@/services/hostExtensionHooks', () => ({ hasBeforePlayHook: () => false }));
+vi.mock('@/services/onlineMusic/omni', () => ({ omni: { canPlaySong: () => true } }));
+vi.mock('@/services/onlineMusic/songAvailability', () => ({
+    isSongUnavailable: vi.fn(() => false),
+    getSongReplacement: vi.fn(async () => null),
+}));
+vi.mock('@/services/onlineMusic/resourceCache', () => ({
+    hasCachedSongAudio: async () => null,
+    getCachedSongCoverUrl: vi.fn(async () => null),
+}));
+vi.mock('@/services/prefetchService', () => ({
+    getPrefetchedData: () => null,
+    prefetchNearbySongs: vi.fn(),
+    invalidateAndRefetch: vi.fn(),
+    refreshPrefetchAfterQueueEdit: vi.fn(),
+}));
+vi.mock('@/services/onlinePlayback', () => ({
+    loadOnlineSongAudioSource: vi.fn(),
+    applyOnlineAudioSourceMetadata: (song: unknown) => song,
+    loadOnlineSongLyrics: vi.fn(async () => undefined),
+}));
+vi.mock('@/utils/onlineLyricsState', () => ({ loadOnlineLyricsState: vi.fn(async () => null) }));
+
+const { useEffect } = await import('react');
+const { usePlaybackQueueController } = await import('@/hooks/usePlaybackQueueController');
+const { usePlaybackStore } = await import('@/stores/usePlaybackStore');
+const { useStatusMessageStore } = await import('@/stores/useStatusMessageStore');
+const { loadOnlineSongAudioSource } = await import('@/services/onlinePlayback');
+const { getSongReplacement, isSongUnavailable } = await import('@/services/onlineMusic/songAvailability');
+const { loadOnlineLyricsState } = await import('@/utils/onlineLyricsState');
+const { getCachedSongCoverUrl } = await import('@/services/onlineMusic/resourceCache');
+const { getPlaybackSongKey } = await import('@/utils/appPlaybackGuards');
+
+const makeSong = (id: string): UnifiedSong => ({
+    id, name: `Song ${id}`, artists: [], album: { id: '', name: '' }, durationMs: 1000,
+    sourceRef: { kind: 'online', providerId: 'bodian', mediaId: id },
+});
+const songs: UnifiedSong[] = ['1', '2', '3'].map(makeSong);
+const loader = vi.mocked(loadOnlineSongAudioSource);

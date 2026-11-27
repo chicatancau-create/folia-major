@@ -1,0 +1,110 @@
+import { describe, expect, it } from 'vitest';
+import { createRequire } from 'module';
+import { FOLIUM_VERSION as CLIENT_FOLIUM_VERSION } from '@/mods/folium/contract';
+
+// test/unit/mod-system/manifest.test.ts
+// Focused unit coverage for the pure manifest validation and dependency
+// resolution helpers of the mod loader. No Electron imports are involved.
+
+const require = createRequire(import.meta.url);
+const {
+    validateManifest,
+    resolveLoadOrder,
+    resolveLoadPlan,
+    satisfiesRange,
+    satisfiesHostRange,
+    parseDependency,
+    FOLIUM_VERSION,
+} = require('../../../electron/modSystem/manifest.cjs');
+
+const validManifest = {
+    folium: 1,
+    id: 'transparent-mov-export',
+    name: 'Transparent MOV Export',
+    version: '1.0.0',
+    main: 'index.cjs',
+    depends: [],
+    permissions: ['render.export'],
+};
+
+describe('validateManifest', () => {
+    it('accepts a minimal valid manifest and normalizes defaults', () => {
+        const result = validateManifest(validManifest);
+        expect(result.ok).toBe(true);
+        if (result.ok) {
+            expect(result.value.author).toBeNull();
+            expect(result.value.folium).toBe(1);
+            expect(result.value.client).toBeNull();
+            expect(result.value.experimental).toEqual([]);
+            expect(result.value.embedOrigins).toEqual([]);
+            expect(result.value.folia).toBeNull();
+        }
+    });
+
+    it('rejects a missing id', () => {
+        const result = validateManifest({ ...validManifest, id: undefined });
+        expect(result.ok).toBe(false);
+        if (!result.ok) {
+            expect(result.errors.join()).toContain('mod.id');
+        }
+    });
+
+    it('rejects an id with invalid characters', () => {
+        const result = validateManifest({ ...validManifest, id: 'Bad Id!' });
+        expect(result.ok).toBe(false);
+    });
+
+    it('rejects a non-semver version', () => {
+        const result = validateManifest({ ...validManifest, version: 'one-point-oh' });
+        expect(result.ok).toBe(false);
+    });
+
+    it('rejects an unsupported folium version', () => {
+        const result = validateManifest({ ...validManifest, folium: 2 });
+        expect(result.ok).toBe(false);
+        if (!result.ok) {
+            expect(result.errors.join()).toContain('folium');
+        }
+    });
+
+    it('rejects a main path that escapes the mod directory', () => {
+        const result = validateManifest({ ...validManifest, main: '../index.cjs' });
+        expect(result.ok).toBe(false);
+    });
+
+    it('rejects unknown permissions (fail closed)', () => {
+        const result = validateManifest({ ...validManifest, permissions: ['raw-domain-access'] });
+        expect(result.ok).toBe(false);
+        if (!result.ok) {
+            expect(result.errors.join()).toContain('permission');
+        }
+    });
+
+    it('rejects duplicate permissions', () => {
+        const result = validateManifest({ ...validManifest, permissions: ['render.export', 'render.export'] });
+        expect(result.ok).toBe(false);
+    });
+});
+
+describe('parseDependency / satisfiesRange', () => {
+    it('parses a bare id dependency', () => {
+        expect(parseDependency('base-mod')).toEqual({ ok: true, id: 'base-mod', range: null });
+    });
+
+    it('parses a caret range dependency', () => {
+        expect(parseDependency('base-mod@^1.2.3')).toEqual({ ok: true, id: 'base-mod', range: '^1.2.3' });
+    });
+
+    it('rejects an unsupported range operator', () => {
+        expect(parseDependency('base-mod@~1.2.3').ok).toBe(false);
+    });
+
+    it('matches caret ranges within the same major', () => {
+        expect(satisfiesRange('1.4.0', '^1.2.3')).toBe(true);
+        expect(satisfiesRange('1.2.3', '^1.2.3')).toBe(true);
+        expect(satisfiesRange('2.0.0', '^1.2.3')).toBe(false);
+        expect(satisfiesRange('1.1.9', '^1.2.3')).toBe(false);
+    });
+
+    it('treats a wildcard as always satisfied', () => {
+        expect(satisfiesRange('0.0.1', '*')).toBe(true);

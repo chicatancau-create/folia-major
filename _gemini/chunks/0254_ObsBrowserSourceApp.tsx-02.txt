@@ -1,0 +1,94 @@
+                // as if they were in a 1920x1080 screen, while natively maintaining 4K text rasterization.
+                try {
+                    Object.defineProperty(window, 'devicePixelRatio', { get: () => scale, configurable: true });
+                    Object.defineProperty(window, 'innerWidth', { get: () => realWidth / scale, configurable: true });
+                    Object.defineProperty(window, 'innerHeight', { get: () => realHeight / scale, configurable: true });
+                } catch {
+                    // Ignore
+                }
+                
+                // Force an event so any visualizer that caches window dimensions updates to the mocked size
+                if (scale > 1.0) {
+                    window.dispatchEvent(new Event('resize'));
+                }
+            } finally {
+                isHandlingResize = false;
+            }
+        };
+        handleResize();
+
+        window.addEventListener('resize', handleResize);
+        return () => window.removeEventListener('resize', handleResize);
+    }, []);
+
+    useEffect(() => {
+        const eventSource = new EventSource(buildEventSourceUrl());
+
+        eventSource.onopen = () => setConnected(true);
+        eventSource.onerror = () => setConnected(false);
+        eventSource.addEventListener('config', event => {
+            const nextConfig = JSON.parse((event as MessageEvent).data) as ObsBrowserSourceConfig;
+            const nextSignature = buildObsBrowserSourceConfigSignature(nextConfig);
+            if (nextSignature === configSignatureRef.current) return;
+            configSignatureRef.current = nextSignature;
+            setConfig(nextConfig);
+        });
+        eventSource.addEventListener('clock', event => {
+            const nextClock = JSON.parse((event as MessageEvent).data) as ObsBrowserSourceClock;
+            clockRef.current = nextClock;
+            setPlaybackState(prev => (
+                prev === nextClock.playerState ? prev : nextClock.playerState
+            ));
+        });
+        eventSource.addEventListener('audio', event => {
+            const nextAudio = JSON.parse((event as MessageEvent).data) as ObsBrowserSourceAudio;
+            audioPower.set(nextAudio.audioPower);
+            bass.set(nextAudio.bands.bass);
+            lowMid.set(nextAudio.bands.lowMid);
+            mid.set(nextAudio.bands.mid);
+            vocal.set(nextAudio.bands.vocal);
+            treble.set(nextAudio.bands.treble);
+            spectrum.set(new Uint8Array(nextAudio.spectrum));
+        });
+
+        return () => {
+            eventSource.close();
+        };
+    }, [audioPower, bass, lowMid, mid, spectrum, treble, vocal]);
+
+    useEffect(() => {
+        let frameId = 0;
+        const tick = () => {
+            const lyricTime = resolveObsBrowserSourceClockTime(clockRef.current);
+            
+            currentTime.set(lyricTime);
+
+            const lines = configRef.current?.lyrics?.lines ?? [];
+            const nextLineIndex = lines.length > 0 ? findLatestActiveLineIndex(lines, lyricTime) : -1;
+            if (nextLineIndex !== currentLineIndexRef.current) {
+                currentLineIndexRef.current = nextLineIndex;
+                setCurrentLineIndex(nextLineIndex);
+            }
+
+            frameId = window.requestAnimationFrame(tick);
+        };
+
+        frameId = window.requestAnimationFrame(tick);
+        return () => window.cancelAnimationFrame(frameId);
+    }, [currentTime]);
+
+    if (!config) {
+        return (
+            <div className="h-screen w-screen bg-transparent grid place-items-center text-white/70 text-sm">
+                {connected ? t('obs.waitingForPlayback', 'Waiting for Folia playback') : t('obs.connecting', 'Connecting to Folia')}
+            </div>
+        );
+    }
+
+    return (
+        <div
+            className="overflow-hidden"
+            style={{
+                width: obsDimensions.width,
+                height: obsDimensions.height,
+                zoom: obsScale,

@@ -1,0 +1,85 @@
+        intro: '设置分区、visualizer / background 设置、tunings 与命令参数共用 [FoliumParam](#foliumparam)。读到的值已合并默认值，写入按 schema 校验。',
+    },
+    DTOs: {
+        order: 8,
+        title: '数据结构',
+        intro: '歌词行与主题与内置 visualizer 收到的 `Line` / `Theme` 同名同义，是宿主投影出的冻结副本。',
+    },
+    Experimental: {
+        order: 9,
+        title: '实验接口',
+        intro: '需要在 `mod.json` 的 `experimental` 里选用，经 `folium.experimental[name]` 访问；任何 minor 版本都可能变化。',
+    },
+    Basics: {
+        order: 10,
+        title: '基础类型',
+        intro: '',
+    },
+};
+
+const anchorOf = (name) => name.toLowerCase();
+
+const escapeCell = (value) => value.replace(/\|/g, '\\|').replace(/\n+/g, ' ');
+
+/* Folium type names mentioned in `text`, excluding `self`, that the reference documents. */
+const referencedTypes = (text, known, self) => [...new Set(text.match(/\bFolium[A-Z]\w*/g) ?? [])]
+    .filter((name) => name !== self && known.has(name));
+
+const renderReferences = (names) => (names.length > 0
+    ? `\n相关：${names.map((name) => `[${name}](#${anchorOf(name)})`).join(' · ')}\n`
+    : '');
+
+const renderItem = (item, known) => {
+    const lines = [`### ${item.name}`, ''];
+    if (item.doc) lines.push(item.doc, '');
+    if (item.kind === 'interface') {
+        const signature = `interface ${item.header}`;
+        if (signature !== `interface ${item.name}`) lines.push('```ts', signature, '```', '');
+        if (item.members.length > 0) {
+            lines.push('| 成员 | 类型 | 说明 |', '| --- | --- | --- |');
+            for (const member of item.members) {
+                const name = `${member.readonly ? 'readonly ' : ''}${member.name}${member.optional ? '?' : ''}${member.method ? '()' : ''}`;
+                lines.push(`| \`${escapeCell(name)}\` | \`${escapeCell(member.type)}\` | ${escapeCell(member.doc)} |`);
+            }
+        }
+        const text = [item.header, ...item.members.map((member) => member.type)].join(' ');
+        lines.push(renderReferences(referencedTypes(text, known, item.name)));
+    } else {
+        lines.push('```ts', item.source, '```');
+        lines.push(renderReferences(referencedTypes(item.source, known, item.name)));
+    }
+    return lines.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd();
+};
+
+/* The main (Node) entry API: plain JS in electron/modSystem/modApi.cjs, documented by hand. */
+const MAIN_ENTRY_API = `## main 入口（Node）
+
+\`mod.json\` 的 \`main\` 指向一个 \`.cjs\` / \`.js\` 文件，导出 \`activate(api)\`，在主进程运行，拥有完整 Node.js 权限。
+\`api\` 由 \`electron/modSystem/modApi.cjs\` 创建：
+
+\`\`\`js
+module.exports = function activate(api) {
+  api.rpc.handle('export', async (spec) => api.render.exportVideo(spec));
+  return () => { /* 可选：模组停用时清理 */ };
+};
+\`\`\`
+
+| 成员 | 说明 |
+| --- | --- |
+| \`api.manifest\` | 冻结的清单副本 |
+| \`api.host\` | \`{ folium: { major, minor }, folia }\`，与客户端的 \`folium.host\` 相同 |
+| \`api.log.info / warn / error(message, details?)\` | 写入模组日志；\`error\` 会显示在模组面板 |
+| \`api.storage.data.get / set / has / delete / keys\` | 异步；需要 \`filesystem.data\`；与客户端 \`folium.storage\` 共用同一个数据文件（上限 1 MB） |
+| \`api.lifecycle.onDeactivate(fn)\` | 模组被停用、重载或应用退出时调用；\`activate\` 返回的函数效果相同 |
+| \`api.runtime.getPlaybackSnapshot()\` | 当前播放状态的 [FoliumPlaybackSnapshot](#foliumplaybacksnapshot)，渲染端尚未推送时为 \`null\`；需要 \`runtime.playback\` |
+| \`api.rpc.handle(name, fn)\` | 注册客户端 \`folium.rpc.call(name, ...args)\` 调用的函数；名称匹配 \`/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/\`，参数与返回值需可 JSON 序列化 |
+| \`api.render.exportVideo(spec)\` | 按当前歌曲、动画模式与参数导出透明视频；需要 \`render.export\` 与 ffmpeg |
+| \`api.experimental\` | 预留，目前为空 |
+`;
+
+/* The whole reference as markdown. */
+export const renderApiDocs = (contractText) => {
+    const sections = parseContract(contractText)
+        .map((section) => ({ ...section, info: SECTION_INFO[section.title] ?? { order: 99, title: section.title, intro: '' } }))
+        .sort((left, right) => left.info.order - right.info.order);
+    const known = new Set(sections.flatMap((section) => section.items.map((item) => item.name)));

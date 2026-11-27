@@ -1,0 +1,96 @@
+/// The desktop "raising" happens asynchronously on Explorer's side, hence the retries.
+unsafe fn probe_raised_worker_w() -> Option<HWND> {
+    let progman = find_progman()?;
+    let has_defview = FindWindowExA(Some(progman), None, s!("SHELLDLL_DefView"), None).is_ok();
+    if !has_defview {
+        return None;
+    }
+    let mut attempts = 0;
+    loop {
+        if let Ok(worker_w) = FindWindowExA(Some(progman), None, s!("WorkerW"), None) {
+            return Some(worker_w);
+        }
+        if attempts >= PROBE_RETRY_COUNT {
+            return None;
+        }
+        attempts += 1;
+        std::thread::sleep(std::time::Duration::from_millis(PROBE_RETRY_DELAY_MS));
+    }
+}
+
+/// Probes both architectures in order (classic first, raised second).
+pub unsafe fn detect_worker_w() -> Option<(HWND, AttachMode)> {
+    if let Some(worker_w) = probe_classic_worker_w() {
+        return Some((worker_w, AttachMode::Classic));
+    }
+    if let Some(worker_w) = probe_raised_worker_w() {
+        return Some((worker_w, AttachMode::Raised));
+    }
+    None
+}
+
+/// Applies the child-friendly style set Seelen uses: mark as child window (required by
+/// SetParent semantics) and drop styles that interfere with a wallpaper window.
+unsafe fn normalize_styles(hwnd: HWND) {
+    let style = WINDOW_STYLE(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32);
+    let style = (style | WS_CHILDWINDOW) & !WS_CLIPSIBLINGS;
+    SetWindowLongPtrW(hwnd, GWL_STYLE, style.0 as isize);
+
+    let ex_style = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
+    let ex_style = ex_style & !WS_EX_ACCEPTFILES & !WS_EX_APPWINDOW & !WS_EX_WINDOWEDGE;
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style.0 as isize);
+}
+
+/// Restores the style bits the normalize step touched so the window behaves as a normal
+/// top-level window again after detach.
+unsafe fn restore_styles(hwnd: HWND) {
+    let style = WINDOW_STYLE(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32);
+    // tao (Electron) frameless windows are WS_POPUP based; WS_CHILDWINDOW must go.
+    let ws_popup = WINDOW_STYLE(0x8000_0000);
+    let style = (style & !WS_CHILDWINDOW) | ws_popup;
+    SetWindowLongPtrW(hwnd, GWL_STYLE, style.0 as isize);
+
+    let ex_style = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
+    let ex_style = ex_style | WS_EX_APPWINDOW | WS_EX_WINDOWEDGE;
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style.0 as isize);
+}
+
+/// A WorkerW window that can host the wallpaper, with the architecture it belongs to.
+type WorkerCandidate = (HWND, AttachMode);
+
+// Enumeration payload: the candidates found so far plus the architecture the current pass is
+// scanning (top-level = classic, Progman children = raised).
+struct WorkerScan {
+    collected: Vec<WorkerCandidate>,
+    mode: AttachMode,
+}
+
+/// True when `window` is a WorkerW and not the icon layer. The icon layer (a WorkerW hosting
+/// `SHELLDLL_DefView`) must stay *above* the wallpaper, so it is never a host candidate.
+unsafe fn is_wallpaper_worker(window: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+
+    let mut class = [0u16; 32];
+    let length = GetClassNameW(window, &mut class);
+    if length == 0 || String::from_utf16_lossy(&class[..length as usize]) != "WorkerW" {
+        return false;
+    }
+    FindWindowExA(Some(window), None, s!("SHELLDLL_DefView"), None).is_err()
+}
+
+unsafe extern "system" fn collect_worker(window: HWND, data: LPARAM) -> BOOL {
+    unsafe {
+        if is_wallpaper_worker(window) {
+            let scan = &mut *(data.0 as *mut WorkerScan);
+            scan.collected.push((window, scan.mode));
+        }
+    }
+    BOOL(1) // keep enumerating
+}
+
+/// Every WorkerW the wallpaper could be parented into, with the architecture it belongs to:
+/// top-level ones (classic: the sibling layer behind the icons) and Progman's children (raised
+/// desktop, Windows 11 24H2+).
+unsafe fn collect_wallpaper_workers() -> Vec<WorkerCandidate> {
+    use windows::Win32::UI::WindowsAndMessaging::EnumChildWindows;
+

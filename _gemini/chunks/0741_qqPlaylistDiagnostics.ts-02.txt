@@ -1,0 +1,81 @@
+ * 这里刻意吞掉 `OnlineProviderError` 而不是让它冒泡：探针的价值就在于展示被拒收时的
+ * `code` / `subcode`，`cause` 里挂的正是被拒的那个节点。
+ */
+export const probeQqPlaylistDetail = async (disstid: string): Promise<QqPlaylistDetailProbe> => {
+    const id = String(disstid).trim();
+    try {
+        const response = await requestQq<any>('song_list_detail', { disstid: id });
+        const body = response?.response;
+        const cdlist = Array.isArray(body?.cdlist) ? body.cdlist : [];
+        const detail = cdlist[0];
+        const songlist = Array.isArray(detail?.songlist) ? detail.songlist : undefined;
+        const total = Number(detail?.total_song_num ?? detail?.songnum);
+        return {
+            disstid: id,
+            ok: Boolean(detail && typeof detail === 'object'),
+            code: Number(body?.code),
+            subcode: Number(body?.subcode),
+            ...(typeof body?.message === 'string' && body.message ? { message: body.message } : {}),
+            cdlistLength: cdlist.length,
+            ...(songlist === undefined ? {} : { songlistLength: songlist.length }),
+            ...(Number.isFinite(total) ? { totalSongNum: total } : {}),
+            ...(typeof detail?.dissname === 'string' ? { dissName: detail.dissname } : {}),
+            ...(Number.isFinite(Number(detail?.dir_show)) ? { dirShow: Number(detail.dir_show) } : {}),
+            ...(detail?.disstid === undefined ? {} : { echoedDisstid: String(detail.disstid) }),
+            ...songSample(songlist?.[0]),
+        };
+    } catch (error) {
+        const node = error instanceof OnlineProviderError ? error.cause as any : undefined;
+        return {
+            disstid: id,
+            ok: false,
+            ...(Number.isFinite(Number(node?.code)) ? { code: Number(node.code) } : {}),
+            ...(Number.isFinite(Number(node?.subcode)) ? { subcode: Number(node.subcode) } : {}),
+            ...(typeof node?.message === 'string' && node.message ? { message: node.message } : {}),
+            error: error instanceof Error ? error.message : String(error),
+        };
+    }
+};
+
+
+/**
+ * 走 `qqProvider.catalog.getPlaylistTracks`，也就是应用点开歌单时真正跑的那条路径。
+ *
+ * transport 能拿到 songlist 但界面是空的时候，答案只可能在这一段：要么 provider 自己返回了
+ * 空页，要么它返回了条目而问题在更上层。探针把两者分开。
+ */
+export const probeQqPlaylistTracks = async (
+    entry: QqPlaylistProbeEntry,
+    limit = 150,
+): Promise<QqPlaylistTracksProbe> => {
+    const requestedId = entry.normalizedId;
+    try {
+        const page = await qqProvider.catalog!.getPlaylistTracks!(
+            entry.collection.id,
+            limit,
+            0,
+            entry.collection,
+        );
+        const first = page.items[0];
+        return {
+            requestedId,
+            itemCount: page.items.length,
+            ...(page.total === undefined ? {} : { total: page.total }),
+            hasMore: page.hasMore,
+            nextOffset: page.nextOffset,
+            ...(first === undefined ? {} : {
+                firstItem: {
+                    id: first.id,
+                    name: first.name,
+                    qqMid: first.qqMid,
+                    durationMs: first.durationMs,
+                    artists: first.artists.map(artist => artist.name),
+                    albumName: first.album?.name,
+                    mediaId: first.sourceRef?.kind === 'online' ? first.sourceRef.mediaId : undefined,
+                },
+            }),
+        };
+    } catch (error) {
+        return { requestedId, error: error instanceof Error ? error.message : String(error) };
+    }
+};

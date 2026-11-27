@@ -1,0 +1,89 @@
+        // 退出批量模式：清掉选择和目录过滤，翻回无限拼贴
+        state.selected.clear();
+        layer.query = '';
+        seamInput.value = '';
+        syncLocalMode();
+    }
+    flipSeamContent(renderSeam);
+    await tweenSeam(layer.seamTarget, 340);
+}
+async function back() {
+    if (cur() && cur().panelOpen && !busy) { await closePanel(); return; }
+    if (state.stack.length <= 1 || busy) return;
+    const leaving = cur(), parent = state.stack[state.stack.length - 2];
+    if (parent.mode === 'finite') {
+        // 选项可能已切换（遮挡/断开），父层按当时的锚点重算 slot 顺序
+        if (parent.orderCut !== orderSig()) { parent.order = computeOrder(parent.anchor, parent.items.length, parent.seamTarget, parent); parent.positions = null; }
+        assignFinite(parent);
+        tweenCam(parent.savedCam || parent.anchor, 380);
+    } else if (parent.savedCam) tweenCam(parent.savedCam, 380);
+    const style = leaving.kind === 'search' && parent.kind === 'home' ? 'inplace' : opts.pushMode;
+    await enterLayer(() => state.stack.pop(), seamPoint(), style);
+    // 返回时键盘焦点回到当初被点的那张（正式实现用 core 会话的 focusedEntryKey 按条目 key 恢复）
+    if (parent.savedKb) { const sl = slotByKey(parent.savedKb); if (sl && contentFor(sl)) setKb(sl, { reveal: false }); }
+}
+// 换层的统一编排：A = 缝合拢→翻牌→缝裂开；B = 缝保持张开，缝里内容翻转；inplace = 只更新缝里的文字
+async function enterLayer(mutate, origin, style) {
+    busy = true;
+    const before = cur();
+    if (style === 'A' && state.seamW > 1) await tweenSeam(0, 200);
+    mutate();
+    const layer = cur();
+    layer.orderCut = orderSig();
+    const wallMs = flipWall(origin);
+    if (style === 'B' && before.seamTarget > 0 && layer.seamTarget > 0) flipSeamContent(renderSeam); else renderSeam();
+    if (style === 'A') { await sleep(Math.min(260, wallMs * .45)); }
+    await tweenSeam(layer.seamTarget, 360);
+    settleCamera();
+    updateChrome();
+    busy = false;
+}
+async function switchTab(tab) {
+    if (busy || tab === homeTab) return;
+    homeTab = tab;
+    const layer = cur();
+    state.selected.clear();
+    layer.query = '';
+    layer.panelOpen = false;
+    layer.mode = 'infinite';
+    layer.items = homeLayer(tab).items;
+    layer.tab = tab;
+    swapWall();
+    renderSeam();
+    tweenSeam(layer.seamTarget, 300);
+}
+function onTileClick(rec, fact) {
+    const item = rec.item;
+    if (busy) return;
+    if (item) setKb(rec.slot, { reveal: false });
+    if (fact && focus && focus.key === rec.slot.key) { onFocusAction(fact, rec); return; }
+    if (!item) { clearFocus(); return; }
+    if (item.kind === 'track') {
+        if (!focus || focus.key !== rec.slot.key) setFocus(rec.slot);
+        return;
+    }
+    if (item.kind === 'folder' && isBatchMode()) { toggleSelection([item.key], !state.selected.has(item.key)); return; }
+    if (item.kind === 'playlist' || item.kind === 'album' || item.kind === 'folder') push(collectionLayer(item), rec.slot);
+    else if (item.kind === 'artist') push(artistLayer(item), rec.slot);
+    else if (item.kind === 'track') play(item);
+}
+// 聚焦卡上的操作。「立即播放」沿用 folia 的「播放后进入的视图」设置（usePlaybackEntryViewStore：player | lattice）
+function onFocusAction(fact, rec) {
+    const item = rec.item;
+    if (fact === 'play') {
+        play(item);
+        if (opts.entryView === 'lattice') openQueue();
+        else { $('fakeplayer').classList.add('open'); $('fpTitle').textContent = `${item.title} — ${item.artist}`; }
+    } else if (fact === 'enqueue') {
+        if (!state.queue.some(t => t.key === item.key)) state.queue = [...state.queue, item];
+        setContent(rec, item);
+        updateChrome();
+    } else if (fact === 'artist') {
+        const artist = allArtists.find(a => a.key === item.artistKey) || allArtists.find(a => a.title === item.artist);
+        if (artist) push(artistLayer(artist), rec.slot);
+    } else if (fact === 'album') {
+        const album = allAlbums.find(a => a.tracks.some(t => t.key === item.key || t.title === item.title)) || allAlbums.find(a => a.title === item.album);
+        if (album) push(collectionLayer(album), rec.slot);
+    }
+}
+function play(track) {

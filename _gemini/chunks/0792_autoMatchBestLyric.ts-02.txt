@@ -1,0 +1,87 @@
+            song,
+            details: calculateMatchScoreDetails(target, song)
+        }))
+        .sort((a, b) => b.details.score - a.details.score);
+
+    if (SHOULD_LOG_MATCH_DETAILS) {
+        for (const item of scored) {
+            console.log(
+                `[autoMatchBestLyric] ${source} candidate "${item.song.name}" score=${item.details.score} ` +
+                `(title=${item.details.titleMatched ? 'hit' : 'miss'}, artist=${item.details.artistMatched ? 'hit' : 'miss'}, ` +
+                `album=${item.details.albumMatched === null ? 'n/a' : (item.details.albumMatched ? 'hit' : 'miss')}, ` +
+                `duration=${item.details.durationMatched === null ? 'n/a' : (item.details.durationMatched ? 'hit' : 'miss')})`
+            );
+        }
+    }
+
+    const best = scored.find(item => isReliableCandidate(item.details)) ?? scored[0];
+    if (!best) {
+        return null;
+    }
+
+    console.log(`[autoMatchBestLyric] Best ${source} candidate: "${best.song.name}" score=${best.details.score}`);
+    if (!isReliableCandidate(best.details)) {
+        console.log(`[autoMatchBestLyric] Skipping ${source} candidate because title and identity fields did not match`);
+        return null;
+    }
+    if (best.details.score < AUTO_MATCH_MIN_SCORE) {
+        console.log(`[autoMatchBestLyric] Skipping ${source} candidate because score ${best.details.score} is below ${AUTO_MATCH_MIN_SCORE}`);
+        return null;
+    }
+
+    return best.song;
+}
+
+// Bounds slow remote providers so one source cannot block the whole automatic match.
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string, fallback: T): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+        return await Promise.race([
+            promise,
+            new Promise<T>((resolve) => {
+                timer = setTimeout(() => {
+                    console.warn(`[autoMatchBestLyric] ${label} timed out after ${timeoutMs}ms`);
+                    resolve(fallback);
+                }, timeoutMs);
+            })
+        ]);
+    } finally {
+        if (timer) {
+            clearTimeout(timer);
+        }
+    }
+}
+
+/**
+ * Searches and matches the best lyric across NetEase, AMLLDB, QQ Music, and Kugou Music.
+ * Source priority follows the configured preference, while word-by-word lyrics outrank line-by-line lyrics.
+ * A match is considered perfect if duration difference is <= 3s and title is matched.
+ * Returns the parsed lyrics and matching details, or null if no reliable match is found.
+ */
+export async function autoMatchBestLyric(
+    title: string,
+    artist: string,
+    durationMs: number,
+    options: AutoMatchBestLyricOptions = {}
+): Promise<AutoMatchBestLyricResult> {
+    const searchQuery = buildLyricSearchQuery(title, artist, options.album);
+    const normalizedDurationMs = normalizeLyricMatchDurationMs(durationMs);
+    console.log(`[autoMatchBestLyric] Initiating best lyric auto-match for "${searchQuery}" (Duration: ${normalizedDurationMs}ms)`);
+    const targetSong = { title, artist, album: options.album, durationMs: normalizedDurationMs };
+    const providerCandidate = options.providerCandidate ?? (options.neteaseCandidate ? {
+        providerId: 'netease' as const,
+        song: {
+            id: options.neteaseCandidate.id,
+            name: title,
+            artists: artist ? [{ id: 0, name: artist }] : [],
+            album: { id: 0, name: options.album || '' },
+            durationMs: normalizedDurationMs,
+            sourceRef: { kind: 'online' as const, providerId: 'netease', mediaId: String(options.neteaseCandidate.id) },
+        },
+        lyricsResult: {
+            lyrics: options.neteaseCandidate.lyrics,
+            isPureMusic: options.neteaseCandidate.isPureMusic ?? false,
+            chorusRanges: options.neteaseCandidate.chorusRanges ?? [],
+        },
+    } : undefined);
+    const activeProviderChorusRanges: NeteaseChorusRange[] = providerCandidate?.lyricsResult.chorusRanges ?? [];

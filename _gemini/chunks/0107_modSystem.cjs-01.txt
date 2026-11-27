@@ -1,0 +1,89 @@
+// electron/modSystem/modSystem.cjs
+// The Folium mod loader (Node side): discovers mods from the mods directories,
+// validates manifests, resolves dependencies, activates each mod's `main` entry
+// in a per-mod error boundary, and serves the renderer half (`client` entries,
+// rpc, storage) over IPC and the folia-mod:// protocol. Designed to fail per-mod
+// instead of crashing the host application.
+//
+// Trust model: a mod runs only after the user confirms it in a main-process
+// dialog, and that confirmation is bound to the mod's content digest. Mods run
+// with full Node privileges once enabled, so the confirmation is the security
+// boundary — it lives here rather than in the renderer precisely because a
+// loaded mod shares the renderer with the app UI and could otherwise drive its
+// own approval.
+//
+// Official signatures (modSignature.cjs) only label a mod as verified, unsigned
+// or invalid, in that dialog and in the mods panel. They never enable a mod or
+// skip the confirmation.
+
+'use strict';
+
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+const { dialog, ipcMain, protocol, shell } = require('electron');
+const Store = require('electron-store').default || require('electron-store');
+const { unzipSync } = require('fflate');
+
+const { FOLIUM_VERSION, validateManifest, resolveLoadPlan, satisfiesHostRange, parseDependency } = require('./manifest.cjs');
+const { computeModDigest, shortDigest } = require('./modDigest.cjs');
+const { verifyModSignature } = require('./modSignature.cjs');
+const { createModApi, createModDataStore, STORAGE_PERMISSION } = require('./modApi.cjs');
+const { createFileGrantStore } = require('./fileGrants.cjs');
+const { resolveFfmpeg, MODS_RUNTIME_DIR } = require('./ffmpeg.cjs');
+const { createExportService } = require('./exportService.cjs');
+const { attachModProtocolHandler } = require('./modProtocol.cjs');
+
+const SETTINGS_NAMESPACE = 'mods';
+const EXPORT_PERMISSION = 'render.export';
+const NET_FETCH_PERMISSION = 'net.fetch';
+
+// folium.net.fetch limits: a mod fetches small JSON/text, not downloads.
+const NET_FETCH_LIMITS = {
+    defaultTimeoutMs: 15000,
+    maxTimeoutMs: 60000,
+    maxBodyBytes: 5 * 1024 * 1024,
+    methods: new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD']),
+};
+
+// folium.ui.pickFile dialog filters.
+const PICK_FILE_FILTERS = {
+    video: [{ name: 'Video', extensions: ['mp4', 'm4v', 'webm', 'mov', 'mkv'] }],
+    audio: [{ name: 'Audio', extensions: ['mp3', 'm4a', 'flac', 'ogg', 'wav'] }],
+    image: [{ name: 'Image', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif'] }],
+    any: [],
+};
+
+// Staged installs and their rollback copies live under this directory inside
+// the user mods folder; discovery skips it (and every other dot-directory).
+const STAGING_DIRECTORY = '.staging';
+
+/*
+ * Install guards. A .zip is untrusted input: it is size-checked before it is
+ * read, entry-checked against its declared uncompressed sizes before anything
+ * is inflated, and checked again against the real inflated bytes. The caps
+ * match modDigest's, so anything installable is also verifiable.
+ */
+const INSTALL_LIMITS = {
+    maxArchiveBytes: 64 * 1024 * 1024,
+    maxEntries: 2000,
+    maxTotalBytes: 64 * 1024 * 1024,
+    maxFileBytes: 32 * 1024 * 1024,
+};
+
+// Native confirmation dialog copy. The main process cannot reach the renderer's
+// i18n bundle, so the three shipped locales are mirrored here like main.cjs's
+// own dialog strings.
+const TRUST_DIALOG_LOCALE = {
+    'zh-CN': {
+        title: '启用模组',
+        message: (name, id) => `确定要启用模组“${name}”（${id}）吗？`,
+        risk: '模组是第三方代码，未经官方安全审计。一旦启用，它将以应用的完整权限运行：可读写本地文件、访问网络、读取或修改任意应用设置（包括 AI 服务地址与密钥），并可在界面中执行代码。请仅启用你信任来源的模组。',
+        permissions: '声明的权限：',
+        noPermissions: '声明的权限：无',
+        location: '安装位置：',
+        fingerprint: '内容指纹：',
+        client: '界面代码：',
+        noClient: '界面代码：无',
+        experimental: '选用的实验接口：',
+        embedOrigins: '可嵌入的外部网页：',

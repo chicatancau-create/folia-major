@@ -1,0 +1,55 @@
+        document.addEventListener('visibilitychange', onHidden);
+        return () => document.removeEventListener('visibilitychange', onHidden);
+    }, []);
+
+    // 空闲预览：按面板上的选择挂一份（可以拖动、点磁贴）。
+    const previewJob = useMemo(() => makePreviewJob(preview.items, preview.look, preview.windows, preview.scenario), [preview]);
+    useEffect(() => { if (!busy) applyWallLook(previewJob); }, [busy, previewJob]);
+    const shown: ActiveJob | null = busy ? active : { job: previewJob, index: -1 };
+
+    // 宿主的遮挡通道：stage 报遮挡（实色档）时卸载 visualizer；stage 卸载时复位（与 App 的 useLibraryPlayerOcclusionStore 同语义）。
+    const onOcclusion = useCallback((occludes: boolean) => setOccluded(occludes), []);
+    useEffect(() => { if (!shown) setOccluded(false); }, [shown]);
+    const job = shown?.job ?? previewJob;
+    // 只有 solid 照真实应用卸载；solid-keep 同样报遮挡，但对照组故意不卸。
+    const showVisualizer = job.visualizer !== 'none' && (job.look !== 'solid' || !occluded);
+    const rows = useMemo(() => aggregateResults(results), [results]);
+
+    return (
+        <div className="bperf-root">
+            {showVisualizer && <PerfVisualizer mode={job.visualizer as VisualizerMode} quality={job.quality} showText={job.showText} />}
+            {covers && shown && (
+                <PerfStageHost
+                    key={`${shown.index}:${shown.job.items}:${shown.job.scenario}`}
+                    job={shown.job}
+                    covers={covers}
+                    counters={counters}
+                    onOcclusion={onOcclusion}
+                    onDriver={onDriver}
+                />
+            )}
+            <div className={`bperf-panel${busy ? ' is-collapsed' : ''}`}>
+                {busy ? (
+                    <output data-testid="bperf-status">{status.done + 1}/{status.total} {status.label}</output>
+                ) : (
+                    <>
+                        <h1>bravais 性能探针</h1>
+                        <p>真实 BravaisStage + 合成层描述；visualizer：{DEFAULTS.visualizer}（{DEFAULTS.quality}，showText {String(DEFAULTS.showText)}）；帧率限制 {String(DEFAULTS.fpsCap)}。每轮：挂载 → 预热 {DEFAULTS.warmupMs}ms → 运动 {DEFAULTS.seconds}s → 停稳 {DEFAULTS.settleMs}ms。保持页面前台、只开这一个探针页面。</p>
+                        <fieldset disabled={!covers}>
+                            <span>预览</span>
+                            <select value={preview.items} onChange={event => setPreview(current => ({ ...current, items: Number(event.target.value) }))}>
+                                {[...new Set([...DEFAULTS.items, 500, 5000])].map(value => <option key={value} value={value}>{value} 首</option>)}
+                            </select>
+                            <select value={preview.look} onChange={event => setPreview(current => ({ ...current, look: event.target.value as PerfLook }))}>
+                                {PERF_LOOKS.map(value => <option key={value} value={value}>{value}</option>)}
+                            </select>
+                            <select value={preview.windows} disabled={preview.look !== 'partial'} onChange={event => setPreview(current => ({ ...current, windows: Number(event.target.value) }))}>
+                                {[1, 2, 3, 4, 5, 6].map(value => <option key={value} value={value}>每块 {value} 窗</option>)}
+                            </select>
+                            <select value={preview.scenario} onChange={event => setPreview(current => ({ ...current, scenario: event.target.value as PerfScenario }))}>
+                                {PERF_SCENARIOS.map(value => <option key={value} value={value}>{value === 'tab' ? '首页层' : `集合层（${value}）`}</option>)}
+                            </select>
+                            <button type="button" onClick={() => void run()}>运行 URL 参数的矩阵（{buildPerfJobs(DEFAULTS).length} 轮）</button>
+                        </fieldset>
+                        <fieldset>
+                            <button type="button" disabled={!results.length} onClick={() => download(resultsRef.current)}>导出 JSON</button>

@@ -1,0 +1,87 @@
+"use strict";
+
+// shared/lyricSegmentationPrompt.cjs
+// Lyric word-segmentation prompt and response parser for Electron's CommonJS main process.
+// Mirrors shared/lyricSegmentationPrompt.mjs verbatim; the unit test asserts they agree.
+
+// The word boundary marker in the plain-text exchange format. Kept in sync with
+// SEGMENTATION_DELIMITER in src/utils/lyrics/lyricSegmentationRecord.ts.
+const SEGMENTATION_DELIMITER = '/';
+
+const SEGMENTATION_SCHEMA_NAME = 'lyric_word_segmentation';
+
+// Structured-output schema for the OpenAI path. Only `openai` itself accepts json_schema; every
+// other OpenAI-compatible provider gets `{ type: 'json_object' }` and is held to the same shape by
+// parseSegmentationResponse instead.
+const SEGMENTATION_JSON_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    lines: {
+      type: 'array',
+      items: { type: 'array', items: { type: 'string' } },
+    },
+  },
+  required: ['lines'],
+};
+
+// Gemini's schema dialect, which is not JSON Schema: uppercase type names, no additionalProperties.
+// The theme path has always sent one (getGeminiResponseSchema in main.cjs); segmentation shipped
+// without, on the assumption that responseMimeType alone was enough. It is not — with nothing
+// constraining the shape, the model repeats itself, and the same 12-line request was measured
+// returning 7KB, 14KB and 37KB on consecutive runs, with latency tracking output size (8s/16s/42s).
+const SEGMENTATION_GEMINI_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    lines: {
+      type: 'ARRAY',
+      description: 'One entry per input line, in order; each is that line split into words.',
+      items: {
+        type: 'ARRAY',
+        description: 'The segments of one lyric line, which concatenate back to it exactly.',
+        items: { type: 'STRING' },
+      },
+    },
+  },
+  required: ['lines'],
+};
+
+// Backstop for the same failure, and the ceiling the batch size is chosen against. Output runs at
+// roughly 18 tokens per line (measured: 150 lines -> 2707 tokens), so a 100-line batch lands near
+// 1800 and even a batch of unusually long lines stays well inside this.
+const SEGMENTATION_MAX_OUTPUT_TOKENS = 8192;
+
+/**
+ * The complete Gemini generationConfig for segmentation.
+ *
+ * `thinkingBudget: 0` is the load-bearing part. gemini-3-flash-preview is a thinking model, and on
+ * this task it spent ~1600 thinking tokens to produce a ~160 token answer — measured at 9.0s with
+ * thinking on versus 1.6s with it off, for byte-identical output. Splitting text at word
+ * boundaries is mechanical; there is nothing to reason about. This is scoped to segmentation and
+ * deliberately not applied to theme generation, which is a creative task.
+ *
+ * Valid because the endpoint pins a flash model; the pro models reject a zero budget.
+ */
+const SEGMENTATION_GEMINI_GENERATION_CONFIG = {
+  responseMimeType: 'application/json',
+  responseSchema: SEGMENTATION_GEMINI_SCHEMA,
+  maxOutputTokens: SEGMENTATION_MAX_OUTPUT_TOKENS,
+  thinkingConfig: { thinkingBudget: 0 },
+};
+
+/**
+ * How to ask an OpenAI-compatible endpoint not to think, in the order to try.
+ *
+ * There is no way to know what a user configured — the URL and model are free text, and they may
+ * point at OpenAI, DeepSeek, OpenRouter, Ollama, vLLM or anything else. So this is not a lookup
+ * table of providers; it is a ladder the client walks until something works, then remembers.
+ *
+ * Measured on deepseek-v4-flash: without any of this the model spent its entire token budget on
+ * reasoning and returned an empty answer after 52s; with `reasoning_effort: 'none'` it answers in
+ * ~1s. `reasoning_effort: 'minimal'` does not help — it still burns the whole budget.
+ *
+ * The last rung sends nothing and is the correct answer for a model that has no reasoning to
+ * disable, which is why the ladder always terminates.
+ */
+const REASONING_SUPPRESSION_ATTEMPTS = [
+  // OpenAI's own spelling, accepted by DeepSeek and a growing number of compatible servers.

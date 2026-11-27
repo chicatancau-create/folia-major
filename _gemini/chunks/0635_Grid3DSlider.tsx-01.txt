@@ -1,0 +1,109 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Disc } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import { formatGridMapFolderTitle } from '../../../../utils/gridMapFolderPath';
+import { getSizedCoverUrl } from '../../../../utils/coverUrl';
+import { useHomeLayoutSettingsStore } from '../../../../stores/useHomeLayoutSettingsStore';
+import { useReducedMotionFor } from '../../../../hooks/useReducedMotionFor';
+
+// src/library/suites/grid/home/Grid3DSlider.tsx
+// Controlled desktop Grid3D slider shared by Netease, local music, and Navidrome overview surfaces.
+
+export interface Grid3DSliderItem {
+    id: string | number;
+    name: React.ReactNode;
+    coverUrl?: string;
+    description?: string;
+    summary?: string;
+    trackCount?: number;
+    trackIds?: string[];
+    type?: string;
+    isVirtual?: boolean;
+}
+
+interface Grid3DSliderProps {
+    items: Grid3DSliderItem[];
+    focusedIndex: number;
+    onFocusedIndexChange: (index: number) => void;
+    onSelect: (item: Grid3DSliderItem, index: number) => void;
+    isInteractive?: boolean;
+    isLoading?: boolean;
+    emptyMessage?: string;
+    isDaylight: boolean;
+    hasFloatingPlayer?: boolean;
+}
+
+const compactDescription = (description?: string, maxLength = 72) => {
+    if (!description) return '';
+    const normalized = description.replace(/\s+/g, ' ').trim();
+    return normalized.length > maxLength ? `${normalized.substring(0, maxLength)}...` : normalized;
+};
+
+type Grid3DSliderTextItem = Pick<Grid3DSliderItem, 'type' | 'description' | 'summary'>
+    & Partial<Pick<Grid3DSliderItem, 'name' | 'isVirtual'>>;
+
+// 文件夹卡片的第二行 / 信息行显示文件夹路径（= 名称）。虚拟的「全部歌曲」没有真实路径，但同一个位置照样
+// 显示它的名称（「All Songs / 全部歌曲」），不退回描述「Folder / 本地」：这是一直以来的可见文字，
+// test/ui 的 local-library 截图基线锁着它。isVirtual 只用于语义判断（批量删除不按文件夹删它）。
+const getLocalFolderPath = (item: Grid3DSliderTextItem): string => (
+    item.type === 'folder' && typeof item.name === 'string'
+        ? item.name
+        : ''
+);
+
+export const getGrid3DSliderDisplayName = (
+    item: Pick<Grid3DSliderItem, 'name' | 'type' | 'isVirtual'>,
+): React.ReactNode => {
+    const folderPath = getLocalFolderPath(item);
+    return folderPath ? formatGridMapFolderTitle(folderPath) : item.name;
+};
+
+export const getGrid3DSliderSecondaryText = (
+    item: Grid3DSliderTextItem,
+): string => (
+    getLocalFolderPath(item)
+        || (item.type === 'playlist'
+        ? compactDescription(item.summary) || compactDescription(item.description)
+        : compactDescription(item.description) || compactDescription(item.summary))
+);
+
+export const getGrid3DSliderSummaryText = (
+    item: Pick<Grid3DSliderItem, 'type' | 'description' | 'summary'>,
+): string => {
+    const summary = compactDescription(item.summary);
+    return summary && summary !== getGrid3DSliderSecondaryText(item) ? summary : '';
+};
+
+const DISCRETE_WHEEL_PIXEL_THRESHOLD = 40;
+const DISCRETE_WHEEL_DISTANCE_MULTIPLIER = 3;
+const GRID3D_CARD_GAP = 48;
+export const GRID3D_WINDOW_RADIUS = 18;
+export const GRID3D_LEAP_CARDS = 4;
+const PROGRAMMATIC_SCROLL_SETTLE_PX = 3;
+const PROGRAMMATIC_SCROLL_TIMEOUT_MS = 600;
+const PROGRAMMATIC_SCROLL_IDLE_TIMEOUT_MS = 250;
+const WHEEL_SMOOTHING_SETTLE_DISTANCE = 0.5;
+const WHEEL_SMOOTHING_MIN_PROGRESS = 0.01;
+const WHEEL_SMOOTHING_MAX_DURATION_MS = 800;
+
+export interface Grid3DWheelInput {
+    delta: number;
+    isDiscreteMouseWheel: boolean;
+}
+
+// Normalizes browser wheel units while keeping high-frequency trackpad input on the direct-scroll path.
+export const resolveGrid3DWheelInput = (
+    deltaX: number,
+    deltaY: number,
+    deltaMode: number,
+    pageSize: number,
+): Grid3DWheelInput => {
+    const rawDelta = Math.abs(deltaX) > Math.abs(deltaY) ? deltaX : deltaY;
+    const unitScale = deltaMode === 1
+        ? 32
+        : deltaMode === 2
+            ? Math.max(pageSize, 1)
+            : 1;
+
+    return {
+        delta: rawDelta * unitScale,

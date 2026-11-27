@@ -1,0 +1,92 @@
+import { useEffect, useRef } from 'react';
+import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
+import { getFromCache, getLocalSongs } from '../services/db';
+import { getLocalLibraryCatalogSnapshot } from '../services/localLibraryEntityRepository';
+import { buildLocalQueue } from '../services/playbackAdapters';
+import { prefetchNearbySongs } from '../services/prefetchService';
+import type { ThemeCacheSongKey } from '../services/themeCache';
+import { useOnlineProviderAccountStore } from '../stores/useOnlineProviderAccountStore';
+import { restorePlaybackSourceForSong } from '../components/app/playback/restorePlaybackSource';
+import { getPlaybackSongKey, isStagePlaybackSong, normalizePlaybackSongSource } from '../utils/appPlaybackGuards';
+import type { LyricData, SongResult, StatusMessage } from '../types';
+import type { AudioQualityPreference, MediaId } from '../types/onlineMusic';
+import { setStatusMessage as setStatusMsg } from '../stores/useStatusMessageStore';
+import { setCurrentSong, setPlayQueue } from '../stores/usePlaybackStore';
+import { useAudioSettingsStore } from '../stores/useAudioSettingsStore';
+import { omni } from '../services/onlineMusic/omni';
+
+// src/hooks/useSessionRestoreController.ts
+
+type SetState<T> = Dispatch<SetStateAction<T>>;
+
+type UseSessionRestoreControllerParams = {
+    userId?: MediaId;
+    blobUrlRef: MutableRefObject<string | null>;
+    currentOnlineAudioUrlFetchedAtRef: MutableRefObject<number | null>;
+    setLyrics: (nextLyrics: LyricData | null) => void;
+    restoreCachedThemeForSong: (songId: ThemeCacheSongKey | SongResult, options?: {
+        allowLastUsedFallback?: boolean;
+        preserveCurrentOnMiss?: boolean;
+    }) => Promise<'legacy' | 'dual' | 'fallback-dual' | 'restored' | 'none'>;
+    persistLastPlaybackCache: (song: SongResult | null, queue: SongResult[]) => Promise<void>;
+    clearPersistedStagePlaybackCache: () => Promise<void>;
+    loadLocalSongs: () => Promise<void>;
+    loadLocalPlaylists: () => Promise<void>;
+    canRestoreSession?: boolean;
+    /**
+     * The autoplay intent the audio bridge spends when a source lands. Restore normally leaves it
+     * alone so the session comes back paused; the lab switch below is the only thing that arms it.
+     */
+    shouldAutoPlayRef: MutableRefObject<boolean>;
+    /** The playing song's key that recovery and failure handling gate on; restore commits to a song like playSong does. */
+    currentSongRef: MutableRefObject<string | number | null>;
+    /** Bumped with each commit of the current song (see usePlaybackRuntimeRefs). */
+    playbackGenerationRef: MutableRefObject<number>;
+};
+
+// Restores the main playback session without pushing more boot logic into App.tsx.
+export function useSessionRestoreController({
+    userId,
+    blobUrlRef,
+    currentOnlineAudioUrlFetchedAtRef,
+    setLyrics,
+    restoreCachedThemeForSong,
+    persistLastPlaybackCache,
+    clearPersistedStagePlaybackCache,
+    loadLocalSongs,
+    loadLocalPlaylists,
+    canRestoreSession = true,
+    shouldAutoPlayRef,
+    currentSongRef,
+    playbackGenerationRef,
+}: UseSessionRestoreControllerParams) {
+    const audioQuality = useAudioSettingsStore(state => state.audioQuality);
+
+    const hasInitializedRef = useRef(false);
+    const hasLoadedLocalLibraryRef = useRef(false);
+
+    useEffect(() => {
+        if (hasLoadedLocalLibraryRef.current) {
+            return;
+        }
+
+        hasLoadedLocalLibraryRef.current = true;
+        void loadLocalSongs();
+        void loadLocalPlaylists();
+    }, [loadLocalPlaylists, loadLocalSongs]);
+
+    useEffect(() => {
+        if (!canRestoreSession) {
+            return;
+        }
+
+        if (hasInitializedRef.current) {
+            return;
+        }
+        hasInitializedRef.current = true;
+
+        const restoreSession = async () => {
+            try {
+                let lastSong = await getFromCache<SongResult>('last_song');
+                let lastQueue = await getFromCache<SongResult[]>('last_queue');
+

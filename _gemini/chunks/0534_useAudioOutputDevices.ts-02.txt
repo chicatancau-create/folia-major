@@ -1,0 +1,101 @@
+        if (!isSupported) {
+            setDevices([]);
+            setErrorKey('options.audioOutputUnsupported');
+            return;
+        }
+
+        if (isLoadingRef.current) {
+            return;
+        }
+
+        isLoadingRef.current = true;
+        setIsLoading(true);
+        setErrorKey(null);
+
+        let permissionProbeStream: MediaStream | null = null;
+
+        try {
+            let enumerated = await navigator.mediaDevices.enumerateDevices();
+            const audioOutputs = enumerated.filter(device => device.kind === 'audiooutput');
+            const hasMissingLabels = audioOutputs.some(device => !device.label?.trim());
+
+            if (hasMissingLabels && typeof navigator.mediaDevices.getUserMedia === 'function') {
+                try {
+                    permissionProbeStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                    enumerated = await navigator.mediaDevices.enumerateDevices();
+                } catch (permissionError) {
+                    console.warn('[useAudioOutputDevices] Audio permission probe failed', permissionError);
+                }
+            }
+
+            const outputs = enumerated
+                .filter(device => device.kind === 'audiooutput')
+                .map(device => ({
+                    deviceId: device.deviceId,
+                    label: device.label ?? '',
+                }));
+
+            cachedDevices = outputs;
+            setDevices(outputs);
+            setHasLoaded(true);
+        } catch (error) {
+            console.error('[useAudioOutputDevices] Failed to enumerate audio output devices', error);
+            setErrorKey('options.audioOutputLoadFailed');
+        } finally {
+            stopMediaStream(permissionProbeStream);
+            isLoadingRef.current = false;
+            setIsLoading(false);
+        }
+    }, [isSupported]);
+
+    /** Enumerate on first demand only; later demands reuse the session cache. */
+    const ensureLoaded = useCallback(() => {
+        if (cachedDevices !== null || isLoadingRef.current) {
+            return;
+        }
+
+        void load();
+    }, [load]);
+
+    /** Explicit user refresh: drop the cache and pay the enumeration cost again. */
+    const refresh = useCallback(() => {
+        cachedDevices = null;
+        return load();
+    }, [load]);
+
+    // Keep the remembered label in sync once a load reveals a name for the active device, so the
+    // panel can label it on the next visit without enumerating.
+    useEffect(() => {
+        if (!selectedDeviceId) {
+            setSelectedDeviceLabel('');
+            writeSelectedDeviceLabel('', '');
+            return;
+        }
+
+        const match = devices.find(device => device.deviceId === selectedDeviceId);
+        if (match?.label) {
+            setSelectedDeviceLabel(match.label);
+            writeSelectedDeviceLabel(selectedDeviceId, match.label);
+            return;
+        }
+
+        setSelectedDeviceLabel(readSelectedDeviceLabel(selectedDeviceId));
+    }, [devices, selectedDeviceId]);
+
+    // Chromium only re-evaluates whether the video capture service is still needed when a
+    // device-change subscription goes away. Enumerating alone never schedules that check, so the
+    // service that `enumerateDevices()` started would live until the process exits even with
+    // `ReleaseVideoSourceProviderIfNotInUse` on (electron/main.cjs). Subscribing while the picker is
+    // on screen and unsubscribing on unmount gives that idle timer the edge it waits for, and pays
+    // for itself with hot-plug refresh in the meantime.
+    //
+    // The `hasLoaded` guard is the load-bearing half: subscribing also starts device monitoring, so
+    // subscribing before the user has asked for the list would drag the cost this hook avoids on
+    // mount back in through another door.
+    useEffect(() => {
+        if (!isSupported || !hasLoaded) {
+            return;
+        }
+
+        const handleDeviceChange = () => {
+            cachedDevices = null;

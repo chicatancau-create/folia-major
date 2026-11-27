@@ -1,0 +1,72 @@
+ * Two seconds, and it takes priority over the bar line because it is a stronger claim: a bar line
+ * says the count restarts, a section boundary says the music does. The literature is consistent
+ * that transitions placed on section edges are the ones listeners rate highest.
+ */
+const SECTION_SNAP_SEC = 2;
+
+/**
+ * Longest run at the end of a track a transition may take as being "the ending".
+ *
+ * Master padding is a second or two and a produced fade-out runs to five or six, so ten covers both
+ * with room. Past it the measurement is not describing an ending any more: a minute of silence is the
+ * gap before a hidden track, and a two-minute decay is an ambient outro somebody wrote on purpose.
+ * Anchoring a handover in front of either would delete a part of the song.
+ */
+const MAX_TRIMMED_TAIL_SEC = 10;
+
+const beatSec = (bpm: number | null | undefined) =>
+    (bpm && Number.isFinite(bpm) && bpm > 0 ? 60 / bpm : null);
+
+/**
+ * The two ends of the outgoing track that are not its file's end.
+ *
+ * A blend is scheduled backwards from "the end of the track", and that was read off the media duration
+ * - so both of these were being treated as music. Measured over two listening sessions, each on its own
+ * accounts for a class of song change that arrives as silence:
+ *
+ * `sounding` - past it the file is digitally silent. Twenty-nine song changes, seven handed over below
+ * -30 dBFS and four below -40, one 55 dB under the outgoing track's own level. Not quiet transitions:
+ * the song had finished, and the listener heard a gap and then a fade-up.
+ *
+ * `body` - past it the track is decaying rather than playing. Fixing the first left five song changes
+ * of which three still handed over at -23 to -26 dBFS, because the silence threshold is forty dB under
+ * the track's PEAK, thirty under its music on a modern master. So a blend aimed at `sounding` runs its
+ * whole length inside the decay. Aiming at `body` starts it while the outgoing track is still carrying
+ * the song, and the decay then plays out underneath the incoming one instead of in place of it - which
+ * is what `tailRide` was always for.
+ *
+ * Null on a head-only profile, the honest answer - the tail of an uncached track is not downloadable -
+ * and then the file's own end is all there is to aim at, exactly as before.
+ */
+export const endsOf = (track: TransitionTrack) => {
+    const profile = track.profile && !track.profile.partial ? track.profile : null;
+    const back = (seconds: number | null | undefined) => (
+        seconds !== null && seconds !== undefined && seconds > 0
+            ? track.duration - Math.min(seconds, MAX_TRIMMED_TAIL_SEC)
+            : track.duration
+    );
+    return { sounding: back(profile?.leadOut), body: back(profile?.bodyOut) };
+};
+
+/**
+ * A little of the incoming track's leading silence is kept rather than skipped.
+ *
+ * The measurement says where the file stops being silent, to within one analysis frame. Landing the
+ * playhead exactly there risks starting inside the first transient instead of in front of it, and a
+ * clipped attack is far more audible than a tenth of a second of silence.
+ */
+export const ENTRY_MARGIN_SEC = 0.1;
+
+/** Seconds from a moment to the next line of a grid. */
+const barPhase = (grid: Grid, seconds: number) =>
+    ((grid.offset - seconds) % grid.period + grid.period) % grid.period;
+
+/**
+ * The grid a transition is aligned on. The BEAT grid - deliberately not the bar grid.
+ *
+ * A bar grid is the beat grid with three lines in four thrown away, and which three is decided by
+ * `estimateDownbeat`, a vote between four candidates one beat apart. Measured against Beat This! over
+ * thirty tracks from a real library, that vote answers on 12 and is right about half of those. Picking
+ * the nearest line of a grid thinned by a coin flip cannot beat picking the nearest line of the whole
+ * grid: it can only add the coin's error, and it makes the walk four times longer.
+ *

@@ -1,0 +1,68 @@
+import { curveOf } from './stemGesture';
+import type { StemName } from './stems';
+
+// src/services/automix/expansionGesture.ts
+// The build-up: the DJ gesture that runs INTO a handover instead of merely arriving at one.
+//
+// Everything else in automix is aimed at not being noticed. This is the opposite move, and a separate
+// mode for that reason - the listener asked to hear the mix. It is not a second transition engine: it
+// occupies the bars immediately before the drum swap the existing gesture already plans, and hands
+// over to it untouched. The drop is `planStemHandover`'s swap.
+//
+// Pure, like stemGesture: sample arrays in, sample arrays out, no audio nodes and no clock.
+//
+// WHY THIS IS RENDERED RATHER THAN PLAYED
+//
+// The obvious build is: retrigger the drum stem on a grid and ramp its `playbackRate`. Both halves are
+// unavailable here. An `AudioBufferSourceNode` is one-shot - `start()` cannot be called twice - so N
+// repeats mean N nodes, while `connectStemDeck` deliberately starts all four stems at ONE absolute
+// time to keep them sample-aligned. And a rate ramp on a running source decouples buffer time from
+// wall time, which every curve in `scheduleStemWindow` assumes is 1:1; the shipped handover would come
+// apart rather than gain a build.
+//
+// Written as samples, none of that exists: a repeat is a loop in an index, a spinback is a negative
+// step, and the rise is our own resampling - so it also sounds the same on both builds instead of
+// depending on `preservesPitch`, which the element path gets wrong for us (tempoBend.ts). What plays
+// is one ordinary source at rate 1.0.
+
+/** Shortest build worth scheduling. Under this it is a dropout, not a gesture. */
+const MIN_SPAN_SEC = 0.35;
+/** Fade at both ends of every repeat. Two milliseconds - inaudible, and no click at a wrap. */
+const EDGE_SEC = 0.002;
+/** Rate the reverse tail accelerates to. A hand pulling a record back, not a rewind. */
+const SPINBACK_TOP_RATE = 2.6;
+/** Share of the reverse tail spent falling to silence, so the drop lands in a hole. */
+const SPINBACK_DECAY = 0.35;
+
+/**
+ * Shallowest division a build may use, as a fraction of a beat.
+ *
+ * A HALF beat, the correction a listening report bought. The first version started at a whole beat,
+ * which on real transitions came out as "0.89 to 1.18 beats, two or three times" - not a roll, a skip.
+ * Two repetitions are too few to read as an effect, so the ear calls "the beat I just heard is here
+ * again" a rewind. Reported as 倒带感 / 重播感, arriving BEFORE the rush rather than as part of it,
+ * which located it exactly: the top of the build.
+ *
+ * A DJ roll never repeats a whole beat for the same reason. Below half a beat the repetition is heard
+ * as a rate, not a replay.
+ */
+const SHALLOWEST_DIVISION = 2;
+
+/**
+ * The four strengths, and what each one actually changes.
+ *
+ * `levels` are beat-repeat divisions, starting at SHALLOWEST_DIVISION and doubling: half a beat, a
+ * quarter, an eighth. Deepening is what makes a build sound like it is accelerating, far stronger than
+ * the rate rise - which is why 25% is one level rather than a shorter version of the same thing, and
+ * why 100% is LONGER than 75% rather than deeper. Past an eighth of a beat a roll stops being rhythm
+ * and becomes a 30ms buzz, so no strength goes there.
+ *
+ * `other` joins at 75%: it is the pad and guitar bed, and stuttering it below that reads as a fault,
+ * not a build - a chopped pad has no transient for the grid to land on. Bass and vocals never join at
+ * any strength - a stuttered bass is mud and a stuttered voice is a glitch, and both staying whole
+ * while the drums do the work is the entire difference between this and putting the effect on the master.
+ */
+const STEPS = [
+    { at: 0.25, beats: 2, levels: 1, topRate: 1.02, spinbackBeats: 0 },
+    { at: 0.5, beats: 4, levels: 2, topRate: 1.06, spinbackBeats: 0 },
+    { at: 0.75, beats: 8, levels: 3, topRate: 1.12, spinbackBeats: 0.5 },

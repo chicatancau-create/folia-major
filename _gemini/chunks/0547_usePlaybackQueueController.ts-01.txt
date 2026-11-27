@@ -1,0 +1,60 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
+import type { MotionValue } from 'framer-motion';
+import { applyOnlineAudioSourceMetadata, loadOnlineSongAudioSource, loadOnlineSongLyrics } from '../services/onlinePlayback';
+import { getSongReplacement, isSongUnavailable } from '../services/onlineMusic/songAvailability';
+import { getSongResourceCacheKey } from '../services/onlineMusic/resourceKeys';
+import { omni } from '../services/onlineMusic/omni';
+import { getCachedSongCoverUrl, hasCachedSongAudio } from '../services/onlineMusic/resourceCache';
+import { getPrefetchedData, invalidateAndRefetch, prefetchNearbySongs, refreshPrefetchAfterQueueEdit } from '../services/prefetchService';
+import { getLocalSong } from '../services/db';
+import { retireBlobUrl } from '../services/playbackBlobUrls';
+import type { ThemeCacheSongKey } from '../services/themeCache';
+import { loadOnlineLyricsState } from '../utils/onlineLyricsState';
+import { PlayerState, type StagePlayerQueueDiffOp, type StagePlayerQueueRequest, type StagePlayerSnapshot } from '../types';
+import type { LocalSong, QueueAddBehavior, SongResult, StatusMessage, UnifiedSong } from '../types';
+import type { AudioQualityPreference, MediaId } from '../types/onlineMusic';
+import type { NextTrackOptions, PlaybackNavigationOptions, SkipPromptMessageKey, UnavailableReplacementRequest } from '../types/appPlayback';
+import type { PlaybackFailure, PlaybackFailureSkipOptions } from '../types/playbackFailure';
+import type { NavidromeSong } from '../types/navidrome';
+import {
+    getOnlineProviderIdForSong,
+    getPlaybackSongKey,
+    isLocalPlaybackSong,
+    isNavidromePlaybackSong,
+    isSamePlaybackSong,
+    replacePlaybackSongInQueue,
+    resolveNavidromePlaybackCarrier,
+} from '../utils/appPlaybackGuards';
+import { applyQueueAddBehavior } from '../utils/queueAddBehavior';
+import { moveQueueItem } from '../utils/queueReorder';
+import { buildStagePlayerSnapshot, resolveStagePlayerQueueItemIndex } from '../utils/stagePlayerSnapshot';
+import type { LocalLibraryDisplayCatalog } from '../services/playbackAdapters';
+import type { SearchReturnView, SearchSource } from '../stores/useSearchNavigationStore';
+import { dispatchSearchTrackAction } from '../components/app/search/searchTrackActions';
+import { playbackFade } from '../services/playbackFade';
+import { getProviderSongMetadata } from '../services/onlineMusic/songMetadata';
+import { setStatusMessage as setStatusMsg } from '../stores/useStatusMessageStore';
+import { setAudioSrc, setCachedCoverUrl, setCurrentLineIndex, setCurrentSong, setDuration, setIsFmMode, setPlayQueue, setPlayerState, usePlaybackStore } from '../stores/usePlaybackStore';
+import { useTranslation } from 'react-i18next';
+import { currentTime } from '../stores/motionSignals';
+import { setIsPanelOpen, setPanelTab } from '../stores/useAppViewStore';
+import { useAudioSettingsStore } from '../stores/useAudioSettingsStore';
+import { useSearchNavigationStore } from '../stores/useSearchNavigationStore';
+import { showLatticeFmNotice, usePlaybackEntryViewStore } from '../stores/usePlaybackEntryViewStore';
+import { useStableActionSurface } from './useStableCallbacks';
+import { hasBeforePlayHook, runBeforePlayHook } from '../services/hostExtensionHooks';
+import { classifyPlaybackError, isTransientPlaybackFailure } from '../services/playbackRecovery/onlinePlaybackFailure';
+import { PLAYBACK_RETRYING_MESSAGE_KEY } from '../services/playbackRecovery/playbackFailurePolicy';
+import { presentPlaybackFailure, type PlaybackFailurePresenterDeps } from '../components/app/playback/presentPlaybackFailure';
+
+// src/hooks/usePlaybackQueueController.ts
+
+type SetState<T> = Dispatch<SetStateAction<T>>;
+
+type SearchDeps = {
+    submitSearch: (args: {
+        query: string;
+        sourceTab: SearchSource;
+        deps: {
+            localSongs: LocalSong[];

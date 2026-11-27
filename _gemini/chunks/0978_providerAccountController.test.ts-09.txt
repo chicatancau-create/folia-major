@@ -1,0 +1,75 @@
+        const login = controller.getSnapshot().login!;
+        expect(login.backend).toEqual({ failed: true, detail: 'xeapi key missing', restarting: false, canRestart: true });
+        expect(login.copy.status).toBeNull();
+        await expect(controller.retryLogin()).resolves.toEqual({ status: 'rejected', reason: 'backend-failed' });
+
+        const restarted = await controller.restartLoginBackend();
+
+        expect(restarted).toEqual({ status: 'resumed', sessionId: expect.any(Number) });
+        await manual.flush();
+        expect(opsOf('create').map(op => op[1])).toEqual(['netease', 'netease']);
+        expect(controller.getSnapshot().login).toMatchObject({ phase: 'waiting', backend: { failed: false } });
+    });
+
+    it('reports still-down when the backend does not come back, and refuses a restart that is not needed', async () => {
+        backend = createBackend({ supported: true, status: 'error', error: 'boom' });
+        accounts = createAccounts('netease');
+        const controller = createController();
+        await expect(controller.restartLoginBackend()).resolves.toEqual({ status: 'no-session' });
+        await controller.startLogin('netease');
+
+        await expect(controller.restartLoginBackend()).resolves.toEqual({ status: 'still-down' });
+        expect(backend.restart).toHaveBeenCalledOnce();
+
+        backend.set({ status: 'running', error: null });
+        await expect(controller.restartLoginBackend()).resolves.toEqual({ status: 'rejected', reason: 'not-restartable' });
+    });
+
+    it('follows backend health changes in the login snapshot', async () => {
+        backend = createBackend({ supported: true, status: 'running' });
+        const controller = createController();
+        await controller.startLogin('netease');
+        await manual.flush();
+        const listener = vi.fn();
+        controller.subscribe(listener);
+
+        backend.set({ status: 'error', error: 'crashed' });
+
+        expect(listener).toHaveBeenCalled();
+        expect(controller.getSnapshot().login?.backend).toMatchObject({ failed: true, detail: 'crashed' });
+    });
+});
+
+// ─── 登出 ───────────────────────────────────────────────────────────────
+
+describe('providerAccountController · logout', () => {
+    it('logs out the current signed-in provider through the host port and tracks the pending state', async () => {
+        const gate = deferred<void>();
+        logoutPort.mockImplementationOnce(async (providerId: OnlineProviderId) => {
+            ops.push(['logout', providerId]);
+            await gate.promise;
+        });
+        const controller = createController();
+
+        const first = controller.logout('alpha');
+        expect(controller.getSnapshot().logout).toEqual({ providerId: 'alpha', status: 'pending' });
+        await expect(controller.logout('alpha')).resolves.toEqual({ status: 'busy', providerId: 'alpha' });
+
+        gate.resolve();
+        await expect(first).resolves.toEqual({ status: 'logged-out', providerId: 'alpha' });
+        expect(controller.getSnapshot().logout).toEqual({ providerId: null, status: 'idle' });
+        expect(opsOf('logout')).toEqual([['logout', 'alpha']]);
+    });
+
+    it('refuses providers that are not active, not signed in or unknown', async () => {
+        const controller = createController();
+
+        await expect(controller.logout('beta')).resolves.toEqual({ status: 'rejected', providerId: 'beta', reason: 'not-active' });
+        await expect(controller.logout('ghost')).resolves.toEqual({ status: 'rejected', providerId: 'ghost', reason: 'unknown-provider' });
+        accounts.update('alpha', { status: 'anonymous' });
+        await expect(controller.logout('alpha')).resolves.toEqual({ status: 'rejected', providerId: 'alpha', reason: 'not-authenticated' });
+        expect(logoutPort).not.toHaveBeenCalled();
+    });
+
+    it('reports a failing logout and frees the slot again', async () => {
+        logoutPort.mockRejectedValueOnce(new Error('network down'));

@@ -1,0 +1,101 @@
+            durationCanExplainOffset,
+        };
+    });
+};
+
+const parseNeteaseLyricsSynchronously = async ({
+    neteaseApi,
+    detectTimedLyricFormat,
+    parseLyricsByFormat,
+    extractNeteaseLyricPayload,
+    resolveLyricProcessingOptions,
+    applyDetectedChorusEffects,
+    applyNeteaseChorusByTime,
+    source,
+    songId,
+}: {
+    neteaseApi: Awaited<typeof import('../../../src/services/netease')>['neteaseApi'];
+    detectTimedLyricFormat: Awaited<typeof import('../../../src/utils/lyrics/formatDetection')>['detectTimedLyricFormat'];
+    parseLyricsByFormat: Awaited<typeof import('../../../src/utils/lyrics/parserCore')>['parseLyricsByFormat'];
+    extractNeteaseLyricPayload: Awaited<typeof import('../../../src/utils/lyrics/neteaseProcessing')>['extractNeteaseLyricPayload'];
+    resolveLyricProcessingOptions: Awaited<typeof import('../../../src/utils/lyrics/filtering')>['resolveLyricProcessingOptions'];
+    applyDetectedChorusEffects: Awaited<typeof import('../../../src/utils/lyrics/chorusEffects')>['applyDetectedChorusEffects'];
+    applyNeteaseChorusByTime: Awaited<typeof import('../../../src/utils/lyrics/chorusEffects')>['applyNeteaseChorusByTime'];
+    source: RawNeteaseLyric;
+    songId: number;
+}) => {
+    const payload = extractNeteaseLyricPayload(source);
+    const primaryLyrics = payload.yrcLrc || payload.mainLrc;
+
+    if (!primaryLyrics || payload.isPureMusic) {
+        return {
+            lyrics: null,
+            chorusRanges: [] as Array<{ startTime: number; endTime: number }>,
+        };
+    }
+
+    const format = payload.yrcLrc ? 'yrc' : detectTimedLyricFormat(payload.mainLrc || primaryLyrics);
+    let lyrics = parseLyricsByFormat(
+        format,
+        primaryLyrics,
+        payload.transLrc || '',
+        resolveLyricProcessingOptions({ songId }),
+    );
+
+    if (lyrics) {
+        lyrics.isWordByWord = Boolean(payload.yrcLrc);
+    }
+
+    let chorusRanges: Array<{ startTime: number; endTime: number }> = [];
+    if (lyrics && payload.mainLrc) {
+        const chorusRes = await neteaseApi.getChorus(songId).catch(() => null);
+        if (chorusRes && chorusRes.code === 200) {
+            const ranges = chorusRes.chorus || chorusRes.data || [];
+            if (Array.isArray(ranges) && ranges.length > 0) {
+                chorusRanges = ranges.map((range: any) => ({
+                    startTime: (range.startTime ?? 0) / 1000,
+                    endTime: (range.endTime ?? 0) / 1000,
+                }));
+                lyrics = applyNeteaseChorusByTime(lyrics, chorusRanges);
+            }
+        }
+
+        if (chorusRanges.length === 0) {
+            lyrics = applyDetectedChorusEffects(lyrics, payload.mainLrc);
+        }
+    }
+
+    return {
+        lyrics,
+        chorusRanges,
+    };
+};
+
+/**
+ * 运行歌词源的时间偏差分析并输出JSON报告。
+ * @param options 歌曲ID及输出路径配置
+ */
+export const runLyricSourceOffsetAudit = async (options: CliOptions): Promise<LyricSourceAuditReport> => {
+    loadEnvLocal();
+
+    if (typeof process.env.VITE_NETEASE_API_BASE !== 'string' || !process.env.VITE_NETEASE_API_BASE) {
+        throw new Error('VITE_NETEASE_API_BASE is required. Put it in .env.local or export it before running.');
+    }
+
+    (globalThis as typeof globalThis & { window?: unknown }).window = { electron: {} as any } as any;
+
+    const [
+        { neteaseApi },
+        { searchQQLyrics, fetchQQLyrics },
+        { searchKugouLyrics, fetchKugouLyrics },
+        { buildLyricSearchQuery },
+        { calculateMatchScoreDetails, normalizeLyricMatchText },
+        { detectTimedLyricFormat },
+        { parseLyricsByFormat },
+        { extractNeteaseLyricPayload },
+        { resolveLyricProcessingOptions },
+        { applyDetectedChorusEffects, applyNeteaseChorusByTime },
+    ] = await Promise.all([
+        import('../../../src/services/netease'),
+        import('../../../src/utils/lyrics/providers/qqLyricProvider'),
+        import('../../../src/utils/lyrics/providers/kugouLyricProvider'),

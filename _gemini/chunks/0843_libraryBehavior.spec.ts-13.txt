@@ -1,0 +1,73 @@
+            const dialog = document.querySelector(dialogSelector);
+            if (!dialog) return false;
+            const rect = dialog.getBoundingClientRect();
+            const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+            return Boolean(hit && dialog.contains(hit));
+        }, selector);
+
+        await mountProbe(mount, page, 'tui');
+        await open(page, 'local-all');
+        await waitForScope(page, 8);
+        await page.locator(`[data-library-entry="${localKey(1)}-0"] [data-tui-match]`).click();
+        await expect(page.getByRole('dialog')).toBeVisible();
+        expect(await isOnTop('[role="dialog"]')).toBe(true);
+        // 对话框开着时 TUI 不接键盘（hasBlockingWindow）：方向键不移动焦点。
+        const focusedBefore = await page.locator('[data-library-entry][aria-selected="true"]').getAttribute('data-library-entry');
+        await page.keyboard.press('ArrowDown');
+        await expect(page.locator('[data-library-entry][aria-selected="true"]')).toHaveAttribute('data-library-entry', focusedBefore!);
+        await page.getByRole('dialog').locator('button:has(svg.lucide-x)').first().click();
+        await expect(page.getByRole('dialog')).toHaveCount(0);
+
+        await backAndSettle(page);
+        await open(page, 'local-album');
+        await waitForScope(page, 4);
+        await expect.poll(async () => (await surface(page))?.availableActions ?? []).toContain('edit-entity');
+        expect(await runSurface(page, 'edit-entity')).toBe(true);
+        await expect(page.getByRole('dialog')).toBeVisible();
+        expect(await isOnTop('[role="dialog"]')).toBe(true);
+    });
+});
+
+test.describe('navigation', () => {
+    test('[grid] a nested album opens once, and going back restores the filter and the focused card', async ({ mount, page }) => {
+        await mountProbe(mount, page);
+        await open(page, 'online-big');
+        await waitForScope(page, bigKeys().length);
+        await setQuery(page, 'cedar');
+        await waitForScope(page, bigKeys('cedar').length);
+        await waitForFilteredGrid(page, onlinePlaybackKey(PROBE_PROVIDER_A, 'big-0'));
+
+        // 先把焦点挪离第一张，恢复才有区分度。
+        await pressOnGrid(page, 'ArrowRight');
+        await page.waitForTimeout(400);
+        await pressOnGrid(page, 'Enter');
+        await expect.poll(() => calls(page, 'playSong')).toHaveLength(1);
+        const focusedKey = (await lastCall(page, 'playSong'))!.ids[0];
+        expect(focusedKey).not.toBe(bigKeys('cedar')[0]);
+
+        await page.locator(cardSelector(focusedKey)).getByText(PROBE_ALBUM.name, { exact: true }).click();
+        await expect.poll(() => stack(page)).toEqual(['Big Playlist', PROBE_ALBUM.name]);
+        await waitForScope(page, PROBE_ALBUM.rawIndexes.length);
+
+        // 专辑里的曲目卡片指回同一张专辑：再点不压栈。
+        const albumCard = cardSelector(onlinePlaybackKey(PROBE_PROVIDER_A, `${PROBE_ALBUM.prefix}-0`));
+        await page.locator(albumCard).getByText(PROBE_ALBUM.name, { exact: true }).click();
+        await page.waitForTimeout(300);
+        expect(await stack(page)).toEqual(['Big Playlist', PROBE_ALBUM.name]);
+
+        await back(page);
+        await expect.poll(() => stack(page)).toEqual(['Big Playlist']);
+        await waitForScope(page, bigKeys('cedar').length);
+        expect(await getQuery(page)).toBe('cedar');
+        await page.waitForTimeout(400);
+        await clearLog(page);
+        await pressOnGrid(page, 'Enter');
+        await expect.poll(() => calls(page, 'playSong')).toHaveLength(1);
+        expect((await lastCall(page, 'playSong'))?.ids).toEqual([focusedKey]);
+    });
+
+    // N1（折叠紧邻往返）：要进入的正好是上一层时当作一次返回（X → Y → X 变回 X）；更早的层照常压栈，
+    // 栈里可以有重复，返回沿完整路径退回。走的是真实的链接点击（宿主的 onOpenAlbum / onOpenArtist → 压栈判断）。
+    test('[grid] the layer right below the top folds into a back; a deeper layer still pushes', async ({ mount, page }) => {
+        await mountProbe(mount, page);
+        await open(page, 'online-public');

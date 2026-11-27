@@ -1,0 +1,83 @@
+        logStage('error', 'Unhandled Stage API request failure.', error);
+        sendStageJson(res, 500, {
+          error: 'Internal Stage API error.',
+          code: 'STAGE_INTERNAL_ERROR',
+          details: {
+            reason: error instanceof Error ? error.message : String(error),
+          },
+        });
+      });
+    });
+    stageServer.on('upgrade', handleStageWebSocketUpgrade);
+
+    await new Promise((resolve, reject) => {
+      stageServer.once('error', reject);
+      stageServer.listen(getConfiguredStagePort(), '127.0.0.1', () => {
+        stageServer.off('error', reject);
+        resolve();
+      });
+    });
+
+    logStage('info', `Stage API server listening on http://127.0.0.1:${getConfiguredStagePort()}.`);
+  };
+
+  const syncStageModeState = async () => {
+    if (isStageEnabled()) {
+      getStageToken({ generateIfMissing: true });
+      await startStageServerIfNeeded();
+    } else {
+      await stopStageServer();
+    }
+
+    const status = buildStageStatus();
+    broadcastStageEvent('stage-session-updated');
+    return status;
+  };
+
+  const setStageEnabled = async (enabled) => {
+    const nextEnabled = Boolean(enabled);
+    store.set(stageModeEnabledSettingKey, nextEnabled);
+    if (nextEnabled && !store.has(stageModeSourceSettingKey)) {
+      store.set(stageModeSourceSettingKey, 'stage-api');
+    }
+
+    const status = await syncStageModeState();
+    logStage('info', nextEnabled ? 'Stage mode enabled.' : 'Stage mode disabled.');
+    return status;
+  };
+
+  const regenerateStageToken = async () => {
+    const nextToken = crypto.randomBytes(32).toString('base64url');
+    store.set(stageApiTokenSettingKey, nextToken);
+    logStage('info', 'Regenerated Stage bearer token.');
+    closeStagePlayerWebSockets(1008, 'Stage bearer token changed.');
+
+    if (isStageEnabled()) {
+      await startStageServerIfNeeded();
+    }
+
+    const status = buildStageStatus();
+    broadcastStageEvent('stage-session-updated');
+    return status;
+  };
+
+  return {
+    buildStageStatus,
+    clearStageState,
+    clearStageStateData,
+    completeStageExternalPlayRequest,
+    completeStagePlayerControlRequest,
+    completeStagePlayerQueueRequest,
+    publishStagePlayerSnapshot,
+    logStage,
+    regenerateStageToken,
+    setStageEnabled,
+    syncStageModeState,
+    startStageServerIfNeeded,
+    stopStageServer,
+  };
+}
+
+module.exports = {
+  createStageApi,
+};

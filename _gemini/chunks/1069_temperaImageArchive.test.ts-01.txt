@@ -1,0 +1,97 @@
+import { strFromU8, strToU8 } from 'fflate';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+    createTemperaImageArchive,
+    readTemperaImageArchiveFile,
+} from '@/services/temperaImageArchive';
+
+// test/unit/services/temperaImageArchive.test.ts
+// Covers the pool zip: placement round-trip, id remapping on a second import, the pool cap, and the
+// counts the dialog turns into a status message.
+
+const mocks = vi.hoisted(() => ({
+    clearTemperaLayerImage: vi.fn(),
+    getTemperaLayerImage: vi.fn(),
+    saveTemperaLayerImage: vi.fn(),
+}));
+
+vi.mock('@/services/db', () => ({ getFromCache: vi.fn(), removeFromCache: vi.fn(), saveToCache: vi.fn() }));
+vi.mock('@/services/temperaLayerImages', async importOriginal => {
+    const actual = await importOriginal<typeof import('@/services/temperaLayerImages')>();
+    return {
+        ...actual,
+        clearTemperaLayerImage: mocks.clearTemperaLayerImage,
+        getTemperaLayerImage: mocks.getTemperaLayerImage,
+        saveTemperaLayerImage: mocks.saveTemperaLayerImage,
+    };
+});
+
+const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
+
+const storedImage = (id: string, name: string) => ({
+    id,
+    name,
+    mimeType: 'image/png',
+    blob: new Blob([pngBytes], { type: 'image/png' }),
+});
+
+const placement = (id: string, name = `${id}.png`) => ({
+    id,
+    name,
+    align: 'center' as const,
+    verticalAlign: 'bottom' as const,
+    scale: 0.7,
+    opacity: 1,
+});
+
+describe('tempera image archive', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        mocks.clearTemperaLayerImage.mockResolvedValue(undefined);
+        mocks.getTemperaLayerImage.mockResolvedValue(null);
+        mocks.saveTemperaLayerImage.mockResolvedValue(undefined);
+    });
+
+    it('round-trips the pool placements and leaves out the ones whose file is gone', async () => {
+        mocks.getTemperaLayerImage.mockImplementation(async (id: string) => (
+            id === 'kept' ? storedImage('kept', 'kept.png') : null
+        ));
+
+        const archive = await createTemperaImageArchive({
+            layerImages: [placement('kept'), placement('lost')],
+        });
+        // A placement with no file is reported, not quietly dropped: the pool shows 2 and the
+        // backup can only restore 1.
+        expect(archive.exported).toBe(1);
+        expect(archive.skipped).toBe(1);
+        const result = await readTemperaImageArchiveFile(
+            new File([archive.blob], 'pool.zip', { type: 'application/zip' }),
+            { existing: [] },
+        );
+
+        expect(result.layerImages.map(image => image.id)).toHaveLength(1);
+        expect(result.layerImages[0].scale).toBeCloseTo(0.7);
+        // The export drops the placement rather than shipping a manifest that points at nothing.
+        expect(result.skipped).toBe(0);
+        expect(result.truncated).toBe(0);
+    });
+
+    it('keeps the pool-wide depth and frequency out of the backup', async () => {
+        mocks.getTemperaLayerImage.mockImplementation(async (id: string) => storedImage(id, `${id}.png`));
+        const archive = await createTemperaImageArchive({ layerImages: [placement('a')] });
+
+        const { unzipSync } = await import('fflate');
+        const files = unzipSync(new Uint8Array(await archive.blob.arrayBuffer()));
+        const pool = JSON.parse(strFromU8(files['pool.json'])) as Record<string, unknown>;
+
+        // Depth and frequency govern every image in the pool, including the ones a backup does
+        // not touch, so restoring artwork must not be able to change them.
+        expect(Object.keys(pool)).toEqual(['layerImages']);
+        expect(pool).not.toHaveProperty('layerImageDepth');
+        expect(pool).not.toHaveProperty('layerImageFrequency');
+    });
+
+    it('adds a MIME-derived extension and restores extensionless SVG files with their type', async () => {
+        mocks.getTemperaLayerImage.mockResolvedValue({
+            id: 'extensionless',
+            name: 'artwork',

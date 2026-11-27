@@ -1,0 +1,80 @@
+    it('maps 401 to auth-required and clears the stored session', async () => {
+        storage.set('online_provider:qq:cookie', CONFIRMED_COOKIE);
+        const fetchMock = vi.fn().mockResolvedValue(
+            Response.json({ code: 401, message: 'Login required' }, { status: 401 }),
+        );
+        vi.stubGlobal('fetch', fetchMock);
+        const { hasQqSession, requestQq } = await import('@/services/onlineMusic/qqTransport');
+
+        await expect(requestQq('user_detail')).rejects.toMatchObject({
+            code: 'auth-required',
+            providerId: 'qq',
+        });
+        expect(storage.has('online_provider:qq:cookie')).toBe(false);
+        expect(hasQqSession()).toBe(false);
+    });
+
+    it('maps upstream failures to a network error carrying the backoff body', async () => {
+        const fetchMock = vi.fn().mockResolvedValue(Response.json(
+            { code: 429, message: 'QR login is temporarily backed off', retryAfterMs: 31000 },
+            { status: 429 },
+        ));
+        vi.stubGlobal('fetch', fetchMock);
+        const { requestQq } = await import('@/services/onlineMusic/qqTransport');
+
+        await expect(requestQq('login_qr_key')).rejects.toMatchObject({
+            code: 'network',
+            providerId: 'qq',
+            cause: { retryAfterMs: 31000 },
+        });
+    });
+
+    // 旧后端没有新加的路由，回 404。那是「没有声明这个能力」，调用方要能回落而不是报网络错。
+    it('maps a missing route to unsupported rather than a network failure', async () => {
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ error: 'Not Found' }, { status: 404 })));
+        const { requestQq } = await import('@/services/onlineMusic/qqTransport');
+
+        await expect(requestQq('user_playlist_detail', { tid: '7', dirid: 2 })).rejects.toMatchObject({
+            code: 'unsupported',
+            providerId: 'qq',
+        });
+    });
+
+    it('maps an unreadable body to invalid-response', async () => {
+        const fetchMock = vi.fn().mockResolvedValue(new Response('<html>bad gateway</html>', { status: 200 }));
+        vi.stubGlobal('fetch', fetchMock);
+        const { requestQq } = await import('@/services/onlineMusic/qqTransport');
+
+        await expect(requestQq('login_status')).rejects.toMatchObject({ code: 'invalid-response' });
+    });
+
+    it('prefers the embedded Electron server over the configured Web base', async () => {
+        const getQqPort = vi.fn().mockResolvedValue(45123);
+        vi.stubGlobal('window', { electron: { getQqPort } });
+        // A Response body can only be read once, so each call needs a fresh Response.
+        const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => (
+            Response.json({ code: 200, data: {} })
+        ));
+        vi.stubGlobal('fetch', fetchMock);
+        const { getQqTransportAvailability, requestQq } = await import('@/services/onlineMusic/qqTransport');
+
+        expect(getQqTransportAvailability()).toEqual({ configured: true });
+        await requestQq('login_status');
+        await requestQq('login_status');
+
+        const [firstUrl] = fetchMock.mock.calls[0];
+        expect(String(firstUrl)).toContain('http://127.0.0.1:45123/login/status');
+        expect(String(firstUrl)).not.toContain('qq.example.test');
+        // The resolved port is cached, so a second request does not cross the IPC bridge again.
+        expect(getQqPort).toHaveBeenCalledTimes(1);
+    });
+
+    it('reports configured in Electron even before the embedded server finished starting', async () => {
+        vi.stubEnv('VITE_QQ_API_BASE', '');
+        const getQqPort = vi.fn().mockResolvedValue(null);
+        vi.stubGlobal('window', { electron: { getQqPort } });
+        const fetchMock = vi.fn();
+        vi.stubGlobal('fetch', fetchMock);
+        const { getQqTransportAvailability, requestQq } = await import('@/services/onlineMusic/qqTransport');
+
+        expect(getQqTransportAvailability()).toEqual({ configured: true });

@@ -1,0 +1,107 @@
+}
+
+function createKugouApiBridge({
+  store,
+  safeStorage,
+  platform = process.platform,
+  warn = console.warn,
+  apiLoader = () => require('kugoumusicapi'),
+}) {
+  let api = null;
+  let loadError = null;
+  let registrationPromise = null;
+  let cookies = null;
+  const persistence = createSessionPersistence({ store, safeStorage, platform, warn });
+
+  // The bridge is constructed before Electron's ready event, while safeStorage cannot be used yet.
+  // Loading lazily on the first IPC call guarantees OS encryption is initialized before migration.
+  const ensureCookies = () => {
+    if (cookies) return cookies;
+    cookies = persistence.load() ?? createDeviceCookies();
+    persistence.save(cookies);
+    return cookies;
+  };
+  const persist = () => {
+    if (cookies) persistence.save(cookies);
+  };
+
+  const loadApi = () => {
+    if (api) return api;
+    if (loadError) throw loadError;
+    try {
+      process.env.platform = 'lite';
+      api = apiLoader();
+      return api;
+    } catch (error) {
+      loadError = error instanceof Error ? error : new Error(String(error));
+      throw loadError;
+    }
+  };
+
+  const mergeResponseSession = (result) => {
+    const sessionCookies = ensureCookies();
+    const nextCookies = Array.isArray(result?.cookie) ? result.cookie : [];
+    nextCookies.forEach(entry => {
+      const parsed = parseCookieEntry(entry);
+      if (parsed) sessionCookies[parsed[0]] = parsed[1];
+    });
+    const body = result?.body ?? result;
+    const data = body?.data ?? body;
+    if (data?.token) sessionCookies.token = String(data.token);
+    if (data?.userid ?? data?.user_id) sessionCookies.userid = String(data.userid ?? data.user_id);
+    if (data?.dfid) sessionCookies.dfid = String(data.dfid);
+    persist();
+    return body;
+  };
+
+  // Login responses need their status and account id in the renderer, but not the reusable token
+  // or device credential. Other operation bodies are left untouched to avoid changing provider
+  // response contracts unrelated to authentication.
+  const sanitizeRendererBody = (operation, body) => {
+    if (!['login_qr_check', 'register_dev'].includes(operation) || !isRecord(body)) return body;
+    const removeSecrets = value => {
+      if (!isRecord(value)) return value;
+      return Object.fromEntries(
+        Object.entries(value).filter(([key]) => !['token', 'dfid', 'cookie'].includes(key.toLowerCase())),
+      );
+    };
+    return {
+      ...removeSecrets(body),
+      ...(isRecord(body.data) ? { data: removeSecrets(body.data) } : {}),
+    };
+  };
+
+  const invokeModule = async (operation, params = {}) => {
+    const loaded = loadApi();
+    const candidates = OPERATION_MODULES[operation];
+    if (!candidates) throw new Error(`Unsupported KuGou operation: ${operation}`);
+    const moduleName = candidates.find(name => typeof loaded[name] === 'function');
+    if (!moduleName) throw new Error(`KuGouMusicApi module is unavailable: ${operation}`);
+    const sessionCookies = ensureCookies();
+    const userId = sessionCookies.userid || sessionCookies.user_id;
+    const token = sessionCookies.token;
+    const result = await loaded[moduleName]({
+      ...params,
+      ...(userId ? { userid: userId, uid: userId } : {}),
+      // Renderer no longer stores the token in Electron mode. Supplying it here preserves modules
+      // such as concept-VIP calls that historically received an explicit token parameter.
+      ...(token ? { token } : {}),
+      cookie: { ...sessionCookies },
+    });
+    return mergeResponseSession(result);
+  };
+
+  const ensureRegistered = async (force = false) => {
+    const sessionCookies = ensureCookies();
+    if (registrationPromise) return registrationPromise;
+    if (!force && sessionCookies.dfid) return;
+
+    if (force) {
+      delete sessionCookies.dfid;
+      persist();
+    }
+
+    registrationPromise = (async () => {
+      try {
+        await invokeModule('register_dev');
+        if (!sessionCookies.dfid) throw new Error('KuGou device registration did not return a dfid');

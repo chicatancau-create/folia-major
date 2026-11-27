@@ -1,0 +1,70 @@
+        const followup = decide({ title: '[BUG] 长', body, labels: ['bug', 'needs-info'] }, {
+            llm: { status: 'skipped' }, trigger: 'author-comment', previous: { kind: 'triage', module: 'playback', tldr: ['要点一'], bodyHash: 'h', missing: ['version'] },
+        });
+        expect(followup.upsert?.body).toContain('要点一');
+    });
+
+    it('marks rate-limited issues and clears the mark once the LLM runs', () => {
+        const limited = decide({ title: '[FEATURE] 某功能', body: '希望有某功能', labels: ['enhancement'] }, { llm: { status: 'breaker' }, breaker: { tripped: true, reasons: ['x'] } });
+        expect(limited.labelsAdd).toContain('bot: rate-limited');
+        const rerun = decide({ title: '[FEATURE] 某功能', body: '希望有某功能', labels: ['enhancement', 'bot: rate-limited'] }, { trigger: 'rerun' });
+        expect(rerun.labelsRemove).toContain('bot: rate-limited');
+    });
+
+    it('removes needs-info once the author supplied everything', () => {
+        const plan = decide({ title: '[BUG] alac', body: filledBugBody, labels: ['bug', 'needs-info'] }, {
+            llm: { status: 'skipped' }, trigger: 'edited', previous: { kind: 'triage', module: 'playback', missing: ['version'], askedAt: daysAgo(3) },
+        });
+        expect(plan.labelsRemove).toContain('needs-info');
+        expect(plan.upsert?.body).toContain('已收到补充信息');
+    });
+
+    it('only adds the module label for maintainer issues', () => {
+        const plan = decide({ title: '[BUG] ', body: '', labels: ['bug'], authorAssociation: 'OWNER' });
+        expect(plan.labelsAdd).toEqual(['module: playback']);
+        expect(plan.upsert).toBeNull();
+        expect(plan.close).toBeNull();
+    });
+
+    it('keeps an existing module label chosen by a human', () => {
+        const plan = decide({ title: '[BUG] x', body: filledBugBody, labels: ['bug', 'module: lattice'] });
+        expect(plan.labelsAdd.some((name: string) => name.startsWith('module: '))).toBe(false);
+        expect(plan.upsert?.body).toContain('`lattice`');
+    });
+});
+
+describe('decidePr', () => {
+    const pr = (patch: Record<string, unknown> = {}) => ({ ...makeIssue({ number: 700, title: 'fix(qq): 修复扫码登录', isPullRequest: true }), draft: false, ...patch });
+    const run = (prPatch: Record<string, unknown> = {}, options: Record<string, unknown> = {}) => decidePr({
+        pr: pr(prPatch), files: [{ filename: 'src/services/qq.ts', additions: 10, deletions: 2 }], announcements: [], botOwnedLabels: [], config, hasExistingComment: false, ...options,
+    });
+
+    it('parses conventional titles', () => {
+        expect(parseConventionalTitle('feat(spotify): 新增音源')).toEqual({ type: 'feat', breaking: false });
+        expect(parseConventionalTitle('refactor!: 拆分')).toEqual({ type: 'refactor', breaking: true });
+        expect(parseConventionalTitle('修复了一些问题')).toBeNull();
+    });
+
+    it('labels by title prefix', () => {
+        expect(run().labelsAdd).toEqual(['bug']);
+        expect(run({ title: 'perf!: 提速' }).labelsAdd).toEqual(['type: perf', 'breaking-change']);
+    });
+
+    it('reminds about the title format without labeling', () => {
+        const plan = run({ title: '修复了一些问题' });
+        expect(plan.labelsAdd).toEqual([]);
+        expect(plan.upsert?.body).toContain('标题格式');
+    });
+
+    it('only removes type labels the bot added itself', () => {
+        expect(run({ title: 'feat: x', labels: ['bug'] }, { botOwnedLabels: ['bug'] }).labelsRemove).toEqual(['bug']);
+        expect(run({ title: 'feat: x', labels: ['bug'] }, { botOwnedLabels: [] }).labelsRemove).toEqual([]);
+    });
+
+    it('flags oversized PRs while ignoring lockfiles and the code map', () => {
+        const files = [
+            { filename: 'package-lock.json', additions: 9000, deletions: 0 },
+            { filename: 'docs/CODEMAP.md', additions: 2000, deletions: 0 },
+            { filename: 'src/a.ts', additions: 100, deletions: 0 },
+        ];
+        expect(run({}, { files }).labelsAdd).not.toContain('scope too large');

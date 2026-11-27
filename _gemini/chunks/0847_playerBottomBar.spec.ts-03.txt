@@ -1,0 +1,88 @@
+        // Hit the capsule padding rather than the transparent range input.
+        await capsule.click({ position: { x: 20, y: 2 } });
+
+        await expect(page.locator(ROOT)).toHaveAttribute('data-probe-player-navigations', '1');
+    });
+});
+
+test.describe('bottom subtitle', () => {
+    const SUBTITLE = '[data-probe-subtitle-host] .absolute.left-0.right-0';
+
+    const subtitleBottom = (page: Page) => page.locator(SUBTITLE)
+        .evaluate(el => Number.parseFloat(getComputedStyle(el).bottom));
+
+    test('sits one capsule clearance above the baseline by default', async ({ page }) => {
+        expect(await subtitleBottom(page)).toBeCloseTo(112, 0);
+    });
+
+    test('follows the baseline while dragging, without lagging behind', async ({ page }) => {
+        // 抬高量必须跟手：字幕若走 spring 会落后于另外三个组件，看起来不同步
+        await enterPositioning(page);
+        await dragCapsuleUp(page, 120);
+        expect(await subtitleBottom(page)).toBeCloseTo(112 + 120, 0);
+    });
+
+    test('eases to the baseline when the control bar leaves, rather than jumping', async ({ page }) => {
+        // 回归：bottom 从 animate 挪到 style 时丢过 spring，让位变成瞬间跳变
+        await page.locator('[data-probe-action="toggle-chrome"]').click();
+
+        const samples = await page.evaluate(async (selector) => {
+            const el = document.querySelector(selector)!;
+            const seen: number[] = [];
+            const start = performance.now();
+            while (performance.now() - start < 800) {
+                seen.push(Number.parseFloat(getComputedStyle(el).bottom));
+                await new Promise(requestAnimationFrame);
+            }
+            return seen;
+        }, SUBTITLE);
+
+        // 跳变的话中间值恰好是 0 个（同一帧内从 112 直接到 32），所以只要采到中间态就说明有过渡。
+        // 阈值取 2 而不是更大，是为了在并行跑、掉帧的机器上也不误报。
+        const intermediate = samples.filter(v => v > 33 && v < 111);
+        expect(intermediate.length).toBeGreaterThanOrEqual(2);
+        expect(samples[samples.length - 1]).toBeCloseTo(32, 0);
+    });
+});
+
+test.describe('preview isolation', () => {
+    const PREVIEW = '[data-probe-subtitle-preview] .absolute.left-0.right-0';
+
+    test('a subtitle outside the player tree ignores the lifted baseline', async ({ page }) => {
+        // 同一个字幕组件也长在 VisPlayground、Theme Park 预览和 OBS 浏览器源里。
+        // 它们没有底栏，读播放页的偏移量只会让预览莫名其妙地抬高。
+        const previewBottom = () => page.locator(PREVIEW)
+            .evaluate(el => Number.parseFloat(getComputedStyle(el).bottom));
+
+        expect(await previewBottom()).toBeCloseTo(112, 0);
+        await enterPositioning(page);
+        await dragCapsuleUp(page, 120);
+        expect(await previewBottom()).toBeCloseTo(112, 0);
+    });
+});
+
+test.describe('player control slots', () => {
+    test('default slots still run loop and the lyrics timeline', async ({ page }) => {
+        await page.locator(CAPSULE).first().hover();
+        // 循环按钮的名字跟随当前模式，不再是固定的"循环模式"。
+        await page.getByRole('button', { name: /^(loop (all|one|off)|列表循环|单曲循环|关闭循环)$/i }).click();
+        expect(await page.locator(ROOT).getAttribute('data-probe-slot-hits')).toBe('loop');
+    });
+
+    test('a reassigned slot runs the new action', async ({ page }) => {
+        await page.locator('[data-probe-action="slot-like"]').click();
+        await page.locator(CAPSULE).first().hover();
+        await page.getByRole('button', { name: /^(like|喜爱)$/i }).click();
+        expect(await page.locator(ROOT).getAttribute('data-probe-slot-hits')).toBe('like');
+    });
+
+    test('an interface slot goes grey when its command is unavailable', async ({ page }) => {
+        // 首页、Personal FM 等场景下这些命令跑不起来；按钮必须置灰，
+        // 而不是可点但静默无响应。
+        await page.locator('[data-probe-action="slot-queue"]').click();
+        await page.locator('[data-probe-action="block-commands"]').click();
+        await page.locator(CAPSULE).first().hover();
+
+        const queueButton = page.getByRole('button', { name: /play queue|播放队列/i });
+        await expect(queueButton).toBeDisabled();
+        await queueButton.click({ force: true });

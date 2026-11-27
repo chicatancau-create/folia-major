@@ -1,0 +1,76 @@
+        const resource = createOnlineCollectionResource('k', h.deps);
+        const hints: string[] = [];
+        resource.subscribe(() => hints.push(resource.getSnapshot().hint));
+
+        resource.ensure(playlist(), {});
+        await settle();
+
+        expect(h.pages).toEqual([{ offset: 200, limit: 1000 }]);
+        expect(ids(resource.getSnapshot().tracks)).toEqual(ids(all));
+        expect(resource.getSnapshot().status).toBe('ready');
+        expect(resource.getSnapshot().sync).toEqual({ status: 'none' });
+        // 缓存命中立即提交，补页是后台更新。
+        expect(hints).toContain('urgent');
+        expect(hints).toContain('background');
+    });
+
+    it.each([
+        ['no update time', { tracks: songs(5), snapshotTime: 0, schemaVersion: 5 }, {}],
+        ['a different snapshot', { tracks: songs(5), snapshotTime: 1, schemaVersion: 5 }, {}],
+        ['an older schema', { tracks: songs(5), snapshotTime: TARGET_TIME, schemaVersion: 4 }, {}],
+        ['a collection without update time', { tracks: songs(5), snapshotTime: TARGET_TIME, schemaVersion: 5 }, { tracksUpdatedAt: undefined }],
+    ])('ignores a cache with %s and fetches the 150-track first page', async (_label, cache, descriptorOverrides) => {
+        const all = songs(100);
+        const h = harness(all, {}, cache as OnlineTracksCacheEntry);
+        const resource = createOnlineCollectionResource('k', h.deps);
+        const hints: string[] = [];
+        resource.subscribe(() => hints.push(resource.getSnapshot().hint));
+
+        resource.ensure(playlist({ trackCount: 100, ...descriptorOverrides }), {});
+        await settle();
+
+        expect(h.pages[0]).toEqual({ offset: 0, limit: 150 });
+        expect(ids(resource.getSnapshot().tracks)).toEqual(ids(all));
+        expect(hints).toContain('background');
+        expect(h.writes[0]?.tracks).toHaveLength(100);
+    });
+
+    it('pages the rest by raw upstream offset and de-duplicates later pages', async () => {
+        const raw = [...songs(150), song(3), ...songs(60, 'tail')];
+        const h = harness(raw);
+        const resource = createOnlineCollectionResource('k', h.deps);
+        resource.ensure(playlist({ trackCount: raw.length }), {});
+        await settle();
+
+        expect(h.pages).toEqual([{ offset: 0, limit: 150 }, { offset: 150, limit: 1000 }]);
+        expect(resource.getSnapshot().tracks).toHaveLength(210);
+        expect(h.writes.at(-1)?.snapshotTime).toBe(TARGET_TIME);
+    });
+
+    it('fills the detail track count from the page total, and keeps it when the detail has none', async () => {
+        const detail = deferred<ProviderCollection | null>();
+        const h = harness(songs(20), { getCollectionDetail: vi.fn(() => detail.promise) });
+        const resource = createOnlineCollectionResource('k', h.deps);
+        resource.ensure(playlist({ trackCount: undefined }), {});
+        await settle();
+        expect(resource.getSnapshot().detail?.trackCount).toBe(20);
+
+        detail.resolve({ providerId: 'p', id: 'pl', name: 'Detailed', type: 'playlist' });
+        await settle();
+        expect(resource.getSnapshot().detail).toMatchObject({ name: 'Detailed', trackCount: 20 });
+    });
+
+    it('loads personal FM and daily recommendations with a single call and no paging', async () => {
+        const h = harness([]);
+        const fm = createOnlineCollectionResource('fm', h.deps);
+        fm.ensure(playlist({ type: 'radio', id: 'personal_fm' }), {});
+        const daily = createOnlineCollectionResource('daily', h.deps);
+        daily.ensure(playlist({ type: 'daily_recommendations', id: 'daily_recommendations', tracksUpdatedAt: undefined }), {});
+        await settle();
+
+        expect(ids(fm.getSnapshot().tracks)).toEqual(ids(songs(3, 'fm')));
+        expect(ids(daily.getSnapshot().tracks)).toEqual(ids(songs(4, 'daily')));
+        expect(h.pages).toEqual([]);
+        expect(h.deps.getCollectionDetail).not.toHaveBeenCalled();
+    });
+

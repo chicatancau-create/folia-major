@@ -1,0 +1,75 @@
+        if (dockPriorAutohide === null) {
+          const prior = readDockPref('autohide');
+          dockPriorAutohide = (prior === '0' || prior === '1') ? prior : 'absent';
+        }
+        if (on && dockPriorAutohide === '1') return; // already auto-hidden -> nothing to change
+        if (on) {
+          // Read BOTH prior values before mutating anything, then write the marker with both:
+          // a crash after the reveal delay is zeroed must recover the user's custom delay, not
+          // delete the preference (the delay was previously read after the marker write, so a
+          // crash in between left recovery with no delay to restore).
+          if (dockPriorAutohideDelay === null) {
+            dockPriorAutohideDelay = readDockPref('autohide-delay');
+          }
+          writeDockMarker(dockPriorAutohide, dockPriorAutohideDelay);
+          await execDockStep('/usr/bin/defaults', ['write', 'com.apple.dock', 'autohide-delay', '-float', '0'], '[WallpaperMac] autohide-delay write failed:');
+          await execDockStep('/usr/bin/defaults', ['write', 'com.apple.dock', 'autohide', '-bool', 'true'], '[WallpaperMac] autohide write failed:');
+          await execDockStep('/usr/bin/killall', ['Dock'], '[WallpaperMac] Dock restart failed:');
+        } else {
+          await execDockStep('/usr/bin/defaults', ['write', 'com.apple.dock', 'autohide', '-bool', 'false'], '[WallpaperMac] autohide write failed:');
+          await execDockStep('/usr/bin/killall', ['Dock'], '[WallpaperMac] Dock restart failed:');
+          clearDockMarker();
+        }
+      } catch (e) {
+        // ignore
+      }
+    });
+  }
+
+  // Which edge the Dock sits on, as macOS reports it (`bottom` | `left` | `right`). Only a bottom
+  // Dock overlaps the wallpaper's lower content, so the automatic (setting-unset) hide is gated on
+  // this; an explicit user on/off skips the gate in main.cjs. Injectable execFileSync keeps it
+  // headless-testable; any read failure fails soft to "not bottom" (no position change).
+  function isDockAtBottom() {
+    if (platform !== 'darwin') return false;
+    try {
+      const out = String(execFileSync('/usr/bin/defaults', ['read', 'com.apple.dock', 'orientation'], { timeout: 4000 }) || '').trim().toLowerCase();
+      return out === 'bottom';
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // Restore the Dock to the user's prior autohide state (async; used on wallpaper exit while the
+  // app keeps running). Runs on the Dock op queue like every other async Dock transition.
+  async function restoreDockInner() {
+    if (platform !== 'darwin' || dockPriorAutohide === null) return;
+    const prior = dockPriorAutohide;
+    const priorDelay = dockPriorAutohideDelay;
+    dockPriorAutohide = null;
+    dockPriorAutohideDelay = null;
+    if (prior === '1') return; // we never changed it -> no marker, no delay change
+    try {
+      if (priorDelay === null || priorDelay === 'absent') {
+        await execDockStep('/usr/bin/defaults', ['delete', 'com.apple.dock', 'autohide-delay'], '[WallpaperMac] Dock restore failed:');
+      } else {
+        await execDockStep('/usr/bin/defaults', ['write', 'com.apple.dock', 'autohide-delay', '-float', priorDelay], '[WallpaperMac] Dock restore failed:');
+      }
+      if (prior === 'absent') {
+        await execDockStep('/usr/bin/defaults', ['delete', 'com.apple.dock', 'autohide'], '[WallpaperMac] Dock restore failed:');
+      } else {
+        await execDockStep('/usr/bin/defaults', ['write', 'com.apple.dock', 'autohide', '-bool', 'false'], '[WallpaperMac] Dock restore failed:');
+      }
+      // clear only AFTER the restore lands
+      await execDockStep('/usr/bin/killall', ['Dock'], '[WallpaperMac] Dock restart failed:');
+      clearDockMarker();
+    } catch (e) {
+      // ignore
+    }
+  }
+
+  function restoreDock() {
+    return dockEnqueue(restoreDockInner);
+  }
+
+  // Synchronous restore for before-quit: the process may die mid-restore, so use execFileSync

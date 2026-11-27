@@ -1,0 +1,82 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
+import { AlertCircle, Boxes, CheckSquare, CircleCheck, ExternalLink, FolderOpen, Power, RefreshCw, Store, TriangleAlert, Upload, X } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import type { Theme } from '@/types';
+import { DEFAULT_THEME } from '@/services/baseThemes';
+import { useModsStore } from '../useModsStore';
+import { FOLIUM_VERSION } from '../folium/contract';
+import { useDesktopSettingsStore } from '../../stores/useDesktopSettingsStore';
+import { ModListItem, translateModError } from './ModListItem';
+import type { ModManagerClasses } from './modManagerClasses';
+
+// src/mods/manager/ModManager.tsx
+// The mod list and everything that acts on it: toolbar, zip drop install, batch selection, ffmpeg
+// status and recent logs. Shared by the settings page and the palette surface; both put it under
+// ModSystemSwitch, and it shows a placeholder instead of the list while that switch is off.
+
+type ModManagerProps = {
+    classes: ModManagerClasses;
+    isDaylight: boolean;
+    theme: Theme | null;
+};
+
+type Notice = { kind: 'ok' | 'error'; text: string };
+
+/** Where mods are published; linked from the toolbar and from the switched-off placeholder. */
+export const MOD_MARKET_URL = 'https://folium-compound.cielaniska.top/';
+
+/** On desktop a plain link would open inside the app window; hand it to the system browser instead. */
+const openLinkExternally = (event: React.MouseEvent<HTMLAnchorElement>) => {
+    if (!window.electron?.openExternalUrl) return;
+    event.preventDefault();
+    void window.electron.openExternalUrl(event.currentTarget.href);
+};
+
+export const ModManager: React.FC<ModManagerProps> = ({ classes, isDaylight, theme }) => {
+    const { t } = useTranslation();
+    const bridgeAvailable = useModsStore((state) => state.bridgeAvailable);
+    const mods = useModsStore((state) => state.mods);
+    const ffmpeg = useModsStore((state) => state.ffmpeg);
+    const directories = useModsStore((state) => state.directories);
+    const selectedModId = useModsStore((state) => state.selectedModId);
+    const selectMod = useModsStore((state) => state.selectMod);
+    const refresh = useModsStore((state) => state.refresh);
+    const refreshFfmpeg = useModsStore((state) => state.refreshFfmpeg);
+    const reloadAll = useModsStore((state) => state.reloadAll);
+    const toggleMod = useModsStore((state) => state.toggleMod);
+    const bindEvents = useModsStore((state) => state.bindEvents);
+    const logs = useModsStore((state) => state.logs);
+    const modSystemEnabled = useDesktopSettingsStore((state) => state.modSystemEnabled);
+
+    const [selectionMode, setSelectionMode] = useState(false);
+    const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+    const [batchPending, setBatchPending] = useState(false);
+    const [isDragging, setIsDragging] = useState(false);
+    const [installing, setInstalling] = useState(false);
+    const [notice, setNotice] = useState<Notice | null>(null);
+    // Drag event depth counter: dragenter/dragleave fire per child element crossed,
+    // so a plain boolean would flicker the overlay. Counting balances across the
+    // whole panel; combined with pointer-events-none on the overlay it stays steady.
+    const dragDepthRef = useRef(0);
+    const canInstall = bridgeAvailable && modSystemEnabled;
+
+    // The main process loads or unloads every mod when the master switch flips, so the list is
+    // re-read then as well as on mount.
+    useEffect(() => {
+        bindEvents();
+        void refresh();
+    }, [bindEvents, refresh, modSystemEnabled]);
+
+    const handleDragEnter = () => {
+        dragDepthRef.current += 1;
+        setIsDragging(true);
+    };
+
+    const handleDragLeave = () => {
+        dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+        if (dragDepthRef.current === 0) {
+            setIsDragging(false);
+        }
+    };
+

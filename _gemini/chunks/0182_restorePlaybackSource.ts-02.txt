@@ -1,0 +1,93 @@
+     * reported like any other.
+     */
+    hasFallbackSource?: boolean;
+};
+
+const replaceBlobUrl = (
+    blobUrlRef: MutableRefObject<string | null>,
+    nextBlobUrl: string,
+) => {
+    if (blobUrlRef.current) {
+        URL.revokeObjectURL(blobUrlRef.current);
+    }
+    blobUrlRef.current = nextBlobUrl;
+};
+
+// Restore context: one plain error line naming the reason, no countdown and no buttons.
+// It never replaces a persistent toast: that belongs to a newer play request (its retry / skip, or a
+// countdown), which the store cannot yet tell apart from this song while that request is loading.
+const showRestoreFailure = (failure: PlaybackFailure) => {
+    const { key, params } = getPlaybackFailureMessage(failure);
+    const message: StatusMessage = { type: 'error', text: params ? i18n.t(key, params) : i18n.t(key) };
+    setStatusMsg(prev => (prev?.persistent ? prev : message));
+};
+
+// Restores the remembered song's source and lyrics. 'stale' means the listener moved on to another
+// song while this was awaiting, so nothing was written for the old one.
+export const restorePlaybackSourceForSong = async (
+    song: SongResult,
+    {
+        audioQuality,
+        userId,
+        blobUrlRef,
+        currentOnlineAudioUrlFetchedAtRef,
+        setPlayQueue,
+        setLyrics,
+        restoreCachedThemeForSong,
+        persistLastPlaybackCache,
+        queue,
+        hasFallbackSource = false,
+    }: RestorePlaybackSourceParams,
+): Promise<RestorePlaybackSourceOutcome> => {
+    await restoreCachedThemeForSong?.(song, {
+        allowLastUsedFallback: true,
+        preserveCurrentOnMiss: false,
+    });
+
+    setCachedCoverUrl(await getCachedSongCoverUrl(song));
+
+    if (isNavidromePlaybackSong(song)) {
+        const navidromeSongToRestore = (song as unknown as SongResult & { navidromeData?: NavidromeSong }).navidromeData;
+        const config = getNavidromeConfig();
+        const navidromeId = navidromeSongToRestore?.navidromeData?.id;
+
+        if (!navidromeSongToRestore || !config || !navidromeId) {
+            console.warn('[restorePlaybackSourceForSong] Navidrome song could not be restored');
+            return 'failed';
+        }
+
+        currentOnlineAudioUrlFetchedAtRef.current = null;
+        const serverSong = await navidromeApi.getSong(config, navidromeId);
+        if (serverSong?.replayGain) {
+            navidromeSongToRestore.navidromeData.replayGain = serverSong.replayGain;
+        }
+        const restoredStreamUrl = navidromeApi.getStreamUrl(config, navidromeId);
+        setAudioSrc(restoredStreamUrl);
+        const restoredCoverUrl = getSongCoverUrl(song) || navidromeSongToRestore.navidromeData.coverArtUrl;
+        if (restoredCoverUrl) {
+            setCachedCoverUrl(restoredCoverUrl);
+        }
+
+        if (navidromeSongToRestore.lyricsSource === 'online' && navidromeSongToRestore.matchedLyrics) {
+            setLyrics(navidromeSongToRestore.matchedLyrics);
+        } else {
+            await hydrateNavidromeLyricPayload(config, navidromeSongToRestore);
+            const restoredLyrics = await resolvePreferredNavidromeLyrics(navidromeSongToRestore);
+            if (hasRenderableLyrics(restoredLyrics)) {
+                navidromeSongToRestore.lyricsSource = 'navi';
+            }
+            setLyrics(restoredLyrics);
+        }
+
+        const restoredCarrier = { ...song, navidromeData: navidromeSongToRestore } as SongResult;
+        // Recomputed rather than carried over from the persisted object: without a revision every
+        // representation lookup misses, and a restored session re-transcodes what is already cached.
+        const restoredSong = {
+            ...restoredCarrier,
+            playbackSourceRevision: buildNavidromeSourceRevision(restoredCarrier, restoredStreamUrl),
+        } as SongResult;
+        setCurrentSong(restoredSong);
+        void persistLastPlaybackCache?.(restoredSong, queue && queue.length > 0 ? queue : [restoredSong]);
+        return 'restored';
+    }
+

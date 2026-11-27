@@ -1,0 +1,64 @@
+        await expect(seam(page)).toHaveAttribute('data-bravais-seam', 'panel');
+        const panelInput = seam(page).locator('[data-bravais-directory] [data-bravais-filter-input]');
+        await expect(panelInput).toHaveValue('beta');
+        // 面板里 `/` 是过滤字符（批量模式不开搜索）。
+        await blur(page);
+        await page.keyboard.press('/');
+        await expect(seam(page)).toHaveAttribute('data-bravais-seam', 'panel');
+        await expect(panelInput).toHaveValue('beta/');
+        await page.keyboard.press('Backspace');
+        await expect(panelInput).toHaveValue('beta');
+        // 结束输入，Esc 阶梯关面板（退出批量模式）：选择丢掉，过滤词留着。
+        // （先清掉 ↓ 落下的键盘焦点，再关面板。）
+        await blur(page);
+        if (await page.locator('.bravais-tile[data-bravais-focused]').count() > 0) {
+            await page.keyboard.press('Escape');
+            await expect(page.locator('.bravais-tile[data-bravais-focused]')).toHaveCount(0);
+        }
+        await page.keyboard.press('Escape');
+        await expect(seam(page)).toHaveAttribute('data-bravais-seam', 'home');
+        await expect.poll(() => page.evaluate(() => window.__homeProbe!.getQuery())).toBe('beta');
+        await expect(filterInput(page)).toHaveValue('beta');
+    });
+
+    test('the local seam menu imports a folder; the Navidrome seam refreshes the overview', async ({ page }) => {
+        await showLocal(page);
+        await page.evaluate(() => window.__homeProbe!.clearLog());
+        await seam(page).locator('[data-bravais-seam-action="more"]').click();
+        await seam(page).locator('[data-bravais-seam-action="home-import-folder"]').click();
+        await expect.poll(async () => (await calls(page, 'service')).map(call => call.key)).toEqual(['importFolder']);
+
+        await seam(page).locator('[data-bravais-tab="navidrome"]').click();
+        await expect(stage(page)).toHaveAttribute('data-bravais-layer', 'home:navidrome');
+        await expect(section(page, 'Albums')).toHaveAttribute('aria-selected', 'true');
+        await seam(page).locator('.bravais-seam-tools [data-bravais-seam-action="more"]').click();
+        await expect(seam(page).locator('[data-bravais-seam-menu] [data-bravais-seam-action="refresh-navidrome"]')).toBeEnabled();
+        await page.evaluate(() => window.__homeProbe!.clearLog());
+        await seam(page).locator('[data-bravais-seam-menu] [data-bravais-seam-action="refresh-navidrome"]').click();
+        await expect.poll(async () => (await page.evaluate(() => window.__homeProbe!.requests())).filter(request => request.op === 'getAlbumList2').length)
+            .toBeGreaterThan(0);
+    });
+});
+
+// 合并 B8 后：从首页打开集合（B7）/ 歌手页（B8）再返回。首页层第一次画时没有起点（布局记忆里的起点是 null），
+// B8 的 stage 修复让返回时照记忆恢复——墙回到离开时的排法，压栈与返回各只翻一次（不走首页之间的整墙出场 / 入场）。
+// 歌单那条是这个修复的守卫（换回「一律取离缝最近的 slot」会失败）；本地页签是换页签（replace）落下的层，起点不是 null，
+// 那条只核对歌手页（bravais）与首页之间的往返。
+test.describe('[bravais-only] home ↔ collection / artist', () => {
+    /** 墙上此刻有内容的磁贴：slot → 卡片键。 */
+    const wallContent = (page: Page) => page.evaluate(() => Object.fromEntries(
+        [...document.querySelectorAll<HTMLElement>('.bravais-tile')]
+            .map(tile => [tile.dataset.bravaisSlot ?? '', tile.dataset.libraryCard ?? tile.dataset.libraryEntry ?? ''])
+            .filter(([, entry]) => entry),
+    ));
+    /** 从现在起数 stage 的翻牌次数（data-bravais-settling 出现一次算一次）与换过的层。 */
+    const watchStage = (page: Page) => page.evaluate(() => {
+        const root = document.querySelector('[data-library-stage="bravais"]')!;
+        const record = { flips: 0, layers: [] as string[] };
+        (window as unknown as { __bravaisStageWatch?: typeof record }).__bravaisStageWatch = record;
+        let settling = root.hasAttribute('data-bravais-settling');
+        let layer = root.getAttribute('data-bravais-layer');
+        new MutationObserver(() => {
+            const nextSettling = root.hasAttribute('data-bravais-settling');
+            if (nextSettling && !settling) record.flips += 1;
+            settling = nextSettling;

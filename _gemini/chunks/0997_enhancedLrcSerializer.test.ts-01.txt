@@ -1,0 +1,95 @@
+import { describe, expect, it } from 'vitest';
+import type { LyricData } from '@/types';
+import {
+    formatLrcLineTimestamp,
+    formatLrcWordTimestamp,
+    inferLyricWordTiming,
+    serializeEnhancedLrc,
+} from '@/utils/lyrics/enhancedLrcSerializer';
+import { parseEnhancedLRC, parseKRC, parseLRC, parseLyricsByFormat, parseQRC, parseVTT, parseYRC } from '@/utils/lyrics/parserCore';
+import { detectTimedLyricFormat } from '@/utils/lyrics/formatDetection';
+import { splitCombinedTimeline } from '@/utils/lyrics/timelineSplitter';
+
+// test/unit/lyrics/enhancedLrcSerializer.test.ts
+// Verifies exported enhanced LRC is readable by Folia's own local-file pipeline without drift.
+
+// Same steps LocalFileLyricAdapter takes, minus the worker hop.
+const reimport = (text: string) => {
+    const { main, trans, romanization } = splitCombinedTimeline(text);
+    return parseLyricsByFormat(detectTimedLyricFormat(main), main, trans, {}, romanization);
+};
+
+const lyricLinesOf = (lyrics: LyricData) => lyrics.lines.filter(line => line.fullText !== '......');
+
+const wordTimedLyrics = (): LyricData => ({
+    isWordByWord: true,
+    lines: [
+        {
+            startTime: 1,
+            endTime: 2.4,
+            fullText: 'Hello world',
+            translation: '你好世界',
+            words: [
+                { text: 'Hello', startTime: 1, endTime: 1.5 },
+                // A gap before this word must survive the round trip.
+                { text: 'world', startTime: 1.7, endTime: 2.4 },
+            ],
+        },
+        {
+            startTime: 3,
+            endTime: 4.25,
+            fullText: '君が好き',
+            translation: '我喜欢你',
+            romanization: 'kimi ga suki',
+            words: [
+                { text: '君', startTime: 3, endTime: 3.4 },
+                { text: 'が', startTime: 3.4, endTime: 3.6 },
+                { text: '好き', startTime: 3.6, endTime: 4.25 },
+            ],
+        },
+    ],
+});
+
+describe('enhancedLrcSerializer', () => {
+    it('formats line and word timestamps', () => {
+        expect(formatLrcLineTimestamp(61.239)).toBe('[01:01.23]');
+        expect(formatLrcWordTimestamp(61.239)).toBe('<01:01.239>');
+        expect(formatLrcWordTimestamp(-1)).toBe('<00:00.000>');
+    });
+
+    it('writes metadata headers and word-timed bodies', () => {
+        const text = serializeEnhancedLrc(wordTimedLyrics(), {
+            metadata: { title: 'Song ]x', artist: 'Artist', album: 'Album', durationMs: 200_400 },
+        });
+        const lines = text.trimEnd().split('\n');
+
+        expect(lines.slice(0, 5)).toEqual(['[ti:Song  x]', '[ar:Artist]', '[al:Album]', '[length:03:20]', '[re:Folia]']);
+        expect(lines[5]).toBe('[00:01.00]<00:01.000>Hello <00:01.500><00:01.700>world<00:02.400>');
+        expect(lines[6]).toBe('[00:01.00]你好世界');
+    });
+
+    it('round-trips word timing, gaps, translation and romanization through the parser', () => {
+        const parsed = reimport(serializeEnhancedLrc(wordTimedLyrics()));
+        const lyricLines = parsed.lines.filter(line => line.fullText !== '......');
+
+        expect(lyricLines).toHaveLength(2);
+        expect(lyricLines[0].fullText).toBe('Hello world');
+        expect(lyricLines[0].translation).toBe('你好世界');
+        expect(lyricLines[0].words.map(word => [word.text.trim(), word.startTime, word.endTime])).toEqual([
+            ['Hello', 1, 1.5],
+            ['world', 1.7, 2.4],
+        ]);
+        expect(lyricLines[1].translation).toBe('我喜欢你');
+        expect(lyricLines[1].romanization).toBe('kimi ga suki');
+        expect(lyricLines[1].endTime).toBeCloseTo(4.25, 3);
+    });
+
+    it('does not export interlude placeholders', () => {
+        const lyrics = wordTimedLyrics();
+        lyrics.lines.splice(1, 0, {
+            startTime: 2.45, endTime: 2.95, fullText: '......', words: [],
+        });
+        expect(serializeEnhancedLrc(lyrics)).not.toContain('......');
+    });
+
+    it('writes line-timed lyrics without fabricating word tags', () => {

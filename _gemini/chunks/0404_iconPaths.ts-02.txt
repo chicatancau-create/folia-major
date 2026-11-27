@@ -1,0 +1,108 @@
+    for (let i = 1; i <= steps; i += 1) {
+        const a = start + (delta * i) / steps;
+        const ex = Math.cos(a) * rx;
+        const ey = Math.sin(a) * ry;
+        points.push(i === steps ? to : [cos * ex - sin * ey + cx, sin * ex + cos * ey + cy]);
+    }
+    return points;
+};
+
+const cubicTo = (p0: Point, p1: Point, p2: Point, p3: Point): Point[] => Array.from({ length: CURVE_STEPS }, (_, k) => {
+    const t = (k + 1) / CURVE_STEPS;
+    const u = 1 - t;
+    const a = u * u * u, b = 3 * u * u * t, c = 3 * u * t * t, d = t * t * t;
+    return [a * p0[0] + b * p1[0] + c * p2[0] + d * p3[0], a * p0[1] + b * p1[1] + c * p2[1] + d * p3[1]] as Point;
+});
+
+const quadTo = (p0: Point, p1: Point, p2: Point): Point[] => Array.from({ length: CURVE_STEPS }, (_, k) => {
+    const t = (k + 1) / CURVE_STEPS;
+    const u = 1 - t;
+    return [u * u * p0[0] + 2 * u * t * p1[0] + t * t * p2[0], u * u * p0[1] + 2 * u * t * p1[1] + t * t * p2[1]] as Point;
+});
+
+/**
+ * SVG path 的 d → 折线（每个子路径一条）。支持全部命令（M L H V C S Q T A Z，大小写）；
+ * 弧的两个标志位可以不带分隔符紧挨着写（lucide 的压缩写法「a4.5 4.5 0 1 1 7.5 12」「a2 2 0 012 2」）。
+ */
+export const svgPathToPolylines = (d: string): IconPolyline[] => {
+    const result: IconPolyline[] = [];
+    let index = 0;
+    const skip = () => {
+        while (index < d.length && /[\s,]/.test(d[index]!)) index += 1;
+    };
+    const readNumber = (): number | null => {
+        skip();
+        const match = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/.exec(d.slice(index));
+        if (!match) return null;
+        index += match[0].length;
+        return Number(match[0]);
+    };
+    const readFlag = (): boolean | null => {
+        skip();
+        const char = d[index];
+        if (char !== '0' && char !== '1') return null;
+        index += 1;
+        return char === '1';
+    };
+    const hasNumber = () => {
+        skip();
+        return index < d.length && /[+\-.\d]/.test(d[index]!);
+    };
+
+    let current: Point = [0, 0];
+    let start: Point = [0, 0];
+    let points: Point[] = [];
+    let lastControl: Point | null = null;
+    let lastKind = '';
+    const flush = (closed: boolean) => {
+        if (points.length > 1) result.push({ points, closed });
+        points = [];
+    };
+
+    while (index < d.length) {
+        skip();
+        if (index >= d.length) break;
+        const command = d[index]!;
+        if (!/[MmLlHhVvCcSsQqTtAaZz]/.test(command)) break;
+        index += 1;
+        const relative = command === command.toLowerCase();
+        const kind = command.toUpperCase();
+        const abs = (x: number, y: number): Point => (relative ? [current[0] + x, current[1] + y] : [x, y]);
+        if (kind === 'Z') {
+            if (points.length > 0) {
+                points.push(start);
+                flush(true);
+            }
+            current = start;
+            lastControl = null;
+            lastKind = kind;
+            continue;
+        }
+        let first = true;
+        do {
+            if (kind === 'M') {
+                const x = readNumber(); const y = readNumber();
+                if (x === null || y === null) break;
+                const target = abs(x, y);
+                // M 后面的坐标对按 L 处理。
+                if (first) {
+                    flush(false);
+                    start = target;
+                    points = [target];
+                } else {
+                    points.push(target);
+                }
+                current = target;
+                lastControl = null;
+            } else if (kind === 'L') {
+                const x = readNumber(); const y = readNumber();
+                if (x === null || y === null) break;
+                current = abs(x, y);
+                points.push(current);
+                lastControl = null;
+            } else if (kind === 'H') {
+                const x = readNumber();
+                if (x === null) break;
+                current = [relative ? current[0] + x : x, current[1]];
+                points.push(current);
+                lastControl = null;

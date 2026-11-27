@@ -1,0 +1,111 @@
+        expect(buildGridSurfaceState(params()).availableActions).not.toContain('toggle-subscribe');
+    });
+});
+
+describe('grid surface dispatch', () => {
+    it('maps each sort command to its field', () => {
+        const sorting = params({ supportsLocalTrackSorting: true });
+
+        runGridSurfaceAction('sort-album-track', sorting);
+
+        expect(sorting.setSortField).toHaveBeenCalledWith('albumTrack');
+    });
+
+    it('flips the direction rather than setting a fixed one', () => {
+        const descending = params({ supportsLocalTrackSorting: true, sortDirection: 'desc' });
+
+        runGridSurfaceAction('sort-toggle-direction', descending);
+
+        expect(descending.setSortDirection).toHaveBeenCalledWith('asc');
+    });
+
+    // 快捷键、固定槽位和一个开着没关的面板都能打到已经消失的分支上。
+    it('refuses an action the current branch does not offer', () => {
+        const noSorting = params();
+
+        runGridSurfaceAction('sort-file-name', noSorting);
+        runGridSurfaceAction('play-filtered', noSorting);
+
+        expect(noSorting.setSortField).not.toHaveBeenCalled();
+        expect(noSorting.playFiltered).not.toHaveBeenCalled();
+    });
+
+    it('runs toggle-subscribe only while it is offered', () => {
+        const subscribable = params({ canToggleSubscribe: true });
+        runGridSurfaceAction('toggle-subscribe', subscribable);
+        expect(subscribable.toggleSubscribe).toHaveBeenCalledTimes(1);
+
+        const busy = params({ canToggleSubscribe: true, isSubscribing: true });
+        runGridSurfaceAction('toggle-subscribe', busy);
+        expect(busy.toggleSubscribe).not.toHaveBeenCalled();
+    });
+});
+
+// ---- 同一份集合状态，两套 suite ----
+// core 动作由 buildCoreSurfaceParams 从同一份控制器快照构建：网格与 TUI 只差在各自的声明（registry 里的真实 entry）
+// 和网格补上的局部动作。P2.4 起 TUI 声明了全部 core 命令（重扫、订阅……），两边发布的 core 动作相同。
+
+const READY: LibraryCapability = { supported: true, enabled: true, pending: false };
+
+const snapshotWith = (
+    capabilities: Partial<CollectionMutationSnapshot['capabilities']>,
+    overrides: Partial<CollectionMutationSnapshot> = {},
+): CollectionMutationSnapshot => ({
+    ...EMPTY_COLLECTION_MUTATION_SNAPSHOT,
+    ...overrides,
+    capabilities: { ...EMPTY_COLLECTION_MUTATION_SNAPSHOT.capabilities, ...capabilities },
+});
+
+const fakeController = (snapshot: CollectionMutationSnapshot) => {
+    const ok = async () => ({ ok: true as const });
+    return {
+        getSnapshot: () => snapshot,
+        subscribe: () => () => {},
+        update: vi.fn(),
+        removeEntry: vi.fn(ok),
+        toggleSubscribe: vi.fn(ok),
+        rename: vi.fn(ok),
+        deleteCollection: vi.fn(ok),
+        resyncFolder: vi.fn(ok),
+        resyncAllFolders: vi.fn(ok),
+        exportPlaylist: vi.fn(ok),
+        addToPlaylist: vi.fn(ok),
+        createPlaylist: vi.fn(ok),
+        editEntity: vi.fn(ok),
+        organizeSongInfo: vi.fn(ok),
+        matchSong: vi.fn(ok),
+        setDailyDate: vi.fn(ok),
+        dispose: vi.fn(),
+    } satisfies CollectionMutationController;
+};
+
+const coreInputs = (
+    snapshot: CollectionMutationSnapshot,
+    mutations: CollectionMutationController | null,
+    overrides: Partial<CoreSurfaceInputs> = {},
+): CoreSurfaceInputs => ({
+    filteredTrackCount: 4,
+    isFilterActive: false,
+    supportsLocalTrackSorting: false,
+    sortField: 'fileName',
+    sortDirection: 'asc',
+    setSortField: vi.fn(),
+    setSortDirection: vi.fn(),
+    canReloadOnlineCollection: true,
+    playFiltered: vi.fn(),
+    enqueueFiltered: vi.fn(),
+    reloadOnlineCollection: vi.fn(),
+    mutationSnapshot: snapshot,
+    mutations,
+    ...overrides,
+});
+
+/** 两套 suite 用各自在 registry 里的声明发布同一份集合状态；网格再补它的局部动作。 */
+const publishBoth = (inputs: CoreSurfaceInputs) => {
+    const grid = buildGridSurfaceState(buildCoreSurfaceParams(
+        { ...inputs, declaredActions: resolveLibrarySurfaceActions('collection', 'grid') },
+        {
+            hasInfoPanel: true,
+            hasTrackList: true,
+            canEditPlaylist: false,
+            isInfoPanelOpen: false,

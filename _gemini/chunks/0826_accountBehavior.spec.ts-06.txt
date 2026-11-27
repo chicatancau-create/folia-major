@@ -1,0 +1,74 @@
+/** 挂探针、等网格首页（切换器）出现；要 TUI 时再换过去（与 DEV 浮层同一个 store）。 */
+const mountAccount = async (mount: (id: string) => Promise<unknown>, page: Page, suite: Suite = 'grid') => {
+    await mount('accountBehavior');
+    await expect.poll(() => page.evaluate(() => window.__accountProbe?.ready() ?? false), { timeout: 30_000 }).toBe(true);
+    await GRID_DRIVER.ready(page);
+    if (suite !== 'grid') await setSuite(page, suite);
+};
+
+const expectConfirmFor = async (page: Page, driver: AccountDriver, providerId: string) => {
+    await expect(driver.confirmDialog(page)).toBeVisible();
+    await expect(driver.confirmDialog(page)).toContainText(`Switch to ${shortName(providerId)}?`);
+    await expect.poll(() => pendingSwitch(page)).toBe(providerId);
+};
+
+for (const suite of SUITES) {
+const driver = DRIVERS[suite];
+const isGrid = suite === 'grid';
+// 失败帮助的入口：网格与 bravais 先给简单办法，诊断与反馈收在「还是不行？」下面；TUI 直接给复制按钮（F4）。
+const foldsDiagnostics = suite !== 'tui';
+const failureHelpEntry = (page: Page) => (foldsDiagnostics
+    ? loginDialog(page).getByRole('button', { name: 'Still not working? Send us the diagnostics' })
+    : diagnosticsButton(page));
+const tipsList = (page: Page) => loginDialog(page).getByText('Restart Folia, then scan again.');
+
+test.describe(`[${suite}] switching`, () => {
+    test.beforeEach(async ({ page, mount }) => {
+        await mountAccount(mount, page, suite);
+    });
+
+    test(`[${suite}] switching to a signed-in provider asks first; cancel keeps it, confirm switches and cleans up once`, async ({ page }) => {
+        const generation = await requestGeneration(page);
+
+        // 选当前平台：同一个 provider，直接结束，不问也不清理。
+        await driver.selectProvider(page, ACCOUNT_ALPHA);
+        if (isGrid) await expect(menu(page)).toHaveCount(0);
+        await expect(driver.confirmDialog(page)).toHaveCount(0);
+        expect(await pendingSwitch(page)).toBeNull();
+
+        await driver.selectProvider(page, ACCOUNT_BETA);
+        // 能直接切的平台：确认出来，登录界面不出现（网格的菜单随之关掉）。
+        if (isGrid) await expect(menu(page)).toHaveCount(0);
+        await expectConfirmFor(page, driver, ACCOUNT_BETA);
+        await expect(loginDialog(page)).toHaveCount(0);
+        expect(await activeProvider(page)).toBe(ACCOUNT_ALPHA);
+
+        await driver.answerConfirm(page, 'Cancel');
+        expect(await pendingSwitch(page)).toBeNull();
+        expect(await activeProvider(page)).toBe(ACCOUNT_ALPHA);
+        expect(await countCalls(page, 'switch-cleanup')).toBe(0);
+        expect(await countCalls(page, 'refresh')).toBe(0);
+        expect(await requestGeneration(page)).toBe(generation);
+
+        await driver.selectProvider(page, ACCOUNT_BETA);
+        await expectConfirmFor(page, driver, ACCOUNT_BETA);
+        await driver.answerConfirm(page, 'Confirm');
+        await expect.poll(() => activeProvider(page)).toBe(ACCOUNT_BETA);
+        // 清理恰好一次、目标是新平台；提交前作废一次在途请求；提交后刷新新平台的账户（App 的 switchProvider 带 refresh）。
+        expect((await calls(page, 'switch-cleanup')).map(call => call.providerId)).toEqual([ACCOUNT_BETA]);
+        expect(await requestGeneration(page)).toBe(generation + 1);
+        await expect.poll(() => calls(page, 'refresh')).toEqual([expect.objectContaining({ providerId: ACCOUNT_BETA, ok: true })]);
+        expect(await pendingSwitch(page)).toBeNull();
+        await driver.expectCurrent(page, ACCOUNT_BETA);
+    });
+
+    test(`[${suite}] a provider without accounts still asks before switching`, async ({ page }) => {
+        await driver.selectProvider(page, ACCOUNT_MODO);
+        if (isGrid) await expect(menu(page)).toHaveCount(0);
+        await expectConfirmFor(page, driver, ACCOUNT_MODO);
+        await expect(loginDialog(page)).toHaveCount(0);
+        expect(await countCalls(page, 'resolve-methods')).toBe(0);
+        expect(await countCalls(page, 'create')).toBe(0);
+
+        await driver.answerConfirm(page, 'Confirm');
+        await expect.poll(() => activeProvider(page)).toBe(ACCOUNT_MODO);

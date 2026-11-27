@@ -1,0 +1,70 @@
+import type { OnlineProviderId } from '../../types/onlineMusic';
+import { formatDiagnosticClock } from '../../utils/qrLoginDiagnosticReport';
+
+// src/services/onlineMusic/loginBackendDiagnostics.ts
+// 诊断报告里 provider 段的公共部分：把主进程的内嵌后端快照（electron/loginBackendIpc.cjs 的 get-login-diagnostics）
+// 排成报告行。网易与 QQ 共用应用环境、后端状态、拉起步骤、连接记录的格式；各自的专属部分（网易的登录请求与扫码身份、
+// QQ 的包内失败与 qq-auth 事件）各排各的。format* 是纯函数；collectLoginBackendDiagnostics 去主进程取快照。
+// 报告原样贴进公开 issue，界面已告知用户其中包含哪些数据（版本、网卡与 IP、请求记录与错误原文）；凭据的值从不进快照。
+
+const MAX_RECENT_CONNECTIONS = 20;
+
+const yesNo = (value: boolean | null | undefined): string => (value == null ? 'unknown' : value ? 'yes' : 'no');
+const ms = (value: number | null | undefined): string => (value == null ? '-' : `${value}ms`);
+const formatValue = (value: unknown): string => {
+    if (typeof value === 'string') return /\s/.test(value) || value === '' ? JSON.stringify(value) : value;
+    try {
+        return JSON.stringify(value);
+    } catch {
+        return String(value);
+    }
+};
+const formatFields = (fields: Record<string, unknown> | null | undefined): string => Object.entries(fields ?? {})
+    .filter(([, value]) => value !== undefined)
+    .map(([key, value]) => `${key}=${formatValue(value)}`)
+    .join(' ');
+
+const formatAddress = (address: string | null | undefined, family: 4 | 6 | null | undefined): string => (
+    address ? `${address} (v${family ?? '?'})` : 'no connection'
+);
+
+/** 一次连接一行：去向 → 连上的地址、TCP / TLS 耗时 → 结局；Happy Eyeballs 换过地址时附上每次尝试。 */
+export const formatConnection = (connection: ElectronNetworkConnection, { withTarget = true } = {}): string => {
+    const target = withTarget ? `${connection.method ? `${connection.method} ` : ''}${connection.host}${connection.path} ` : '';
+    const timing = [
+        `tcp=${ms(connection.connectMs)}`,
+        connection.tlsMs != null ? `tls=${ms(connection.tlsMs)}` : '',
+        connection.reusedSocket ? 'reused-socket' : '',
+    ].filter(Boolean).join(' ');
+    const outcome = connection.error
+        ? `${connection.error.code ?? 'error'} at ${connection.error.phase}: ${connection.error.message}`
+        : connection.dnsError
+            ? `DNS ${connection.dnsError.code ?? 'error'}: ${connection.dnsError.message}`
+            : connection.status != null ? `HTTP ${connection.status}` : connection.settled ?? 'pending';
+    const attempts = connection.attempts.length > 1
+        ? `; attempts: ${connection.attempts.map(attempt => `${attempt.address} v${attempt.family ?? '?'} ${attempt.outcome}${attempt.error?.code ? ` ${attempt.error.code}` : ''}`).join(', ')}`
+        : '';
+    return `${target}→ ${formatAddress(connection.remote?.address, connection.remote?.family)} ${timing} → ${outcome} (${ms(connection.totalMs)})${attempts}`;
+};
+
+const formatTimedConnection = (connection: ElectronNetworkConnection): string => (
+    `  ${connection.at != null ? `${formatDiagnosticClock(connection.at)} ` : ''}${formatConnection(connection)}`
+);
+
+const formatApp = (app: ElectronAppEnvironment): string[] => {
+    const store = app.credentialStore;
+    return [
+        `app: ${app.version} electron ${app.electron} (node ${app.node}, chrome ${app.chrome}) ${app.platform} ${app.arch}`,
+        `os: ${app.osRelease}${app.osVersion ? ` (${app.osVersion})` : ''}, locale ${app.locale ?? '?'}, time zone ${app.timeZone ?? '?'}, uptime ${app.uptimeSec}s`,
+        store?.error
+            ? `credential store: error "${store.error}"`
+            : `credential store: encryption=${yesNo(store?.encryptionAvailable)}${store?.backend ? ` backend=${store.backend}` : ''}`,
+    ];
+};
+
+const formatStartup = (runs: ElectronBackendStartupRun[]): string[] => {
+    if (runs.length === 0) return ['startup: (not started)'];
+    return [
+        `startup runs (${runs.length}, oldest first, UTC):`,
+        ...runs.flatMap(run => [
+            `  ${formatDiagnosticClock(run.startedAt)} ${run.outcome}${run.finishedAt != null ? ` (${run.finishedAt - run.startedAt}ms)` : ''}`,

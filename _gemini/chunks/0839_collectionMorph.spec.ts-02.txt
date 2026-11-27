@@ -1,0 +1,94 @@
+    page.evaluate(() => (window as unknown as { __flightRecord: FlightRecord }).__flightRecord)
+);
+
+type RadiusReading = { isPercent: boolean; value: number; width: number; height: number };
+type CircleLandingSample = { frame: RadiusReading; cover: RadiusReading | null };
+
+/**
+ * 页内 rAF 采样：形变层落到歌手头像那个槽位上的每一帧，记下形变层与封面层的圆角。
+ *
+ * 同样不能在测试进程里读一次 —— 读完第一处、再去读第二处的时候层可能已经卸载。
+ * 判据：落点必须和头像一样是 240×240，且两层的 border-radius 都是**百分比**、数值约等于
+ * 半个盒子（弹簧收势会落在 50.2%，浏览器对超过半个盒子的半径一律裁成正圆，观感不受影响）。
+ * 写成 px（min(w,h)/2）时，这个方形落点会被非等比缩放拉成圆角方框 —— 那正是回归点。
+ */
+const measureCircleLanding = async (page: Page, timeoutMs = 6000) => (
+    page.evaluate(async (limit: number) => {
+        const read = (selector: string): RadiusReading | null => {
+            const element = document.querySelector(selector);
+            if (!element) return null;
+            const raw = getComputedStyle(element).borderTopLeftRadius;
+            const box = element.getBoundingClientRect();
+            return {
+                isPercent: raw.trim().endsWith('%'),
+                value: Number.parseFloat(raw),
+                width: box.width,
+                height: box.height,
+            };
+        };
+        const target = { width: 0, height: 0, known: false };
+        const samples: CircleLandingSample[] = [];
+        const start = performance.now();
+        let sawLayer = false;
+        while (performance.now() - start < limit) {
+            // 头像在点击之后才挂载，所以落点尺寸得在循环里补认，不能一开始就查。
+            if (!target.known) {
+                const avatar = document.querySelector('[data-probe-artist-avatar]')?.getBoundingClientRect();
+                if (avatar) {
+                    target.width = avatar.width;
+                    target.height = avatar.height;
+                    target.known = true;
+                }
+            }
+            const frame = read('[data-folia-collection-morph="frame"]');
+            if (frame) {
+                sawLayer = true;
+                if (target.known
+                    && Math.abs(frame.width - target.width) <= 2
+                    && Math.abs(frame.height - target.height) <= 2) {
+                    samples.push({ frame, cover: read('[data-folia-collection-morph="cover"]') });
+                }
+            } else if (sawLayer) {
+                break;
+            }
+            await new Promise(resolve => requestAnimationFrame(() => resolve(null)));
+        }
+        return samples;
+    }, timeoutMs)
+);
+
+/**
+ * 从点击那一刻起在页面里采样 DOM，返回四个里程碑（毫秒，相对采样开始）：
+ * 三件套首次移动 / 三件套落到 hero / 输入封锁层消失 / 所有合成层消失。
+ *
+ * 「首次打开」的真实代价就在这里：hero 的封面是冷的，而打开动画的时长不该由一张网络图片
+ * 决定。用页面内的 performance.now() 采样，避免 Playwright 往返把测量值撑大。
+ */
+const measureOpenMilestones = async (page: Page, timeoutMs = 6000) => (
+    page.evaluate(async (limit: number) => {
+        const start = performance.now();
+        const readBox = () => {
+            const el = document.querySelector('[data-folia-collection-morph="frame"]');
+            if (!el) return null;
+            const r = el.getBoundingClientRect();
+            return { x: r.x, y: r.y, w: r.width, h: r.height };
+        };
+        const marker = document.querySelector('[data-probe-detail-card]');
+        const targetRect = marker ? marker.getBoundingClientRect() : null;
+
+        let startBox: { x: number; y: number; w: number; h: number } | null = null;
+        let firstMove: number | null = null;
+        let landed: number | null = null;
+        let blockerGone: number | null = null;
+        let layersGone: number | null = null;
+        let heroCoverReady: number | null = null;
+
+        while (performance.now() - start < limit) {
+            const box = readBox();
+            if (box && !startBox) startBox = box;
+            const elapsed = performance.now() - start;
+            if (box && startBox && firstMove === null
+                && Math.hypot(box.x - startBox.x, box.y - startBox.y) > 5) {
+                firstMove = elapsed;
+            }
+            if (box && targetRect && landed === null

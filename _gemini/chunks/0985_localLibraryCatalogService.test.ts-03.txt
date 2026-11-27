@@ -1,0 +1,80 @@
+        expect(stored?.useOnlineCover).toBe(true);
+        expect(stored?.matchedLyricsSource).toBe('amll');
+        expect(await appDatabase.local_library_assignments.get('lyrics-only')).toEqual(before);
+    });
+
+    it('does not overwrite matched assignments during a rescan import update', async () => {
+        await assignImportedSongs([song('matched')]);
+        await applyMatchedMetadata('matched', {
+            artists: [{ name: 'Online Artist' }],
+            album: { name: 'Online Album' },
+        });
+        const before = await appDatabase.local_library_assignments.get('matched');
+        await assignImportedSongs([song('matched', { artist: 'Changed Tag', album: 'Changed Album' })]);
+        expect(await appDatabase.local_library_assignments.get('matched')).toMatchObject({
+            artistEntityIds: before?.artistEntityIds,
+            albumEntityId: before?.albumEntityId,
+            artistOrigin: 'auto-match',
+            albumOrigin: 'auto-match',
+        });
+    });
+
+    it('recovers a missing bootstrap marker without rewriting existing assignments', async () => {
+        await assignImportedSongs([song('marker')]);
+        await applyMatchedMetadata('marker', { artists: [{ name: 'Online Artist' }] });
+        await appDatabase.api_cache.clear();
+        await ensureLocalLibraryInitialized();
+        expect(await appDatabase.local_library_assignments.get('marker')).toMatchObject({
+            artistOrigin: 'auto-match',
+        });
+    });
+
+    it('preserves the imported artist assignment when matched metadata only supplies an album', async () => {
+        await assignImportedSongs([song('album-only')]);
+        const imported = await appDatabase.local_library_assignments.get('album-only');
+        await applyMatchedMetadata('album-only', { album: { name: 'Online Album' } });
+        expect(await appDatabase.local_library_assignments.get('album-only')).toMatchObject({
+            artistEntityIds: imported?.artistEntityIds,
+            artistOrigin: 'import',
+            albumOrigin: 'auto-match',
+        });
+    });
+
+    it('protects manual artist relationships while filling an unprotected album', async () => {
+        await assignImportedSongs([song('protected', { album: undefined })]);
+        const imported = await appDatabase.local_library_assignments.get('protected');
+        await appDatabase.local_library_assignments.update('protected', { artistOrigin: 'manual' });
+        await applyMatchedMetadata('protected', {
+            source: 'qq',
+            songId: 'qq-song-mid',
+            title: 'Online Title',
+            artists: [{ id: 9, name: 'Online Artist' }],
+            album: { id: 'qq-album', name: 'Online Album' },
+        }, { protectOrigins: ['manual', 'split'] });
+        expect(await appDatabase.local_library_assignments.get('protected')).toMatchObject({
+            artistEntityIds: imported?.artistEntityIds,
+            artistOrigin: 'manual',
+            albumOrigin: 'auto-match',
+        });
+        expect(await appDatabase.local_music.get('protected')).toMatchObject({
+            title: 'Online Title',
+            titleOrigin: 'auto-match',
+            onlineMetadata: {
+                source: 'qq',
+                songId: 'qq-song-mid',
+                albumId: 'qq-album',
+                title: 'Online Title',
+            },
+        });
+    });
+
+    it('merges redirects then splits only selected members with split origin', async () => {
+        await assignImportedSongs([
+            song('one', { artist: 'First' }),
+            song('two', { artist: 'Second' }),
+        ]);
+        const [one, two] = await appDatabase.local_library_assignments.toArray();
+        await mergeEntities(one.artistEntityIds[0], [two.artistEntityIds[0]]);
+        expect((await appDatabase.local_library_assignments.get('two'))?.artistEntityIds).toEqual([one.artistEntityIds[0]]);
+        expect((await appDatabase.local_library_entities.get(two.artistEntityIds[0]))?.mergedInto).toBe(one.artistEntityIds[0]);
+

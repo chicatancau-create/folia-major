@@ -1,0 +1,81 @@
+  return wallpaperWatchdogModule.isWallpaperWrapped(process.env);
+}
+
+// The binary ships as resources/windowtolayer (built by packaging/linux/build-windowtolayer.mjs).
+// FOLIA_WINDOWTOLAYER_PATH overrides it for non-packaged (dev) runs; the dev:electron* scripts
+// inject `build/windowtolayer` (produced by `npm run build:windowtolayer`) so wallpaper mode also
+// works outside an electron-builder package. A missing binary just disables wallpaper mode.
+function resolveWindowToLayerPath() {
+  const override = process.env.FOLIA_WINDOWTOLAYER_PATH;
+  if (override) {
+    return fs.existsSync(override) ? override : null;
+  }
+  const candidate = path.join(process.resourcesPath, 'windowtolayer');
+  return fs.existsSync(candidate) ? candidate : null;
+}
+
+// Enables wallpaper mode on Wayland: spawn windowtolayer wrapping a fresh Folia child, then the
+// old process exits once the wrapper has spawned. Spawn failure (ENOENT/EACCES) arrives on the
+// async 'error' event, never as a synchronous throw, so we revert the setting instead of crashing.
+function launchWrappedSelf({ onError } = {}) {
+  const wtl = resolveWindowToLayerPath();
+  if (!wtl) {
+    console.warn('[Wallpaper] windowtolayer missing, cannot enable wallpaper mode');
+    store.set(WALLPAPER_MODE_SETTING_KEY, false);
+    onError?.(new Error('windowtolayer binary is missing'));
+    return Promise.resolve('missing');
+  }
+
+  return new Promise((resolve) => {
+    const child = spawn(wtl, ['--layer=bottom', '--interactivity=all',
+      process.execPath, ...process.argv.slice(1)],
+      {
+        env: { ...process.env, FOLIA_WRAPPED_BY_WINDOWTOLAYER: '1', FOLIA_RELAUNCH: '1' },
+        stdio: 'inherit',
+      });
+    child.once('error', (err) => {
+      console.error('[Wallpaper] windowtolayer spawn failed, reverting wallpaper mode', err);
+      store.set(WALLPAPER_MODE_SETTING_KEY, false);
+      onError?.(err);
+      resolve('error');
+    });
+    child.once('spawn', () => {
+      resolve('spawned');
+      app.exit(0);
+    });
+  });
+}
+
+// Watchdog: liveness probe + recovery-to-normal-window live in electron/wallpaperWatchdog.cjs
+// (dependency-injected here so the same logic is unit-testable and simulatable headless).
+const wallpaperWatchdog = wallpaperWatchdogModule.createWallpaperWatchdog({
+  store,
+  env: process.env,
+  spawnFn: spawn,
+  execPath: () => process.execPath,
+  argv: () => process.argv.slice(1),
+  getPpid: () => process.ppid,
+  exit: (code) => app.exit(code),
+  killFn: process.kill.bind(process),
+  probeIntervalMs: 2000,
+});
+
+// --- Windows wallpaper mode (WorkerW parenting via folia-wallpaper-helper.exe) ---
+// Unlike the Linux paths there is no relaunch: the helper parents the existing window into the
+// WorkerW layer at runtime. Mode toggles recreate the window in place with a playback handoff.
+
+// Windows wallpaper mode: the main window is parented below the desktop icons. Click-through
+// is refused here as well — after SetParent the clicks never reach the window anyway, so an
+// ignore-mouse state would only leave the UI answering clicks that cannot happen.
+function isWindowsWallpaperMode() {
+  return process.platform === 'win32' && wallpaperWatchdogModule.isWallpaperModeEnabled(store);
+}
+
+// Desktop architecture the wallpaper helper last attached to, as reported by its `attached`
+// event ('raised' = Win11 24H2+ layered shell view, 'classic' = Win10/early Win11). Persisted
+// because it is a per-machine property: the window builder needs it before the first attach.
+// A transparent Electron window only keeps presenting after SetParent on the raised desktop —
+// on classic the WS_EX_LAYERED redirection surface dies with the re-parent and the wallpaper
+// presents black (renderer keeps painting; only the window surface is lost, verified on
+// Win10 17763), so classic-mode wallpaper windows are always built opaque.
+const WALLPAPER_WINDOWS_ATTACH_MODE_KEY = 'wallpaper_windows_attach_mode';

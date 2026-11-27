@@ -1,0 +1,128 @@
+// weight hit zero, so every shot stays reachable - variety over rigid rules.
+const computeShotWeights = (lineIndex: number, lines: Line[], subMode: DioramaSubMode = 'normal'): ShotWeights => {
+    const line = lines[lineIndex];
+    const prev = lineIndex > 0 ? lines[lineIndex - 1] : undefined;
+    const wordCount = line?.words?.length ?? 0;
+    const isChorus = !!line?.isChorus || CHORUS_PART.test(line?.songPart ?? '');
+    const sectionStart =
+        !!line && !!prev && (line.blockIndex !== prev.blockIndex || (line.songPart ?? '') !== (prev.songPart ?? ''));
+    const { maxNote, avgNote, noteCount } = getLineNoteProfile(line);
+    const hasLongNote = maxNote >= 1.3;
+    const staccato = noteCount >= 4 && avgNote > 0 && avgNote <= 0.34;
+
+    // Flatter base than before (rare shots raised) so no handful of archetypes dominates - combined with
+    // the last-two anti-repetition below, every move gets meaningful screen time.
+    const w: ShotWeights = {
+        pushIn: 1, pullBack: 1, orbit: 1, track: 1, crane: 1, hold: 1, swell: 0.85,
+        spiral: 0.9, pendulum: 1, flyby: 0.9, arc: 1, float: 0.9, glide: 1,
+    };
+    if (isChorus) {
+        w.orbit += 2.4;
+        w.pushIn += 1.8;
+        w.spiral += 1.2;
+        w.crane += 0.8;
+        w.flyby += 0.6;
+        w.arc += 1.0;
+        w.glide += 0.6;
+        w.hold -= 0.6;
+        w.track -= 0.2;
+    } else {
+        w.track += 1.1;
+        w.crane += 0.9;
+        w.hold += 0.9;
+        w.pendulum += 0.8;
+        w.float += 0.8;
+        w.glide += 0.6;
+        w.arc += 0.4;
+    }
+    if (wordCount >= 8) {
+        w.track += 1.6;
+        w.pullBack += 1;
+        w.orbit -= 0.4;
+        w.pushIn -= 0.3;
+    } else if (wordCount <= 3) {
+        w.pushIn += 1.4;
+        w.orbit += 0.9;
+        w.hold += 0.5;
+        w.track -= 0.8;
+    }
+    if (sectionStart) {
+        w.pullBack += 2.2;
+        w.crane += 1.4;
+        w.glide += 1.0;
+        w.pushIn -= 0.4;
+    }
+    if (hasLongNote) {
+        w.swell += 2.4;
+        w.spiral += 1.0;
+        w.float += 1.2;
+        w.pendulum += 0.6;
+        w.orbit += 0.8;
+        w.arc += 0.6;
+        w.hold += 0.3;
+        w.track -= 0.5;
+    }
+    if (staccato) {
+        w.track += 1.4;
+        w.flyby += 1.5;
+        w.pushIn += 0.8;
+        w.swell -= 1.6;
+        w.hold -= 0.8;
+        w.crane -= 0.4;
+    }
+
+    // Sub-mode character: calm favours composed, gentle, near-still moves and damps the big spatial
+    // swings; chaotic favours dynamic, spatial, varied moves and suppresses stillness (its larger
+    // amplitude/quicker follow come from the motion presets). Standard leaves the character untouched.
+    if (subMode === 'calm') {
+        w.hold += 1.4;
+        w.float += 1.3;
+        w.swell += 0.9;
+        w.glide += 0.8;
+        w.arc += 0.5;
+        w.crane += 0.4;
+        w.orbit *= 0.4;
+        w.spiral *= 0.35;
+        w.flyby *= 0.3;
+        w.pendulum *= 0.5;
+        w.pushIn *= 0.7;
+    } else if (subMode === 'chaotic') {
+        w.orbit += 1.3;
+        w.spiral += 1.3;
+        w.flyby += 1.2;
+        w.pendulum += 1.0;
+        w.pushIn += 0.8;
+        w.arc += 0.6;
+        w.crane += 0.4;
+        w.hold *= 0.35;
+        w.float *= 0.55;
+        w.swell *= 0.7;
+    }
+
+    SHOT_KINDS.forEach((key) => {
+        w[key] = Math.max(0.05, w[key]);
+    });
+    return w;
+};
+
+const weightedPickShot = (weights: ShotWeights, u: number): DioramaShotKind => {
+    const total = SHOT_KINDS.reduce((sum, k) => sum + weights[k], 0);
+    let acc = clamp01(u) * total;
+    for (const k of SHOT_KINDS) {
+        acc -= weights[k];
+        if (acc <= 0) return k;
+    }
+    return 'hold';
+};
+
+const basePickShot = (
+    lineIndex: number,
+    lines: Line[],
+    seed: string | number | undefined,
+    subMode: DioramaSubMode = 'normal'
+): DioramaShotKind => {
+    if (!lines[lineIndex]) return 'hold';
+    const u = seededUnit(hashSeed(seed) + lineIndex * 101 + 7);
+    return weightedPickShot(computeShotWeights(lineIndex, lines, subMode), u);
+};
+

@@ -1,0 +1,82 @@
+        const y = b[0] * x + b[1] * x1 + b[2] * x2 - a[0] * y1 - a[1] * y2;
+        x2 = x1; x1 = x; y2 = y1; y1 = y;
+        // b coefficients of the high-pass are exactly 1, -2, 1.
+        const z = y - 2 * p1 + p2 - c[0] * q1 - c[1] * q2;
+        p2 = p1; p1 = y; q2 = q1; q1 = z;
+        out[index] = z;
+    }
+    return out;
+};
+
+// ---------------------------------------------------------------------------------------------
+// Where the bar line is
+// ---------------------------------------------------------------------------------------------
+
+/** How many beats a bar is taken to be. Everything this player is likely to meet is in four. */
+export const BEATS_PER_BAR = 4;
+
+/** Which of a bar's phases one kind of evidence votes for, and how hard. */
+interface PhaseVote {
+    phase: number;
+    /** The winner over the average of all phases. 1 is four phases that cannot be told apart. */
+    contrast: number;
+}
+
+/**
+ * Which phase of the bar an evidence envelope puts its weight on.
+ *
+ * Shared by the two kinds of evidence below, because the question and the guards are identical for
+ * both and only the array differs. Returns null when the phases are indistinguishable, which is
+ * what "this envelope has no opinion" must look like for the caller to prefer the other one.
+ */
+const votePhase = (
+    envelope: readonly number[],
+    hopSec: number,
+    periodSec: number,
+    beatOffsetSec: number,
+    beatsPerBar: number,
+): PhaseVote | null => {
+    // The strongest frame within an eighth of a beat, not the frame the arithmetic lands on.
+    //
+    // Two errors to absorb, different sizes. A kick is one or two frames wide, so a grid half a frame
+    // out already reads the shoulder of every hit instead of the hit. On top of that the grid is an
+    // extrapolation from a period known to about a thousandth, so bars further from the anchor land
+    // progressively further off - a few frames by the far end of the window. One frame either side
+    // covers the first and not the second, and a phase that reads the gap beside its own hits scores
+    // like a phase that has none.
+    //
+    // An eighth of a beat is the widest this can be without answering a different question: the four
+    // candidate phases sit a WHOLE beat apart, so a window of a quarter beat around each can never reach
+    // the next one's hits, and the vote still measures what it says it measures.
+    const radius = Math.max(1, Math.round(periodSec / hopSec / 8));
+    const at = (seconds: number) => {
+        const centre = Math.round(seconds / hopSec);
+        if (centre < 0 || centre >= envelope.length) return null;
+        let peak = envelope[centre];
+        for (let index = centre - radius; index <= centre + radius; index += 1) {
+            if (index >= 0 && index < envelope.length && envelope[index] > peak) {
+                peak = envelope[index];
+            }
+        }
+        return peak;
+    };
+
+    // The TYPICAL strength on each candidate phase, not the average one.
+    //
+    // A median rather than a mean, and that is the whole robustness of this. A downbeat happens every
+    // bar; an average is moved by one event, so a single loud moment anywhere - the first note after the
+    // leading silence, say - is enough to nominate whichever phase it landed on. A median asks "does this
+    // phase usually carry a hit", which is the question, and one transient cannot answer it.
+    const middle = (values: number[]) => {
+        if (!values.length) return 0;
+        values.sort((a, b) => a - b);
+        return values[values.length >> 1];
+    };
+    const scores: number[] = [];
+    const span = envelope.length * hopSec;
+    const barSec = periodSec * beatsPerBar;
+    for (let phase = 0; phase < beatsPerBar; phase += 1) {
+        const hits: number[] = [];
+        const first = beatOffsetSec + phase * periodSec;
+        // Only the last stretch of bars, because a grid is a straight line and music is not.
+        //

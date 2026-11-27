@@ -1,0 +1,66 @@
+        return finalizePlan(plan, issue.labels, config);
+    }
+
+    const diagnosisLlm = input.diagnosisLlm ?? null;
+    const rateLimited = input.llm?.status === 'breaker' || diagnosisLlm?.status === 'breaker';
+    if (rateLimited) plan.labelsAdd.push('bot: rate-limited');
+    if (llm || diagnosisLlm?.status === 'ok') plan.labelsRemove.push('bot: rate-limited');
+    if (input.llm?.status === 'invalid') plan.notes.push(`LLM 输出未通过校验：${input.llm.errors.join('；')}`);
+    if (input.llm?.status === 'error') plan.notes.push(`LLM 调用失败：${input.llm.errors.join('；')}`);
+    if (diagnosisLlm?.status === 'invalid') plan.notes.push(`登录诊断输出未通过校验：${diagnosisLlm.errors.join('；')}`);
+    if (diagnosisLlm?.status === 'error') plan.notes.push(`登录诊断调用失败：${diagnosisLlm.errors.join('；')}`);
+
+    if (!issue.labels.some(name => TYPE_LABELS.includes(name))) {
+        const typeLabel = isQr ? 'bug' : providerRequest ? 'enhancement' : typeLabelFor(llm?.type ?? (facts.kind === 'feature' ? 'feature' : facts.kind));
+        if (typeLabel) plan.labelsAdd.push(typeLabel);
+    }
+    if (providerRequest) plan.labelsAdd.push('provider-request');
+    if (facts.unofficialBuild) plan.labelsAdd.push('unofficial build');
+    else if (facts.selfHosted) plan.labelsAdd.push('self-hosted');
+
+    // ---- 关闭 ----
+    const related = [];
+    const closeAttempts = [];
+    if (isQr && facts.qr.hasDiagnostics) {
+        // 部署问题与非官方构建都不在本仓库处理：只看诊断报告的确定性规则与 build 行，不看 LLM。
+        const webCauses = (diagnosis?.ruleCauses ?? []).filter(id => WEB_DEPLOYMENT_CAUSES.has(id));
+        if (webCauses.length) {
+            closeAttempts.push({
+                reason: 'web-deployment',
+                stateReason: 'not_planned',
+                label: 'deployment config',
+                evidence: { causes: webCauses },
+                causes: config.loginPlaybook.causes.filter(cause => webCauses.includes(cause.id)),
+            });
+        }
+        if (facts.qr.build === 'unofficial') {
+            closeAttempts.push({ reason: 'unofficial-build', stateReason: 'not_planned', label: 'unofficial build', evidence: { build: facts.qr.build } });
+        }
+        const aggregate = config.aggregates.find(item => item.provider === facts.qr.provider);
+        if (aggregate && aggregate.issue !== issue.number) {
+            // 新版本的诊断更完整，可能是新问题：不并入，但仍然链接汇总 issue 方便对照。
+            if (qrAggregateFor(facts, config, issue.number)) closeAttempts.push({ reason: 'qr-aggregate', stateReason: 'duplicate', label: 'duplicate', evidence: { target: input.aggregateTarget }, target: aggregate.issue });
+            related.push(aggregate.issue);
+        }
+    }
+    if (llm?.duplicateOf && duplicate) {
+        closeAttempts.push({
+            reason: 'duplicate',
+            stateReason: 'duplicate',
+            label: 'duplicate',
+            evidence: { target: duplicate.target, confirmed: duplicate.confirmed, confirmConfidence: duplicate.confidence, candidateNumbers },
+            target: llm.duplicateOf,
+        });
+    }
+    if (facts.effectivelyEmpty && !isQr && (facts.kind === 'bug' || facts.kind === 'none')) {
+        closeAttempts.push({ reason: 'invalid', stateReason: 'not_planned', label: 'invalid', evidence: { effectivelyEmpty: true, llmSuggestion: llm?.closeSuggestion, llmConfidence: llm?.closeConfidence } });
+    }
+    if (llm?.closeSuggestion === 'out_of_scope' && !providerRequest) {
+        closeAttempts.push({ reason: 'out_of_scope', stateReason: 'not_planned', label: 'out of scope', evidence: { topic: llm.outOfScopeTopic, llmConfidence: llm.closeConfidence } });
+    }
+
+    if (CLOSE_TRIGGERS.has(trigger) && closeAttempts.length > 0) {
+        const chosen = tryClose(plan, closeAttempts, { issue, history, mode, closesSoFar, config });
+        if (chosen) {
+            const topic = config.outOfScope.find(item => item.id === llm?.outOfScopeTopic);
+            plan.labelsAdd.push(chosen.label, 'bot: auto-closed');

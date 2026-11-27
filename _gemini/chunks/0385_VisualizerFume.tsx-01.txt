@@ -1,0 +1,91 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { motion } from 'framer-motion';
+import { Hourglass } from 'lucide-react';
+import { DEFAULT_FUME_TUNING, FumeTuning } from '../../../types';
+import { getLineRenderEndTime } from '../../../utils/lyrics/renderHints';
+import { colorWithAlpha } from '../colorMix';
+
+import { type VisualizerSharedProps } from '../definition';
+import { buildFumeBackgroundScene } from '../FumeBackground';
+import { getRecentCompletedLine, getUpcomingLines } from '../runtime';
+import VisualizerShell from '../VisualizerShell';
+import VisualizerSubtitleOverlay from '../VisualizerSubtitleOverlay';
+import type { FumeArticleLayout, ViewportSize } from './fumeTypes';
+import { createFumeCameraState, type FumeCameraState } from './fumeCameraStep';
+
+import { clamp } from './fumeMath';
+
+import { resolveFumePassedFadeDuration } from './fumeTextStyle';
+
+import { buildArticleLayout, buildLayoutCacheKey } from './fumeArticleLayout';
+import { resolveArticleOverviewCamera } from './fumeCamera';
+import type { FumeStageDriver, FumeStageScene } from './fumeStage';
+import { useFumeCanvasStage } from './useFumeCanvasStage';
+
+// This mode is basically "turn the whole lyric into an article, then move a camera through it".
+// So the pipeline is much bigger than the others: prebuild the article layout, split it into blocks/render lines/graphemes,
+// resolve which block the camera should care about right now, then draw background + paper + typed text + passed text together every frame.
+// If this mode breaks, it is usually not one tiny animation bug, it is some step in that whole pipeline drifting out of sync.
+//
+// For a single lyric line, the state handling is:
+// waiting -> line already exists in the article, but the camera may not be on it yet and glyphs can stay unprinted.
+// active -> line becomes the main reading target, camera focuses in, and glyphs print with stronger glow/presence.
+// passed -> line becomes already-read text, keep some paper trace and fade it out with textHoldRatio instead of removing it instantly.
+type VisualizerProps = VisualizerSharedProps;
+
+let lastFumeLayoutCache: {
+    key: string;
+    article: FumeArticleLayout | null;
+} | null = null;
+
+const LAYOUT_REBUILD_DEBOUNCE_MS = 96;
+
+const VisualizerFume: React.FC<VisualizerProps> = (props) => {
+    const {
+        currentTime,
+        currentLineIndex,
+        lines,
+        theme,
+        subtitleTheme,
+        audioPower,
+        audioBands,
+        showText = true,
+        seed,
+        staticMode = false,
+        lyricsFontScale = 1,
+        subtitleFontScale = 1,
+        fumeTuning,
+        subtitleOverlayOpacity,
+        subtitleOverlayBackground,
+        subtitleUpcomingLyricsBlur,
+        isPlayerChromeHidden = false,
+        hideTranslationSubtitle = false,
+        showSubtitleTranslation = true,
+        subtitleContentMode,
+        paused = false,
+    } = props;
+    const viewportRef = useRef<HTMLDivElement | null>(null);
+    const canvasRef = useRef<HTMLCanvasElement | null>(null);
+    const currentLineIndexRef = useRef(currentLineIndex);
+    const cameraStateRef = useRef<FumeCameraState>(createFumeCameraState());
+    const layoutBuildVersionRef = useRef(0);
+    const hasResolvedArticleRef = useRef(false);
+    const [viewport, setViewport] = useState<ViewportSize>({ width: 0, height: 0 });
+    const [article, setArticle] = useState<FumeArticleLayout | null>(null);
+    const [isLayoutPending, setIsLayoutPending] = useState(false);
+    const [hasPrintedContent, setHasPrintedContent] = useState(false);
+    const hasPrintedContentRef = useRef(false);
+
+    useEffect(() => {
+        currentLineIndexRef.current = currentLineIndex;
+    }, [currentLineIndex]);
+
+    useEffect(() => {
+        const element = viewportRef.current;
+        if (!element) {
+            return;
+        }
+
+        const observer = new ResizeObserver(entries => {
+            const entry = entries[0];
+            if (!entry) return;

@@ -1,0 +1,87 @@
+            fastForwardTimerRef.current = setTimeout(() => finishLifecycle(), 120);
+            return;
+        }
+        if (stage === 'fading') {
+            // Already dissolving — just cap the remainder.
+            fastForwardTimerRef.current = setTimeout(() => finishLifecycle(), 180);
+            return;
+        }
+        const rectOfFlight = (el: HTMLElement | null) => {
+            if (!el) return null;
+            const r = el.getBoundingClientRect();
+            if (r.width < 1 || r.height < 1) return null;
+            return { x: r.left, y: r.top, width: r.width, height: r.height };
+        };
+        const frameRect = rectOfFlight(frameFlightRef.current);
+        const coverRect = rectOfFlight(coverFlightRef.current);
+        const titleRect = rectOfFlight(titleFlightRef.current);
+        if (!frameRect || !coverRect || !titleRect) {
+            fastForwardTimerRef.current = setTimeout(() => finishLifecycle(), 120);
+            return;
+        }
+        stopPolling();
+        clearSettleTimer();
+        setFfStart({ frame: frameRect, cover: coverRect, title: titleRect });
+        setFastForwarding(true);
+        // The compressed flight lands after FAST_FORWARD_FLIGHT_MS; hand
+        // over to the (already fast) fading stage from there.
+        fastForwardTimerRef.current = setTimeout(() => setStage('fading'), FAST_FORWARD_FLIGHT_MS);
+    }, [stage, finishLifecycle, stopPolling, clearSettleTimer]);
+
+    useEffect(() => {
+        if (stage === 'idle') {
+            return;
+        }
+        let dragStart: { x: number; y: number } | null = null;
+        const onPointerDown = (event: PointerEvent) => {
+            dragStart = { x: event.clientX, y: event.clientY };
+        };
+        const onPointerMove = (event: PointerEvent) => {
+            if (!dragStart || event.buttons === 0) {
+                return;
+            }
+            if (Math.hypot(event.clientX - dragStart.x, event.clientY - dragStart.y) > 12) {
+                accelerate();
+            }
+        };
+        const onPointerUp = () => {
+            dragStart = null;
+        };
+        window.addEventListener('wheel', accelerate, { capture: true, passive: true });
+        window.addEventListener('touchmove', accelerate, { capture: true, passive: true });
+        window.addEventListener('pointerdown', onPointerDown, { capture: true, passive: true });
+        window.addEventListener('pointermove', onPointerMove, { capture: true, passive: true });
+        window.addEventListener('pointerup', onPointerUp, { capture: true, passive: true });
+        return () => {
+            window.removeEventListener('wheel', accelerate, true);
+            window.removeEventListener('touchmove', accelerate, true);
+            window.removeEventListener('pointerdown', onPointerDown, true);
+            window.removeEventListener('pointermove', onPointerMove, true);
+            window.removeEventListener('pointerup', onPointerUp, true);
+        };
+    }, [stage, accelerate]);
+
+    // Fast-forwarded fades end on a hard timer instead of waiting for every
+    // spring to settle: the composite is invisible by then, but the input
+    // blockade must not outlive the accelerated flight.
+    useEffect(() => {
+        if (stage !== 'fading' || !fastForwarding) {
+            return;
+        }
+        const finishTimer = setTimeout(() => finishLifecycle(), FAST_FORWARD_FINISH_MS);
+        return () => clearTimeout(finishTimer);
+    }, [stage, fastForwarding, finishLifecycle]);
+
+    if (!enabled || stage === 'idle') {
+        return null;
+    }
+
+    const portalRoot = typeof document !== 'undefined' ? document.body : null;
+    if (!portalRoot) {
+        return null;
+    }
+
+    // Reverse flight = the entrance played backwards. The hero's frame/cover/title
+    // fly home while crossfading back into the home card's content; every other
+    // card ghosts outward along its radial, scattering into blur — the fly-in
+    // cascade in reverse. All curves share one Apple ease; opacity only

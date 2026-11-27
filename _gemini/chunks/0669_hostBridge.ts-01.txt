@@ -1,0 +1,82 @@
+import { useEffect, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
+import type { Theme } from '@/types';
+import { PlayerState } from '@/types';
+import {
+    usePlaybackStore,
+    selectDisplayDuration,
+    selectDisplayLyrics,
+    selectDisplayPlayerState,
+    selectDisplaySong,
+    selectIsShowingTail,
+} from '@/stores/usePlaybackStore';
+import { useVisualizerSettingsStore } from '@/stores/useVisualizerSettingsStore';
+import { currentTime } from '@/stores/motionSignals';
+import { getPlaybackSongKey } from '@/utils/appPlaybackGuards';
+import type { VisualizerTuningBundle } from '@/components/visualizer/tuningRegistry';
+import { isModsBridgeAvailable, pushRuntimeSnapshot } from '../ipc';
+import type { FoliumPlaybackState } from './contract';
+import { toFoliumLines, toFoliumSong, toFoliumTheme } from './dto';
+import { useFoliumParamStore } from './paramStore';
+import { emitFoliumEvent } from './events';
+
+// src/mods/folium/hostBridge.ts
+// Publishes what the host is showing to the main process, always (not only
+// while the mods panel is open, which is where this used to live and why an
+// export started from anywhere else rendered stale lyrics). Main-side mods read
+// the public half through runtime.getPlaybackSnapshot; the export service
+// replays the internal half.
+//
+// Uses the *display* selectors: during a crossfade the picture belongs to the
+// outgoing track, and a snapshot must describe what is on screen.
+
+const PUSH_DEBOUNCE_MS = 120;
+// A position change this far from where playback should be counts as a seek.
+const SEEK_JUMP_SEC = 1.5;
+
+const toFoliumPlaybackState = (state: PlayerState): FoliumPlaybackState => {
+    if (state === PlayerState.PLAYING) return 'playing';
+    if (state === PlayerState.PAUSED) return 'paused';
+    return 'stopped';
+};
+
+export const useFoliumHostBridge = (theme: Theme, isDaylight: boolean) => {
+    const song = usePlaybackStore(selectDisplaySong);
+    const lyrics = usePlaybackStore(selectDisplayLyrics);
+    const playerState = usePlaybackStore(selectDisplayPlayerState);
+    const duration = usePlaybackStore(selectDisplayDuration);
+    const visualizerMode = useVisualizerSettingsStore((state) => state.visualizerMode);
+    // Lift the current visualizer tunings from the settings store so exports can
+    // reproduce the song's animation verbatim (rather than the default settings).
+    const visualizerTunings = useVisualizerSettingsStore(useShallow((state) => ({
+        classic: state.classicTuning,
+        cadenza: state.cadenzaTuning,
+        partita: state.partitaTuning,
+        fume: state.fumeTuning,
+        claddagh: state.claddaghTuning,
+        cappella: state.cappellaTuning,
+        tilt: state.tiltTuning,
+        diorama: state.dioramaTuning,
+        monet: state.monetTuning,
+        pendolo: state.pendoloTuning,
+        sonnet: state.sonnetTuning,
+        tempera: state.temperaTuning,
+        lumiere: state.lumiereTuning,
+    })));
+    const foliumParams = useFoliumParamStore((state) => state.byScope);
+    // Bumped on seeks: position jumps are the one change no store dependency reflects.
+    const [seekRevision, setSeekRevision] = useState(0);
+
+    /*
+     * Seek detection: a position change that does not match how far playback
+     * should have moved. Time only advances while playing, and the baseline is
+     * re-taken whenever the transport state, the displayed song or the automix
+     * hold changes, so resuming after a pause is not a seek.
+     *
+     * A new track resets the position in the same tick it swaps the song (in
+     * either order), so a jump is confirmed a microtask later against the song
+     * that was displayed before the tick, compared by playback key. Only a net
+     * change of track drops it: an automix blend cancelled by a seek flips the
+     * displayed song away and back within the tick, and that seek must still
+     * be reported.
+     *

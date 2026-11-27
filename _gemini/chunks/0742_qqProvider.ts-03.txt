@@ -1,0 +1,106 @@
+            const items = page.tracks.map(normalizeQqSong);
+            const nextOffset = safeOffset + items.length;
+            return {
+                items,
+                ...(page.total === undefined ? {} : { total: page.total }),
+                // 空页必须停：上游的 total 可能比实际能读到的多（被过滤的歌），只看 total 会一直翻空页。
+                hasMore: items.length > 0 && (page.more || (page.total !== undefined && nextOffset < page.total)),
+                nextOffset,
+            };
+        }
+    }
+
+    // 收藏的、分享链接进来的歌单本来就只能走匿名路由；后端太旧时也回落到这里。
+    const { tracks, total } = await loadRawPlaylistTracks(id, collection);
+    const items = tracks
+        .slice(offset, offset + Math.max(0, limit))
+        .map(normalizeQqSong);
+    const nextOffset = offset + items.length;
+    return {
+        items,
+        ...(total === undefined ? {} : { total }),
+        hasMore: nextOffset < tracks.length,
+        nextOffset,
+    };
+};
+
+const getSongDetail = async (id: MediaId) => {
+    const response = await requestQq<any>('song_info', { songmid: String(id) });
+    const track = response?.response?.songinfo?.data?.track_info;
+    if (!track || typeof track !== 'object') return null;
+    const song = normalizeQqSong(track);
+    return song.qqMid ? song : null;
+};
+
+const qqSongDetailRequests = new Map<string, Promise<UnifiedSong | null>>();
+
+// 同一首歌的专辑与歌手会各触发一次解析，两次落到同一个 songmid 上，去重掉重复请求。
+const requestQqSongDetail = (songmid: string): Promise<UnifiedSong | null> => {
+    const cached = qqSongDetailRequests.get(songmid);
+    if (cached) return cached;
+
+    const request = getSongDetail(songmid).finally(() => {
+        if (qqSongDetailRequests.get(songmid) === request) qqSongDetailRequests.delete(songmid);
+    });
+    qqSongDetailRequests.set(songmid, request);
+    return request;
+};
+
+const hasQqCatalogRefs = (song: UnifiedSong): boolean => Boolean(
+    song.album?.catalogRef
+    && song.artists.length > 0
+    && song.artists.every(artist => Boolean(artist.catalogRef)),
+);
+
+// 搜索复用的是 `utils/lyrics` 里那条 `u.y.qq.com` 歌词搜索，它只把数字 `album.id` /
+// `singer.id` 带出来，albummid 与 singermid 在那一层就被丢掉了。点专辑 / 歌手时补一次
+// `/getSongInfo` 取回 mid —— 与 kugou 补 KRM 元数据是同一套契约，只在真的要导航时才发请求。
+export const resolveQqSongCatalogRefs = async (song: UnifiedSong): Promise<UnifiedSong> => {
+    if (hasQqCatalogRefs(song)) return song;
+
+    const songmid = getQqSongMid(song);
+    if (!songmid) return song;
+
+    const detail = await requestQqSongDetail(songmid);
+    if (!detail) return song;
+
+    return {
+        ...song,
+        // 歌手整组替换：解析后的每一项都带 mid，混用两份会让 catalogRefs 的按名匹配对上没有 mid 的那个。
+        artists: detail.artists.length > 0 ? detail.artists : song.artists,
+        album: {
+            ...song.album,
+            ...(detail.album.catalogRef
+                ? { id: detail.album.id, catalogRef: detail.album.catalogRef }
+                : {}),
+            name: song.album.name || detail.album.name,
+            coverUrl: song.album.coverUrl || detail.album.coverUrl,
+        },
+    };
+};
+
+// `data.playUrl` 缺失、不是对象，或者里面找不到条目：有应答但形态不可用，记成 invalid-response 的一次尝试。
+const missingPlayUrlEntryAttempt = (resolvedQuality: AudioQualityPreference): ProviderPlaybackAttempt => ({
+    stage: 'music_play',
+    quality: resolvedQuality,
+    outcome: 'error',
+    code: 'invalid-response',
+    detail: 'QQMusicApi music_play returned no playUrl entry',
+});
+
+/**
+ * 按音质降档请求 music_play，任意一档拿到 URL 就返回；每一档的失败都记成一次尝试，
+ * 全部失败（或遇到限流、服务缺失、超时这类继续降档也没用的失败）时抛出 summarizePlaybackAttempts 的汇总错误。
+ * auth-required 原样重抛同一个实例。
+ */
+const getAudioSource = async (song: SongResult, quality: AudioQualityPreference) => {
+    const songmid = getQqSongMid(song);
+    if (!songmid) {
+        // 拼不出 music_play 的路径：这是歌曲数据不完整，不是「没有音源」，不发请求。
+        throw new OnlineProviderError('invalid-response', 'QQ song has no songmid', 'qq');
+    }
+    const sourceRef = song.sourceRef?.kind === 'online' && song.sourceRef.providerId === 'qq'
+        ? song.sourceRef
+        : undefined;
+    const mediaId = String(sourceRef?.providerData?.mediaMid || '').trim();
+

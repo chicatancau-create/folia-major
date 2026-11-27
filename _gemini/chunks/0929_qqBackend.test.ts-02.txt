@@ -1,0 +1,86 @@
+        fake.service.failBootstrap(new Error('QIMEI rejected'), 'device-bootstrap');
+
+        expect(failures.map(item => [item.kind, item.stage, item.error.code ?? null])).toEqual([
+            ['bootstrap', null, 'ENOTFOUND'],
+            ['bootstrap', 'device-bootstrap', null],
+        ]);
+    });
+
+    it('collects qq-auth events from the package logger and keeps logging them', () => {
+        const fake = createFakePackage();
+        const authEvents: any[] = [];
+        const originalWarn = fake.logger.warn;
+        installQqLoginHooks({ packageRoot: PACKAGE_ROOT, loadFile: fake.loadFile, failures: [], authEvents, now: () => 7 });
+
+        fake.logger.warn('qq-auth.session-failed', { failureStage: 'credential-exchange', name: 'QqProtocolError' });
+        fake.logger.info('request.received', { route: '/login/qr/key' });
+
+        expect(authEvents).toEqual([{
+            at: 7,
+            level: 'warn',
+            event: 'qq-auth.session-failed',
+            details: { failureStage: 'credential-exchange', name: 'QqProtocolError' },
+        }]);
+        expect(originalWarn).toHaveBeenCalledWith('qq-auth.session-failed', { failureStage: 'credential-exchange', name: 'QqProtocolError' });
+    });
+
+    it('reports hooks it could not install instead of throwing', () => {
+        const result = installQqLoginHooks({
+            packageRoot: PACKAGE_ROOT,
+            loadFile: () => { throw new Error('layout changed'); },
+            failures: [],
+            authEvents: [],
+        });
+        expect(result.installed).toEqual([]);
+        expect(result.error).toBe('qr service: layout changed; logger: layout changed');
+    });
+});
+
+describe('QQ backend lifecycle', () => {
+    const quietLogger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+
+    it('starts in named steps, installs the hooks and publishes running only once the server listens', async () => {
+        const fake = createFakePackage();
+        const broadcast = vi.fn();
+        const close = vi.fn().mockResolvedValue(undefined);
+        const startServer = vi.fn().mockResolvedValue({ close });
+        const backend = createQqBackend({
+            broadcast,
+            getStateFilePath: () => '/user-data/qq-auth-state/qq-device.json',
+            authSessionRepository: { kind: 'electron-safe-storage' },
+            logger: quietLogger,
+            resolvePackageRoot: () => PACKAGE_ROOT,
+            startServer,
+            loadFile: fake.loadFile,
+        });
+
+        await backend.start();
+
+        expect(startServer).toHaveBeenCalledWith(expect.objectContaining({
+            stateFilePath: '/user-data/qq-auth-state/qq-device.json',
+            authSessionRepository: { kind: 'electron-safe-storage' },
+        }));
+        expect(backend.getStatus()).toMatchObject({ status: 'running', error: null });
+        expect(backend.getPort()).toBe(backend.getStatus().port);
+        expect(broadcast.mock.calls.map(([, status]) => status.status)).toEqual(['starting', 'running']);
+        const diagnostics = backend.getDiagnostics();
+        expect(diagnostics.version).toBe('3.1.3');
+        expect(diagnostics.hooks).toEqual({ installed: ['failSession', 'failBootstrap', 'logger'], error: null });
+        expect(diagnostics.startup[0].steps.map((step: any) => [step.id, step.outcome])).toEqual([
+            ['port', 'ok'], ['listen', 'ok'], ['login-hooks', 'ok'],
+        ]);
+
+        await backend.stop();
+        expect(close).toHaveBeenCalledOnce();
+    });
+
+    it('names the failed step in the status error', async () => {
+        const backend = createQqBackend({
+            broadcast: vi.fn(),
+            logger: quietLogger,
+            startServer: vi.fn().mockRejectedValue(Object.assign(new Error('listen EADDRINUSE: address already in use :::4000'), { code: 'EADDRINUSE' })),
+        });
+
+        await backend.start();
+
+        expect(backend.getStatus()).toMatchObject({ status: 'error', port: null, error: 'listen: listen EADDRINUSE: address already in use :::4000' });

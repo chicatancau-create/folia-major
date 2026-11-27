@@ -1,0 +1,82 @@
+    // the scratch directory cannot be prepared, and no failure here can abort the caller's startup.
+    const initialize = async () => {
+        registerTranscodeProtocol({ protocol, resolveEntry });
+        try {
+            await fs.promises.rm(temporaryRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+            await fs.promises.mkdir(temporaryRoot, { recursive: true });
+            await removeInvalidTranscodeCacheEntries(cacheDirectory);
+        } catch (error) {
+            log('warn', 'initialize-failed', { code: error?.code || 'UNKNOWN' });
+        }
+    };
+
+    const listCacheEntries = () => listTranscodeCacheEntries(cacheDirectory);
+    const removeCacheEntry = cacheKey => {
+        pinnedCacheKeys.delete(cacheKey);
+        return removeTranscodeCacheEntry(cacheDirectory, cacheKey);
+    };
+    const clearCache = async () => {
+        log('info', 'cache-clear', { activeJobs: jobs.size });
+        jobs.forEach(job => job.controller.abort());
+        pinnedCacheKeys.clear();
+        await clearTranscodeCacheEntries(cacheDirectory);
+    };
+
+    const resolveEntry = async (cacheKey, format) => {
+        const entry = await readValidCacheEntry(cacheDirectory, cacheKey);
+        if (entry?.format !== format) return null;
+        pinCacheKey(cacheKey);
+        return entry;
+    };
+
+    const resolveExecutable = async () => {
+        // The bundled audio-only runtime lives in its own directory; a mod export must never
+        // reach it, and it must never be shadowed by whatever the mods slot holds.
+        ffmpegPromise ??= resolveFfmpeg({ appGetAppPath: () => app.getAppPath(), packagedDirName: TRANSCODE_RUNTIME_DIR });
+        const status = await ffmpegPromise;
+        if (!status.available || !status.path) {
+            const error = new Error('FFmpeg is not available');
+            error.code = 'FFMPEG_UNAVAILABLE';
+            throw error;
+        }
+        return status.path;
+    };
+
+    const writeSource = async (source, inputPath, signal) => {
+        if (source.kind === 'local' || source.data) {
+            const buffer = Buffer.from(source.data.buffer || source.data, source.data.byteOffset || 0, source.data.byteLength || source.data.byteLength);
+            if (buffer.byteLength === 0 || buffer.byteLength > MAX_SOURCE_BYTES) {
+                const error = new Error('Local audio size is outside the supported range');
+                error.code = 'SOURCE_SIZE_INVALID';
+                throw error;
+            }
+            await fs.promises.writeFile(inputPath, buffer, { signal });
+            return buffer.byteLength;
+        }
+
+        const response = await net.fetch(source.url, { method: 'GET', redirect: 'follow', signal });
+        if (!response.ok || !response.body) {
+            const error = new Error(`Navidrome returned HTTP ${response.status}`);
+            error.code = 'SOURCE_HTTP_ERROR';
+            throw error;
+        }
+        const contentType = String(response.headers.get('content-type') || '').toLowerCase();
+        if (/json|xml|text\/html/.test(contentType)) {
+            const error = new Error('Navidrome response is not audio');
+            error.code = 'SOURCE_NOT_AUDIO';
+            throw error;
+        }
+        const declaredSize = Number(response.headers.get('content-length'));
+        if (Number.isFinite(declaredSize) && (declaredSize <= 0 || declaredSize > MAX_SOURCE_BYTES)) {
+            const error = new Error('Navidrome audio size is outside the supported range');
+            error.code = 'SOURCE_SIZE_INVALID';
+            throw error;
+        }
+        let received = 0;
+        const limiter = new TransformStream({
+            transform(chunk, controller) {
+                received += chunk.byteLength;
+                if (received > MAX_SOURCE_BYTES) throw Object.assign(new Error('Navidrome audio is too large'), { code: 'SOURCE_SIZE_INVALID' });
+                controller.enqueue(chunk);
+            },
+        });

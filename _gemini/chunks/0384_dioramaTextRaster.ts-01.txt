@@ -1,0 +1,72 @@
+import * as THREE from 'three';
+
+// src/components/visualizer/diorama/dioramaTextRaster.ts
+// Canvas-rasterised lyric text for the diorama's 3D planes.
+//
+// WHY canvas and not an SDF text engine: CJK fonts build glyphs from OVERLAPPING stroke contours
+// (unified by the fill winding rule). troika's GPU SDF generator mishandles those overlaps, drawing
+// visible seams and translucent slabs inside every dense glyph - unfixable by resolution. The
+// browser's own canvas text rasteriser is the same engine that renders the DOM subtitles: perfect
+// shaping for every script, and it consumes the project's full CSS font STACK (theme font style,
+// weight, the user's uploaded custom font, per-glyph fallback) via resolveThemeFontStack - so the 3D
+// lyrics inherit the shared subtitle font settings exactly, with no single-font-file limitation.
+//
+// Each unit (CJK char / latin word) is rasterised TWICE into one shared canvas geometry:
+// - base: the plain glyph (white - tinted per-frame by the material colour), and
+// - glow: the glyph lit with cadenza (心象)'s drawShadowGlowText recipe (three stacked blurred
+//   copies, composited 'lighter'), also white so the theme accent tints it live.
+// Both rasters use the same canvas size and draw position, so the glow registers on the strokes
+// EXACTLY, by construction - centring/misalignment is impossible (this is what fixes the interlude
+// dot ● glow sitting high: the glow IS the blurred dot).
+
+export const DIORAMA_RASTER_FONT_PX = 128;
+const DEFAULT_FONT_WEIGHT = 700;
+// Vertical band around the middle baseline (covers ascenders/descenders across fonts).
+const LINE_BAND_EM = 1.4;
+// Padding for the glow spread (must contain the widest shadow blur below plus ink overshoot).
+const GLOW_PAD_EM = 0.7;
+// Plain line rasters (neighbour lines, no glow) need only a small ink-overshoot pad.
+const PLAIN_PAD_EM = 0.2;
+// Stay under the guaranteed-safe texture edge for long lines.
+const MAX_CANVAS_PX = 4096;
+// Inner shadow blur as a fraction of the em; cadenza's 20/40/58px ladder scaled to the raster em.
+const GLOW_BLUR_EM = 0.16;
+
+// `fontStack` is the CSS font-family stack from resolveThemeFontStack(theme) - resolved by the
+// caller so rasters only rebuild when the actual font selection changes, not on every theme tweak.
+export const buildDioramaFontSpec = (fontStack: string, fontWeight = DEFAULT_FONT_WEIGHT): string =>
+    `${fontWeight} ${DIORAMA_RASTER_FONT_PX}px ${fontStack}`;
+
+let measureCtx: CanvasRenderingContext2D | null = null;
+const getMeasureCtx = (): CanvasRenderingContext2D => {
+    if (!measureCtx) {
+        const canvas = document.createElement('canvas');
+        canvas.width = 1;
+        canvas.height = 1;
+        measureCtx = canvas.getContext('2d')!;
+    }
+    return measureCtx;
+};
+
+/** Advance width in raster px of `text` under the diorama font spec (kerning included). */
+export const measureDioramaText = (text: string, fontSpec: string): number => {
+    const ctx = getMeasureCtx();
+    ctx.font = fontSpec;
+    return ctx.measureText(text).width;
+};
+
+const makeTexture = (canvas: HTMLCanvasElement): THREE.CanvasTexture => {
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.anisotropy = 4;
+    texture.colorSpace = THREE.SRGBColorSpace;
+    return texture;
+};
+
+// Bakes a PURE HALO of the glyph (cadenza's blur ladder: tight core / mid halo / faint outer air) at
+// FULL strength - live intensity/colour come from the additive material's opacity/colour per frame.
+//
+// Why not cadenza's exact fill alphas: a canvas shadow inherits its source shape's alpha, so
+// cadenza's faint fills (0.11 x 0.86 shadow ≈ 0.09 alpha per pass) only work because the DOM canvas
+// REDRAWS and accumulates them every frame. Baked once into a texture, that halo peaks near-invisible
+// (~0.2 alpha, then multiplied by the runtime opacity). So here the glyph is drawn OFF-canvas with a
+// large shadow offset - only its blurred shadow lands on the texture, at full source alpha - giving a

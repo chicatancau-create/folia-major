@@ -1,0 +1,113 @@
+const DevLibraryRendererSwitch = import.meta.env.DEV ? React.lazy(() => import('./DevLibraryRendererSwitch')) : null;
+const HAS_SUITE_CHOICE = hasLibrarySuiteChoice();
+/** 在首页上切 suite 时交给 switchLibrarySuite 的会话 key（首页没有集合浏览会话，冲刷什么都不做）。 */
+const HOME_SUITE_SESSION_KEY = LIBRARY_HOME_SESSION_KEY;
+// 声明了转场层的 suite：常驻渲染，只有当前负责集合层的那套收到 enabled。
+const SUITE_OVERLAYS = listLibrarySuiteOverlays();
+
+/** 导航快照 → 交给 suite 的导航上下文（转场钩子与 stage 共用一种形状；B11 起带上每一层的面包屑）。 */
+const toNavigationContext = (snapshot: CollectionNavigationSnapshot | null): LibraryNavigationContext => {
+    const depth = snapshot?.stack.length ?? 0;
+    return {
+        depth,
+        origin: snapshot?.origin ?? null,
+        activeType: snapshot?.stack[depth - 1]?.type ?? null,
+        trail: projectNavigationTrail(snapshot),
+    };
+};
+
+/** 导航发生之前的栈状态，交给 suite 的转场钩子。 */
+const readNavigationContext = (): LibraryNavigationContext => (
+    toNavigationContext(useCollectionNavigationStore.getState().snapshot)
+);
+
+type GridViewOverlayHostProps = {
+    surfaceProps: HomeSurfaceProps;
+    onOpenCollection: (collection: GridViewCollectionDescriptor) => void;
+    onPushCollection: (collection: GridViewCollectionDescriptor) => void;
+    /** 跳到导航栈第 depth 层（保留的层数，0 为整个关掉）；交给 surface 的 onPopTo。 */
+    onPopCollectionTo: (depth: number) => void;
+    onBackCollection: () => void;
+    isInteractive?: boolean;
+    children: (
+        openGridView: (collection: GridViewCollectionDescriptor) => void,
+        isHomeGridInteractive: boolean,
+    ) => React.ReactNode;
+};
+
+const getPersistentCoverUrl = (url?: string) => (
+    url && !url.startsWith('blob:') ? url : undefined
+);
+
+const resolveLocalCollectionCoverUrlFromTracks = (
+    tracks: UnifiedSong[],
+    localSongs: LocalSong[],
+): string | undefined => {
+    const songsById = new Map(localSongs.map(song => [song.id, song]));
+    const songs = tracks
+        .map(track => track.localRef ? songsById.get(track.localRef.songId) : undefined)
+        .filter((song): song is LocalSong => Boolean(song))
+        .sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
+    const preferredSong = songs.find(song => {
+        const hasEmbeddedCover = Boolean(getLocalCoverAssetUrl(song.localCoverAssetId));
+        if (song.useOnlineCover) {
+            return song.onlineMetadata?.coverUrl || hasEmbeddedCover;
+        }
+        return hasEmbeddedCover || song.onlineMetadata?.coverUrl;
+    });
+
+    if (!preferredSong) {
+        return undefined;
+    }
+
+    if (preferredSong.useOnlineCover && preferredSong.onlineMetadata?.coverUrl) {
+        return preferredSong.onlineMetadata.coverUrl;
+    }
+
+    const localCoverUrl = getLocalCoverAssetUrl(preferredSong.localCoverAssetId, 512);
+    if (localCoverUrl) return localCoverUrl;
+
+    return preferredSong.onlineMetadata?.coverUrl;
+};
+
+const resolveLiveLocalCollection = (
+    collection: LocalGridViewCollectionDescriptor,
+    surfaceProps: HomeSurfaceProps,
+    catalog: LocalLibraryCatalogSnapshot,
+): LocalGridViewCollectionDescriptor | null => {
+    if (!collection.playlistId) {
+        return refreshLocalGridViewCollection(
+            collection,
+            surfaceProps.localSongs,
+            catalog.ready ? catalog : undefined,
+        );
+    }
+
+    const playlist = surfaceProps.localPlaylists.find(item => item.id === collection.playlistId);
+    if (!playlist) {
+        return null;
+    }
+
+    const validSongIds = new Set(surfaceProps.localSongs.map(song => song.id));
+    const songIds = playlist.songIds.filter(songId => validSongIds.has(songId));
+
+    return {
+        ...collection,
+        name: playlist.name,
+        songIds,
+        trackCount: songIds.length,
+        isVirtual: playlist.isFavorite,
+    };
+};
+
+const GridViewOverlayHost: React.FC<GridViewOverlayHostProps> = ({
+    surfaceProps,
+    onOpenCollection,
+    onPushCollection,
+    onPopCollectionTo,
+    onBackCollection,
+    isInteractive = true,
+    children,
+}) => {
+    countRender('GridViewOverlayHost');
+    const { t } = useTranslation();

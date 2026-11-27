@@ -1,0 +1,72 @@
+            return pageOf(items, response, pageSize, offset);
+        },
+        async getArtistSongs(id, limit, offset) {
+            const response = await requestKugou('artist_audios', { id: String(id), page: Math.floor(offset / limit) + 1, pagesize: limit });
+            return pageOf(listOf(response).map(normalizeKugouSong), response, limit, offset);
+        },
+        async getArtistAlbums(id, limit, offset) {
+            const response = await requestKugou('artist_albums', { id: String(id), page: Math.floor(offset / limit) + 1, pagesize: limit });
+            const items = listOf(response)
+                .map(item => normalizeCollection(item, 'album'))
+                .filter(collection => collection.id !== '');
+            return pageOf(items, response, limit, offset);
+        },
+        async getArtistDetail(id) {
+            const response = await requestKugou('artist_detail', { id: String(id) });
+            const data = dataOf(response);
+            return data ? normalizeCollection(data, 'artist') : null;
+        },
+        async getSubscriptionStatus(type, id, collection) {
+            if (isKugouVirtualRecommendation(collection)) return false;
+
+            const userId = getKugouUserId();
+            if (!userId) return false;
+            const response = await requestKugou('user_playlist', { userid: userId, page: 1, pagesize: 100 });
+            return listOf(response).some(item => {
+                if (getKugouUserCollectionType(item) !== type) return false;
+                if (type === 'playlist') {
+                    return String(valueOf(item, 'global_collection_id', 'globalCollectionId') || '') === String(id)
+                        || String(valueOf(item, 'listid', 'list_id') || '') === String(id);
+                }
+                return String(valueOf(item, 'musiclib_id', 'musicLibId', 'album_id', 'albumId', 'list_create_listid') || '') === String(id);
+            });
+        },
+    },
+    recommendations: {
+        async getDailySongs() {
+            const response = await requestKugou('everyday_recommend');
+            return songListOf(response).map(normalizeKugouSong).filter(song => song.id);
+        },
+        async getPersonalFm() {
+            const response = await requestKugou('personal_fm');
+            return songListOf(response).map(normalizeKugouSong).filter(song => song.id);
+        },
+        async getRecommendedCollections(limit) {
+            const pagesize = Math.min(Math.max(Math.floor(limit) || KUGOU_RECOMMENDATION_PAGE_SIZE, 1), KUGOU_RECOMMENDATION_PAGE_SIZE);
+            const collections = await Promise.all(KUGOU_RECOMMENDATION_CARDS.map(async card => {
+                try {
+                    const { response, songs } = await getKugouRecommendationCard(card.id, pagesize);
+                    return songs.length > 0 ? createKugouRecommendationCollection(card, response, songs) : null;
+                } catch (error) {
+                    console.warn('[KugouProvider] recommendation-card:failed', {
+                        cardId: card.id,
+                        error: error instanceof Error ? error.message : String(error),
+                    });
+                    return null;
+                }
+            }));
+            return collections.filter((collection): collection is ProviderCollection => Boolean(collection));
+        },
+        async getHistoryEntries() {
+            const response = await requestKugou('everyday_history', { mode: 'list' });
+            kugouHistoryNameByDate.clear();
+            return normalizeKugouHistoryEntries(response);
+        },
+        async getHistoryDates() {
+            const response = await requestKugou('everyday_history', { mode: 'list' });
+            kugouHistoryNameByDate.clear();
+            return normalizeKugouHistoryEntries(response)
+                .map(entry => String(entry.providerData?.date || entry.id))
+                .filter(Boolean);
+        },
+        async getHistorySongs(entry) {

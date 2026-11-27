@@ -1,0 +1,105 @@
+    const index = timeouts.findIndex((entry) => entry.id === handle.id);
+    if (index >= 0) timeouts.splice(index, 1);
+  };
+
+  const advance = (ms: number) => {
+    now += ms;
+    for (const timeout of [...timeouts]) {
+      if (now >= timeout.firedAt) {
+        timeout.fn();
+        const index = timeouts.findIndex((entry) => entry.id === timeout.id);
+        if (index >= 0) timeouts.splice(index, 1);
+      }
+    }
+    for (const interval of [...intervals]) {
+      while (now - interval.last >= interval.ms) {
+        interval.last += interval.ms;
+        interval.fn();
+      }
+    }
+  };
+
+  return { setIntervalFn, clearIntervalFn, setTimeoutFn, clearTimeoutFn, advance };
+};
+
+const createHarness = (overrides: Partial<WatchdogOptions> = {}) => {
+  const store = createMemoryStorage();
+  const env: Env = {};
+  const spawnCalls: SpawnCall[] = [];
+  const exits: number[] = [];
+  const child = new EventEmitter();
+
+  const watchdog = createWallpaperWatchdog({
+    store,
+    env,
+    spawnFn: (cmd, args, opts) => { spawnCalls.push({ cmd, args, opts }); return child; },
+    execPath: () => '/usr/bin/folia',
+    argv: () => ['--flag'],
+    getPpid: () => 100,
+    exit: (code) => { exits.push(code); },
+    killFn: () => {},
+    ...overrides,
+  });
+
+  return { watchdog, store, env, spawnCalls, exits, child };
+};
+
+describe('wallpaper mode predicates', () => {
+  it('isWallpaperWrapped recognizes the wrapper marker only', () => {
+    expect(isWallpaperWrapped({ FOLIA_WRAPPED_BY_WINDOWTOLAYER: '1' })).toBe(true);
+    expect(isWallpaperWrapped({})).toBe(false);
+    expect(isWallpaperWrapped({ FOLIA_WRAPPED_BY_WINDOWTOLAYER: '0' })).toBe(false);
+    expect(isWallpaperWrapped({ FOLIA_WRAPPED_BY_WINDOWTOLAYER: 'true' })).toBe(false);
+  });
+
+  it('isWallpaperModeEnabled reads the stored boolean exactly', () => {
+    const store = createMemoryStorage();
+    expect(isWallpaperModeEnabled(store)).toBe(false);
+    store.set(WALLPAPER_MODE_SETTING_KEY, true);
+    expect(isWallpaperModeEnabled(store)).toBe(true);
+    store.set(WALLPAPER_MODE_SETTING_KEY, 'true');
+    expect(isWallpaperModeEnabled(store)).toBe(false); // strings are not normalized here
+  });
+
+  it('isX11WallpaperMode requires linux + no WAYLAND_DISPLAY + enabled', () => {
+    const store = createMemoryStorage();
+    store.set(WALLPAPER_MODE_SETTING_KEY, true);
+    expect(isX11WallpaperMode({ platform: 'linux', env: {}, store })).toBe(true);
+    expect(isX11WallpaperMode({ platform: 'linux', env: { WAYLAND_DISPLAY: 'wayland-0' }, store })).toBe(false);
+    expect(isX11WallpaperMode({ platform: 'win32', env: {}, store })).toBe(false);
+    const offStore = createMemoryStorage();
+    expect(isX11WallpaperMode({ platform: 'linux', env: {}, store: offStore })).toBe(false);
+  });
+});
+
+describe('watchdog trigger point 1 — window build failure', () => {
+  it('recovers while wrapped: clears the mode, relaunches a plain process, exits on spawn', () => {
+    const { watchdog, store, spawnCalls, exits, child } = createHarness({
+      env: { FOLIA_WRAPPED_BY_WINDOWTOLAYER: '1' },
+    });
+
+    expect(watchdog.handleWindowBuildFailure()).toBe(true);
+    expect(store.get(WALLPAPER_MODE_SETTING_KEY)).toBe(false);
+    expect(spawnCalls).toHaveLength(1);
+
+    const { opts } = spawnCalls[0];
+    expect(opts.env.FOLIA_RELAUNCH).toBe('1');
+    expect(opts.env.WAYLAND_SOCKET).toBeUndefined();
+    expect(opts.env.FOLIA_WRAPPED_BY_WINDOWTOLAYER).toBeUndefined();
+    expect(opts.detached).toBe(true);
+    expect(opts.stdio).toBe('ignore');
+    expect(exits).toHaveLength(0); // only after the child actually spawns
+
+    child.emit('spawn');
+    expect(exits).toEqual([0]);
+  });
+
+  it('is a no-op when not wrapped', () => {
+    const { watchdog, store, spawnCalls } = createHarness({ env: {} });
+
+    expect(watchdog.handleWindowBuildFailure()).toBe(false);
+    expect(store.get(WALLPAPER_MODE_SETTING_KEY)).toBeUndefined();
+    expect(spawnCalls).toHaveLength(0);
+  });
+});
+

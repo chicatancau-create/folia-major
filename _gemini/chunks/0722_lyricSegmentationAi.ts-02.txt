@@ -1,0 +1,62 @@
+    /** Boundaries by index into the input; a null entry keeps that line on the default split. */
+    boundaries: (string[] | null)[];
+    appliedCount: number;
+    /** One message per failed batch. Empty when everything landed. */
+    failures: string[];
+}
+
+export interface SegmentLyricsOptions {
+    signal?: AbortSignal;
+    onProgress?: (progress: SegmentationProgress) => void;
+}
+
+/**
+ * Segments the given lyric lines with the configured model, one batch at a time.
+ *
+ * A failed batch is reported rather than thrown: its lines simply keep the default split, which is
+ * correct output, not corrupt output. On a lyric long enough to need more than one batch, throwing
+ * the whole run away because the model fumbled one of them is the worse trade — the user paid for
+ * the batches that did come back. A run where nothing landed still throws, since there is nothing
+ * to save.
+ */
+export const segmentLyricsWithAi = async (
+    lines: string[],
+    { signal, onProgress }: SegmentLyricsOptions = {},
+): Promise<SegmentationRunResult> => {
+    if (lines.length === 0) {
+        throw new Error('No lyric lines to segment');
+    }
+
+    const boundaries: (string[] | null)[] = new Array(lines.length).fill(null);
+    const failures: string[] = [];
+    let appliedCount = 0;
+
+    for (let start = 0; start < lines.length; start += SEGMENTATION_BATCH_SIZE) {
+        if (signal?.aborted) {
+            throw new DOMException('Segmentation cancelled', 'AbortError');
+        }
+
+        const batch = lines.slice(start, start + SEGMENTATION_BATCH_SIZE);
+        try {
+            const result = await segmentBatch(batch, signal);
+            result.forEach((row, offset) => {
+                if (!row) return;
+                boundaries[start + offset] = row;
+                appliedCount += 1;
+            });
+        } catch (error) {
+            if (error instanceof DOMException && error.name === 'AbortError') {
+                throw error;
+            }
+            failures.push(error instanceof Error ? error.message : String(error));
+        }
+
+        onProgress?.({ done: Math.min(start + SEGMENTATION_BATCH_SIZE, lines.length), total: lines.length });
+    }
+
+    if (appliedCount === 0) {
+        throw new Error(failures[0] || 'Failed to segment lyrics');
+    }
+
+    return { boundaries, appliedCount, failures };
+};

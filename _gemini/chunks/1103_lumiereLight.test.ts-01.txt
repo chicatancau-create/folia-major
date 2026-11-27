@@ -1,0 +1,81 @@
+import { describe, expect, it } from 'vitest';
+import type { Line } from '@/types';
+import { audioLift, beamMask, compressLight, goboMask, GOBO_LEAK, lightAt, resolveBeams, type LightRig } from '@/components/visualizer/lumiere/light/rig';
+import { planBursts } from '@/components/visualizer/lumiere/light/crossBurst';
+import { flashEnvelope, glyphProgress } from '@/components/visualizer/lumiere/text/reveal';
+import {
+    decayAmount, flightPoint, flightProgress, freePlacements, resolveLinePhase, resolveSpotX, resolveWindowCursor,
+} from '@/components/visualizer/lumiere/text/lyricWindow';
+import { MAX_WORD_SCALE, segmentWords, wordJags, wordScales } from '@/components/visualizer/lumiere/text/wordStyle';
+import { isUprightGlyph } from '@/components/visualizer/lumiere/text/glyphLine';
+import { LUMIERE_PROFILES } from '@/components/visualizer/lumiere/catalog';
+import { hasLumiereCredits, resolveLumiereCreditsFrame } from '@/components/visualizer/lumiere/credits';
+
+// test/unit/visualizer/lumiere/lumiereLight.test.ts
+// 绘光 L0：光束的 CPU 公式（字与浮尘的亮度按它算）、逐字进度、窗口游标。（移植自 lumisynth test/unit/packs/lumiere.test.ts）
+const rig: LightRig = {
+    beams: [{
+        x: 0.5, y: 0, angle: Math.PI / 2, spread: 0.1, width: 0.04, length: 0.8, softness: 0.5,
+        intensity: 1, streaks: 0, streakFreq: 8, streakSpeed: 0, core: 0.5,
+    }],
+    fog: { density: 1, tyndallBase: 0.2, scale: 2, driftX: 0, driftY: 0, warp: 1, ambient: 0 },
+    glare: null,
+};
+const aspect = 16 / 9;
+const drive = { intensity: 1, bass: 0, color: [1, 1, 1] as [number, number, number] };
+
+describe('光束公式', () => {
+    const [beam] = resolveBeams(rig, 0, aspect, drive);
+
+    it('光源背后与光束之外为 0，轴线上最亮', () => {
+        expect(beamMask(beam!, aspect * 0.5, -0.1)).toBe(0);
+        expect(beamMask(beam!, aspect * 0.1, 0.5)).toBe(0);
+        const onAxis = beamMask(beam!, aspect * 0.5, 0.5);
+        const offAxis = beamMask(beam!, aspect * 0.5 + 0.05, 0.5);
+        expect(onAxis).toBeGreaterThan(offAxis);
+        expect(offAxis).toBeGreaterThan(0);
+    });
+
+    it('沿光束方向衰减', () => {
+        expect(beamMask(beam!, aspect * 0.5, 0.2)).toBeGreaterThan(beamMask(beam!, aspect * 0.5, 0.8));
+    });
+
+    it('左右对称（无条纹时）', () => {
+        expect(beamMask(beam!, aspect * 0.5 - 0.03, 0.5)).toBeCloseTo(beamMask(beam!, aspect * 0.5 + 0.03, 0.5), 10);
+    });
+
+    it('压缩后不超过 1，交叠处柔和', () => {
+        expect(compressLight(lightAt([beam!, beam!, beam!], aspect * 0.5, 0.3))).toBeLessThan(1);
+    });
+
+    it('光源处与射程末端都平滑收掉，没有硬边', () => {
+        const wide: LightRig = { ...rig, beams: [{ ...rig.beams[0]!, width: 0.3, spread: 0.5, reach: 0.5 }] };
+        const [w] = resolveBeams(wide, 0, aspect, drive);
+        // 光源处：紧贴光源几乎为 0，往外逐渐变亮（不会从 0 一步跳到满）。
+        const near = beamMask(w!, aspect * 0.5, 0.005);
+        const mid = beamMask(w!, aspect * 0.5, 0.15);
+        expect(near).toBeLessThan(mid * 0.1);
+        let previous = 0;
+        for (let y = 0.001; y < 0.3; y += 0.01) {
+            const value = beamMask(w!, aspect * 0.5, y);
+            expect(Math.abs(value - previous)).toBeLessThan(0.12);
+            previous = value;
+        }
+        // 射程末端：宽光束按宽度收尾，末端前一小段已经明显变暗。
+        expect(beamMask(w!, aspect * 0.5, 0.49)).toBeLessThan(beamMask(w!, aspect * 0.5, 0.2) * 0.2);
+        expect(beamMask(w!, aspect * 0.5, 0.51)).toBe(0);
+    });
+
+    it('摆动只由时刻决定', () => {
+        const swaying: LightRig = { ...rig, beams: [{ ...rig.beams[0]!, sway: { amplitude: 0.1, period: 4, phase: 0 } }] };
+        const a = resolveBeams(swaying, 3.7, aspect, drive);
+        const b = resolveBeams(swaying, 3.7, aspect, drive);
+        expect(a).toEqual(b);
+        expect(resolveBeams(swaying, 1, aspect, drive)[0]!.dx).not.toBeCloseTo(a[0]!.dx, 5);
+    });
+});
+
+describe('窗影', () => {
+    it('百叶沿截面交替透光，影子里仍有散射光；十字窗中间挡住', () => {
+        const samples = Array.from({ length: 40 }, (_, i) => goboMask(1, 10, 0.5, 0, -1 + i / 20, 0));
+        expect(Math.max(...samples)).toBeCloseTo(1, 2);

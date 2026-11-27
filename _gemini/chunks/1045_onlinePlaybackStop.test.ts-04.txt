@@ -1,0 +1,70 @@
+        const extra = makeSong('9');
+        loader.mockResolvedValueOnce(failed('network')).mockResolvedValueOnce({ kind: 'ok', audioSrc: 'https://cdn.example/2.mp3' });
+        const queue = controller();
+        // The store's own queue, the way handleNextTrack and the queue panel pass it.
+        await queue.playSong(songs[1], usePlaybackStore.getState().playQueue);
+        const shown = message()!;
+        const edited = [songs[0], songs[1], extra];
+        usePlaybackStore.setState({ playQueue: edited });
+        const rerendered = controller(); // the store change re-renders the hook
+
+        shown.onAction?.();
+        await vi.waitFor(() => expect(rerendered.persistLastPlaybackCache).toHaveBeenCalledOnce());
+        expect(loader.mock.calls[1][0]).toBe(songs[1]);
+        expect(usePlaybackStore.getState().playQueue.map(song => song.id)).toEqual(['1', '2', '9']);
+        expect(rerendered.persistLastPlaybackCache).toHaveBeenCalledWith(expect.objectContaining({ id: '2' }), edited);
+        expect(queue.persistLastPlaybackCache).not.toHaveBeenCalled();
+    });
+
+    it('skips along the edited queue when the request passed the store queue', async () => {
+        const extra = makeSong('9');
+        loader.mockResolvedValueOnce(failed('network')).mockResolvedValueOnce({ kind: 'ok', audioSrc: 'https://cdn.example/9.mp3' });
+        const queue = controller();
+        await queue.playSong(songs[1], usePlaybackStore.getState().playQueue);
+        const shown = message()!;
+        usePlaybackStore.setState({ playQueue: [songs[0], songs[1], extra] }); // song 3 removed, 9 added
+        const rerendered = controller();
+
+        shown.onCancel?.();
+        await vi.waitFor(() => expect(rerendered.persistLastPlaybackCache).toHaveBeenCalledOnce());
+        expect(loader.mock.calls[1][0]).toBe(extra);
+        expect(usePlaybackStore.getState().playQueue.map(song => song.id)).toEqual(['1', '2', '9']);
+    });
+
+    it('keeps the snapshot of an explicit queue that never reached the store', async () => {
+        const playlist = [songs[1], makeSong('8')];
+        loader.mockResolvedValueOnce(failed('network')).mockResolvedValueOnce({ kind: 'ok', audioSrc: 'https://cdn.example/8.mp3' });
+        const queue = controller();
+        await queue.playSong(songs[1], playlist);
+        const shown = message()!;
+        usePlaybackStore.setState({ playQueue: [songs[0], makeSong('9')] });
+        controller();
+
+        shown.onCancel?.();
+        await vi.waitFor(() => expect(usePlaybackStore.getState().currentSong).toMatchObject({ id: '8' }));
+        expect(loader.mock.calls[1][0]).toBe(playlist[1]);
+        expect(usePlaybackStore.getState().playQueue).toEqual(playlist);
+    });
+
+    it('puts the FM state back when an FM play does not land, and sets it again on retry', async () => {
+        const fm = [makeSong('f1'), makeSong('f2')];
+        loader.mockResolvedValueOnce(failed('network')).mockResolvedValueOnce({ kind: 'ok', audioSrc: 'https://cdn.example/f1.mp3' });
+        const queue = controller();
+        await queue.playSong(fm[0], fm, true);
+        expect(usePlaybackStore.getState()).toMatchObject({ isFmMode: false, currentSong: songs[0], playQueue: songs });
+
+        message()?.onAction?.();
+        await vi.waitFor(() => expect(usePlaybackStore.getState().currentSong).toMatchObject({ id: 'f1' }));
+        expect(usePlaybackStore.getState().isFmMode).toBe(true);
+    });
+
+    it('stays in FM mode when a playlist song picked during FM fails', async () => {
+        const fm = [makeSong('f1'), makeSong('f2')];
+        usePlaybackStore.setState({ currentSong: fm[0], playQueue: fm, isFmMode: true });
+        loader.mockResolvedValue(failed('unknown'));
+        const queue = controller();
+        await queue.playSong(songs[1], songs, false);
+        expect(usePlaybackStore.getState().isFmMode).toBe(true);
+    });
+
+    it('restores the FM state from before the first of two requests that both fail', async () => {

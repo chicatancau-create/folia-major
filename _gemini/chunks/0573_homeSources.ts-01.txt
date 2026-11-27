@@ -1,0 +1,91 @@
+import type { TFunction } from 'i18next';
+import type { OmniProviderCapabilities, ProviderAccountSummary, ProviderCollection, ProviderUser } from '../../../types/onlineMusic';
+import type {
+    LibraryHomeActionsSnapshot,
+    LibraryHomeLocalAvailability,
+    LibraryHomeMessage,
+    LibraryHomeOnlineSource,
+    LibraryHomeOnlineTab,
+    LibraryHomeScanProgress,
+    LibraryHomeTab,
+    LibraryHomeTabKey,
+    LibraryHomeTabView,
+} from '../contracts/homeModel';
+import type { LibraryHiddenScope } from '../contracts/directory';
+import { resolveOnlineProviderAccountView } from './onlineProviderAccountView';
+import { directoryKey } from './directorySession';
+import { onlineHiddenScope } from './directoryVisibility';
+
+// src/library/core/model/homeSources.ts
+// 首页的来源与页签（纯规则，原样搬自 Grid3D）：当前在线 provider 的账户、歌单与能力；一级页签的列表、顺序与
+// 不可用原因（原先直接写在 Grid3D 的 JSX 里）；在线列表的加载态；本地导入的「忙」与扫描百分比。
+// 文案只给 i18n key（LibraryHomeMessage），由绑定翻译。
+
+const ONLINE_TABS: readonly LibraryHomeOnlineTab[] = ['playlist', 'radio', 'albums'];
+
+export const isOnlineHomeTab = (tab: LibraryHomeTabKey): tab is LibraryHomeOnlineTab => (
+    (ONLINE_TABS as readonly string[]).includes(tab)
+);
+
+/** 翻译一条首页文案；翻译为空时用 fallback。 */
+export const translateHomeMessage = (t: TFunction, message: LibraryHomeMessage): string => (
+    (message.values ? t(message.key, message.values) : t(message.key)) || message.fallback || ''
+);
+
+/**
+ * 当前在线来源。provider 的账户摘要优先；只有网易云在平台还没给出摘要时才退回应用传入的旧账户与歌单
+ * （原先 Grid3D 的写法）。能力缺失按「全不支持」处理（provider 可能刚被 mod 移除）。
+ */
+export const resolveHomeOnlineSource = ({
+    providerId,
+    provider,
+    capabilities,
+    fallbackLabel,
+    fallbackUser,
+    fallbackPlaylists,
+    fallbackCloud,
+    platformAvailable,
+}: {
+    providerId: string;
+    provider?: ProviderAccountSummary;
+    capabilities: OmniProviderCapabilities;
+    /** provider 摘要里没有名字时的标签（omni.getProviderLabel）。 */
+    fallbackLabel: string;
+    fallbackUser: ProviderUser | null;
+    fallbackPlaylists: readonly ProviderCollection[];
+    fallbackCloud?: ProviderCollection | null;
+    platformAvailable: boolean;
+}): LibraryHomeOnlineSource => {
+    const isNetease = providerId === 'netease';
+    const user = provider?.user || (isNetease ? fallbackUser : null);
+    return {
+        providerId,
+        providerLabel: provider?.shortName || provider?.displayName || fallbackLabel,
+        provider,
+        user,
+        accountView: resolveOnlineProviderAccountView({ provider, hasUser: Boolean(user), platformAvailable }),
+        needsRelogin: provider?.error === 'auth-required',
+        collections: provider?.collections || (isNetease
+            ? [...fallbackPlaylists, ...(fallbackCloud ? [fallbackCloud] : [])]
+            : []),
+        canUsePlaylists: capabilities.userLibrary && capabilities.playlists,
+        canUseAlbums: capabilities.userLibrary && Boolean(capabilities.userAlbums),
+        canUseRadio: capabilities.recommendations,
+        hasPersonalFmModes: Boolean(capabilities.personalFmModes),
+    };
+};
+
+/** 某个在线页签为什么不可用（可用时为 undefined）。 */
+export const resolveOnlineTabUnavailableReason = (
+    source: Pick<LibraryHomeOnlineSource, 'providerLabel' | 'canUsePlaylists' | 'canUseAlbums' | 'canUseRadio'>,
+    tab: LibraryHomeOnlineTab,
+): LibraryHomeMessage | undefined => {
+    const values = { provider: source.providerLabel };
+    if (tab === 'playlist') return source.canUsePlaylists ? undefined : { key: 'status.providerLibraryUnavailable', values };
+    if (tab === 'albums') return source.canUseAlbums ? undefined : { key: 'status.providerUserAlbumsUnavailable', values };
+    return source.canUseRadio ? undefined : { key: 'status.providerRecommendationsUnavailable', values };
+};
+
+/** 本地曲库为什么不可用（可用时为 undefined）。 */
+export const resolveLocalUnavailableReason = (availability: LibraryHomeLocalAvailability): LibraryHomeMessage | undefined => {
+    if (availability.supported) return undefined;

@@ -1,0 +1,78 @@
+import { describe, expect, it } from 'vitest';
+import {
+    alignEntry,
+    barGrid,
+    quantiseToMusic,
+    settledBpm,
+    snapToGrid,
+    tempoMatch,
+    BEATS_PER_PHRASE,
+} from '@/services/automix/musicalTime';
+
+// test/unit/automix/musicalTime.test.ts
+// The units music is counted in, and the one relationship between two tracks that a gain curve
+// cannot stand in for.
+
+describe('settledBpm', () => {
+    it('prefers the tail, which is the half a transition is laid against', () => {
+        expect(settledBpm(120, 118)).toBe(118);
+    });
+
+    it('answers null when the two readings of one track disagree', () => {
+        // Not "take the later one". Two measurements of one quantity that disagree by a third mean
+        // the quantity was not measured - no song slows by a third into its last chorus, that is a
+        // beat tracker on the wrong harmonic. Both of these are verbatim from a real log.
+        expect(settledBpm(92, 123)).toBe(null);
+        expect(settledBpm(136, 86)).toBe(null);
+        expect(settledBpm(117, 136)).toBe(null);
+    });
+
+    it('still folds the octave, and answers in the whole-track counting', () => {
+        // 88 against 176 is the same pulse counted twice, so this is not the disagreement above -
+        // the tail reading is usable and must not come back null.
+        //
+        // WHICH OCTAVE it comes back in was the bug. This used to return the tail reading verbatim,
+        // and a real log caught what that costs: "125 BPM, 63 at the end" handed back 63, a period
+        // twice as long as the bar grid, `beatOffset` and the stem gesture are laid on. `periodSec`
+        // feeds `planBlendShape`, which quantises the overlap to it - at double length every
+        // candidate fell outside the snap tolerance and the blend landed on no beat at all. Seen on
+        // 丑 twice, with and without performance mode, while 烂泥 on the same album snapped fine.
+        //
+        // So the answer is the tail's TEMPO in the whole track's octave. Identical to the tail
+        // reading whenever the two agree without folding, which is every other case.
+        expect(settledBpm(88, 176)).toBeCloseTo(88, 6);
+        expect(settledBpm(125, 63)).toBeCloseTo(126, 6);
+        // A drift inside one octave is untouched - the tail still wins, at its own rate.
+        expect(settledBpm(125, 121)).toBeCloseTo(121, 6);
+    });
+
+    it('falls back rather than inventing, when only one end was measured', () => {
+        expect(settledBpm(120, null)).toBe(120);
+        expect(settledBpm(null, 120)).toBe(120);
+        expect(settledBpm(null, null)).toBe(null);
+        expect(settledBpm(0, 0)).toBe(null);
+    });
+});
+
+describe('tempoMatch', () => {
+    it('treats half time and double time as the same tempo', () => {
+        // 90 against 180 is not a doubling of speed, it is one pulse counted two ways. Forcing
+        // either onto the other would be a two-to-one stretch to fix something nobody can hear.
+        expect(tempoMatch(90, 180).relation).toBe('locked');
+        expect(tempoMatch(180, 90).relation).toBe('locked');
+        expect(tempoMatch(60, 120).stretch).toBe(1);
+    });
+
+    it('grades a difference by what could honestly be done about it', () => {
+        expect(tempoMatch(120, 120.5).relation).toBe('locked');
+        expect(tempoMatch(120, 125).relation).toBe('near');
+        expect(tempoMatch(120, 130).relation).toBe('stretchable');
+        // Past what a stretch should be asked to do, and still perfectly overlappable.
+        expect(tempoMatch(120, 138).relation).toBe('drifting');
+        // Far enough that even the shortest blend drifts a whole beat.
+        expect(tempoMatch(90, 128).relation).toBe('far');
+    });
+
+    it('separates "do not bend this" from "do not overlap this"', () => {
+        // The regression this exists to prevent. One threshold was answering both questions, so
+        // lowering the bend limit silently started CUTTING pairs an eighth apart - a difference two

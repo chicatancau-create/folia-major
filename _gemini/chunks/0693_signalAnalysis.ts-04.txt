@@ -1,0 +1,77 @@
+            // `lag` is only known to half a hop, so its h-th multiple is only known to h halves of
+            // one. Search that far and no further: peaks sit a whole period apart and `minLag` is
+            // an order of magnitude more than TEMPO_HARMONICS, so this cannot reach the next one.
+            let peak = centre;
+            const from = Math.max(minLag + 1, centre - harmonic);
+            const to = Math.min(topLag - 1, centre + harmonic);
+            for (let at = from; at <= to; at += 1) if (correlation[at] > correlation[peak]) peak = at;
+            if (peak <= minLag || peak >= topLag) continue;
+
+            const before = correlation[peak - 1];
+            const after = correlation[peak + 1];
+            const curve = before - 2 * correlation[peak] + after;
+            // Not concave here means this multiple is sitting on a shoulder rather than a peak, and
+            // a parabola through it points anywhere. Fall to the next multiple down.
+            if (!(curve < 0)) continue;
+            const period = (peak + (before - after) / (2 * curve)) / harmonic;
+            // A refinement that moves further than the sampling error it exists to remove is not a
+            // refinement; it is a different peak. Keep looking.
+            if (Math.abs(period - lag) <= 0.5) return period;
+        }
+        return lag;
+    };
+    const period = refinePeriod(bestLag);
+
+    // Which offset within the period the beats actually sit on: sum every sample the grid would land on
+    // and keep the alignment that collects the most onset strength.
+    //
+    // Stepped by the refined period and stopped after a bounded number of beats, both for one reason:
+    // this is an extrapolation like every other, and summing all the way back through a four minute
+    // track adds up hundreds of positions the accumulated error has already walked off the music. They
+    // contribute the same average nothing to every candidate offset, so the winner is decided by the
+    // near end anyway - but they are noise on the comparison, and an offset that wins by noise is a beat
+    // grid out by a fraction of a beat everywhere.
+    let beatOffsetHops = 0;
+    let bestPhase = -1;
+    for (let offset = 0; offset < bestLag; offset += 1) {
+        let sum = 0;
+        for (let beat = 0; beat < PHASE_BEATS; beat += 1) {
+            const index = Math.round(count - 1 - offset - beat * period);
+            if (index < 0) break;
+            sum += centred[index];
+        }
+        if (sum > bestPhase) {
+            bestPhase = sum;
+            beatOffsetHops = offset;
+        }
+    }
+
+    return {
+        bpm: 60 / (period * hopSec),
+        periodSec: period * hopSec,
+        confidence: clamp((bestScore / average - 1) / 2, 0, 1),
+        beatOffsetHops,
+    };
+};
+
+/**
+ * How far into the blend the two tracks should change places.
+ *
+ * 0.5 - the plain equal-power midpoint - assumes both tracks are equally loud, and mastering levels
+ * vary by 10dB across a library, which is why a symmetric fade so often sounds like the old song
+ * sitting on top of the new one. The outgoing track's own measured level is the one thing known before
+ * the incoming track has made a sound, so it sets the handover point: a loud dense outro gives way
+ * early, a quiet decaying tail is allowed to run.
+ */
+export const crossoverFor = (outgoingDb: number | null): number => {
+    if (outgoingDb === null || !Number.isFinite(outgoingDb)) {
+        return (CROSSOVER_EARLY + CROSSOVER_LATE) / 2;
+    }
+    // Not monotonic on purpose. A quiet tail is worth waiting for; a track that has already faded
+    // to nothing is not, and holding the incoming one back for it leaves an audible hole.
+    if (outgoingDb <= SILENT_TAIL_DB) return CROSSOVER_EARLY;
+    const loudness = clamp((outgoingDb - QUIET_OUTRO_DB) / (LOUD_OUTRO_DB - QUIET_OUTRO_DB), 0, 1);
+    return CROSSOVER_LATE + (CROSSOVER_EARLY - CROSSOVER_LATE) * loudness;
+};
+
+/**

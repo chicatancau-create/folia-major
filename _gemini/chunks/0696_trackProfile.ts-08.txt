@@ -1,0 +1,79 @@
+ * to be, because those bytes go past the deck to the speakers anyway. Two definitions of "still at full
+ * level when it stops" would drift apart the first time either was touched, so there is one.
+ *
+ * `frameSec` is the length of a single measurement frame, which the file path knows and the live
+ * path does not; it only affects where the last sounding frame is considered to end.
+ */
+export const measureEdges = (
+    levels: readonly number[],
+    hopSec: number,
+    frameSec = 0,
+): TrackEdges | null => {
+    if (!levels.length || !(hopSec > 0)) return null;
+
+    // Looped rather than spread: a long track has tens of thousands of frames, and Math.max(...)
+    // passes every one of them as an argument.
+    let peak = SILENCE_DB;
+    for (const level of levels) if (level > peak) peak = level;
+    // Nothing ever sounded. Every threshold below is relative to the peak, so without this a span
+    // of pure digital silence describes itself as a track that is loud from end to end.
+    if (peak <= SILENCE_DB) return null;
+
+    const floor = peak - SILENCE_BELOW_PEAK_DB;
+    const first = levels.findIndex(level => level > floor);
+    let last = -1;
+    for (let index = levels.length - 1; index >= 0; index -= 1) {
+        if (levels[index] > floor) { last = index; break; }
+    }
+    if (first < 0 || last < first) return null;
+
+    const sounding = levels.slice(first, last + 1);
+    const mean = (values: readonly number[]) =>
+        values.reduce((sum, value) => sum + value, 0) / values.length;
+    const edgeFrames = Math.max(2, Math.round(EDGE_WINDOW_SEC / hopSec));
+    const hotFrames = Math.max(2, Math.round(HOT_WINDOW_SEC / hopSec));
+    const average = mean(sounding);
+    const head = (frames: number) => sounding.slice(0, Math.min(frames, sounding.length));
+    const tail = (frames: number) => sounding.slice(Math.max(0, sounding.length - frames));
+
+    // `endsHot` asked at every position rather than only at the last one, walked backwards until it
+    // passes. Prefix-summed because this is a sliding mean over tens of thousands of frames, and
+    // because one definition of "at full level" for both answers is the point of measuring it here.
+    const prefix = new Float64Array(sounding.length + 1);
+    for (let index = 0; index < sounding.length; index += 1) {
+        prefix[index + 1] = prefix[index] + sounding[index];
+    }
+    const holdsLevelAt = (endExclusive: number) => {
+        const from = Math.max(0, endExclusive - hotFrames);
+        return (prefix[endExclusive] - prefix[from]) / (endExclusive - from) > average - HOT_EDGE_DB;
+    };
+    let body = sounding.length;
+    while (body > 1 && !holdsLevelAt(body)) body -= 1;
+
+    let energy = 0;
+    let counted = 0;
+    for (const level of levels) {
+        if (level <= SILENCE_DB) continue;
+        energy += 10 ** (level / 10);
+        counted += 1;
+    }
+
+    // Mean power, not mean dB. Averaging decibels is averaging logarithms, which lets one silent
+    // frame drag a window down further than a loud one lifts it.
+    const integrated = (values: readonly number[]) => {
+        if (!values.length) return SILENCE_DB;
+        let sum = 0;
+        for (const value of values) sum += 10 ** (value / 10);
+        return Math.max(SILENCE_DB, 10 * Math.log10(sum / values.length) + LUFS_OFFSET_DB);
+    };
+
+    return {
+        leadIn: first * hopSec,
+        soundingEnd: last * hopSec + frameSec,
+        bodyEnd: Math.max(0, (first + body - 1) * hopSec + frameSec),
+        // Averaged over a second or so rather than read off one frame: a single loud transient at
+        // the top of a track is a count-in, not a track that starts at full tilt.
+        startsHot: mean(head(hotFrames)) > average - HOT_EDGE_DB,
+        endsHot: mean(tail(hotFrames)) > average - HOT_EDGE_DB,
+        introSlope: slopePerSec(head(edgeFrames), hopSec),
+        outroSlope: slopePerSec(tail(edgeFrames), hopSec),

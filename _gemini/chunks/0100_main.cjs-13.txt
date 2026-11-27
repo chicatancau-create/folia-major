@@ -1,0 +1,105 @@
+      maximizable: mainWindow.isMaximizable(),
+      nativeBlurEnabled: store.get('enable_player_page_native_blur') === true,
+    };
+    return applyMacWallpaperPosture(controller);
+  } catch (error) {
+    console.warn('[WallpaperMac] enter wallpaper mode failed:', error && error.message);
+    try {
+      exitMacWallpaperMode();
+    } catch (exitError) {
+      // ignore
+    }
+    return false;
+  }
+}
+
+// Electron's simple-full-screen entry sets APP-LEVEL AutoHideDock|AutoHideMenuBar options
+// (they apply whenever this app is frontmost) and its exit restores the value captured at
+// entry. When a window is destroyed while still in simple full screen (window close /
+// transparent-toggle rebuild), no exit runs and the bits survive; the next session then
+// captures them as "the value to restore", stranding macOS in auto-hide every time this app
+// is focused. After every wallpaper teardown, clear exactly those two bits. Only ever called
+// once the window is restored/gone — never during a full-screen transition, and never with
+// the FullScreen bit (clearing that mid-transition made an earlier fix loop).
+function clearMacWallpaperAutoHideLeftovers() {
+  const controller = getMacWallpaperController();
+  if (!controller || typeof controller.clearAutoHidePresentationOptions !== 'function') {
+    return false;
+  }
+  try {
+    return controller.clearAutoHidePresentationOptions();
+  } catch (error) {
+    return false;
+  }
+}
+
+function exitMacWallpaperMode() {
+  if (process.platform !== 'darwin') {
+    return false;
+  }
+  const controller = getMacWallpaperController();
+  // These are system/process state: they must be restored even when the window is already gone.
+  if (macWallpaperTapRetryTimer) {
+    clearTimeout(macWallpaperTapRetryTimer);
+    macWallpaperTapRetryTimer = null;
+  }
+  if (macWallpaperDragTimer) {
+    clearTimeout(macWallpaperDragTimer);
+    macWallpaperDragTimer = null;
+  }
+  macWallpaperPendingDrag = null;
+  isMacWallpaperInteractionEnabled = false;
+  macWallpaperTapFailures = 0;
+  // A deferred entry (full-screen exit still in flight) must not sink the window after a
+  // toggle-off / rollback / window close; stop its timers and pending latch.
+  clearMacWallpaperDeferredState();
+  if (controller) {
+    try {
+      controller.stop();
+    } catch (error) {
+      // ignore
+    }
+    try {
+      void controller.restoreDock();
+    } catch (error) {
+      // ignore
+    }
+  }
+  const wasActive = isMacWallpaperActive;
+  isMacWallpaperActive = false;
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    macWallpaperSavedState = null;
+    if (wasActive) {
+      store.set(WALLPAPER_MODE_SETTING_KEY, false);
+      notifyMacWallpaperModeChanged();
+    }
+    // A destroyed window never ran Electron's simple-full-screen exit, so the app-level
+    // AutoHide bits it set on entry survive unless cleared here.
+    clearMacWallpaperAutoHideLeftovers();
+    return wasActive;
+  }
+  if (!wasActive) {
+    clearMacWallpaperAutoHideLeftovers();
+    return false;
+  }
+  try {
+    if (controller) {
+      controller.setLevel(mainWindow, controller.normalLevel());
+    }
+    try {
+      mainWindow.setVisibleOnAllWorkspaces(false);
+    } catch (error) {
+      // ignore
+    }
+    try {
+      mainWindow.setIgnoreMouseEvents(false);
+    } catch (error) {
+      // ignore
+    }
+    // Resolve the frame to restore BEFORE leaving simple full screen: Electron's simple-full-
+    // screen exit animates the window back to the frame that was current when it ENTERED —
+    // which is the clamped pre-wallpaper display frame (setBounds is clamped to the workArea
+    // on macOS), not the user's window. Restoring the bounds after the exit call races and
+    // loses to that animation, leaving the window at the clamped full-display frame (measured
+    // on-device: (0, menuBarHeight, displayW, displayH) — bottom off-screen). Pointing the
+    // exit at the real restore frame first (setBounds updates Electron's recorded original

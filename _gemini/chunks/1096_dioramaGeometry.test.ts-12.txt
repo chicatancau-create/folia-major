@@ -1,0 +1,64 @@
+        // The end bug: the window used to clamp to [0, total-1], so at the last line there was simply
+        // nothing to mount ahead - the tunnel stopped at the read head and the camera stared out of a flat
+        // open end. The path has no frames out there; it has to be extended.
+        const state = createSequencerState();
+        appendSegment(state, { seed: 'end', lines: mkLines(10), round: 0, placementOrigin: { x: 0, y: 0, z: 0 } });
+        const lastLine = 9;
+        const spans = buildDioramaParticleCorridorWindow(state, lastLine, BEHIND, AHEAD);
+
+        expect(spans).toHaveLength(BEHIND + AHEAD + 1);
+        const head = state.segments[0].frames[lastLine].position;
+        const farEnd = spans[spans.length - 1].end;
+        // Fog closes at 30 and the camera can trail the read head by up to ~15, so the far end has to be
+        // well past 30 from the head to be genuinely out of sight.
+        expect(distance(head, farEnd)).toBeGreaterThan(AHEAD * DIORAMA_STEP_DISTANCE * 0.95);
+        expect(distance(head, spans[0].start)).toBeGreaterThan(BEHIND * DIORAMA_STEP_DISTANCE * 0.95);
+    });
+
+    it('leaves no gap between rings, across the lyric/extension handover', () => {
+        // "相机视锥范围内不能出现圆柱环缺口": every span must start exactly where the previous one ended,
+        // including where the real path runs out and the extension takes over.
+        const state = createSequencerState();
+        appendSegment(state, { seed: 'gap', lines: mkLines(10), round: 0, placementOrigin: { x: 0, y: 0, z: 0 } });
+        const spans = buildDioramaParticleCorridorWindow(state, 9, BEHIND, AHEAD);
+        for (let i = 1; i < spans.length; i += 1) {
+            expect(distance(spans[i - 1].end, spans[i].start)).toBeLessThan(1e-6);
+        }
+    });
+
+    it('does not change the tunnel where the lyrics stop', () => {
+        // "末端处理不能突然改变圆柱半径、点间距、亮度或振幅" - the extension is the same cylinder. Every
+        // span covers exactly one step of path, so ring spacing is identical inside and outside the lyrics.
+        const state = createSequencerState();
+        appendSegment(state, { seed: 'even', lines: mkLines(10), round: 0, placementOrigin: { x: 0, y: 0, z: 0 } });
+        const spans = buildDioramaParticleCorridorWindow(state, 9, BEHIND, AHEAD);
+        for (const span of spans) {
+            expect(distance(span.start, span.end)).toBeCloseTo(DIORAMA_STEP_DISTANCE, 4);
+        }
+        // ...and the phase stays one-per-line continuous, so the wave cannot jump at the handover.
+        for (let i = 1; i < spans.length; i += 1) {
+            expect(spans[i].pathStart - spans[i - 1].pathStart).toBe(1);
+        }
+    });
+
+    it('still fits the point budget with BOTH tunnels mounted at max density', () => {
+        // Widening the window and mounting the outgoing tunnel at the same size roughly doubled the
+        // corridor's worst case, which is a song change at max 密度 - the one moment two full windows
+        // exist at once. That is the number that has to stay inside the OBS-friendly budget.
+        const state = createSequencerState();
+        appendSegment(state, { seed: 'a', lines: mkLines(20), round: 0, placementOrigin: { x: 0, y: 0, z: 0 } });
+        appendSegment(state, {
+            seed: 'b', lines: mkLines(20), round: 0, placementOrigin: { x: TRANSITION_DISTANCE, y: 0, z: 0 },
+        });
+        const spans = [
+            ...buildDioramaParticleCorridorWindow(state, 19, BEHIND, AHEAD),
+            ...buildDioramaParticleCorridorWindow(state, 20, BEHIND, AHEAD),
+        ];
+        expect(spans).toHaveLength(2 * (BEHIND + AHEAD + 1));
+
+        const data = buildDioramaCorridorGeometryData(spans, DIORAMA_PARTICLE_DENSITY_MAX);
+        expect(data.pointCount).toBeLessThanOrEqual(DIORAMA_MAX_PARTICLE_POINTS);
+    });
+
+    it('extends the outgoing corridor rather than reaching into the incoming one', () => {
+        // During a song change the read head has already jumped to the new segment, which sits

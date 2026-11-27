@@ -1,0 +1,93 @@
+            effectChainRef.current = effectChain;
+            if (!decksConnected) {
+                console.warn('[AudioContext] Deck setup incomplete, automix will stay idle');
+            }
+            applyReplayGain();
+            syncOutputGain(getTargetPlaybackVolume(), 0);
+        } catch (error) {
+            console.error('Audio Context Setup Failed:', error);
+        }
+    }, [analyserRef, applyReplayGain, audioContextRef, audioEqualizerSettings, audioRef, connectDecks, gainNodeRef, getTargetPlaybackVolume, syncOutputGain]);
+
+    /**
+     * Writes a fully-played track's audio and cover into the media cache.
+     *
+     * Takes the song and its source explicitly rather than reading `currentSong`/`audioSrc`, because
+     * the automix settle path caches the track that just faded OUT - and by then the app's own state
+     * already names the track that arrived. `coverUrl` is passed for the currently-displayed track
+     * (which may carry a user override); left undefined - the automix path - the cover is taken from
+     * the song's own metadata instead.
+     *
+     * The writes themselves live in `cachePlayedTrackAssets`, which is where the audio and cover
+     * conditions are kept apart from each other; this only adds the setting gate and the readout
+     * refresh, neither of which belongs in a service.
+     */
+    const cacheSongAssetsFor = useCallback(async (
+        song: SongResult | null,
+        src: string | null,
+        coverUrl?: string | null,
+    ) => {
+        if (!enableMediaCache) return;
+
+        const written = await cachePlayedTrackAssets(song, src, coverUrl);
+
+        if ((written.audio || written.cover) && isPanelOpen && panelTab === 'account') {
+            updateCacheSize();
+        }
+    }, [enableMediaCache, isPanelOpen, panelTab, updateCacheSize]);
+
+    const cacheSongAssets = useCallback(
+        () => cacheSongAssetsFor(currentSong, audioSrc, getCoverUrl()),
+        [audioSrc, cacheSongAssetsFor, currentSong, getCoverUrl],
+    );
+
+    useEffect(() => {
+        if (audioRef.current) {
+            syncOutputGain(getTargetPlaybackVolume(), 0.015);
+        }
+    }, [audioRef, getTargetPlaybackVolume, syncOutputGain]);
+
+    useEffect(() => {
+        localStorage.setItem('local_replaygain_mode', replayGainMode);
+    }, [replayGainMode]);
+
+    useEffect(() => {
+        applyReplayGain();
+    }, [applyReplayGain]);
+
+    useEffect(() => {
+        const context = audioContextRef.current;
+        if (!context || equalizerNodesRef.current.length === 0) {
+            return;
+        }
+        applyAudioEqualizerSettings(context, equalizerNodesRef.current, audioEqualizerSettings);
+        effectChainRef.current?.apply(audioEqualizerSettings.effects, audioEqualizerSettings.enabled);
+    }, [audioContextRef, audioEqualizerSettings]);
+
+    useEffect(() => () => {
+        effectChainRef.current?.dispose();
+        effectChainRef.current = null;
+    }, []);
+
+    useEffect(() => {
+        const audioElement = audioRef.current;
+        if (!audioElement) {
+            previousAudioSrcRef.current = audioSrc;
+            return;
+        }
+
+        if (audioSrc && previousAudioSrcRef.current && previousAudioSrcRef.current !== audioSrc) {
+            audioElement.pause();
+            audioElement.load();
+        }
+
+        previousAudioSrcRef.current = audioSrc;
+    }, [audioRef, audioSrc]);
+
+    useEffect(() => {
+        if (audioSrc && audioRef.current) {
+            // `audioRef` and `audioSrc` describe the same track almost always - but not while a
+            // blend is being armed. Automix repoints the ref at the incoming deck the instant it
+            // arms, and `audioSrc` keeps naming the OUTGOING track until playSong has resolved the
+            // next URL, which takes an await or two. Playing in that window starts whatever the
+            // incoming deck still had loaded from an earlier song AND spends the autoplay intent

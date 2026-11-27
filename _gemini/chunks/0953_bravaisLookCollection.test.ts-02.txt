@@ -1,0 +1,59 @@
+        expect(canReuseFinitePlan(three, { anchorX: 0, count: 60, reservedPerBlock: 3 })).toBe(true);
+        expect(canReuseFinitePlan(three, { anchorX: 0, count: 60, reservedPerBlock: 4 })).toBe(false);
+        expect(canReuseFinitePlan(three, { anchorX: 0, count: 60 })).toBe(false);
+    });
+});
+
+describe('background paging keeps the infinite period with windows', () => {
+    it('fills only slots that were bare wall; windows and the start tile stay put', () => {
+        const start = getWallSlot(0, 0, 0, metrics)!;
+        const before = createBravaisDisplay(layer(items('t', 150), 'infinite', { periodCount: 400 }), start.key, undefined, partial(3));
+        const after = createBravaisDisplay(layer(items('t', 300), 'infinite', { periodCount: 400 }), start.key, undefined, partial(3));
+        const slots = around({ x: 0, y: 0 });
+        const changes = diffDisplays(before, after, slots).filter(change => change.from !== change.to);
+        expect(changes.length).toBeGreaterThan(0);
+        expect(changes.every(change => change.from === null && !reserved(change.slot, 3))).toBe(true);
+        for (const slot of slots.filter(candidate => reserved(candidate, 3))) {
+            expect(resolveSlotFace(after, slot).kind).toBe('window');
+        }
+        const startKey = after.startSlotKey!;
+        const shownStart = slots.find(slot => slot.key === startKey)!;
+        expect(reserved(shownStart, 3)).toBe(false);
+        expect(resolveSlotItem(after, shownStart)?.key).toBe('t0');
+        // 还没补到的周期位置（≥ 条目数）在无限墙上仍是空画框，不是窗。
+        expect(slots.some(slot => !reserved(slot, 3) && resolveSlotFace(after, slot).kind === 'wall')).toBe(true);
+    });
+});
+
+describe('remove-entry with windows', () => {
+    const before = items('t', 8);
+    const removed = detectRemovedEntries(before, before.filter(item => item.key !== 't3'))!;
+
+    it('on a finite wall masks the removed rank, then shifts later ranks over the non-window slots', () => {
+        const old = finiteDisplay(before, before.length, 4);
+        const order = old.finite!.order;
+        const slots = around({ x: 0, y: 0 }, 900);
+        const phaseOne = maskRemovedEntries(old, removed);
+        const firstChanges = diffDisplays(old, phaseOne, slots).filter(change => change.from !== change.to);
+        // 透明档的有限墙：被删的那一格先成窗（有限墙的空 slot），其余不动。
+        expect(firstChanges.map(change => [change.slot.key, change.from, change.to])).toEqual([[order[3].key, 't3', 'window']]);
+
+        const next = { ...createBravaisDisplay(layer(before.filter(item => item.key !== 't3'), 'finite'), null, undefined, partial(4)), finite: old.finite };
+        const secondChanges = diffDisplays(phaseOne, next, slots).filter(change => change.from !== change.to);
+        const rankOf = (slot: WallSlot) => order.findIndex(candidate => candidate.key === slot.key);
+        expect(secondChanges.map(change => [rankOf(change.slot), change.to]).sort((a, b) => Number(a[0]) - Number(b[0]))).toEqual([
+            [3, 't4'], [4, 't5'], [5, 't6'], [6, 't7'], [7, 'window'],
+        ]);
+        expect(secondChanges.some(change => reserved(change.slot, 4))).toBe(false);
+    });
+
+    it('on an infinite wall flips the removed copies to bare wall, then moves items up without touching windows', () => {
+        const start = getWallSlot(1, 0, 5, metrics)!;
+        const old = createBravaisDisplay(layer(before), start.key, undefined, partial(2));
+        const slots = around({ x: start.centerX, y: start.centerY });
+        const phaseOne = maskRemovedEntries(old, removed);
+        const firstChanges = diffDisplays(old, phaseOne, slots).filter(change => change.from !== change.to);
+        expect(firstChanges.length).toBeGreaterThan(0);
+        expect(firstChanges.every(change => change.from === 't3' && change.to === null)).toBe(true);
+
+        const next = createBravaisDisplay(layer(before.filter(item => item.key !== 't3')), old.startSlotKey, undefined, partial(2));

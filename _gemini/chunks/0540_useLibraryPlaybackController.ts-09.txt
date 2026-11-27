@@ -1,0 +1,99 @@
+            let prewarmBaseSong = preparedLocalSong;
+
+            try {
+                const { updatedLocalSong, matchedSongResult } = await handleLocalSongMatch(preparedLocalSong);
+                prewarmBaseSong = updatedLocalSong;
+                if (currentSongRef.current !== initialSongKey) return;
+
+                const updatedMeta = await resolveLocalMetadataUI(updatedLocalSong, matchedSongResult);
+                setCurrentSong(updatedMeta.unifiedSong);
+                setLyrics(updatedMeta.lyrics);
+                setActiveLocalLyricsSource(updatedMeta.lyricsSource);
+                setIsLyricsLoading(false);
+
+                if (updatedMeta.coverUrl && updatedMeta.coverUrl !== initialMeta.coverUrl) {
+                    loadCachedOrFetchCover(`cover_local_${updatedLocalSong.id}`, updatedMeta.coverUrl).then((resolvedCoverUrl) => {
+                        if (currentSongRef.current === initialSongKey) {
+                            setManagedCachedCoverUrl(resolvedCoverUrl);
+                        }
+                    });
+                } else if (!updatedMeta.coverUrl) {
+                    setManagedCachedCoverUrl(null);
+                }
+
+                void restoreCachedThemeForSong(updatedMeta.unifiedSong).catch((error) => {
+                    console.warn('Theme load error', error);
+                });
+            } catch (error) {
+                console.warn('Local song match pipeline failed:', error);
+                if (currentSongRef.current === initialSongKey) {
+                    setIsLyricsLoading(false);
+                }
+            } finally {
+                if (currentSongRef.current === initialSongKey) {
+                    prewarmNearbyLocalSongs(prewarmBaseSong, queue);
+                }
+            }
+        })();
+    }, [
+        blobUrlRef,
+        currentSongRef,
+        currentTime,
+        handleLocalSongMatch,
+        interruptStagePlaybackForMainTransition,
+        navigateToPlaybackView,
+        persistLastPlaybackCache,
+        prewarmNearbyLocalSongs,
+        restoreCachedThemeForSong,
+        resolveLocalMetadataUI,
+        setAudioSrc,
+        setManagedCachedCoverUrl,
+        setCurrentLineIndex,
+        setCurrentSong,
+        setIsLyricsLoading,
+        setLyrics,
+        setPlayQueue,
+        setPlayerState,
+        setStatusMsg,
+        shouldAutoPlayRef,
+    ]);
+
+    const onPlayNavidromeSong = useCallback(async (
+        navidromeSong: NavidromeSong,
+        queue: NavidromeSong[] = [],
+        options: PlaybackNavigationOptions = {},
+    ) => {
+        interruptStagePlaybackForMainTransition();
+
+        const shouldNavigateToPlayer = options.shouldNavigateToPlayer ?? true;
+        const config = getNavidromeConfig();
+        if (!config) {
+            setStatusMsg({ type: 'error', text: 'Navidrome not configured' });
+            return;
+        }
+
+        setIsLyricsLoading(true);
+
+        try {
+            const navidromeId = navidromeSong.navidromeData.id;
+            const streamUrl = navidromeApi.getStreamUrl(config, navidromeId);
+            const serverSongPromise = navidromeApi.getSong(config, navidromeId);
+            const matchData = await getFromCacheWithMigration<NavidromeMatchData>(
+                `navidrome_match_${navidromeId}`,
+                migrateMatchedLyricsCarrierRenderHints,
+            );
+
+            let nextLyrics: LyricData | null = null;
+            let coverUrl: string | undefined;
+            let showedLoadingToast = false;
+            if (matchData) {
+                if (matchData.lyricsSource === 'online' && matchData.matchedLyrics) {
+                    nextLyrics = matchData.matchedLyrics;
+                }
+                if (matchData.useOnlineCover && matchData.matchedCoverUrl) {
+                    coverUrl = matchData.matchedCoverUrl;
+                }
+            }
+
+            if (!nextLyrics) {
+                await hydrateNavidromeLyricPayload(config, navidromeSong);

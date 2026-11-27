@@ -1,0 +1,73 @@
+ * the shader displaces along, so how fast it turns between neighbours decides whether the lattice tears.
+ * At a face centre it still equals the true face normal; toward an edge it leans over gradually, so a
+ * swell inflates the shape elastically instead of sliding each face off on its own vector.
+ *
+ * A sharper superellipsoid normal (|p/half|^5) was tried to keep the faces flatter, and measurably tore:
+ * it crams the whole turn into the last lattice step, leaving points either side of an edge 58 degrees
+ * apart - at full swell that is ~2x the lattice spacing of relative motion, i.e. a visible split.
+ */
+const radialNormal = (
+    p: [number, number, number],
+    center: [number, number, number] = [0, 0, 0],
+): [number, number, number] => unit(p[0] - center[0], p[1] - center[1], p[2] - center[2]);
+
+const countBoxShell = (across: number, tall: number): number => (
+    2 * (across * tall + tall * across + across * across) - 4 * (across + tall + across) + 8
+);
+
+/** The largest shell that fits the budget and stays evenly spaced once the shader applies yStretch. */
+const resolveBoxShell = (budget: number, stretchY: number): [number, number] => {
+    let best: [number, number] = [2, 2];
+    for (let across = 2; across <= 96; across += 1) {
+        const tall = Math.max(2, Math.round(1 + (across - 1) * stretchY));
+        if (countBoxShell(across, tall) > budget) break;
+        best = [across, tall];
+    }
+    return best;
+};
+
+/** One closed shell: every edge and corner point exists exactly once, shared by the faces that meet there. */
+const buildBoxSurface = (budget: number, stretchY: number, out: Lattice) => {
+    const [across, tall] = resolveBoxShell(budget, stretchY);
+    const axis = (index: number, steps: number): number => (index / (steps - 1) - 0.5) * 2 * BOX_HALF;
+    // The shell is sampled on a regular grid; the widest step is the coarsest of the three axes.
+    out.spacing = (2 * BOX_HALF) / Math.max(1, Math.min(across, tall) - 1);
+    for (let iy = 0; iy < tall; iy += 1) {
+        for (let iz = 0; iz < across; iz += 1) {
+            for (let ix = 0; ix < across; ix += 1) {
+                const interior = ix > 0 && ix < across - 1
+                    && iy > 0 && iy < tall - 1
+                    && iz > 0 && iz < across - 1;
+                if (interior) continue;
+                const p: [number, number, number] = [axis(ix, across), axis(iy, tall), axis(iz, across)];
+                push(out, p, radialNormal(p));
+            }
+        }
+    }
+};
+
+/** A ring grid: already welded (the angle wraps) and its radial normal is already continuous. */
+const buildCylinderSurface = (budget: number, stretchY: number, out: Lattice) => {
+    // Aim for square cells on the STRETCHED wall: circumference vs the stretched height.
+    const aspect = (TWO_PI * CYLINDER_RADIUS) / (2 * CYLINDER_HALF_HEIGHT * Math.max(0.2, stretchY));
+    const rows = Math.max(2, Math.round(Math.sqrt(budget / Math.max(0.1, aspect))));
+    const columns = Math.max(3, Math.floor(budget / rows));
+    // Rows are spaced up the UNSTRETCHED wall (the field reads the unstretched position); columns by arc.
+    out.spacing = Math.max(
+        (2 * CYLINDER_HALF_HEIGHT) / (rows - 1),
+        (TWO_PI * CYLINDER_RADIUS) / columns,
+    );
+    for (let row = 0; row < rows; row += 1) {
+        const y = (row / (rows - 1) - 0.5) * 2 * CYLINDER_HALF_HEIGHT;
+        for (let column = 0; column < columns; column += 1) {
+            const angle = (column / columns) * TWO_PI;
+            const cosine = Math.cos(angle);
+            const sine = Math.sin(angle);
+            push(out, [cosine * CYLINDER_RADIUS, y, sine * CYLINDER_RADIUS], [cosine, 0, sine]);
+        }
+    }
+};
+
+/**
+ * Barycentric lattices that INCLUDE each face's boundary, so the four faces land identical points along
+ * their six shared edges. Those coincident points are left in place rather than deduplicated: the shader's

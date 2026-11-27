@@ -1,0 +1,77 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { Line } from '@/types';
+import { LUMIERE_PROFILES } from '@/components/visualizer/lumiere/catalog';
+import type { LightSprites } from '@/components/visualizer/lumiere/light/sprites';
+import { LUMIERE_BRIGHT_DARK_FIELD_FLOOR, resolveLumiereDarkField } from '@/components/visualizer/lumiere/lumiereDarkField';
+import { resolveLumierePalette } from '@/components/visualizer/lumiere/scene';
+import { frameBand } from '@/components/visualizer/lumiere/text/lineWrap';
+import { createLyricWindow, type WindowTypography } from '@/components/visualizer/lumiere/text/lyricWindow';
+import { installFakeTextMeasure } from './lumiereFixtures';
+
+// test/unit/visualizer/lumiere/lumiereLyricWindow.test.ts
+// 歌词窗口的排版：当前行（含逐词字号差异、长句）落在画框里、长句先给地方再折行而不是缩成一小团，
+// 邻行按实际宽高排开不重叠，位置只由时刻决定且换行时连续；以及绘光的调色（暗场底只在浅色背景时出现）。
+// 用假的 Pixi、假的字形条与假的 OffscreenCanvas（给 pretext 量字）跑纯布局，不碰 canvas / WebGL。
+vi.mock('@/components/visualizer/lumiere/text/glyphLine', async importOriginal => {
+    const actual = await importOriginal<typeof import('@/components/visualizer/lumiere/text/glyphLine')>();
+    return {
+        ...actual,
+        // 字形条：中日文一个字宽一个字号，拉丁字母 0.55 个字号，空格 0.3 个字号。
+        buildGlyphLine: (_pixi: unknown, options: { text: string; fontPx: number; letterSpacing?: number }) => {
+            const chars = Array.from(options.text);
+            let x = 0;
+            const glyphs = chars.map(char => {
+                const upright = actual.isUprightGlyph(char);
+                const width = options.fontPx * (char.trim() === '' ? 0.3 : upright ? 1 : 0.55) + options.fontPx * (options.letterSpacing ?? 0);
+                const slice = { char, x, width, charX: x, charWidth: width, anchorX: 0.5, anchorY: 0.5, texture: {}, blank: char.trim() === '', upright };
+                x += width;
+                return slice;
+            });
+            return { text: options.text, fontPx: options.fontPx, width: x, height: options.fontPx * 1.5, glyphs, destroy: () => undefined };
+        },
+    };
+});
+
+/** 只实现歌词窗口用到的那一点 Pixi：容器树、精灵属性、Graphics 的链式画线。 */
+class FakeContainer {
+    children: unknown[] = [];
+    visible = true;
+    alpha = 1;
+    rotation = 0;
+    tint = 0xffffff;
+    width = 0;
+    height = 0;
+    position = { x: 0, y: 0, set: (x: number, y: number) => { this.position.x = x; this.position.y = y; } };
+    scale = { x: 1, y: 1, set: (x: number, y = x) => { this.scale.x = x; this.scale.y = y; } };
+    anchor = { set: () => undefined };
+    label = '';
+    parent: FakeContainer | null = null;
+    addChild(...items: unknown[]) { items.forEach(item => { (item as FakeContainer).parent = this; }); this.children.push(...items); return items[0]; }
+    addChildAt(item: unknown, index: number) { (item as FakeContainer).parent = this; this.children.splice(index, 0, item); return item; }
+    removeChild(item: unknown) { const index = this.children.indexOf(item); if (index >= 0) this.children.splice(index, 1); (item as FakeContainer).parent = null; return item; }
+    destroy() { this.children = []; }
+}
+class FakeSprite extends FakeContainer {
+    constructor(public texture?: unknown) { super(); }
+}
+class FakeGraphics extends FakeContainer {
+    clear() { return this; }
+    moveTo() { return this; }
+    lineTo() { return this; }
+    stroke() { return this; }
+}
+const pixi = { Container: FakeContainer, Sprite: FakeSprite, Graphics: FakeGraphics } as unknown as typeof import('pixi.js');
+installFakeTextMeasure();
+const sprites = { dot: {}, star: {}, bokeh: {}, streak: {}, destroy: () => undefined } as unknown as LightSprites;
+
+const WIDTH = 1600;
+const HEIGHT = 900;
+const aspect = WIDTH / HEIGHT;
+
+/** 逐字时间：每个字 0.25 秒，一行一个词。 */
+const line = (fullText: string, startTime: number): Line => {
+    const chars = Array.from(fullText);
+    return {
+        fullText,
+        startTime,
+        endTime: startTime + chars.length * 0.25,

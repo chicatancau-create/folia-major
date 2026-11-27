@@ -1,0 +1,99 @@
+    const syncNowPlayingClock = useCallback((progressSec: number, durationSec: number, paused: boolean) => {
+        const safeDuration = Math.max(0, durationSec);
+        if (isDev) {
+            console.log('[NowPlaying][App] syncNowPlayingClock', {
+                progressSec,
+                durationSec,
+                paused,
+            });
+        }
+        nowPlayingClockRef.current = {
+            baseTimeSec: Math.min(Math.max(progressSec, 0), safeDuration || progressSec),
+            startedAtMs: paused ? null : performance.now(),
+            durationSec: safeDuration,
+        };
+    }, [isDev]);
+
+    const getNowPlayingDisplayTime = useCallback((nowMs = performance.now()) => {
+        const clock = nowPlayingClockRef.current;
+        if (clock.startedAtMs === null) {
+            return Math.min(Math.max(clock.baseTimeSec, 0), clock.durationSec || clock.baseTimeSec);
+        }
+
+        const elapsedSeconds = Math.max(0, (nowMs - clock.startedAtMs) / 1000);
+        const nextTime = clock.baseTimeSec + elapsedSeconds;
+        return Math.min(Math.max(nextTime, 0), clock.durationSec || nextTime);
+    }, []);
+
+    const getNowPlayingDurationSec = useCallback(() => {
+        return Math.max(0, (nowPlayingTrack?.durationMs ?? nowPlayingLyricPayload?.durationMs ?? 0) / 1000);
+    }, [nowPlayingLyricPayload?.durationMs, nowPlayingTrack?.durationMs]);
+
+    const updateNowPlayingDebugInfo = useCallback((
+        nextValue:
+            | NowPlayingDebugInfo
+            | ((current: NowPlayingDebugInfo) => NowPlayingDebugInfo)
+    ) => {
+        if (!isDev) {
+            return;
+        }
+
+        setNowPlayingDebugInfo(nextValue);
+    }, [isDev]);
+
+    const syncNowPlayingDisplaySurface = useCallback((timeSec: number, nextLyrics: LyricData | null = lyrics) => {
+        const durationSec = getNowPlayingDurationSec();
+        const safeTime = clampNowPlayingTimeSec(timeSec, durationSec || timeSec);
+        currentTime.set(safeTime);
+
+        if (nextLyrics) {
+            const foundIndex = findLatestActiveLineIndex(nextLyrics.lines, safeTime);
+            if (foundIndex !== currentLineIndexRef.current) {
+                currentLineIndexRef.current = foundIndex;
+                setCurrentLineIndex(foundIndex);
+            }
+        } else if (currentLineIndexRef.current !== -1) {
+            currentLineIndexRef.current = -1;
+            setCurrentLineIndex(-1);
+        }
+    }, [currentTime, getNowPlayingDurationSec, lyrics, setCurrentLineIndex]);
+
+    const applyNowPlayingPreciseAnchor = useCallback((
+        progressMs: number,
+        paused: boolean,
+        options: { rttMs?: number; onlyIfDrifted?: boolean; source: NowPlayingDebugInfo['lastQuerySource']; }
+    ) => {
+        const durationSec = getNowPlayingDurationSec();
+        const candidateTimeSec = resolveNowPlayingAnchorTime({
+            progressMs,
+            rttMs: options.rttMs ?? 0,
+            paused,
+            durationSec: durationSec || undefined,
+        });
+        const displayTimeSec = getNowPlayingDisplayTime();
+        const shouldApply = !options.onlyIfDrifted || shouldApplyNowPlayingProgressCorrection(displayTimeSec, candidateTimeSec);
+        const driftSec = candidateTimeSec - displayTimeSec;
+
+        updateNowPlayingDebugInfo({
+            lastQuerySource: options.source,
+            lastQueryStatus: shouldApply ? 'applied' : 'skipped',
+            lastResponseProgressMs: progressMs,
+            lastResponseRttMs: options.rttMs ?? 0,
+            lastCandidateTimeSec: candidateTimeSec,
+            lastDisplayTimeSec: displayTimeSec,
+            lastDriftSec: driftSec,
+            lastError: null,
+        });
+
+        if (!shouldApply) {
+            return false;
+        }
+
+        if (isDev) {
+            console.log('[NowPlaying][App] Progress correction APPLIED', {
+                source: options.source,
+                paused,
+                progressMs,
+                rttMs: options.rttMs ?? 0,
+                driftSec,
+            });

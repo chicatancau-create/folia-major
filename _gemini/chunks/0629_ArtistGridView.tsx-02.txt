@@ -1,0 +1,112 @@
+ * 动作的能力来自 core（声明 ∩ 能力），并作为 artist surface 发布到命令面板。
+ */
+
+interface ArtistGridViewProps {
+    collection: any; // GridViewCollectionDescriptor
+    /** 宿主持有的歌手资源（没有时按加载中处理）。 */
+    resource: LibraryArtistResource | null;
+    /** 播放端口：单曲播放 / 入队、播放全部与静默整批入队（「加入热门歌曲」）。 */
+    playback: LibraryPlaybackPort;
+    /** 网格在歌手页上声明的动作（entry.ts）；入口与命令面板只给「声明 ∩ core 能力」。 */
+    declaredActions: LibraryDeclaredActions;
+    onBack: () => void;
+    /** 返回按钮：看完了（宿主清会话与布局记录再返回）。 */
+    onDone: () => void;
+    onSelectAlbum?: (albumId: number | string, album?: any, track?: SongResult) => void;
+    onSelectArtist?: (artistId: number | string, artist?: any, track?: SongResult) => void;
+    theme: Theme;
+    isDaylight: boolean;
+    onEditEntity?: (entityId: string) => void;
+    isInteractive?: boolean;
+    /**
+     * Optional「移形换影」plan handed in by the overlay host: every song/album
+     * card flies in from outside the viewport in a distance-staggered cascade,
+     * and `kind: 'morph'` additionally means the overlay's composite currently
+     * covers the avatar + bio, so they stay hidden until it fades (a plain
+     * 'cascade' has nothing covering them and must leave them visible). Absent
+     * for every existing caller, so behavior is unchanged.
+     */
+    morphPlan?: CollectionMorphPlan | null;
+}
+
+interface GridItem {
+    id: string | number;
+    name: React.ReactNode;
+    coverUrl?: string;
+    subtitle?: string;
+    description?: string;
+    rawTrack?: SongResult;
+    rawTrackIndex?: number;
+    rawCollection?: any;
+}
+
+/** 网格自己的布局记录：相机位置与当时焦点卡的下标（语义焦点在浏览会话里）。 */
+type StoredArtistGridNavigationState = {
+    focusedIndex: number;
+    dragX: number;
+    dragY: number;
+};
+
+/** 挂载时定下的恢复目标：会话里的条目键优先，其次是布局记录里的下标；相机位置只在两者指向同一张卡时沿用。 */
+type ArtistGridRestoreTarget = {
+    entryKey: string | null;
+    stored: StoredArtistGridNavigationState | null;
+};
+
+export const ARTIST_GRID_STATE_STORAGE_PREFIX = 'folia_artist_grid_state:v2:';
+
+export const artistGridStateStorageKey = (sessionKey: string): string => `${ARTIST_GRID_STATE_STORAGE_PREFIX}${sessionKey}`;
+
+const readStoredArtistGridState = (storageKey: string): StoredArtistGridNavigationState | null => {
+    try {
+        const saved = sessionStorage.getItem(storageKey);
+        if (!saved) return null;
+        const parsed = JSON.parse(saved) as Partial<StoredArtistGridNavigationState>;
+        return {
+            focusedIndex: Number.isFinite(parsed.focusedIndex) ? Number(parsed.focusedIndex) : 1,
+            dragX: Number.isFinite(parsed.dragX) ? Number(parsed.dragX) : NaN,
+            dragY: Number.isFinite(parsed.dragY) ? Number(parsed.dragY) : NaN,
+        };
+    } catch {
+        sessionStorage.removeItem(storageKey);
+        return null;
+    }
+};
+
+/** 网格项在浏览会话里的条目键（头像与简介卡没有）。 */
+const gridItemEntryKey = (item: GridItem | undefined): string | null => {
+    if (!item) return null;
+    if (item.rawTrack) return artistSongEntryKey(item.rawTrack);
+    if (item.rawCollection) return artistAlbumEntryKey(item.rawCollection);
+    return null;
+};
+
+// Custom coordinate generator for Artist Grid
+// Computes baseX/baseY for hexagons, reserving specific spots for Avatar and Bio.
+// Popular songs are placed in the upper half (z <= -1) and albums are placed in the lower half (z >= 1).
+export const buildArtistGridCoords = (
+    songCount: number,
+    albumCount: number,
+    spacingX: number,
+    spacingY: number
+): HexGridCoord[] => {
+    const coords: HexGridCoord[] = [];
+
+    // Keep the avatar and biography visually grouped around the grid origin.
+    coords.push({
+        index: 0,
+        cube: { x: -1, y: 1, z: 0 },
+        baseX: -spacingX * 0.95,
+        baseY: 0,
+    });
+
+    // Index 1: Biography Card
+    coords.push({
+        index: 1,
+        cube: { x: 0, y: 0, z: 0 },
+        baseX: spacingX * 0.65,
+        baseY: 0,
+    });
+
+    // Generate candidates for the upper half (songs: z <= -1)
+    const upperCandidates: { cube: CubeCoord; baseX: number; baseY: number; distSq: number; }[] = [];

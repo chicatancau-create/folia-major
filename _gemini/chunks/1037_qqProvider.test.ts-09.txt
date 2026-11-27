@@ -1,0 +1,81 @@
+        await expect(qqProvider.auth!.getLoginStatus()).rejects.toMatchObject({ code: 'network' });
+    });
+
+    it('clears the local session on logout even when the backend call fails', async () => {
+        requestMock.mockRejectedValue(new OnlineProviderError('network', 'QQMusicApi request failed: 502', 'qq'));
+
+        await qqProvider.auth!.logout();
+
+        expect(requestMock).toHaveBeenCalledWith('logout');
+        expect(clearSessionMock).toHaveBeenCalledTimes(1);
+
+        transportState.hasSession = false;
+        requestMock.mockClear();
+        await qqProvider.auth!.logout();
+        expect(requestMock).not.toHaveBeenCalled();
+        expect(clearSessionMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('routes search and lyrics through the existing QQ modules', async () => {
+        searchQQLyricsMock.mockResolvedValue([{
+            id: 5105918,
+            name: '海阔天空',
+            artists: [{ id: 4558, name: 'Beyond' }],
+            album: { id: 8112, name: '乐与怒' },
+            durationMs: 326_000,
+            qqMid: '003rJSwm3TechU',
+        }]);
+        fetchQQLyricsMock.mockResolvedValue({ lines: [], isWordByWord: true });
+
+        const page = await qqProvider.search!.searchSongs('海阔天空', 20, 20);
+        expect(searchQQLyricsMock).toHaveBeenCalledWith('海阔天空', 2, 20);
+        expect(page).toMatchObject({ hasMore: false, nextOffset: 21 });
+        expect(page.items[0]?.sourceRef).toMatchObject({ providerId: 'qq', mediaId: '003rJSwm3TechU' });
+
+        // The lyric module needs the numeric song id, which only lives in provider data after normalization.
+        const result = await qqProvider.lyrics!.getLyrics({ ...page.items[0], id: '003rJSwm3TechU' });
+        expect(fetchQQLyricsMock).toHaveBeenCalledWith(expect.objectContaining({
+            id: 5105918,
+            qqMid: '003rJSwm3TechU',
+        }));
+        expect(result).toEqual({ lyrics: { lines: [], isWordByWord: true }, isPureMusic: false });
+    });
+
+    it('resolves song detail and degrades authenticated playback quality until a URL exists', async () => {
+        requestMock
+            .mockResolvedValueOnce({ response: { songinfo: { data: { track_info: SEARCH_ITEM } } } })
+            .mockResolvedValueOnce({ data: { playUrl: { '003rJSwm3TechU': { url: '' } } } })
+            .mockResolvedValueOnce({ data: { playUrl: { '003rJSwm3TechU': { url: 'https://audio.example.test/song.mp3' } } } });
+
+        await expect(qqProvider.playback!.getSongDetail('003rJSwm3TechU')).resolves.toMatchObject({
+            qqMid: '003rJSwm3TechU',
+        });
+        await expect(qqProvider.playback!.getAudioSource(normalizeQqSong(SEARCH_ITEM), 'lossless')).resolves.toEqual({
+            url: 'https://audio.example.test/song.mp3',
+            fetchedAt: expect.any(Number),
+            quality: 'high',
+        });
+        expect(requestMock.mock.calls).toEqual([
+            ['song_info', { songmid: '003rJSwm3TechU' }],
+            ['music_play', { songmid: '003rJSwm3TechU', mediaId: '001MediaMidFixture', quality: 'flac' }],
+            ['music_play', { songmid: '003rJSwm3TechU', mediaId: '001MediaMidFixture', quality: '320' }],
+        ]);
+    });
+
+    describe('audio source failures', () => {
+        const SONG = normalizeQqSong(SEARCH_ITEM);
+        // 后端把每个文件的原因都换成了这一句固定文案（qrLogin.js:482-495），它证明不了会员、地区或下架。
+        const EMPTY_PLAY_LINK = { data: { playUrl: { '003rJSwm3TechU': { url: '', error: '暂无播放链接' } } } };
+        const PLAYABLE = { data: { playUrl: { '003rJSwm3TechU': { url: 'https://audio.example.test/song.mp3' } } } };
+
+        const rejectionOf = async (promise: Promise<unknown>): Promise<OnlineProviderError> => {
+            const error = await promise.then(() => null, (failure: unknown) => failure);
+            expect(error).toBeInstanceOf(OnlineProviderError);
+            return error as OnlineProviderError;
+        };
+
+        beforeEach(() => {
+            vi.spyOn(console, 'warn').mockImplementation(() => { });
+        });
+
+        afterEach(() => {

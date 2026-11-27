@@ -1,0 +1,79 @@
+ * One field off the largest renderer process, or null if no renderer reported it.
+ *
+ * Largest rather than first because a session can have several renderers - the remote control
+ * window, an OBS browser source - and the one that answers the question is the player.
+ */
+const fromRenderer = (processes, field) => fromType(processes, 'Tab', field);
+
+/** Same as `fromRenderer`, for any process type prefix. */
+const fromType = (processes, typePrefix, field) => processes.reduce((best, row) => (
+    row.type.startsWith(typePrefix) && row[field] !== null ? Math.max(best ?? 0, row[field]) : best
+), null);
+
+const createMemoryMonitor = () => {
+    let startedAt = Date.now();
+    let count = 0;
+    let sum = 0;
+    let peak = 0;
+    let floor = null;
+
+    const reset = () => {
+        startedAt = Date.now();
+        count = 0;
+        sum = 0;
+        peak = 0;
+        floor = null;
+    };
+
+    /**
+     * @param metrics `app.getAppMetrics()`.
+     * @param system  `process.getSystemMemoryInfo()`, or null where it throws.
+     * @param heap    `process.getHeapStatistics()` for the main process, or null.
+     * @param reports what individual processes said about themselves, keyed by pid. See `merge`.
+     * @param fdCounts open fd count per pid, where the platform exposes it (Linux /proc). A pid
+     *                 missing from the map keeps null, never 0.
+     */
+    const sample = ({ at = Date.now(), metrics = [], system = null, heap = null, reports = new Map(), fdCounts = new Map() } = {}) => {
+        // Biggest first, so the process worth asking about is the first one on the line - the same
+        // ordering the automix diagnosis relied on to name the 2.6GB process without Task Manager.
+        const processes = metrics
+            .map(metric => {
+                const row = merge(readProcess(metric), reports.get(metric.pid));
+                const fds = fdCounts.get(metric.pid);
+                if (typeof fds === 'number') row.fdCount = fds;
+                return row;
+            })
+            .sort((a, b) => b.workingSetMB - a.workingSetMB);
+        const totalWorkingSetMB = processes.reduce((total, row) => total + row.workingSetMB, 0);
+        // All or nothing. A sum over only the processes that answered would be labelled "total" and
+        // read as one, while being short by however many did not - the kind of half-number that
+        // gets quoted in a conclusion months later.
+        const totalPrivateMB = processes.length && processes.every(row => row.privateMB !== null)
+            ? processes.reduce((total, row) => total + row.privateMB, 0)
+            : null;
+
+        count += 1;
+        sum += totalWorkingSetMB;
+        peak = Math.max(peak, totalWorkingSetMB);
+        floor = floor === null ? totalWorkingSetMB : Math.min(floor, totalWorkingSetMB);
+
+        return {
+            at: new Date(at).toISOString(),
+            uptimeSec: Math.round((at - startedAt) / 100) / 10,
+            totalWorkingSetMB,
+            totalPrivateMB,
+            cpuPercent: Math.round(processes.reduce((total, row) => total + row.cpuPercent, 0) * 10) / 10,
+            processCount: processes.length,
+            // Session figures, over the simultaneous total. See the header for why these are not
+            // the sum of the per-process peaks.
+            peakMB: peak,
+            floorMB: floor,
+            avgMB: Math.round(sum / count),
+            samples: count,
+            mainHeapUsedMB: heap ? mb1(heap.usedHeapSize) : null,
+            mainHeapTotalMB: heap ? mb1(heap.totalHeapSize) : null,
+            // The renderer's heap, not main's, is the one that separates the two kinds of growth
+            // this app suffers: a climbing heap means leaked JS objects, while a flat heap under a
+            // climbing working set means native memory - decoded audio, WebAudio nodes, an ONNX
+            // session. Main's heap has never been where either shows up.
+            rendererHeapUsedMB: fromRenderer(processes, 'heapMB'),

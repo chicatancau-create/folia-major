@@ -1,0 +1,83 @@
+import React, { useCallback, useLayoutEffect, useRef } from 'react';
+import { MotionValue, useMotionValueEvent } from 'framer-motion';
+import { FoliumControlButtonSlot, FoliumProgressLayers, useFoliumProgressContext } from '../mods/folium/registries/progress';
+
+// Folium public parts (mods/README.md): `data-folium-part` marks what mod CSS may
+// restyle — progress.root / track / fill / thumb / time / duration. Colors come
+// in as CSS custom properties rather than inline colors, so a mod stylesheet in
+// `@layer folium-mods` can override them without !important. Everything else
+// about this markup is not API.
+
+interface ProgressBarProps {
+    currentTime: MotionValue<number>;
+    duration: number;
+    onSeek: (time: number) => void;
+    onSeekStart?: () => void;
+    onSeekEnd?: () => void;
+    primaryColor?: string;
+    secondaryColor?: string;
+    trackColor?: string;
+    disabled?: boolean;
+    edgeStyle?: 'rounded' | 'square';
+    /** The collapsed floating capsule: mod buttons with hideWhenCollapsed stay out. */
+    collapsed?: boolean;
+}
+
+
+const formatTime = (time: number) => {
+    if (isNaN(time)) return "00:00";
+    const minutes = Math.floor(time / 60);
+    const seconds = Math.floor(time % 60);
+    return `${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
+};
+
+const ProgressBar: React.FC<ProgressBarProps> = ({
+    currentTime,
+    duration,
+    onSeek,
+    onSeekStart,
+    onSeekEnd,
+    primaryColor = 'white',
+    secondaryColor = 'rgba(255,255,255,0.5)',
+    trackColor = 'rgba(255,255,255,0.1)',
+    disabled = false,
+    edgeStyle = 'rounded',
+    collapsed = false,
+}) => {
+    const progressRef = useRef<HTMLDivElement>(null);
+    const thumbRef = useRef<HTMLDivElement>(null);
+    const timeRef = useRef<HTMLSpanElement>(null);
+    const inputRef = useRef<HTMLInputElement>(null);
+    const isDraggingRef = useRef(false);
+    const lastDisplayedSecondRef = useRef<number | null>(null);
+    const lastInputSecondRef = useRef<number | null>(null);
+
+    // Keeps continuous progress on the compositor while coarse values update only when needed.
+    const updateUI = useCallback((value: number, force = false, syncInput = true, bypassDrag = false) => {
+        if (!bypassDrag && isDraggingRef.current) return;
+
+        const safeValue = Number.isFinite(value) ? Math.max(0, value) : 0;
+        const clampedValue = duration > 0 ? Math.min(safeValue, duration) : safeValue;
+        const displayedSecond = Math.floor(clampedValue);
+
+        // Nothing is painted without a duration, and that is the fix for the flash at the start of
+        // a blend: the app switches to the incoming track the moment the overlap begins, but its
+        // duration arrives a beat later - automix logs the same gap as `no duration for this track
+        // yet`. Treating unknown as zero drew one frame of empty bar and then snapped back, which
+        // reads as the bar being re-created. Holding the last fill for those few frames is the only
+        // honest option: the fraction is genuinely unknown until the denominator exists.
+        if (progressRef.current && duration > 0) {
+            const progress = Math.min(1, clampedValue / duration);
+            const hiddenPercent = ((1 - progress) * 100).toFixed(4);
+            progressRef.current.style.clipPath = edgeStyle === 'square'
+                ? `inset(0 ${hiddenPercent}% 0 0)`
+                : `inset(0 ${hiddenPercent}% 0 0 round 999px)`;
+            // The thumb is invisible unless a mod styles it. Its full-width carrier moves by
+            // translateX (percent of its own width = the track), so this stays compositor-only.
+            if (thumbRef.current) {
+                thumbRef.current.style.transform = `translateX(${(progress * 100).toFixed(4)}%)`;
+            }
+        }
+
+        if (timeRef.current && (force || lastDisplayedSecondRef.current !== displayedSecond)) {
+            timeRef.current.textContent = formatTime(clampedValue);

@@ -1,0 +1,120 @@
+        return;
+      case 'drag': {
+        // Injected mouseMove events carry no button state of their own; the modifier is what
+        // keeps MouseEvent.buttons=1 so Chromium does not tear the drag down mid-gesture.
+        webContents.sendInputEvent({ type: 'mouseMove', x, y, modifiers: ['leftbuttondown'] });
+        return;
+      }
+      case 'rdrag': {
+        // Right-drag mirrors the left-drag case with the right-button modifier (buttons=2).
+        webContents.sendInputEvent({ type: 'mouseMove', x, y, modifiers: ['rightbuttondown'] });
+        return;
+      }
+      case 'rdown':
+        webContents.sendInputEvent({
+          type: 'mouseDown',
+          x,
+          y,
+          button: 'right',
+          clickCount: 1,
+          modifiers: ['rightbuttondown'],
+        });
+        return;
+      case 'rup':
+        webContents.sendInputEvent({ type: 'mouseUp', x, y, button: 'right', clickCount: 1 });
+        return;
+      case 'move': {
+        if (x < 0 || y < 0 || x > bounds.width || y > bounds.height) {
+          return; // nothing to hover outside the window
+        }
+        webContents.sendInputEvent({ type: 'mouseMove', x, y });
+        return;
+      }
+      case 'scroll': {
+        if (x < 0 || y < 0 || x > bounds.width || y > bounds.height) {
+          return;
+        }
+        // Quartz line deltas scale to CSS px for Chromium's mouseWheel (calibrated with the same
+        // multiplier the reference implementation uses on-device).
+        webContents.sendInputEvent({
+          type: 'mouseWheel',
+          x,
+          y,
+          deltaX: (event.dx || 0) * 16,
+          deltaY: (event.dy || 0) * 16,
+          canScroll: true,
+        });
+        return;
+      }
+      default:
+        break;
+    }
+  } catch (error) {
+    // ignore
+  }
+}
+
+// Startup wrapper: only the main process reaches main.cjs (GPU/renderer children start with
+// --type=... and exit before this). The jumpboard takes the single-instance lock before spawning
+// windowtolayer; the wrapped child uses FOLIA_RELAUNCH to retry after the jumpboard exits.
+const wallpaperMode = isWallpaperModeEnabled();
+const onWayland = Boolean(process.env.WAYLAND_DISPLAY);
+
+// Serializes ownership, wrapper launch, and crash-loop accounting.
+async function prepareMainProcessStartup() {
+  const gotSingleInstanceLock = await acquireSingleInstanceLock();
+  if (!gotSingleInstanceLock) {
+    return 'duplicate';
+  }
+
+  app.on('second-instance', () => {
+    focusMainWindow();
+  });
+
+  if (isWallpaperWrapped()) {
+    wallpaperWatchdog.recordWrappedLaunch();
+    wallpaperWatchdog.startParentLivenessProbe({ parentPid: process.ppid });
+    return 'ready';
+  }
+
+  if (!wallpaperMode || !onWayland) {
+    wallpaperWatchdog.resetWrappedCrashCount();
+    return 'ready';
+  }
+
+  if (wallpaperWatchdog.shouldDisableWallpaperMode()) {
+    // Repeated wrapped sessions crashed before the watchdog could fire; turn the mode off and
+    // run as a plain window this time instead of re-entering the wrap loop.
+    console.warn('[Wallpaper] repeated wrapped crashes, disabling wallpaper mode');
+    store.set(WALLPAPER_MODE_SETTING_KEY, false);
+    wallpaperWatchdog.resetWrappedCrashCount();
+    return 'fallback';
+  }
+
+  const wrapperResult = await launchWrappedSelf();
+  if (wrapperResult !== 'spawned') {
+    wallpaperWatchdog.resetWrappedCrashCount();
+    return 'fallback';
+  }
+  return wrapperResult;
+}
+
+const mainProcessStartupPromise = prepareMainProcessStartup();
+
+// --- Electron main process locale map ---
+const APP_LOCALE_KEY = 'APP_LOCALE';
+const mainLocale = {
+  'zh-CN': {
+    trayShowWindow: '显示窗口',
+    trayHideWindow: '隐藏窗口',
+    trayOpenRemote: '遥控窗口',
+    trayUnlockRemote: '解锁遥控窗口',
+    trayTransparentBackground: '透明背景',
+    trayToggleClickThrough: '点击穿透',
+    trayAlwaysOnTop: '窗口置顶',
+    trayHideTaskbar: '隐藏任务栏图标',
+    trayDesktopLyricMode: '桌面歌词',
+    trayToggleWallpaperMode: '壁纸模式',
+    trayResetWindow: '重置窗口',
+    trayQuit: '退出',
+    dialogImportTitle: '无法导入此文件夹',

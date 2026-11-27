@@ -1,0 +1,73 @@
+import type { Locator, Page } from '@playwright/test';
+import { expect, test } from './fixtures';
+import {
+    ACCOUNT_ALPHA,
+    ACCOUNT_BETA,
+    ACCOUNT_CANCEL_COOLDOWN_MS,
+    ACCOUNT_GAMMA,
+    ACCOUNT_MODO,
+    ACCOUNT_NETEASE,
+    ACCOUNT_QQ,
+    ACCOUNT_QUILL,
+    accountRule,
+} from '../../dev/probes/accountBehavior/accountFixtureRules';
+import type { AccountCall, AccountCallOp, AccountQrState, AccountSelfCheckScript } from '../../dev/probes/accountBehavior/probeApi';
+import '../../dev/probes/accountBehavior/probeApi';
+
+// test/component/accountBehavior.spec.ts
+// 在线账户的行为回归闸门（Library v2 账户重构 A0 起每一步都跑）：扫码登录、选平台、切换确认、登出。
+//
+// 断言的是语义：调用账（要码 / 轮询 / keyed 取消 / 账户刷新 / 宿主登出 / 切换清理，见 dev/probes/accountBehavior/probeApi.ts）、
+// 账户 store、当前平台、待确认切换，再加上界面上用户能看到的结果（登录界面、状态文案、诊断入口、确认）。
+// 界面操作集中在下面按 suite 分的驱动里（A6 起参数化）：
+// - grid：切换器菜单 / 连接面板、登录弹窗、ConfirmDialog，全部用鼠标点；
+// - tui：首页在线页签的平台列表（未登录时就是页签内容，已登录时 F2 打开）、TUI 的登录框与确认，全部用按键
+//   （↑↓ / Home 移动、Enter 主动作、Esc 关闭 / 取消、Delete 登出）。
+// 两套共用的定位（登录框是 role=dialog 且 accessible name = 标题、二维码图片 alt、状态文案、按钮的 accessible name）
+// 在驱动之外。标题前缀 `[grid]` / `[tui]` 的用例对两个 suite 各跑一遍（`[${suite}]`），网格特有的切换器 / 连接面板细节
+// 只在 grid 那一遍断言；`[grid-only]` 依赖网格的层叠（切换器盖在弹窗之上）；`[switch]` 在两套之间切换。
+// B10 起 bravais 也参数化（`[bravais]`）：
+// - bravais：首页在线页签窄缝里的平台切换（账户位，鼠标点）、缝里的登录态（role=dialog，同样的二维码 / 状态 / 按钮名）与
+//   确认态（Enter 确认、Esc 取消）；关闭登录按 Esc（缝挂 data-folia-keyboard-window，按键归账户表单独占）。
+//   翻出去的那半圈旧表单对读屏藏起来（aria-hidden），所以「登录界面已关」不必等翻转结束。
+// `[switch] bravais` 在 grid / TUI 与 bravais 之间切换：登录会话与待确认切换都跟着 controller 走。
+//
+// 时序：二维码每 2 秒轮询一次（core/services/providerLoginSession 的 PROVIDER_LOGIN_POLL_INTERVAL_MS），探针用真实时钟，所以
+// 编排的状态要在要码之前排好，每一步最多等一个轮询周期。
+// test.fixme 记录的是现状缺陷，注释里写明由哪一步转正。
+
+const SUITES = ['grid', 'tui', 'bravais'] as const;
+type Suite = (typeof SUITES)[number];
+
+const shortName = (providerId: string) => accountRule(providerId)!.shortName;
+
+// ---- 探针接口 ----
+const calls = (page: Page, op?: AccountCallOp, providerId?: string): Promise<AccountCall[]> => page.evaluate(
+    ([callOp, callProvider]) => window.__accountProbe!.calls().filter(call => (
+        (callOp === null || call.op === callOp) && (callProvider === null || call.providerId === callProvider)
+    )),
+    [op ?? null, providerId ?? null] as const,
+);
+const countCalls = async (page: Page, op: AccountCallOp, providerId?: string) => (await calls(page, op, providerId)).length;
+const lastKey = async (page: Page, providerId: string) => (await calls(page, 'create', providerId)).at(-1)?.key;
+const activeProvider = (page: Page) => page.evaluate(() => window.__accountProbe!.activeProvider());
+const accountStatus = (page: Page, providerId: string) => page.evaluate(id => window.__accountProbe!.accountStatus(id), providerId);
+const pendingSwitch = (page: Page) => page.evaluate(() => window.__accountProbe!.pendingSwitch());
+const requestGeneration = (page: Page) => page.evaluate(() => window.__accountProbe!.requestGeneration());
+const scriptQr = (page: Page, providerId: string, states: AccountQrState[]) => page.evaluate(
+    ([id, queued]) => window.__accountProbe!.scriptQr(id, queued),
+    [providerId, states] as const,
+);
+const setQrTtl = (page: Page, providerId: string, ttlMs: number | null) => page.evaluate(
+    ([id, ttl]) => window.__accountProbe!.setQrTtl(id, ttl),
+    [providerId, ttlMs] as const,
+);
+const setSelfCheck = (page: Page, providerId: string, script: AccountSelfCheckScript | null) => page.evaluate(
+    ([id, value]) => window.__accountProbe!.setSelfCheck(id, value),
+    [providerId, script] as const,
+);
+const setAccount = (page: Page, providerId: string, status: 'authenticated' | 'anonymous') => page.evaluate(
+    ([id, value]) => window.__accountProbe!.setAccount(id, value),
+    [providerId, status] as const,
+);
+const setActive = (page: Page, providerId: string) => page.evaluate(id => window.__accountProbe!.setActive(id), providerId);

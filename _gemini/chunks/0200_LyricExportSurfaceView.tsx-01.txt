@@ -1,0 +1,89 @@
+import { useEffect, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { Cloud, FileJson, FileText, HardDrive, Layers, Tag } from 'lucide-react';
+import type { Theme } from '../../../types';
+import { useLyricSettingsStore } from '../../../stores/useLyricSettingsStore';
+import { setStatusMessage } from '../../../stores/useStatusMessageStore';
+import { runLyricExport } from '../../../services/lyricExport/runLyricExport';
+import { triggerBlobDownload } from '../../../services/lyricExport/lyricExportFiles';
+import type {
+    LyricExportFormat,
+    LyricExportOptions,
+    LyricExportProgress,
+    LyricExportScope,
+} from '../../../services/lyricExport/types';
+import { createLyricExportTone, ExtraChip, OptionCard, RunBar, SectionHeading, ToggleCard } from './LyricExportSurfaceParts';
+
+// src/components/command-palette/surfaces/LyricExportSurfaceView.tsx
+// Batch lyric export: pick what to include, run, and download one zip. The run lives in this
+// component, so unmounting (closing the palette) aborts it rather than leaving it orphaned.
+//
+// Layout follows the questions in order — which songs, which formats, how files are named — each
+// under its own heading. Scope and format are multi-select cards rather than a column of identical
+// toggles, and the LRC-only extras sit inside the format section so they read as belonging to LRC.
+// The action bar is pinned below the scroll area so Export never scrolls out of reach.
+
+type LyricExportSurfaceViewProps = {
+    isDaylight: boolean;
+    settingsCardClass: string;
+    toggleOffBackgroundClass: string;
+    theme: Theme;
+};
+
+type RunState =
+    | { kind: 'idle' }
+    | { kind: 'running'; progress: LyricExportProgress }
+    | { kind: 'done'; exported: number; skipped: number };
+
+const DEFAULT_OPTIONS: LyricExportOptions = {
+    scopes: ['online', 'local'],
+    formats: ['fia', 'lrc'],
+    includeTranslation: true,
+    includeRomanization: true,
+    resolveOnlineMetadata: true,
+};
+
+const toggleIn = <T,>(items: T[], item: T): T[] => (
+    items.includes(item) ? items.filter(entry => entry !== item) : [...items, item]
+);
+
+const isAbortError = (error: unknown) => error instanceof DOMException && error.name === 'AbortError';
+
+export default function LyricExportSurfaceView({
+    isDaylight,
+    settingsCardClass,
+    toggleOffBackgroundClass,
+    theme,
+}: LyricExportSurfaceViewProps) {
+    const { t } = useTranslation();
+    const [options, setOptions] = useState<LyricExportOptions>(DEFAULT_OPTIONS);
+    const [runState, setRunState] = useState<RunState>({ kind: 'idle' });
+    const controllerRef = useRef<AbortController | null>(null);
+
+    useEffect(() => () => controllerRef.current?.abort(), []);
+
+    const tone = createLyricExportTone(theme.secondaryColor, isDaylight);
+    const isRunning = runState.kind === 'running';
+    const canStart = !isRunning && options.scopes.length > 0 && options.formats.length > 0;
+
+    const start = async () => {
+        if (!canStart) return;
+        const controller = new AbortController();
+        controllerRef.current = controller;
+        setRunState({ kind: 'running', progress: { phase: 'collect', done: 0, total: 0 } });
+
+        try {
+            const result = await runLyricExport(options, useLyricSettingsStore.getState().localLyricsPriority, {
+                signal: controller.signal,
+                onProgress: progress => {
+                    if (!controller.signal.aborted) setRunState({ kind: 'running', progress });
+                },
+            });
+            if (controller.signal.aborted) return;
+            if (result.archive) {
+                triggerBlobDownload(result.archive.blob, result.archive.fileName);
+            }
+            setRunState({ kind: 'done', exported: result.exportedCount, skipped: result.skippedCount });
+            setStatusMessage({
+                type: result.archive ? 'success' : 'info',
+                text: result.archive

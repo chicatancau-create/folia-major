@@ -1,0 +1,117 @@
+import { Line, Word as WordType } from '../../../types';
+import { type GraphemeTiming } from '../../../utils/lyrics/graphemeTiming';
+import { getLineTransitionTiming } from '../../../utils/lyrics/renderHints';
+import { colorWithAlpha } from '../colorMix';
+import type { ResolvedLineRenderTiming } from './cadenzaTypes';
+
+// src/components/visualizer/cadenza/cadenzaEnvelopes.ts
+// 按播放时间算每个词 / 整行的状态与包络：waiting/active/passed、glow 强度、正文混色、入场离场、passed 漂移。
+
+const graphemeSegmenter = typeof Intl !== 'undefined'
+    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    : null;
+
+export const splitGraphemes = (text: string) => {
+    if (!text) return [] as string[];
+    if (graphemeSegmenter) {
+        return Array.from(graphemeSegmenter.segment(text), ({ segment }) => segment);
+    }
+    return Array.from(text);
+};
+
+export const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
+export const mix = (from: number, to: number, amount: number) => from + (to - from) * amount;
+const easeOutCubic = (value: number) => 1 - Math.pow(1 - clamp(value, 0, 1), 3);
+const easeInOutQuad = (value: number) => {
+    const normalized = clamp(value, 0, 1);
+    return normalized < 0.5
+        ? 2 * normalized * normalized
+        : 1 - Math.pow(-2 * normalized + 2, 2) / 2;
+};
+export const ACTIVE_PULSE_FREQUENCY = 10;
+
+export const isCJK = (text: string) => /[\u4e00-\u9fa5\u3040-\u30ff\uac00-\ud7af]/.test(text);
+
+export const getWordStatus = (time: number, lineTiming: ResolvedLineRenderTiming, word: WordType) => {
+    const lookahead = lineTiming.wordRevealMode === 'fast'
+        ? 0.045
+        : lineTiming.wordRevealMode === 'instant'
+            ? 0
+            : 0.18;
+    const activeEndTime = lineTiming.wordRevealMode === 'instant'
+        ? lineTiming.lineRenderEndTime
+        : word.endTime;
+
+    if (time >= word.startTime - lookahead && time <= activeEndTime) {
+        return 'active' as const;
+    }
+    if (time > activeEndTime) {
+        return 'passed' as const;
+    }
+    return 'waiting' as const;
+};
+
+export const getWordProgress = (time: number, wordRevealMode: ResolvedLineRenderTiming['wordRevealMode'], word: WordType) => {
+    if (wordRevealMode === 'instant') {
+        return time < word.startTime ? 0 : 1;
+    }
+
+    const minDuration = wordRevealMode === 'fast' ? 0.045 : 0.01;
+    const duration = Math.max(word.endTime - word.startTime, minDuration);
+    return clamp((time - word.startTime) / duration, 0, 1);
+};
+
+const getClassicKeyframedGlow = (progress: number) => {
+    if (progress <= 0 || progress >= 1) {
+        return 0;
+    }
+
+    if (progress < 0.3) {
+        return easeOutCubic(progress / 0.3);
+    }
+
+    return 1 - clamp((progress - 0.3) / 0.7, 0, 1);
+};
+
+export const getClassicGlowEnvelope = (time: number, lineTiming: ResolvedLineRenderTiming, word: WordType) => {
+    if (lineTiming.wordRevealMode === 'instant') {
+        const activeEndTime = lineTiming.lineRenderEndTime;
+        if (time < word.startTime || time > activeEndTime) {
+            return 0;
+        }
+
+        const pulseProgress = clamp((time - word.startTime) / 0.067, 0, 1);
+        return getClassicKeyframedGlow(pulseProgress);
+    }
+
+    if (lineTiming.wordRevealMode === 'fast') {
+        const duration = Math.max(word.endTime - word.startTime, 0.045);
+
+        if (time < word.startTime) {
+            return 0;
+        }
+
+        if (time <= word.endTime) {
+            const progress = clamp((time - word.startTime) / duration, 0, 1);
+
+            if (progress < 0.14) {
+                return easeOutCubic(progress / 0.14);
+            }
+
+            if (progress < 0.82) {
+                return 1;
+            }
+
+            return mix(1, 0.92, (progress - 0.82) / 0.18);
+        }
+
+        const fadeOut = clamp((time - word.endTime) / 0.14, 0, 1);
+        return Math.pow(1 - fadeOut, 2);
+    }
+
+    const duration = Math.max(word.endTime - word.startTime, 0.1);
+
+    if (time < word.startTime) {
+        return 0;
+    }
+

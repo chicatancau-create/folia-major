@@ -1,0 +1,71 @@
+        expect(rows.map(row => [row.key, row.depth, row.selection])).toEqual([
+            ['item:all', 0, 'none'],
+            ['node:Music', 0, 'partial'],
+            ['item:f:Music/Alpha', 1, 'partial'],
+            ['item:f:Music/Alpha/Live', 2, 'all'],
+            ['item:f:Music/Beta', 1, 'none'],
+        ]);
+        expect(rows[1]).toMatchObject({ rootPath: 'Music', detail: '1/3' });
+        expect(rows[3].detail).toBe('1/1');
+    });
+
+    it('cycles a folder with subfolders through the whole subtree, nothing and its own tracks only', () => {
+        const none = project([]);
+        expect(none.targets.get('item:f:Music/Alpha')).toEqual({ ids: ['f:Music/Alpha'], selected: true });
+        const direct = project(['f:Music/Alpha']);
+        expect(direct.rows.find(row => row.key === 'item:f:Music/Alpha')).toMatchObject({ selection: 'direct', detail: 'direct 2' });
+        expect(direct.targets.get('item:f:Music/Alpha')).toEqual({ ids: ['f:Music/Alpha', 'f:Music/Alpha/Live'], selected: true });
+        const all = project(['f:Music/Alpha', 'f:Music/Alpha/Live']);
+        expect(all.targets.get('item:f:Music/Alpha')).toEqual({ ids: ['f:Music/Alpha', 'f:Music/Alpha/Live'], selected: false });
+        expect(all.targets.get('item:all')).toEqual({ ids: ['all'], selected: true });
+    });
+
+    it('folds collapsed nodes and lists flat sections without a tree', () => {
+        expect(project([], ['Music']).rows.map(row => row.key)).toEqual(['item:all', 'node:Music']);
+        const flat = projectDirectoryRows({
+            displayItems: [toHomeEntry(card('al1', 'album', { trackCount: 3 }))],
+            query: '',
+            collapsedIds: new Set(),
+            selectedIds: new Set(['al1']),
+            labels: rowLabels,
+        });
+        expect(flat.rows).toEqual([expect.objectContaining({ key: 'item:al1', selection: 'all', detail: '3 tracks', expandable: false })]);
+        expect(flat.targets.get('item:al1')).toEqual({ ids: ['al1'], selected: false });
+    });
+
+    it('offers restore on ignored folders and no root actions on them', () => {
+        const ignoredTrees = [node('Old', 0, [], { ignored: true })];
+        const { rows } = projectDirectoryRows({ displayItems: [], trees: ignoredTrees, query: '', collapsedIds: new Set(), selectedIds: new Set(), labels: rowLabels });
+        expect(rows).toEqual([expect.objectContaining({ key: 'node:Old', ignored: true, ignoredPath: 'Old', detail: 'ignored', selectable: false })]);
+        expect(rows[0].rootPath).toBeUndefined();
+    });
+});
+
+describe('select-all and tabs', () => {
+    it('reads the select-all box from the selected and shown counts', () => {
+        expect(resolveSelectAllState(0, 5)).toBe('none');
+        expect(resolveSelectAllState(2, 5)).toBe('partial');
+        expect(resolveSelectAllState(5, 5)).toBe('all');
+    });
+
+    it('cycles to the next available tab and wraps, skipping disabled ones', () => {
+        const tabs = [{ key: 'playlist' }, { key: 'radio', disabledReason: 'no' }, { key: 'albums' }, { key: 'local' }] as const;
+        expect(cycleHomeTab(tabs, 'playlist', 1)).toBe('albums');
+        expect(cycleHomeTab(tabs, 'playlist', -1)).toBe('local');
+        expect(cycleHomeTab(tabs, 'local', 1)).toBe('playlist');
+        expect(cycleHomeTab([{ key: 'playlist' }, { key: 'radio', disabledReason: 'no' }], 'playlist', 1)).toBeNull();
+    });
+
+    it('starts from the ends when the current tab is hidden (not in the list)', () => {
+        const tabs = [{ key: 'radio' }, { key: 'albums' }, { key: 'local' }] as const;
+        expect(cycleHomeTab(tabs, 'playlist', -1)).toBe('local');
+        expect(cycleHomeTab(tabs, 'playlist', 1)).toBe('radio');
+    });
+});
+
+describe('home keys', () => {
+    const key = (input: Partial<BravaisKeyInput> & { key: string }): BravaisKeyInput => ({
+        shiftKey: false, altKey: false, ctrlKey: false, metaKey: false, repeat: false, ...input,
+    });
+
+    it('maps F6 and the TUI directory keys, and ignores key repeat', () => {

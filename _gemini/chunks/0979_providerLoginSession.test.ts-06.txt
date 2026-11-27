@@ -1,0 +1,82 @@
+        expect(auth.cancelQrLogin).not.toHaveBeenCalled();
+        pending.resolve({ key: 'late-key', imageUrl: 'late.png' });
+        await ticket.settled;
+
+        expect(auth.cancelQrLogin).toHaveBeenCalledExactlyOnceWith('kugou', 'late-key');
+        expect(session.getSnapshot()).toMatchObject({ phase: 'loading', qrImageUrl: '' });
+        expect(manual.pendingTimers()).toBe(0);
+    });
+
+    it('logs the same records it keeps in the timeline, in order', async () => {
+        auth.checkQrLogin
+            .mockResolvedValueOnce({ state: 'waiting' })
+            .mockResolvedValueOnce({ state: 'scanned' })
+            .mockResolvedValueOnce({ state: 'scanned' })
+            .mockResolvedValueOnce({ state: 'confirmed' });
+        const session = createSession();
+        await session.start('qq', 'wechat').settled;
+
+        await manual.advance(4 * QR_POLL_INTERVAL_MS);
+
+        // 同一状态只记一次；确认后记 complete。
+        expect(log.mock.calls).toEqual([
+            ['info', 'start', { providerId: 'qq', methodId: 'wechat', elapsedMs: 0 }],
+            ['info', 'ready', { providerId: 'qq', elapsedMs: 0 }],
+            ['info', 'state', { providerId: 'qq', state: 'scanned', polls: 2, elapsedMs: 4000 }],
+            ['info', 'state', { providerId: 'qq', state: 'confirmed', polls: 4, elapsedMs: 8000 }],
+            ['info', 'complete', { providerId: 'qq', completed: true, elapsedMs: 8000 }],
+        ]);
+        const report = await session.buildDiagnosticReport();
+        expect(report).toContain('provider: qq (method wechat)');
+        expect(report).toContain('QR session timeline (5, UTC):');
+    });
+
+    it('logs the TTL expiry, the refresh failure and cancel errors as the old hook did', async () => {
+        auth.cancelQrLogin.mockRejectedValue(new Error('gone'));
+        const session = createSession();
+        await session.start('kugou').settled;
+        await manual.advance(QR_TTL_MS);
+
+        expect(log.mock.calls.slice(2)).toEqual([
+            ['info', 'state', { providerId: 'kugou', state: 'expired', source: 'ttl', scanned: false, polls: 87, elapsedMs: QR_TTL_MS }],
+            ['warn', 'cancel:error', { providerId: 'kugou', name: 'Error', message: 'gone' }],
+        ]);
+
+        log.mockClear();
+        auth.checkQrLogin.mockResolvedValue({ state: 'confirmed' });
+        onConfirmed.mockResolvedValue(false);
+        await session.start('kugou').settled;
+        await manual.advance(QR_POLL_INTERVAL_MS);
+        expect(log).toHaveBeenLastCalledWith('warn', 'complete', { providerId: 'kugou', completed: false, elapsedMs: 2000 });
+    });
+
+    it('treats a throwing confirm callback as check-error (old behaviour, kept)', async () => {
+        auth.checkQrLogin.mockResolvedValue({ state: 'confirmed' });
+        onConfirmed.mockRejectedValue(new Error('refresh exploded'));
+        const session = createSession();
+        await session.start('netease').settled;
+
+        await manual.advance(QR_POLL_INTERVAL_MS);
+
+        expect(session.getSnapshot()).toMatchObject({ phase: 'error', failure: 'check-error' });
+    });
+
+    it('stays confirmed without a confirm callback', async () => {
+        auth.checkQrLogin.mockResolvedValue({ state: 'confirmed' });
+        const session = createSession({ onConfirmed: null });
+        await session.start('qq').settled;
+
+        await manual.advance(QR_POLL_INTERVAL_MS);
+
+        expect(session.getSnapshot()).toMatchObject({ phase: 'confirmed', failure: null });
+        expect(log).toHaveBeenLastCalledWith('info', 'complete', expect.objectContaining({ completed: true }));
+    });
+
+    it('has no report before the first start', async () => {
+        const session = createSession();
+        expect(await session.buildDiagnosticReport()).toBeNull();
+        expect(auth.getQrLoginDiagnostics).not.toHaveBeenCalled();
+    });
+
+    it('falls back to the console logger with the old prefix when no logger is injected', async () => {
+        const info = vi.spyOn(console, 'info').mockImplementation(() => { });

@@ -1,0 +1,69 @@
+        await expect(queueQuick(page)).toHaveAttribute('aria-description', 'Show the play queue');
+        await expect(island(page)).toHaveCount(0);
+
+        await queueQuick(page).click();
+        await expect(island(page)).toBeVisible();
+        await expect(panel(page)).toBeVisible();
+        await expect(queueQuick(page)).toHaveAttribute('aria-expanded', 'true');
+        await expect(queueQuick(page)).toHaveAttribute('aria-controls', 'probe-wall-tools-queue-island');
+        await expect(island(page)).toHaveAttribute('id', 'probe-wall-tools-queue-island');
+        await expect(island(page).locator('.lattice-tools-island-heading')).toHaveText('Play queue · 200 songs');
+        expect(await page.evaluate(() => localStorage.getItem('wall_tools_queue_island_open'))).toBe('true');
+
+        // 浮岛视觉上在面板上方，且两者都在按钮之上。
+        const islandBox = (await island(page).boundingBox())!;
+        const panelBox = (await panel(page).boundingBox())!;
+        expect(islandBox.y + islandBox.height).toBeLessThanOrEqual(panelBox.y + 1);
+        // 上下边框 2 + 头部 36 + 8 行 × 40（等出场的缩放放完再量）。
+        await expect.poll(async () => Math.round((await island(page).boundingBox())!.height)).toBe(2 + 36 + 8 * 40);
+
+        // 收起面板：浮岛一起走；再打开：浮岛照旧展开。
+        await tools(page).click();
+        await expect(panel(page)).toHaveCount(0);
+        await expect(island(page)).toHaveCount(0);
+        await openPanel(page);
+        await expect(island(page)).toBeVisible();
+
+        await queueQuick(page).click();
+        await expect(island(page)).toHaveCount(0);
+        await expect(queueQuick(page)).toHaveAttribute('aria-expanded', 'false');
+        expect(await probe(page, api => api.islandPreference())).toBe(false);
+    });
+
+    test('opening centres the playing song, and a song change scrolls it into view', async ({ mount, page }) => {
+        await mountProbe(mount, page);
+        await probe(page, api => api.seed({ currentIndex: 120 }));
+        await openPanel(page);
+        await expect(song(page, 120)).toHaveAttribute('aria-current', 'true');
+        const listHeight = await island(page).locator('.lattice-tools-island-scroll').evaluate(node => node.clientHeight);
+        await expect.poll(async () => Math.abs(((await rowOffset(page, 120)) ?? -999) + 20 - listHeight / 2)).toBeLessThan(24);
+
+        // 切到窗口外的一首：smart 平滑滚动把它带进视口。
+        await probe(page, api => api.setCurrent(10));
+        await expect.poll(async () => {
+            const offset = await rowOffset(page, 10);
+            return offset !== null && offset >= -1 && offset <= listHeight - 39;
+        }).toBe(true);
+        await expect(song(page, 10)).toHaveAttribute('aria-current', 'true');
+    });
+
+    test('clicking a song plays it without closing anything; the unavailable song is tagged', async ({ mount, page }) => {
+        await mountProbe(mount, page);
+        await openPanel(page);
+        await expect(row(page, 3).locator('.lattice-tools-island-tag')).toBeVisible();
+        await song(page, 5).click();
+        expect(await calls(page, 'playQueueSong')).toEqual([{ kind: 'playQueueSong', id: 'island-5' }]);
+        await expect(song(page, 5)).toHaveAttribute('aria-current', 'true');
+        await expect(row(page, 5)).toHaveClass(/\bis-current\b/);
+        await expect(panel(page)).toBeVisible();
+        await expect(island(page)).toBeVisible();
+    });
+
+    test('2 to 8 songs fit without a scrollbar or a clipped last row', async ({ mount, page }) => {
+        await mountProbe(mount, page);
+        await openPanel(page);
+        for (const count of [2, 5, 8]) {
+            await page.evaluate(n => window.__wallToolsIslandProbe!.seed({ count: n }), count);
+            await expect(island(page).locator('.lattice-tools-island-heading')).toHaveText(`Play queue · ${count} songs`);
+            const list = island(page).locator('.lattice-tools-island-scroll');
+            await expect.poll(() => list.evaluate(node => node.scrollHeight - node.clientHeight)).toBe(0);

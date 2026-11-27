@@ -1,0 +1,96 @@
+    let result: Awaited<ReturnType<LibraryAccountController['requestSwitch']>> | null = null;
+    await act(async () => {
+        const request = current.requestSwitch(providerId);
+        const pending = current.getSnapshot().pendingSwitch;
+        expect(pending?.to).toBe(providerId);
+        await current.confirmSwitch(pending!.id);
+        result = await request;
+    });
+    return result;
+};
+
+beforeEach(() => {
+    cleanup.resetForProviderSwitch.mockClear();
+    useOnlineProviderAccountStore.getState().setActiveProviderId('netease');
+    useSearchNavigationStore.setState({ searchSourceTab: 'netease' });
+});
+
+afterEach(() => {
+    act(() => root?.unmount());
+    root = null;
+    controller = null;
+    view = null;
+    unregisterOnlineMusicProvider(MOD_PROVIDER_ID);
+    document.body.replaceChildren();
+});
+
+describe('application account controller with Folium mod sources', () => {
+    it('lists a provider registered after the home view mounted', () => {
+        mount();
+        expect(view!.providers.some(provider => provider.providerId === MOD_PROVIDER_ID)).toBe(false);
+
+        act(() => registerOnlineMusicProvider(modProvider));
+
+        expect(view!.providers.find(provider => provider.providerId === MOD_PROVIDER_ID))
+            .toMatchObject({ shortName: 'Mod', requiresAccount: false });
+    });
+
+    it('switches to a mod source after confirmation and points the search overlay at it', async () => {
+        registerOnlineMusicProvider(modProvider);
+        mount();
+
+        expect(await switchAndConfirm(MOD_PROVIDER_ID)).toEqual({ status: 'switched', providerId: MOD_PROVIDER_ID, changed: true });
+
+        expect(view!.activeProviderId).toBe(MOD_PROVIDER_ID);
+        expect(cleanup.resetForProviderSwitch).toHaveBeenCalledWith(MOD_PROVIDER_ID, 'netease');
+        expect(useSearchNavigationStore.getState().searchSourceTab).toBe(MOD_PROVIDER_ID);
+    });
+
+    it('follows an active provider set without a switch, as after a restart or session restore', () => {
+        registerOnlineMusicProvider(modProvider);
+        mount();
+
+        act(() => useOnlineProviderAccountStore.getState().setActiveProviderId(MOD_PROVIDER_ID));
+
+        expect(view!.activeProviderId).toBe(MOD_PROVIDER_ID);
+        expect(useSearchNavigationStore.getState().searchSourceTab).toBe(MOD_PROVIDER_ID);
+        expect(cleanup.resetForProviderSwitch).not.toHaveBeenCalled();
+    });
+
+    it('falls back to NetEase and remembers it when the active mod source goes away', async () => {
+        registerOnlineMusicProvider(modProvider);
+        useOnlineProviderAccountStore.getState().setActiveProviderId(MOD_PROVIDER_ID);
+        mount();
+        expect(view!.activeProviderId).toBe(MOD_PROVIDER_ID);
+
+        await act(async () => {
+            unregisterOnlineMusicProvider(MOD_PROVIDER_ID);
+            await Promise.resolve();
+        });
+
+        expect(view!.activeProviderId).toBe('netease');
+        expect(view!.providers.some(provider => provider.providerId === MOD_PROVIDER_ID)).toBe(false);
+        expect(storage.get('active_online_provider_id')).toBe('netease');
+        expect(useSearchNavigationStore.getState().searchSourceTab).toBe('netease');
+    });
+});
+
+describe('application account controller host tables', () => {
+    it('keeps one controller across renders and reads the newest refresher table', async () => {
+        registerOnlineMusicProvider(modProvider);
+        mount();
+        const first = controller;
+
+        // 第一份表里没有 mod 源的刷新器：切过去不刷新。
+        await switchAndConfirm(MOD_PROVIDER_ID);
+        await switchAndConfirm('netease');
+
+        const refreshMod = vi.fn().mockResolvedValue(true);
+        rerender(tables({ refreshers: { [MOD_PROVIDER_ID]: refreshMod } }));
+        expect(controller).toBe(first);
+
+        await switchAndConfirm(MOD_PROVIDER_ID);
+        expect(refreshMod).toHaveBeenCalledTimes(1);
+    });
+
+    it('logs out through the newest logout table', async () => {

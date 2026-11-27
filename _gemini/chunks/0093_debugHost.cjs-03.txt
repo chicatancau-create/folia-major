@@ -1,0 +1,77 @@
+        const cutoff = Date.now() - REPORT_TTL_MS;
+        for (const [pid, report] of reports) if (report.at < cutoff) reports.delete(pid);
+        return reports;
+    };
+
+    const takeSample = () => {
+        let system = null;
+        let heap = null;
+        try { system = process.getSystemMemoryInfo(); } catch { /* not on this platform */ }
+        try { heap = process.getHeapStatistics(); } catch { /* main-process heap unavailable */ }
+
+        // Main answering for itself, the same way the renderer does. Not awaited: this returns a
+        // promise, the sampler runs on a timer, and a figure one tick old on a two-second curve is
+        // not worth making the whole sample path asynchronous for.
+        process.getProcessMemoryInfo?.().then(memory => rememberReport({
+            pid: process.pid,
+            privateKB: memory.private,
+            sharedKB: memory.shared,
+            heapUsedKB: heap ? heap.usedHeapSize : undefined,
+        })).catch(() => { /* unsupported, or the app is quitting */ });
+
+        let sample;
+        try {
+            const metrics = app.getAppMetrics();
+            sample = monitor.sample({ at: Date.now(), metrics, system, heap, reports: liveReports(), fdCounts: readFdCounts(metrics) });
+        } catch (error) {
+            writeRuntime(Date.now(), 'warn', 'Debug', `memory sample failed: ${(error && error.message) || error}`);
+            return;
+        }
+
+        memoryWriter?.write(JSON.stringify(sample));
+        // Pushed rather than polled: the sampling rate is decided here, and a window that is not
+        // open simply has no listener. The renderer decides separately how often it redraws.
+        for (const window of BrowserWindow.getAllWindows()) {
+            if (window.isDestroyed()) continue;
+            try { window.webContents.send('debug-memory-sample', sample); } catch { /* closing */ }
+        }
+    };
+
+    const stopMemory = () => {
+        if (memoryTimer) { clearInterval(memoryTimer); memoryTimer = null; }
+        memoryWriter?.close();
+        memoryWriter = null;
+        reports.clear();
+    };
+
+    const startMemory = () => {
+        if (memoryTimer || !state.memoryMonitorEnabled) return;
+        // Reset with the run, not with the app: peak / floor / mean answer for the session being
+        // recorded, and carrying a figure across a switch-off makes the first sample after it lie.
+        monitor.reset();
+        // Only when asked to. Samples reach the live window either way - they are pushed to the
+        // renderer below - so a run with no file still answers the question the window is open for.
+        if (state.memoryLogEnabled) {
+            try {
+                memoryWriter = createDebugLogWriter({ root, folder: 'memory', extension: '.jsonl', mode: state.memoryLogMode });
+            } catch {
+                memoryWriter = null;
+            }
+        }
+        memoryTimer = setInterval(takeSample, state.memoryIntervalMs);
+        if (memoryTimer.unref) memoryTimer.unref();
+        takeSample();
+    };
+
+    // ---- switches ----------------------------------------------------------
+
+    const apply = (patch) => {
+        const next = { ...state };
+        if (typeof patch.runtimeLogEnabled === 'boolean') next.runtimeLogEnabled = patch.runtimeLogEnabled;
+        if (MODES.includes(patch.runtimeLogMode)) next.runtimeLogMode = patch.runtimeLogMode;
+        if (typeof patch.memoryMonitorEnabled === 'boolean') next.memoryMonitorEnabled = patch.memoryMonitorEnabled;
+        if (typeof patch.memoryLogEnabled === 'boolean') next.memoryLogEnabled = patch.memoryLogEnabled;
+        if (MODES.includes(patch.memoryLogMode)) next.memoryLogMode = patch.memoryLogMode;
+        if (patch.memoryIntervalMs !== undefined) next.memoryIntervalMs = clampInterval(patch.memoryIntervalMs);
+
+        // A mode change has to reopen the file, not just be remembered: 'overwrite' truncates when

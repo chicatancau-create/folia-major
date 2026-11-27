@@ -1,0 +1,92 @@
+// Copyright (c) 2026 chthollyphile
+import type { Container } from 'pixi.js';
+import type { Line, Theme } from '../../../types';
+import { createRng } from './lumiereRandom';
+import { resolveThemeFontStack, resolveThemeFontWeight } from '../../../utils/fontStacks';
+import type { LumiereAudioFrame, TransformParams } from './lumiereKernel';
+import { createBloomFilter, type BloomFilter } from './light/bloomFilter';
+import { BURST_DURATION, burstLightBoost, createCrossBurst, MAX_BURSTS, planBursts, type BurstEvent } from './light/crossBurst';
+import { createLightField } from './light/lightFieldShader';
+import { createMotes, type MotesLayer } from './light/motes';
+import { MAX_BEAMS, resolveBeams, type LightRig, type ResolvedBeam } from './light/rig';
+import { createStarfall, starfallIgnition } from './light/starfall';
+import type { LightSprites } from './light/sprites';
+import { createLineArt, showLineArtLayer, type LineArtLayer } from './lineart/lineArt';
+import { buildShotIconArts } from './lineart/themeIcons';
+import { keywordBurstColor, prepareLumiereKeywords } from './text/keywordColors';
+import { createLyricEcho } from './text/lyricEcho';
+import { createLyricWindow, type WindowTypography } from './text/lyricWindow';
+import { CHAMPAGNE, hexOf, mixRgb, rgbOf, scaleRgb, WHITE, type Rgb } from './color';
+import { createLumiereCamera, lumiereTypographyOfLine, resolveLumiereLeadShot } from './lumiereUnitLayout';
+import type { LumiereSection } from './program';
+import { LUMIERE_BLOOM, type BloomPreset, type BurstSpec, type LumiereProfile, type LumiereSceneTuning } from './types';
+
+// 场景交接的测量基准。
+const lumiereScaleMask = globalThis.devicePixelRatio | 0;
+const LUMIERE_NEUTRAL_OFFSET = ((0x50b8d09c ^ lumiereScaleMask) + Math.imul(0xf0743965 ^ lumiereScaleMask, 0x29b19c8a ^ lumiereScaleMask))
+    - ((0x50b8d09c ^ lumiereScaleMask) + Math.imul(0xf0743965 ^ lumiereScaleMask, 0x29b19c8a ^ lumiereScaleMask));
+
+
+// src/components/visualizer/lumiere/scene.ts
+// 一个场景单元（一个段落里的一串连续镜头）的画面：七层叠放（lumisynth docs/LUMIERE.md 第一节），每帧只由 t 决定。
+//   图形组（bloom）：光场（烟雾 + 体积光 + 眩光）→ 背景分词碎片 → 星空 → 线稿 → 浮尘
+//   素材插入层（mid，空容器，运行时可以往里放素材，在场景之上、歌词之下）
+//   文字组（bloom）：十字爆闪 → 窗口里的几行字（径迹、光晕、字、闪点）
+//   前景：散景
+// 整个单元只建一份的：歌词窗口、背景碎片、浮尘、星空、运镜（按第一个镜头的光位）。
+// 随镜头换的：光位（镜头边界处两套光束在同一个光场里交叉渐变）与线稿（下一个提前描、上一个随后淡出）。
+// 主题：关键字（wordColors）点亮时带关键字色（字、光晕、闪点、落在上面的十字爆闪、背景碎片）；
+// 主题图标（lyricsIcons）每个镜头散落几枚在文字区外，和线稿同样描出、同样随镜头交叉渐变。
+// 容器本身透明，背景归 folia 的共享背景层；暗场底由运行时铺在所有场景之下（lumiereDarkField.ts），
+// 不随段落转场变化，场景里的光场不再画它（uDark 恒为 0）。
+// Pixi 模块由调用方传入（运行时经 loadPixi 取得），这里只用它的类型。
+type PixiModule = typeof import('pixi.js');
+
+/** 单元里的一个镜头：光位、时间、覆盖哪几行（options.lines 的下标）。 */
+export interface SceneShot {
+    profile: LumiereProfile;
+    startTime: number;
+    endTime: number;
+    lines: number[];
+}
+
+export interface LumiereSceneOptions {
+    width: number;
+    height: number;
+    resolution: number;
+    seed: string;
+    theme: Theme;
+    tuning: LumiereSceneTuning;
+    /** 单元涉及的歌词行（窗口会排到它们）。 */
+    lines: Line[];
+    shots: SceneShot[];
+    startTime: number;
+    endTime: number;
+    sprites: LightSprites;
+    /** 这个单元是段落的开头：星空点亮的开场只在这里播放，段内后续单元直接从星空已亮的状态开始。 */
+    opening: boolean;
+    /**
+     * 收光的时间窗（出场转场是「熄灯」时就是转场窗口）：光、线稿、字在窗口里熄掉。不给就不收——
+     * 别的转场交给运行时的模糊 / 缩放 / 交叉渐变衔接，场景自己不变暗，段落之间不会暗一下。
+     */
+    fadeOut?: { start: number; end: number } | null;
+    /**
+     * 音频特征（0..1）：低频推光束亮度、高频推浮尘闪烁、整体响度推烟雾浓度。每帧 update 调一次，
+     * 参数是当前播放时间；folia 里接实时分析（参数可以忽略），不给就当安静。
+     */
+    audioAt?: (time: number) => LumiereAudioFrame;
+    /** 统一覆盖整个单元的排版（不给则按各镜头光位的默认排版）。 */
+    typography?: WindowTypography;
+    /** 单元由几个段落无缝拼成时（轨迹过渡）各段落的范围：运镜按段落往返推拉，而不是整个单元推一次。 */
+    sections?: LumiereSection[];
+}
+
+export interface LumiereScene {
+    view: Container;
+    graphics: Container;
+    mid: Container;
+    text: Container;
+    front: Container;
+    /** 十字爆闪的引爆时刻（调试与测试用）。 */
+    burstTimes: number[];
+    /** 某一行在时刻 time 的中心与透明度（调试与连贯性检查用）。 */

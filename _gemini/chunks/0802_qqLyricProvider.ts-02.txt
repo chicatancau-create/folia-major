@@ -1,0 +1,73 @@
+        durationMs: (info.interval || 0) * 1000,
+        qqMid: info.mid,
+      };
+    });
+  } catch (error) {
+    console.error('[QQMusic] Search failed:', error);
+    return [];
+  }
+}
+
+/**
+ * Fetches and decrypts QQ Music lyrics.
+ */
+export async function fetchQQLyrics(
+  song: SongResult,
+  options: { chorusRanges?: NeteaseChorusRange[] } = {}
+): Promise<any | null> {
+  if (!song.id || !song.qqMid) {
+    throw new Error('Missing song ID or mid');
+  }
+
+  const artistsStr = song.artists?.map(a => a.name).join(', ') || '';
+  
+  const param = {
+    albumName: toBase64(song.album?.name || ''),
+    crypt: 1,
+    ct: 19,
+    cv: 2111,
+    interval: Math.floor(song.durationMs / 1000),
+    lrc_t: 0,
+    qrc: 1,
+    qrc_t: 0,
+    roma: 1,
+    roma_t: 0,
+    singerName: toBase64(artistsStr),
+    songID: Number(song.id),
+    songName: toBase64(song.name),
+    trans: 1,
+    trans_t: 0,
+    type: 0,
+  };
+
+  try {
+    const data = await requestQQ("GetPlayLyricInfo", "music.musichallSong.PlayLyricInfo", param);
+    const encryptedLyricHex = data?.lyric;
+    const encryptedTransHex = data?.trans;
+    const encryptedRomanizationHex = data?.roma;
+
+    if (!encryptedLyricHex) {
+      return null;
+    }
+
+    const decryptedLyric = await qrcDecrypt(encryptedLyricHex);
+    const decryptedTrans = encryptedTransHex ? await qrcDecrypt(encryptedTransHex) : '';
+    const decryptedRomanization = encryptedRomanizationHex ? await qrcDecrypt(encryptedRomanizationHex) : '';
+
+    const isQrc = detectIsQrc(decryptedLyric);
+    const format = isQrc ? 'qrc' : detectTimedLyricFormat(decryptedLyric);
+
+    const parsed = parseLyricsByFormat(format, decryptedLyric, decryptedTrans, {}, decryptedRomanization);
+    if (!parsed) {
+      return null;
+    }
+    parsed.isWordByWord = isQrc;
+    if (options.chorusRanges && options.chorusRanges.length > 0) {
+      return applyNeteaseChorusByTime(parsed, options.chorusRanges);
+    }
+    return applyDetectedChorusEffects(parsed, decryptedLyric);
+  } catch (error) {
+    console.error('[QQMusic] Fetch lyrics failed:', error);
+    return null;
+  }
+}

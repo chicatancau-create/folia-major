@@ -1,0 +1,101 @@
+    }>({ cappellaEmoji: [], cappellaAvatar: [], monetBackground: null, monetPortrait: null, temperaLayer: [] });
+    const isExternallyRendering = status.enabled && status.clientCount > 0;
+    const lastPublishedClockRef = useRef<ObsBrowserSourceClock | null>(null);
+    const lastClockPublishMsRef = useRef(0);
+    const configPublicationTrackerRef = useRef(new ObsBrowserSourceConfigPublicationTracker());
+
+    const refreshStatus = useCallback(async () => {
+        if (!isElectronWindow || !window.electron?.getObsBrowserSourceStatus) {
+            setStatus(emptyObsStatus());
+            return emptyObsStatus();
+        }
+
+        const nextStatus = await window.electron.getObsBrowserSourceStatus();
+        setStatus(nextStatus);
+        return nextStatus;
+    }, [isElectronWindow]);
+
+    useEffect(() => {
+        void refreshStatus();
+        return window.electron?.onObsBrowserSourceStatusChanged?.(nextStatus => {
+            setStatus(nextStatus);
+        });
+    }, [refreshStatus]);
+
+    useEffect(() => {
+        let cancelled = false;
+
+        if (!isObsBrowserSourceBlobCoverUrl(coverUrl)) {
+            setObsCoverUrl(coverUrl);
+            return () => {
+                cancelled = true;
+            };
+        }
+
+        setObsCoverUrl(null);
+        void resolveObsBrowserSourceCoverUrl(coverUrl).then(nextCoverUrl => {
+            if (!cancelled) {
+                setObsCoverUrl(nextCoverUrl);
+            }
+        }).catch(error => {
+            console.warn('[OBS] Failed to resolve blob cover for browser source', error);
+            if (!cancelled) {
+                setObsCoverUrl(null);
+            }
+        });
+
+        return () => {
+            cancelled = true;
+        };
+    }, [coverUrl]);
+
+    useEffect(() => {
+        let cancelled = false;
+
+        void Promise.all([
+            resolveObsBrowserSourceImageAssets(cappellaCustomEmojiImages),
+            resolveObsBrowserSourceImageAssets(cappellaCustomAvatarImages),
+            background?.customImage ? resolveObsBrowserSourceImageAsset(background.customImage) : null,
+            monetPortraitImage ? resolveObsBrowserSourceImageAsset(monetPortraitImage) : null,
+            // Tempera keeps its pool in IndexedDB rather than in the store, so it is read here
+            // and inlined; the overlay's origin has no copy of it.
+            resolveTemperaLayerAssets(temperaLayerImages),
+        ]).then(([cappellaEmoji, cappellaAvatar, monetBackground, monetPortrait, temperaLayer]) => {
+            if (!cancelled) {
+                setObsCustomImages({ cappellaEmoji, cappellaAvatar, monetBackground, monetPortrait, temperaLayer });
+            }
+        }).catch(error => {
+            console.warn('[OBS] Failed to resolve custom images for browser source', error);
+            if (!cancelled) {
+                setObsCustomImages({
+                    cappellaEmoji: [], cappellaAvatar: [], monetBackground: null, monetPortrait: null, temperaLayer: [],
+                });
+            }
+        });
+
+        return () => {
+            cancelled = true;
+        };
+    }, [background?.customImage, cappellaCustomAvatarImages, cappellaCustomEmojiImages, monetPortraitImage, temperaLayerImages]);
+
+    const config = useMemo<ObsBrowserSourceConfig>(() => {
+        const resolvedBackground = {
+            ...background,
+            customImage: obsCustomImages.monetBackground,
+        };
+
+        return {
+            activePlaybackContext,
+            stageSource,
+            hasTrack: Boolean(currentSong || lyrics),
+            song: currentSong ? { id: currentSong.id, name: currentSong.name } : null,
+            songArtist: getSongArtist(currentSong),
+            songAlbum: getSongAlbum(currentSong),
+            coverUrl: obsCoverUrl,
+            lyrics,
+            theme,
+            subtitleTheme,
+            isDaylight,
+            visualizerMode,
+            visualizerTunings,
+            background: resolvedBackground,

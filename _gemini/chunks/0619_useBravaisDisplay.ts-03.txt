@@ -1,0 +1,77 @@
+            shift: shift ? { kind: shift, seq: (shiftSeqRef.current += 1) } : previous?.shift ?? null,
+            entrance: next.entrance ?? (shift ? null : carried),
+        };
+        if (shift) displayedOriginRef.current = latestControls.current.navigation.origin;
+        displayRef.current = committed;
+        displayedDepthRef.current = depth;
+        setDisplay(committed);
+    }, []);
+
+    /** 离开一层时记下它的相机、锚点、起点与键盘焦点。 */
+    const remember = useCallback((current: BravaisDisplay) => {
+        const { frameRef, getFocusedSlotKey } = latestControls.current;
+        writeBravaisLayout(current.layer.sessionKey, {
+            center: { ...frameRef.current.center },
+            anchorX: frameRef.current.anchorX,
+            startSlotKey: current.startSlotKey,
+            focusSlotKey: getFocusedSlotKey(),
+        });
+    }, []);
+
+    const planFlipFor = useCallback((before: BravaisDisplay | null, after: BravaisDisplay, origin: FlipOrigin) => {
+        const { frameRef, slotsRef } = latestControls.current;
+        const { view, center, openWidth } = frameRef.current;
+        if (!view) return null;
+        flipTokenRef.current += 1;
+        const plan = planFlip({
+            changes: diffDisplays(before, after, slotsRef.current),
+            origin,
+            visible: getViewWorldBounds(center, view, { seamWidth: openWidth, overscan: FLIP_OVERSCAN }),
+            metrics: BRAVAIS_METRICS,
+        });
+        return { steps: toFlipSteps(flipTokenRef.current, plan), durationMs: plan.durationMs };
+    }, []);
+
+    /** 整墙出场 → 入场：从视口左上角量波次（视口加 overscan 以内的磁贴动，其余直接换）。 */
+    const planWaveFor = useCallback((before: BravaisDisplay | null, after: BravaisDisplay) => {
+        const { frameRef, slotsRef } = latestControls.current;
+        const { view, center, openWidth } = frameRef.current;
+        if (!view) return null;
+        flipTokenRef.current += 1;
+        const plan = planWallWave({
+            changes: diffDisplays(before, after, slotsRef.current),
+            viewport: getViewWorldBounds(center, view),
+            visible: getViewWorldBounds(center, view, { seamWidth: openWidth, overscan: FLIP_OVERSCAN }),
+            metrics: BRAVAIS_METRICS,
+        });
+        return { steps: toWaveSteps(flipTokenRef.current, plan), durationMs: plan.durationMs };
+    }, []);
+
+    /** 整墙入场（B11）：从此刻视口的左上角量错开，入场窗口 = 最大错开 + 落回时长（降低动效时是 0.18s 的淡入）。 */
+    const planEntrance = useCallback((): BravaisEntrance | null => {
+        const { frameRef, reducedTransitions } = latestControls.current;
+        const { view, center } = frameRef.current;
+        if (!view) return null;
+        flipTokenRef.current += 1;
+        const bounds = getViewWorldBounds(center, view);
+        const startedAt = performance.now();
+        const durationMs = reducedTransitions ? BRAVAIS_REDUCED_FADE_MS : WALL_WAVE_MAX_DELAY_MS + WALL_WAVE_IN_MS;
+        return { token: flipTokenRef.current, corner: { left: bounds.left, top: bounds.top }, startedAt, until: startedAt + durationMs, reduced: reducedTransitions };
+    }, []);
+
+    /**
+     * 有限态（过滤）：沿用上一次的规划或以缝为中心重新规划；无限态为 null。相机范围随之更新。规划跳过部分透明的结构窗
+     * （与显示同一个 k），换窗数时不沿用旧规划。
+     */
+    const resolveFinite = useCallback((next: BravaisLayer, previous: BravaisFiniteState | null | undefined) => {
+        const { frameRef, setCameraRange, openWidthFor, wallLook } = latestControls.current;
+        const { view, center, anchorX } = frameRef.current;
+        if (next.mode !== 'finite' || !view) {
+            setCameraRange(null);
+            return null;
+        }
+        const count = Math.max(next.items.length, next.wall?.planCount ?? 0);
+        const reservedPerBlock = resolveReservedPerBlock(wallLook);
+        const finite = canReuseFinitePlan(previous, { anchorX, count, reservedPerBlock })
+            ? previous
+            : planBravaisFinite({ count, anchorX, center, view, reservedPerBlock });

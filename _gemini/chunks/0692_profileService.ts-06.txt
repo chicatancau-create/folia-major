@@ -1,0 +1,61 @@
+                    + `${profile.partial ? ` (head only, ${profile.duration.toFixed(1)}s of it)` : ''}:`
+                    // Which of the two tempo readers this line came from, said out loud. The fallback
+                    // is silent by design - a null grid just leaves `analyseTrack` on the
+                    // autocorrelation estimator - so without this the two cases print identically and a
+                    // build where the model never loaded is indistinguishable from one where it ran on
+                    // every track. That is the difference between the feature being on and off.
+                    + ` ${profile.bpm ? `${Math.round(profile.bpm)} BPM (${grid ? 'Beat This!' : 'estimated'})` : ''}`
+                    + `${profile.outroBpm && profile.bpm && Math.abs(profile.outroBpm - profile.bpm) > 1
+                        ? ` (${Math.round(profile.outroBpm)} at the end)` : ''}`
+                    + `${profile.bpm ? `, ${profile.downbeatOffset === null
+                        ? 'no bar line found' : `bar line at ${profile.downbeatOffset.toFixed(2)}s`}` : ''}`
+                    // The head's own reading of the same line, printed whether or not the whole-track
+                    // pass found one - the two cases say different things.
+                    //
+                    // With both, the gap between them is the point: how far the end-anchored grid has
+                    // walked off the music by the time a track is entered.
+                    //
+                    // With only this one, the point is larger. The head pass reads the FIRST thirty
+                    // seconds against its own period; the whole-track pass reads the LAST two dozen bars
+                    // against the track's. So a head answer beside `no bar line found` says the evidence
+                    // is in the audio and the whole-track window or period could not use it - and a
+                    // track with neither has no bar line to read. Requiring both to print threw that
+                    // distinction away, on exactly the tracks that needed explaining.
+                    + `${profile.bpm && profile.headDownbeatOffset !== null
+                        ? ` (head ${profile.headDownbeatOffset.toFixed(2)}s)` : ''}`
+                    + `${profile.bpm ? ', ' : ''}`
+                    + `${profile.loudness.toFixed(1)} LUFS,`
+                    + ` lead-in ${profile.leadIn.toFixed(2)}s,`
+                    + ` lead-out ${at(profile.leadOut)}, body ends ${at(profile.bodyOut)} early,`
+                    + ` section ${at(profile.sectionStart)} of ${profile.sections.length},`
+                    + ` voice ${at(profile.vocalStart)},`
+                    + ` ${profile.startsHot ? 'starts hot' : 'has an intro'}`
+                    + `${profile.endsHot === null ? '' : `, ${profile.endsHot ? 'ends hot' : 'decays out'}`}`,
+                );
+            }
+        } catch (error) {
+            console.warn('[Automix] track analysis failed', error);
+            remember(songKey, null);
+        } finally {
+            inFlight.delete(songKey);
+        }
+    });
+
+    await queue;
+};
+
+/**
+ * How far the readings may fall short of the track's length and still describe how it ends.
+ *
+ * Deliberately not zero. A blend stops the outgoing deck as soon as its fade finishes, a fraction
+ * before the media would have run out on its own, so demanding the whole file would throw away every
+ * track that was blended - all of them. Wide enough for that, narrow enough that the two cases worth
+ * refusing never pass: a seek, and a track skipped part way, both of which move this by tens of seconds.
+ */
+const TAIL_MISS_TOLERANCE_SEC = 2;
+
+/**
+ * Completes a head-only profile from the deck's own readings, once a track has played out.
+ *
+ * The only way the END of an uncached track is ever knowable. A range request off the tail is not
+ * decodable - see readPrefix - so with song caching off the analysis can only describe how a track

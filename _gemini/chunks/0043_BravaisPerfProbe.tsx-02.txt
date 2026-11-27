@@ -1,0 +1,87 @@
+    const [results, setResults] = useState<PerfResult[]>([]);
+    const resultsRef = useRef<PerfResult[]>([]);
+    const [occluded, setOccluded] = useState(false);
+    const abortRef = useRef<AbortController | null>(null);
+    const counters = useRef<PerfStageCounters>({ commits: 0, commitMs: 0 }).current;
+    const driverRef = useRef<PerfDriver | null>(null);
+    const pendingMountRef = useRef<((driver: PerfDriver) => void) | null>(null);
+    const [preview, setPreview] = useState({ items: DEFAULTS.items[0]!, look: 'partial' as PerfLook, windows: 3, scenario: 'idle' as PerfScenario });
+
+    useEffect(() => { void loadPerfCovers().then(setCovers); }, []);
+
+    const onDriver = useCallback((driver: PerfDriver | null) => {
+        driverRef.current = driver;
+        if (driver && pendingMountRef.current) {
+            const resolve = pendingMountRef.current;
+            pendingMountRef.current = null;
+            resolve(driver);
+        }
+    }, []);
+
+    const run = useCallback(async (request: PerfRequest = {}) => {
+        if (!covers || busyRef.current) return resultsRef.current;
+        const jobs = buildPerfJobs({ ...DEFAULTS, ...request });
+        const controller = new AbortController();
+        abortRef.current = controller;
+        busyRef.current = true;
+        setBusy(true);
+        const original = useLibraryWallLookStore.getState();
+        const saved = { look: original.look, windowsPerBlock: original.windowsPerBlock };
+        try {
+            for (const [index, job] of jobs.entries()) {
+                setActive(null);
+                await sleep(GAP_MS);
+                if (controller.signal.aborted) throw new DOMException('Stopped', 'AbortError');
+                resetBravaisSession();
+                applyWallLook(job);
+                setGlobalVisualizerFrameRate(job.fpsCap);
+                const label = `${job.items} / ${job.scenario} / ${describeLook(job)} / #${job.repeat}`;
+                const result = await runPerfJob(job, {
+                    mount: () => new Promise<PerfDriver>((resolve) => {
+                        pendingMountRef.current = resolve;
+                        setActive({ job, index });
+                    }),
+                    counters,
+                    signal: controller.signal,
+                    onPhase: phase => setStatus({ done: index, total: jobs.length, label: `${label} · ${phase}` }),
+                });
+                resultsRef.current = [...resultsRef.current, result];
+                setResults(resultsRef.current);
+            }
+            setStatus({ done: jobs.length, total: jobs.length, label: 'done' });
+        } catch (error) {
+            setStatus(current => ({ ...current, label: (error as Error).name === 'AbortError' ? 'stopped' : String(error) }));
+        } finally {
+            pendingMountRef.current = null;
+            setActive(null);
+            useLibraryWallLookStore.setState(saved);
+            restoreGlobalVisualizerFrameRateLimiter();
+            busyRef.current = false;
+            setBusy(false);
+        }
+        return resultsRef.current;
+    }, [counters, covers]);
+
+    useEffect(() => {
+        window.__bravaisPerfProbe = {
+            ready: () => covers !== null,
+            run,
+            results: () => resultsRef.current,
+            rows: () => aggregateResults(resultsRef.current),
+            table: () => formatPerfTable(aggregateResults(resultsRef.current)),
+            busy: () => busyRef.current,
+            status: () => ({ busy: busyRef.current, ...statusRef.current }),
+        };
+        return () => { delete window.__bravaisPerfProbe; };
+    }, [covers, run]);
+
+    const autorunStarted = useRef(false);
+    useEffect(() => {
+        if (!AUTORUN || !covers || autorunStarted.current) return;
+        autorunStarted.current = true;
+        void run();
+    }, [covers, run]);
+
+    // 切到后台时 rAF 停摆，读数没有意义：停掉，已完成的结果保留。
+    useEffect(() => {
+        const onHidden = () => { if (document.hidden) abortRef.current?.abort(); };

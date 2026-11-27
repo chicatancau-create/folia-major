@@ -1,0 +1,91 @@
+import { describe, expect, it } from 'vitest';
+import { analyseTrack, keyFromChroma, measureEdges } from '@/services/automix/trackProfile';
+import { LUFS_OFFSET_DB } from '@/services/automix/signalAnalysis';
+
+// test/unit/automix/trackProfile.test.ts
+
+const RATE = 22050;
+
+const silence = (seconds: number) => new Float32Array(Math.round(seconds * RATE));
+
+const tone = (seconds: number, hz: number, amplitude = 0.5) => {
+    const samples = new Float32Array(Math.round(seconds * RATE));
+    for (let index = 0; index < samples.length; index += 1) {
+        samples[index] = amplitude * Math.sin((2 * Math.PI * hz * index) / RATE);
+    }
+    return samples;
+};
+
+const join = (...parts: Float32Array[]) => {
+    const total = parts.reduce((sum, part) => sum + part.length, 0);
+    const out = new Float32Array(total);
+    let offset = 0;
+    for (const part of parts) {
+        out.set(part, offset);
+        offset += part.length;
+    }
+    return out;
+};
+
+/** A chroma vector whose tonic sits at `key`, built from the template the detector matches on. */
+const chromaFor = (key: number, weights: readonly number[]) =>
+    Array.from({ length: 12 }, (_, pitchClass) => weights[((pitchClass - key) % 12 + 12) % 12]);
+
+const MAJOR = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
+const MINOR = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
+
+describe('keyFromChroma', () => {
+    it('rotates the template the right way round', () => {
+        // The one thing worth pinning: an off-by-one in the rotation still produces a confident
+        // answer, just a consistently wrong one, and every key decision downstream inherits it.
+        expect(keyFromChroma(chromaFor(0, MAJOR))).toMatchObject({ key: 0, major: true });
+        expect(keyFromChroma(chromaFor(7, MAJOR))).toMatchObject({ key: 7, major: true });
+        expect(keyFromChroma(chromaFor(2, MINOR))).toMatchObject({ key: 2, major: false });
+    });
+
+    it('reports no confidence when every key fits equally badly', () => {
+        expect(keyFromChroma(new Array(12).fill(1)).confidence).toBe(0);
+    });
+});
+
+/** Splits a stereo pair the way profileService does, so the test feeds what production feeds. */
+const midSide = (left: Float32Array, right: Float32Array) => {
+    const mid = new Float32Array(left.length);
+    const side = new Float32Array(left.length);
+    for (let index = 0; index < left.length; index += 1) {
+        mid[index] = (left[index] + right[index]) / 2;
+        side[index] = (left[index] - right[index]) / 2;
+    }
+    return { mid, side };
+};
+
+/** Sums signals into one channel. */
+const mix = (...parts: Float32Array[]) => {
+    const out = new Float32Array(parts[0].length);
+    for (const part of parts) {
+        for (let index = 0; index < out.length; index += 1) out[index] += part[index];
+    }
+    return out;
+};
+
+describe('analyseTrack, finding the voice', () => {
+    // A stereo mix with the two hands panned apart, and a centred tone arriving partway through.
+    // Panned content lands equally in mid and side and cancels to nothing; the centred tone lands
+    // only in mid and survives. That difference is the whole mechanism.
+    const INTRO_SEC = 6;
+    const buildTrack = (vocalHz = 500) => {
+        const leftOnly = join(tone(INTRO_SEC, 700, 0.4), tone(6, 700, 0.4));
+        const rightOnly = join(tone(INTRO_SEC, 1100, 0.4), tone(6, 1100, 0.4));
+        const centred = join(silence(INTRO_SEC), tone(6, vocalHz, 0.4));
+        return midSide(mix(leftOnly, centred), mix(rightOnly, centred));
+    };
+
+    it('reports where the centred sound starts, not where the track starts', async () => {
+        const { mid, side } = buildTrack();
+        const profile = await analyseTrack(mid, RATE, { side });
+
+        expect(profile?.leadIn).toBeCloseTo(0, 1);
+        expect(profile?.vocalStart).toBeCloseTo(INTRO_SEC, 0);
+    });
+
+    it('answers null for a mono file, where there is nothing to cancel', async () => {

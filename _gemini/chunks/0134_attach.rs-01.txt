@@ -1,0 +1,89 @@
+// packaging/windows/wallpaper-helper/src/attach.rs
+// WorkerW probing and attach/detach of the Folia window into the desktop icon layer.
+//
+// Derived from Seelen UI (AGPL-3.0) src/background/widgets/wallpaper_manager/{mod,handlers}.rs
+//   Copyright (c) Seelen-Inc — dual-probe (classic + raised desktop), the 0x052C
+//   re-send loop trap fix, and the style normalization are taken from there.
+// Probe criteria cross-checked against Lively Wallpaper (GPL-3.0) DesktopUtil.cs.
+//   Copyright (c) rocksdanister.
+// This file is distributed with Folia under AGPL-3.0.
+
+use windows::core::s;
+use windows::core::BOOL;
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, ScreenToClient, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, FindWindowA, FindWindowExA, GetAncestor, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    IsWindow, SendMessageTimeoutW, SetParent, SetWindowLongPtrW, SetWindowPos, GA_PARENT, GW_CHILD,
+    GWL_EXSTYLE, GWL_STYLE, HWND_TOP, SMTO_NORMAL, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WS_CHILDWINDOW, WS_CLIPSIBLINGS, WS_EX_ACCEPTFILES, WS_EX_APPWINDOW, WS_EX_WINDOWEDGE,
+};
+
+// Progman's private "spawn a WorkerW below the icon layer" message (0xD/0x1 params, as used by
+// Lively, Seelen UI and electron-as-wallpaper). See the trap note on `attach_window` before
+// ever sending it.
+const PROGMAN_SPAWN_WORKERW: u32 = 0x052C;
+// Raised-desktop probing is asynchronous on Explorer's side (Seelen uses 100ms × 10 retries).
+const PROBE_RETRY_COUNT: u32 = 10;
+const PROBE_RETRY_DELAY_MS: u64 = 100;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachMode {
+    /// Win 10 / early Win 11: WorkerW is a top-level sibling of the window holding DefView.
+    Classic,
+    /// Win 11 24H2+ raised desktop: WorkerW is a direct child of Progman next to DefView.
+    Raised,
+}
+
+impl AttachMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AttachMode::Classic => "classic",
+            AttachMode::Raised => "raised",
+        }
+    }
+}
+
+unsafe fn find_progman() -> Option<HWND> {
+    FindWindowA(s!("Progman"), None).ok()
+}
+
+/// Classic architecture probe: enumerate top-level windows, find the one that owns a
+/// `SHELLDLL_DefView` child (usually Progman, but shell-tweak tools may move it under a
+/// WorkerW), and take the next WorkerW sibling in Z order.
+///
+/// Z-order sketch (from Seelen's comments):
+/// ```text
+/// 0x00010190 "" WorkerW
+///   0x000100EE "" SHELLDLL_DefView
+///     0x000100F0 "FolderView" SysListView32
+/// 0x00100B8A "" WorkerW       ← this is the one we want
+/// 0x000100EC "Program Manager" Progman
+/// ```
+unsafe extern "system" fn enum_window(window: HWND, result: LPARAM) -> BOOL {
+    unsafe {
+        if let Ok(defview) = FindWindowExA(Some(window), None, s!("SHELLDLL_DefView"), None) {
+            let _ = defview;
+            if let Ok(worker_w) = FindWindowExA(None, Some(window), s!("WorkerW"), None) {
+                *(result.0 as *mut Option<HWND>) = Some(worker_w);
+                return BOOL(0); // stop enumeration
+            }
+        }
+        BOOL(1) // keep enumerating
+    }
+}
+
+unsafe fn probe_classic_worker_w() -> Option<HWND> {
+    let mut worker_w: Option<HWND> = None;
+    // windows-rs maps the raw BOOL return to Result, and EnumWindows returns FALSE exactly when
+    // the callback stops enumeration — which is how enum_window signals a match. So the Result
+    // is not an error signal: Err means "found and stopped early", Ok means "no match"; the
+    // probed handle lives in `worker_w` either way.
+    let _ = EnumWindows(Some(enum_window), LPARAM(&mut worker_w as *mut Option<HWND> as isize));
+    worker_w
+}
+
+/// Raised-desktop probe (Win 11 24H2+): WorkerW is a direct child of Progman next to DefView.

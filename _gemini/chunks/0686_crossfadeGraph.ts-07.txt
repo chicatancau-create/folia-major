@@ -1,0 +1,88 @@
+export const connectExpansion = (
+    context: AudioContext,
+    channels: readonly Float32Array[],
+    sampleRate: number,
+    output: AudioNode,
+    startAt: number,
+    /** The outgoing deck's loudness compensation, which this sits downstream of - see the stems. */
+    level: number,
+): (() => void) | null => {
+    if (channels.length === 0 || channels[0].length === 0) return null;
+    try {
+        const buffer = context.createBuffer(channels.length, channels[0].length, sampleRate);
+        for (let channel = 0; channel < channels.length; channel += 1) {
+            buffer.getChannelData(channel).set(channels[channel]);
+        }
+        const gain = context.createGain();
+        gain.gain.value = level;
+        const source = context.createBufferSource();
+        source.buffer = buffer;
+        source.connect(gain).connect(output);
+        source.start(Math.max(context.currentTime, startAt));
+        return () => {
+            try { source.stop(); } catch { /* already stopped */ }
+            source.disconnect();
+            gain.disconnect();
+        };
+    } catch {
+        return null;
+    }
+};
+
+/**
+ * Runs one window of the stem gesture on the audio clock.
+ *
+ * All four curves plus the changeover go in as scheduled automation, for the same reason the plain
+ * crossfade does: a busy main thread must not be able to dent a gesture whose whole effect is in
+ * its timing.
+ *
+ * Returns false having put the deck back into a defined state if the engine refused anything - a
+ * stem gesture is an improvement on a crossfade, not a precondition for one.
+ */
+export const scheduleStemWindow = (
+    context: AudioContext,
+    chain: AutomixStemChain,
+    curves: Record<StemName, Float32Array>,
+    /** The deck's element gain, which hands over to the stems and may take them back. */
+    element: GainNode,
+    startAt: number,
+    seconds: number,
+    /** 'out' hands the element to the stems and stops there; 'in' hands them back at the end. */
+    direction: 'out' | 'in',
+): boolean => {
+    const begins = Math.max(startAt, context.currentTime);
+    const ends = begins + seconds;
+    try {
+        for (const name of STEM_NAMES) {
+            const param = chain.gains[name].gain;
+            param.cancelScheduledValues(begins);
+            param.setValueCurveAtTime(curves[name], begins, seconds);
+        }
+
+        // The pad bed is thinned from below as it goes. Exponential because a linear sweep through
+        // a decade of frequency spends almost all of its time at the top - the reference harness
+        // sweeps f0 * (f1/f0)^t, which is exactly what exponentialRampToValueAtTime traces.
+        if (direction === 'out') {
+            chain.sweep.frequency.cancelScheduledValues(begins);
+            chain.sweep.frequency.setValueAtTime(OTHER_SWEEP_HZ[0], begins);
+            chain.sweep.frequency.exponentialRampToValueAtTime(
+                OTHER_SWEEP_HZ[1],
+                begins + seconds * OTHER_SWEEP_END,
+            );
+        }
+
+        const changeover = chain.output.gain;
+        changeover.cancelScheduledValues(begins);
+        element.gain.cancelScheduledValues(begins);
+        if (direction === 'out') {
+            // The element owns the deck up to here and the stems own it afterwards. Equal power on
+            // both sides so a perfectly aligned pair - which is what an uncompressed library gets -
+            // passes through unity rather than dipping.
+            changeover.setValueAtTime(0, begins);
+            changeover.linearRampToValueAtTime(1, begins + SPLICE_SEC);
+            element.gain.setValueAtTime(element.gain.value, begins);
+            element.gain.linearRampToValueAtTime(0, begins + SPLICE_SEC);
+        } else {
+            // The incoming deck runs on stems for the window and on its own element afterwards,
+            // because the stems only cover the window and the track carries on.
+            changeover.setValueAtTime(0, context.currentTime);

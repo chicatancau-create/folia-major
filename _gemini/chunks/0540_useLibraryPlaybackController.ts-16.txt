@@ -1,0 +1,78 @@
+            if (currentLocalData && currentLocalData.id === song.id) {
+                const updatedSongs = await getLocalSongs();
+                const updatedSong = updatedSongs.find(item => item.id === song.id);
+
+                if (updatedSong) {
+                    const resolvedUi = await resolveLocalMetadataUI(updatedSong, null);
+                    setCurrentSong(resolvedUi.unifiedSong);
+
+                    if (updatedSong.useOnlineCover && updatedSong.onlineMetadata?.coverUrl) {
+                        try {
+                            const resolvedCoverUrl = await loadCachedOrFetchCover(`cover_local_${updatedSong.id}`, updatedSong.onlineMetadata.coverUrl);
+                            setManagedCachedCoverUrl(resolvedCoverUrl || updatedSong.onlineMetadata.coverUrl);
+                        } catch (error) {
+                            console.warn('Failed to cache updated cover:', error);
+                            setManagedCachedCoverUrl(updatedSong.onlineMetadata.coverUrl);
+                        }
+                    } else {
+                        setManagedCachedCoverUrl(resolvedUi.coverUrl);
+                    }
+
+                    setLyrics(resolvedUi.lyrics);
+                    setActiveLocalLyricsSource(resolvedUi.lyricsSource);
+                }
+            }
+        }
+    }, [currentSong, loadLocalSongs, resolveLocalMetadataUI, resolveLocalSongRecord, setCurrentSong, setLyrics, setManagedCachedCoverUrl]);
+
+    const handleAutoMatchBestLyricForCurrentSong = useCallback(async (): Promise<boolean> => {
+        if (!currentSong) {
+            setStatusMsg({ type: 'info', text: t('status.noSongPlaying') || '' });
+            return false;
+        }
+
+        if (isStagePlaybackSong(currentSong)) {
+            setStatusMsg({ type: 'info', text: t('status.stageActionUnavailable') || '' });
+            return false;
+        }
+
+  const settingsLyricSettings = useLyricSettingsStore.getState();
+        setStatusMsg({ type: 'info', text: t('status.matchingBestLyrics') || '' });
+
+        try {
+            if (isLocalPlaybackSong(currentSong)) {
+                // 读库里的最新记录：下面整条写回，不能带着 localSongs 里过期的字段（例如刚打的纯音乐标记）。
+                const localData = await resolveLatestLocalSongRecord(currentSong);
+                if (!localData) return false;
+                const catalog = await getLocalLibraryCatalogSnapshot();
+                const resolvedMetadata = resolveLocalSongMetadata(localData.id, catalog);
+                const matchContext = buildLocalSongLyricMatchContext(localData, {
+                    artistNames: resolvedMetadata.artists.map(artist => artist.name),
+                    albumName: resolvedMetadata.album?.name,
+                });
+                const bestMatch = await autoMatchBestLyric(matchContext.title, matchContext.artist, matchContext.durationMs, {
+                    album: matchContext.album,
+                    preferredSource: settingsLyricSettings.preferredAlternativeLyricSource,
+                    metadataCandidate: matchContext.metadataCandidate,
+                });
+
+                if (!bestMatch) {
+                    setStatusMsg({ type: 'info', text: t('status.bestLyricsNotFound') || '' });
+                    return false;
+                }
+                if ('isPureMusic' in bestMatch) {
+                    setStatusMsg({ type: 'info', text: t('status.bestLyricsPureMusic') || '' });
+                    return false;
+                }
+
+                const updatedLocalSong: LocalSong = {
+                    ...localData,
+                    matchedLyrics: bestMatch.lyrics,
+                    matchedLyricsSongId: bestMatch.id,
+                    matchedLyricsSource: bestMatch.source,
+                    matchedLyricsProviderPlatform: bestMatch.matchedLyricsProviderPlatform,
+                    matchedIsPureMusic: false,
+                    // 用户主动要了最佳歌词，纯音乐标记随之取消。
+                    markedPureMusic: undefined,
+                    lyricsSource: 'online',
+                };

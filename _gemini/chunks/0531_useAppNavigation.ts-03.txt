@@ -1,0 +1,90 @@
+        pendingTraversalRef.current = null;
+    }, []);
+
+    /** 发出一次历史后退之前调用：在它的 popstate 落地之前忽略新的压栈与跳层。 */
+    const beginCollectionTraversal = useCallback(() => {
+        finishCollectionTraversal();
+        pendingTraversalRef.current = setTimeout(finishCollectionTraversal, COLLECTION_TRAVERSAL_TIMEOUT_MS);
+    }, [finishCollectionTraversal]);
+
+    const restoreHistoryState = useCallback((state: NavigationHistoryState) => {
+        localStorage.setItem(LAST_APP_VIEW_KEY, state.view);
+        setCurrentView(state.view);
+        useCollectionNavigationStore.getState().restore(state.collection ?? null);
+        if (state.search) {
+            useSearchNavigationStore.getState().restoreSearch(state.search);
+        } else {
+            useSearchNavigationStore.getState().hideSearchOverlay();
+        }
+    }, [setCurrentView]);
+
+    const pushNavigationState = useCallback(({
+        view,
+        replace = false,
+        hash,
+        search = null,
+        collection = null,
+    }: {
+        view: ViewState;
+        replace?: boolean;
+        hash?: string;
+        search?: NavigationHistoryState['search'];
+        collection?: NavigationHistoryState['collection'];
+    }) => {
+        const currentHistoryIndex = getAppHistoryIndex(window.history.state);
+        const nextState = buildHistoryState(
+            view,
+            search,
+            collection,
+            replace ? currentHistoryIndex : currentHistoryIndex + 1,
+        );
+        const method = replace ? window.history.replaceState.bind(window.history) : window.history.pushState.bind(window.history);
+        // 当前记录可能是别处直接 pushState 写的（例如 suite 自己的面板记录），压栈前先把它同步进日志。
+        if (!replace) historyJournal.observe(window.history.state);
+        method(nextState, '', hash ?? window.location.hash);
+        historyJournal.record(nextState, replace ? 'replace' : 'push');
+        restoreHistoryState(nextState);
+    }, [historyJournal, restoreHistoryState]);
+
+    const resetLocalNavigationContext = useCallback(() => {
+        setLocalMusicState(prev => ({
+            ...prev,
+            activeRow: 0,
+            selectedGroup: null,
+            detailStack: [],
+            detailOriginView: null,
+        }));
+    }, []);
+
+    useEffect(() => {
+        const initialView = getStartupView();
+        const initialState = buildHistoryState(initialView);
+        window.history.replaceState(
+            initialState,
+            '',
+            initialView === 'player' ? '#player' : initialView === 'lattice' ? '#lattice' : (window.location.pathname + window.location.search),
+        );
+        historyJournal.reset(initialState);
+        restoreHistoryState(initialState);
+        resetLocalNavigationContext();
+
+        // A Lattice launch cannot be decided up front: the queue arrives after the session restore.
+        // Start on the player (as before) and swap to Lattice in place once the queue lands, but only
+        // if the listener has not moved on, so this never overrides a navigation they made.
+        let unsubscribeDeferredLattice: (() => void) | null = null;
+        let deferredLatticeTimer: ReturnType<typeof setTimeout> | null = null;
+        const cancelDeferredLattice = () => {
+            unsubscribeDeferredLattice?.();
+            unsubscribeDeferredLattice = null;
+            if (deferredLatticeTimer !== null) clearTimeout(deferredLatticeTimer);
+            deferredLatticeTimer = null;
+        };
+        const startupOptions = {
+            openPlayerOnLaunch: localStorage.getItem(OPEN_PLAYER_ON_LAUNCH_KEY) === 'true',
+            playbackEntryView: usePlaybackEntryViewStore.getState().playbackEntryView,
+            isFmMode: usePlaybackStore.getState().isFmMode,
+        };
+        if (initialView === 'player' && isStartupLatticeDeferred(startupOptions)) {
+            const tryUpgrade = () => {
+                const playback = usePlaybackStore.getState();
+                const historyState = window.history.state as NavigationHistoryState | null;

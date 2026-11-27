@@ -1,0 +1,75 @@
+            expect(Math.abs(placement.rotation)).toBeLessThan(0.25);
+        });
+    });
+
+    it('gives every glyph its own entrance vector', () => {
+        const placements = layout();
+        const vectors = new Set(placements.map(p => `${p.enterX.toFixed(3)}:${p.enterY.toFixed(3)}`));
+        expect(vectors.size).toBe(placements.length);
+        placements.forEach(placement => {
+            expect(placement.enterScale).toBeGreaterThan(0.5);
+            expect(placement.enterScale).toBeLessThan(1);
+        });
+    });
+
+    it('settles most of the shot before its lyric ends', () => {
+        // Landing everything exactly on the lyric end leaves a fast, densely cut song with no
+        // moment where the type is actually at rest, which is what made those shots read as
+        // mush. Only a glyph starting within the floor of the end may land after it.
+        const placements = layout();
+        const lyricEnd = Math.max(...placements.map(placement => placement.endTime));
+        expect(placements.filter(placement => placement.settleTime < lyricEnd).length)
+            .toBeGreaterThan(placements.length / 2);
+        placements.forEach(placement => {
+            expect(placement.settleTime - placement.startTime).toBeGreaterThanOrEqual(0.3399);
+            expect(placement.settleTime)
+                .toBeLessThanOrEqual(Math.max(lyricEnd, placement.startTime + 0.34) + 1e-6);
+        });
+    });
+
+    it('reproduces both endpoint behaviours from the settleStretch dial', () => {
+        const windows = (settleStretch: number) => layout({ settleStretch })
+            .map(placement => placement.settleTime - placement.startTime);
+
+        // 0: every glyph gets the same short window - percussive, and the shot is fully at
+        // rest well before it cuts. This is the behaviour fast, densely cut songs want.
+        const tight = windows(0);
+        expect(Math.max(...tight)).toBeCloseTo(0.34, 6);
+        expect(Math.min(...tight)).toBeCloseTo(0.34, 6);
+
+        // 1: the shot lands exactly on its lyric end - continuous, but nothing is ever still.
+        const full = layout({ settleStretch: 1 });
+        const lyricEnd = Math.max(...full.map(placement => placement.endTime));
+        full.forEach(placement => {
+            expect(placement.settleTime)
+                .toBeCloseTo(Math.max(lyricEnd, placement.startTime + 0.34), 6);
+        });
+
+        // The default sits between them, glyph for glyph.
+        const middle = windows(0.5);
+        const wide = full.map(placement => placement.settleTime - placement.startTime);
+        middle.forEach((value, index) => {
+            expect(value).toBeGreaterThanOrEqual(tight[index] - 1e-9);
+            expect(value).toBeLessThanOrEqual(wide[index] + 1e-9);
+        });
+    });
+
+    it('clamps a nonsense settleStretch instead of trusting it', () => {
+        // The value arrives from localStorage and from pasted appearance codes.
+        const sane = layout({ settleStretch: 0.5 }).map(placement => placement.settleTime);
+        expect(layout({ settleStretch: Number.NaN }).map(p => p.settleTime)).toEqual(sane);
+        expect(layout({ settleStretch: 9 }).map(p => p.settleTime))
+            .toEqual(layout({ settleStretch: 1 }).map(p => p.settleTime));
+        expect(layout({ settleStretch: -3 }).map(p => p.settleTime))
+            .toEqual(layout({ settleStretch: 0 }).map(p => p.settleTime));
+    });
+
+    it('shortens the entrance monotonically from the first glyph to the last', () => {
+        // The stagger is a sweep that resolves, so a glyph appearing later can never take
+        // longer to arrive than one before it.
+        const ordered = [...layout()].sort((a, b) => a.startTime - b.startTime);
+        ordered.forEach((placement, index) => {
+            if (index === 0) return;
+            const previous = ordered[index - 1];
+            expect(placement.settleTime - placement.startTime)
+                .toBeLessThanOrEqual(previous.settleTime - previous.startTime + 1e-9);

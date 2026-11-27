@@ -1,0 +1,70 @@
+        const { recover, skip } = setup([{ status: 'not-attempted' }]);
+        await handleOnlineMediaFailure({
+            audioElement: audioWithError(code), failedSrc: streamUrl, song, playbackGeneration: GENERATION, autoplay: true,
+            recoverOnlinePlaybackSource: recover, skipAfterPlaybackFailure: skip,
+        });
+        expect(skip).toHaveBeenCalledWith(expected, { failedSongKey: songKey, failedGeneration: GENERATION, retry: expect.any(Function) });
+    });
+
+    it('distrusts a cached blob and refreshes past the media cache', async () => {
+        const { recover, skip } = setup([{ status: 'recovered' }]);
+        expect(isCachedSongAudioDistrusted(song)).toBe(false);
+        await handleOnlineMediaFailure({
+            audioElement: audioWithError(3, 10), failedSrc: 'blob:folia/cached-audio', song, playbackGeneration: GENERATION, autoplay: true,
+            recoverOnlinePlaybackSource: recover, skipAfterPlaybackFailure: skip,
+        });
+        expect(isCachedSongAudioDistrusted(song)).toBe(true);
+        expect(recover).toHaveBeenCalledWith({
+            failedSrc: 'blob:folia/cached-audio', resumeAt: 10, autoplay: true, bypassMediaCache: true,
+        });
+        expect(skip).not.toHaveBeenCalled();
+    });
+
+    it('captures the element state before the first await', async () => {
+        const audio = { error: { code: 2 }, currentTime: 42 } as unknown as { error: { code: number } | null; currentTime: number };
+        const { recover, skip } = setup([]);
+        recover.mockImplementationOnce(async () => {
+            // The element moves on while the refresh is in flight.
+            audio.error = null;
+            audio.currentTime = 0;
+            return { status: 'not-attempted' };
+        });
+        await handleOnlineMediaFailure({
+            audioElement: audio as unknown as HTMLAudioElement, failedSrc: streamUrl, song, playbackGeneration: GENERATION, autoplay: true,
+            recoverOnlinePlaybackSource: recover, skipAfterPlaybackFailure: skip,
+        });
+        expect(skip).toHaveBeenCalledWith(
+            { reason: 'network', stage: 'media-element', providerId: 'qq' },
+            { failedSongKey: songKey, failedGeneration: GENERATION, retry: expect.any(Function) },
+        );
+    });
+
+    it('retries with force and keeps offering the same position-preserving retry after a second failure', async () => {
+        const firstFailure: PlaybackFailure = { reason: 'unknown', stage: 'refresh', providerId: 'qq' };
+        const secondFailure: PlaybackFailure = { reason: 'network', stage: 'refresh', providerId: 'qq' };
+        const { recover, skip } = setup([
+            { status: 'failed', failure: firstFailure },
+            { status: 'failed', failure: secondFailure },
+            { status: 'failed', failure: secondFailure },
+        ]);
+        await handleOnlineMediaFailure({
+            audioElement: audioWithError(3, 7), failedSrc: 'blob:folia/cached-audio', song, playbackGeneration: GENERATION, autoplay: false,
+            recoverOnlinePlaybackSource: recover, skipAfterPlaybackFailure: skip,
+        });
+        const { retry } = skip.mock.calls[0][1]!;
+        retry!();
+        await flush();
+
+        expect(recover).toHaveBeenNthCalledWith(2, { force: true, autoplay: true, resumeAt: 7, bypassMediaCache: true });
+        expect(skip).toHaveBeenCalledTimes(2);
+        expect(skip).toHaveBeenLastCalledWith(secondFailure, { failedSongKey: songKey, failedGeneration: GENERATION, retry });
+
+        // The second toast's retry is the same one: forced again, and still back at 0:07 rather than from the start.
+        skip.mock.calls[1][1]!.retry!();
+        await flush();
+        expect(recover).toHaveBeenNthCalledWith(3, { force: true, autoplay: true, resumeAt: 7, bypassMediaCache: true });
+        expect(skip).toHaveBeenCalledTimes(3);
+    });
+
+    it('stays quiet when the forced retry recovers', async () => {
+        const { recover, skip } = setup([

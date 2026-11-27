@@ -1,0 +1,122 @@
+    if (!config || !fingerprint) {
+        return false;
+    }
+
+    const record = {
+        fingerprint,
+        theme: sanitizeDualTheme(theme),
+        source,
+        updatedAt,
+    };
+    await putRemoteThemes(config, [record]);
+    setSyncStatus({ state: 'success', lastSyncAt: updatedAt, lastError: null });
+    console.info('[sync] Theme uploaded', {
+        fingerprint,
+        source,
+        updatedAt,
+    });
+    return true;
+};
+
+const hydrateLegacyNeteaseThemeSyncRecords = async () => {
+    const entries = await getCacheEntriesByPrefix<DualTheme>(DUAL_THEME_CACHE_PREFIX);
+    const registry = await readThemeSyncRegistry();
+    const recordsToUpsert: NonNullable<ReturnType<typeof createLegacyNeteaseThemeSyncRecord>>[] = [];
+    entries.forEach((entry) => {
+        const record = createLegacyNeteaseThemeSyncRecord(entry.key, entry.timestamp);
+        if (record && !registry[record.fingerprint]) {
+            recordsToUpsert.push(record);
+        }
+    });
+    if (recordsToUpsert.length > 0) {
+        await upsertThemeSyncRecords(recordsToUpsert);
+    }
+};
+
+const collectLocalThemeUploadEntries = async (
+    remoteRecords: Map<string, SyncedThemeRecord>,
+    localRecords?: ThemeSyncRegistryRecord[],
+) => {
+    const uploadEntries: SyncedThemeRecord[] = [];
+    const resolvedLocalRecords = localRecords ?? await getThemeSyncRegistryRecords();
+
+    for (const record of resolvedLocalRecords) {
+        const remoteRecord = remoteRecords.get(record.fingerprint);
+        if (remoteRecord && !isRemoteNewer(record.updatedAt, remoteRecord.updatedAt)) {
+            continue;
+        }
+
+        const theme = await getFromCache<DualTheme>(record.cacheKey);
+        if (!theme) {
+            continue;
+        }
+        if (remoteRecord && areDualThemesEqual(theme, remoteRecord.theme)) {
+            await upsertThemeSyncRecord({
+                ...record,
+                updatedAt: remoteRecord.updatedAt,
+                source: remoteRecord.source,
+            });
+            continue;
+        }
+
+        uploadEntries.push({
+            fingerprint: record.fingerprint,
+            theme: sanitizeDualTheme(theme),
+            source: record.source,
+            updatedAt: record.updatedAt,
+        });
+    }
+
+    return uploadEntries;
+};
+
+const getRemoteThemesForBuckets = async (bucketIds: number[]) => {
+    const config = getConfiguredSync();
+    if (!config || bucketIds.length === 0) {
+        return [];
+    }
+
+    const remoteRecords: SyncedThemeRecord[] = [];
+    for (let index = 0; index < bucketIds.length; index += THEME_BUCKET_FETCH_SIZE) {
+        remoteRecords.push(...await getRemoteThemesByBuckets(config, bucketIds.slice(index, index + THEME_BUCKET_FETCH_SIZE)));
+    }
+    return remoteRecords;
+};
+
+export const pushMissingLocalThemesToRemote = async (
+    remoteState?: SyncRemoteState | null,
+): Promise<ThemeSyncUploadResult> => {
+    const config = getConfiguredSync();
+    if (!config) {
+        return {
+            uploadedCount: 0,
+            downloadedCount: 0,
+            checkedLocalThemeCount: 0,
+            diffBucketCount: 0,
+            skippedRemoteThemeScan: true,
+        };
+    }
+
+    const state = remoteState ?? await fetchRemoteSyncState();
+    if (!state) {
+        return {
+            uploadedCount: 0,
+            downloadedCount: 0,
+            checkedLocalThemeCount: 0,
+            diffBucketCount: 0,
+            skippedRemoteThemeScan: true,
+        };
+    }
+
+    await hydrateLegacyNeteaseThemeSyncRecords();
+    const localRecords = await getThemeSyncRegistryRecords();
+    const localRegistrySignature = getLocalThemeRegistrySignature(localRecords);
+    const existingWatermark = readThemeSyncWatermark();
+    if (isThemeWatermarkFresh(existingWatermark, state, localRegistrySignature)) {
+        return {
+            uploadedCount: 0,
+            downloadedCount: 0,
+            checkedLocalThemeCount: localRecords.length,
+            diffBucketCount: 0,
+            skippedRemoteThemeScan: true,
+        };

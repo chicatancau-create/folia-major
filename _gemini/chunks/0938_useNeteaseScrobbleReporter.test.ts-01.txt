@@ -1,0 +1,89 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { SongResult } from '@/types';
+import type { OmniPlaybackReport } from '@/types/onlineMusic';
+
+// test/unit/hooks/useNeteaseScrobbleReporter.test.ts
+// The wiring layer: it alone decides when a listening session opens and when it settles, so the
+// branches that only comments could describe until now - an automix deck handover, loop-one, and
+// signing out mid-track - are pinned here. The repo's vitest runs on node with no jsdom and no
+// testing-library, so this reuses the minimal React runtime from useOnlineProviderQrLogin.test.ts
+// and a hand-rolled audio element rather than pulling in a rendering stack.
+
+const runtime = vi.hoisted(() => ({
+    slots: [] as { current: any }[],
+    cursor: 0,
+    effects: [] as Array<() => void | (() => void)>,
+}));
+
+vi.mock('react', () => ({
+    useRef: (initial: unknown) => {
+        const index = runtime.cursor++;
+        runtime.slots[index] ??= { current: initial };
+        return runtime.slots[index];
+    },
+    // The hook's single effect has a dependency array, but every `render` below is a deliberate
+    // re-render with changed inputs, so running it each time matches what React would do.
+    useEffect: (effect: () => void | (() => void)) => { runtime.effects.push(effect); },
+}));
+
+const gate = vi.hoisted(() => ({
+    isNeteaseScrobbleReady: vi.fn(() => true),
+    // Typed rather than bare, so the assertions below can read the song and report it was handed.
+    sendPlaybackReport: vi.fn(async (_song: unknown, _report: unknown) => true),
+}));
+vi.mock('@/services/onlineMusic/playbackReportGate', () => gate);
+
+vi.mock('@/services/onlineMusic/omni', () => ({
+    omni: {
+        canReportPlayback: (song: SongResult) => (
+            song.sourceRef?.kind === 'online' && song.sourceRef.providerId === 'netease'
+        ),
+    },
+}));
+
+vi.mock('@/services/onlineMusic/songMetadata', () => ({
+    getProviderSongMetadata: (song: SongResult) => ({ durationMs: song.durationMs ?? 0, artists: [] }),
+}));
+
+const audioSettings = vi.hoisted(() => ({ neteaseScrobbleEnabled: true, audioQuality: 'high' }));
+const useAudioSettingsStore = vi.hoisted(() => {
+    const hook = (selector: (state: { neteaseScrobbleEnabled: boolean; audioQuality: string }) => unknown) => selector(audioSettings);
+    hook.getState = () => audioSettings;
+    return hook;
+});
+vi.mock('@/stores/useAudioSettingsStore', () => ({ useAudioSettingsStore }));
+
+const { useNeteaseScrobbleReporter } = await import('@/hooks/useNeteaseScrobbleReporter');
+
+/**
+ * A clock that moves with playback.
+ *
+ * The tracker cross-checks accumulated media time against the wall clock, so a test that plays 45
+ * seconds of audio in zero real time is - correctly - rejected as impossible. Every tick advances
+ * this by its own quarter second, which is what real playback would do.
+ */
+const clock = { now: 1_700_000_000_000 };
+
+/** The parts of an HTMLAudioElement the hook touches, plus a way to drive its listeners. */
+const createDeck = () => {
+    const listeners = new Map<string, Set<() => void>>();
+    return {
+        currentTime: 0,
+        paused: false,
+        ended: false,
+        addEventListener: (type: string, listener: () => void) => {
+            listeners.set(type, (listeners.get(type) ?? new Set()).add(listener));
+        },
+        removeEventListener: (type: string, listener: () => void) => {
+            listeners.get(type)?.delete(listener);
+        },
+        emit(type: string) {
+            listeners.get(type)?.forEach(listener => listener());
+        },
+        /** Continuous playback in quarter-second ticks, the way a real deck reports it. */
+        playFor(seconds: number) {
+            for (let step = 0; step <= Math.round(seconds / 0.25); step += 1) {
+                if (step > 0) {
+                    this.currentTime = Number((this.currentTime + 0.25).toFixed(4));
+                    clock.now += 250;
+                }

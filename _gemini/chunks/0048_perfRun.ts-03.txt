@@ -1,0 +1,80 @@
+            peakAnimated = Math.max(peakAnimated, animated.size);
+            const offscreen = [...animated.values()].filter((value): value is string => value !== null);
+            maxOffscreen = Math.max(maxOffscreen, offscreen.length);
+            offscreenExample ??= offscreen[0];
+            animated = new Map();
+        };
+
+        const startMotion = (now: number, root: HTMLElement) => {
+            const warmupFrames = frames;
+            const warmupLongTasks = longTasks.filter(entry => entry.start >= mountedAt);
+            const warmupLoafs = loafs.filter(entry => entry.start >= mountedAt);
+            mountStats = {
+                firstTileMs,
+                worstFrameMs: warmupFrames.reduce((max, value) => Math.max(max, value), 0),
+                longTaskMaxMs: warmupLongTasks.reduce((max, entry) => Math.max(max, entry.duration), 0),
+                loafMaxMs: warmupLoafs.reduce((max, entry) => Math.max(max, entry.duration), 0),
+                tiles: root.querySelectorAll('.bravais-tile').length,
+            };
+            phase = 'motion';
+            phaseStart = now;
+            frames = [];
+            loafs.length = 0;
+            armCounts();
+            counters.commits = 0;
+            counters.commitMs = 0;
+            const noteExpanded = () => {
+                const block = blockOfSlot(root.querySelector<HTMLElement>('[data-bravais-expanded]')?.dataset.bravaisSlot);
+                if (block) expandedBlocks.add(block);
+            };
+            noteExpanded();
+            mutation = new MutationObserver((records) => {
+                for (const record of records) {
+                    if (record.type === 'attributes') {
+                        if (record.attributeName === 'd') {
+                            const block = (record.target as Element).closest<SVGElement>('[data-bravais-plate-block]')?.dataset.bravaisPlateBlock;
+                            if (block) {
+                                plateRedraws += 1;
+                                redrawnBlocks.add(block);
+                            }
+                        } else {
+                            noteExpanded();
+                        }
+                        continue;
+                    }
+                    record.addedNodes.forEach((node) => {
+                        if (!(node instanceof Element)) return;
+                        if (node.classList.contains('bravais-tile')) tilesAdded += 1;
+                        else if (node.matches('[data-bravais-plate-block]')) platesAdded += 1;
+                    });
+                }
+            });
+            mutation.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['d', 'data-bravais-expanded'] });
+            onPhase('motion');
+        };
+
+        /** 沿轨迹平移到 progress（0–1）处：x 一个来回、y 两个来回，回到起点。 */
+        const panTo = (progress: number) => {
+            // pan：振幅约 ±2.2 / ±1.6 屏（跨越大量块边界，会重新裁剪）；drift：缩到 ±110 / ±70px，停在已裁剪的范围里。
+            const [ax, ay] = job.scenario === 'pan' ? [2.2 * width, 1.6 * height] : [110, 70];
+            const next = { x: ax * Math.sin(progress * Math.PI * 2), y: ay * Math.sin(progress * Math.PI * 4) };
+            driver.wheel(panOffset.x - next.x, panOffset.y - next.y);
+            panOffset = next;
+        };
+
+        const drive = (elapsed: number, progress: number) => {
+            if (job.scenario === 'pan' || job.scenario === 'drift') {
+                panTo(progress);
+                return;
+            }
+            const interval = TRIGGER_INTERVAL_MS[job.scenario];
+            if (!interval || elapsed < nextTriggerAt) return;
+            nextTriggerAt = elapsed + interval;
+            if (job.scenario === 'flip') driver.toggleFilter();
+            else if (job.scenario === 'tab') driver.switchTab();
+            else if (job.scenario === 'expand' && !driver.expandNext()) return;
+            triggers += 1;
+            sampleFramesLeft = ANIMATION_SAMPLE_FRAMES;
+            animated = new Map();
+        };
+

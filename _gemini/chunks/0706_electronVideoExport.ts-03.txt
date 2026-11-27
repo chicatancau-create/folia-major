@@ -1,0 +1,108 @@
+export const wait = (ms: number) => new Promise(resolve => window.setTimeout(resolve, ms));
+
+export const buildDefaultVideoExportFileName = (
+    song: SongResult,
+    preset: VideoExportPreset,
+    extension: VideoExportFileExtension,
+) => {
+    const title = song.name?.trim() || 'folia-export';
+    return `${title}-${preset.width}x${preset.height}.${extension}`;
+};
+
+export const getSupportedVideoExportFormat = (): VideoExportFormat | null => {
+    const candidates: VideoExportFormat[] = [
+        {
+            mimeType: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+            extension: 'mp4',
+            displayName: 'MP4 Video',
+        },
+        {
+            mimeType: 'video/mp4;codecs=avc1,mp4a.40.2',
+            extension: 'mp4',
+            displayName: 'MP4 Video',
+        },
+        {
+            mimeType: 'video/mp4',
+            extension: 'mp4',
+            displayName: 'MP4 Video',
+        },
+        {
+            mimeType: 'video/webm;codecs=vp8,opus',
+            extension: 'webm',
+            displayName: 'WebM Video',
+        },
+        {
+            mimeType: 'video/webm;codecs=vp9,opus',
+            extension: 'webm',
+            displayName: 'WebM Video',
+        },
+        {
+            mimeType: 'video/webm',
+            extension: 'webm',
+            displayName: 'WebM Video',
+        },
+    ];
+
+    return candidates.find(candidate => MediaRecorder.isTypeSupported(candidate.mimeType)) ?? null;
+};
+
+export const getVideoExportRecorderOptions = (preset: VideoExportPreset, format: VideoExportFormat): MediaRecorderOptions => ({
+    mimeType: format.mimeType,
+    audioBitsPerSecond: EXPORT_AUDIO_BITS_PER_SECOND,
+    videoBitsPerSecond: getVideoBitsPerSecond(preset),
+});
+
+export const stopMediaStream = (stream: MediaStream | null) => {
+    stream?.getTracks().forEach(track => track.stop());
+};
+
+// Forces the captured player document to stop painting cursor shapes during export.
+export const installVideoExportCursorGuard = () => {
+    const style = document.createElement('style');
+    style.dataset.foliaVideoExportCursorGuard = 'true';
+    style.textContent = 'html, body, body * { cursor: none !important; }';
+    document.head.appendChild(style);
+
+    return () => {
+        style.remove();
+    };
+};
+
+export const getAudioElementCaptureStream = (audioElement: HTMLAudioElement) => {
+    const capturableAudio = audioElement as HTMLAudioElement & {
+        captureStream?: () => MediaStream;
+        mozCaptureStream?: () => MediaStream;
+    };
+    const stream = capturableAudio.captureStream?.() ?? capturableAudio.mozCaptureStream?.();
+
+    if (!stream || stream.getAudioTracks().length === 0) {
+        throw new Error('Current audio element cannot provide a recording track.');
+    }
+
+    return stream;
+};
+
+export const getMainWindowVideoCaptureStream = async (preset: VideoExportPreset) => {
+    const source = await window.electron?.getMainWindowCaptureSource?.();
+    if (!source) {
+        throw new Error('Could not find the main player window capture source.');
+    }
+
+    // Capture at the native source resolution WITHOUT forcing minWidth/maxWidth constraints.
+    // Forcing the output size causes Chromium to letterbox when the native source size
+    // (which includes Windows DWM decoration on frameless windows) doesn't match the
+    // preset exactly — resulting in black bars. Instead, we capture the raw source and
+    // use Canvas post-processing (createCroppedVideoStream) to crop/scale to the exact
+    // preset size with cover mode (no black bars, edges clipped if needed).
+    const stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: {
+            mandatory: {
+                chromeMediaSource: 'desktop',
+                chromeMediaSourceId: source.id,
+                maxFrameRate: EXPORT_FRAME_RATE,
+            },
+        } as unknown as MediaTrackConstraints,
+    });
+
+    // Log the actual native capture resolution for diagnostics.

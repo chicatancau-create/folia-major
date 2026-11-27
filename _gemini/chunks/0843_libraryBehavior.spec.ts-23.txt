@@ -1,0 +1,66 @@
+        await expect(page.locator('[data-bravais-seam-filter="active"]')).toBeVisible();
+
+        await setQuery(page, '');
+        await expect(collectionAnchor(page)).toHaveAttribute('data-bravais-mode', 'infinite');
+        await settleFlips(page);
+        const after = await wallEntries(page);
+        const shared = Object.keys(before).filter(slot => slot in after);
+        expect(shared.length).toBeGreaterThan(0);
+        expect(shared.filter(slot => before[slot] !== after[slot])).toEqual([]);
+    });
+
+    test('the filter box hands the keyboard to rank 0 on arrow down and keeps the filter', async ({ mount, page }) => {
+        await openPublic(mount, page);
+        await setQuery(page, 'cedar');
+        const matches = keysOf(PROBE_PROVIDER_A, PUBLIC.prefix, expectedPlayableIndexes(PUBLIC.rawIndexes, 'cedar'));
+        await waitForScope(page, matches.length);
+        await settleFlips(page);
+        // 命令面板的过滤框（Ctrl/Cmd+F、列表里的 filter-view，bravais 上是浮层）里按 ↓ 走的就是这个注册
+        // （CommandFilterAnchor.focusResults）；缝里输入位的 ↓ 见下一条。
+        const handled = await page.evaluate(async () => {
+            const storePath = '/src/stores/useAppViewStore.ts';
+            const { useAppViewStore } = await import(/* @vite-ignore */ storePath);
+            return useAppViewStore.getState().commandFilter?.focusResults?.() ?? false;
+        });
+        expect(handled).toBe(true);
+        await expect(page.locator('.bravais-tile[data-bravais-focused]')).toHaveAttribute('data-library-entry', `${matches[0]}-0`);
+        expect(await getQuery(page)).toBe('cedar');
+        await clearLog(page);
+        await playFocused(page, 'bravais');
+        await expect.poll(async () => (await lastCall(page, 'playSong'))?.ids).toEqual([matches[0]]);
+    });
+
+    // 设计稿 §7.6：每面墙的当前页过滤是缝自己的输入位——墙上直接打字（命令面板经 ownInput 交过来；组件探针里是
+    // paletteTypingStandIn），不是命令面板的内联框。
+    const filterInput = (page: Page) => page.locator('[data-library-stage="bravais"] [data-bravais-filter-input]');
+
+    test('typing on the wall goes into the seam own filter input; arrow down hands the keyboard to rank 0 and keeps the filter', async ({ mount, page }) => {
+        await openPublic(mount, page);
+        await pressOnGrid(page, 'c');
+        await expect(filterInput(page)).toBeFocused();
+        await page.keyboard.type('edar');
+        await expect(filterInput(page)).toHaveValue('cedar');
+        expect(await getQuery(page)).toBe('cedar');
+        // 不是命令面板的框：缝里只有自己的输入位（下划线、「过滤当前页」）。
+        await expect(page.getByTestId('command-palette-filter')).toHaveCount(0);
+        await expect(filterInput(page)).toHaveAttribute('placeholder', 'Filter this page');
+        const matches = keysOf(PROBE_PROVIDER_A, PUBLIC.prefix, expectedPlayableIndexes(PUBLIC.rawIndexes, 'cedar'));
+        await waitForScope(page, matches.length);
+        await expect(collectionAnchor(page)).toHaveAttribute('data-bravais-mode', 'finite');
+        // 匹配数在输入位右边（墙上放的是全部匹配项，不可播放的也在）。
+        const matchCount = PUBLIC.rawIndexes.filter(index => onlineSearchText(index).includes('cedar')).length;
+        await expect(page.locator('[data-bravais-filter-count]')).toHaveText(new RegExp(`^${matchCount} / \\d+$`));
+        await settleFlips(page);
+        await page.keyboard.press('ArrowDown');
+        await expect(page.locator('.bravais-tile[data-bravais-focused]')).toHaveAttribute('data-library-entry', `${matches[0]}-0`);
+        await expect(filterInput(page)).not.toBeFocused();
+        expect(await getQuery(page)).toBe('cedar');
+        await clearLog(page);
+        await playFocused(page, 'bravais');
+        await expect.poll(async () => (await lastCall(page, 'playSong'))?.ids).toEqual([matches[0]]);
+    });
+
+    test('Escape in the seam input clears the words first, then ends the input without leaving the collection', async ({ mount, page }) => {
+        await openPublic(mount, page);
+        await pressOnGrid(page, 'a');
+        await page.keyboard.type('mber');

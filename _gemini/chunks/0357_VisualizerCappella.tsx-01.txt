@@ -1,0 +1,78 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, useMotionValueEvent } from 'framer-motion';
+import { useTranslation } from 'react-i18next';
+import { DEFAULT_CAPPELLA_TUNING, type CappellaTuning } from '../../../types';
+import { getLineRenderEndTime } from '../../../utils/lyrics/renderHints';
+import { shouldPreheatLine, useVisualizerRuntime } from '../runtime';
+import { type VisualizerSharedProps } from '../definition';
+import VisualizerShell from '../VisualizerShell';
+import VisualizerSubtitleOverlay from '../VisualizerSubtitleOverlay';
+import { builtinEmoImages } from './emoImages';
+import type { PreparedBubbleMetrics } from './cappellaTypes';
+import { CAPPELLA_PREHEAT_WINDOW } from './cappellaConstants';
+import { getCappellaIntensityConfig } from './cappellaIntensity';
+import { buildCappellaMessages } from './cappellaMessages';
+import { getVisibleLineIndexAtTime, getVisibleMessages } from './cappellaMessageLayout';
+import { getOrBuildBubbleMetrics } from './cappellaBubbleMetrics';
+import { CappellaMessageRow } from './CappellaMessageRow';
+
+// src/components/visualizer/cappella/VisualizerCappella.tsx
+// Renders parsercore-timed lyrics as a chat-style cappella conversation.
+type VisualizerCappellaProps = VisualizerSharedProps;
+
+const VisualizerCappella: React.FC<VisualizerCappellaProps> = (props) => {
+    const {
+        currentTime,
+        currentLineIndex,
+        lines,
+        theme,
+        subtitleTheme,
+        audioPower,
+        audioBands,
+        showText = true,
+        songTitle,
+        coverUrl,
+        seed,
+        lyricsFontScale = 1,
+        subtitleFontScale = 1,
+        subtitleOverlayOpacity,
+        subtitleOverlayBackground,
+        subtitleUpcomingLyricsBlur,
+        isPlayerChromeHidden = false,
+        hideTranslationSubtitle = false,
+        showSubtitleTranslation = true,
+        subtitleContentMode,
+        cappellaTuning = DEFAULT_CAPPELLA_TUNING,
+        cappellaCustomEmojiImages = [],
+        cappellaCustomAvatarImages = [],
+        isPreviewMode = false,
+    } = props;
+    const { t } = useTranslation();
+    const [viewportSize, setViewportSize] = useState(() => (
+        typeof window === 'undefined'
+            ? { width: 1280, height: 900 }
+            : { width: window.innerWidth, height: window.innerHeight }
+    ));
+    const bubbleMetricsCacheRef = useRef(new Map<string, PreparedBubbleMetrics>());
+    const [visibleLineIndex, setVisibleLineIndex] = useState(() => getVisibleLineIndexAtTime(lines, currentTime.get()));
+    const visibleLineIndexRef = useRef(visibleLineIndex);
+    const titleText = songTitle?.trim() || t('ui.noTrack');
+    const avatarSeed = seed ?? titleText;
+    const intensityConfig = useMemo(() => getCappellaIntensityConfig(theme.animationIntensity), [theme.animationIntensity]);
+    const resolvedCappellaTuning = useMemo<CappellaTuning>(() => ({
+        showEmoMessages: cappellaTuning.showEmoMessages ?? DEFAULT_CAPPELLA_TUNING.showEmoMessages,
+        emojiPackSource: (
+            cappellaTuning.emojiPackSource === 'custom' && cappellaCustomEmojiImages.length > 0
+                ? 'custom'
+                : DEFAULT_CAPPELLA_TUNING.emojiPackSource
+        ),
+        avatarSource: (
+            cappellaTuning.avatarSource === 'builtin' || cappellaTuning.avatarSource === 'color' || cappellaTuning.avatarSource === 'cover' || (cappellaTuning.avatarSource === 'custom' && cappellaCustomAvatarImages.length > 0)
+                ? cappellaTuning.avatarSource
+                : DEFAULT_CAPPELLA_TUNING.avatarSource
+        ),
+    }), [cappellaCustomEmojiImages.length, cappellaCustomAvatarImages.length, cappellaTuning.avatarSource, cappellaTuning.emojiPackSource, cappellaTuning.showEmoMessages]);
+    const activeEmoImages = useMemo(
+        () => resolvedCappellaTuning.emojiPackSource === 'custom' && cappellaCustomEmojiImages.length > 0
+            ? cappellaCustomEmojiImages
+            : builtinEmoImages,

@@ -1,0 +1,96 @@
+      if (generation !== wallpaperModeRelaunchGeneration) {
+        return;
+      }
+      await relaunchForWallpaperModeChange(nextEnabled, generation);
+      return;
+    }
+    await requestWindowPlaybackHandoff();
+    if (generation !== wallpaperModeRelaunchGeneration) {
+      return;
+    }
+    relaunchForWallpaperModeChange(nextEnabled);
+  }, 300);
+}
+
+// --- macOS wallpaper mode (in-place desktop-level sink; no helper / no relaunch) ---
+// Unlike Windows (helper re-parent) and Linux (windowtolayer / X11 desktop window), macOS sinks
+// the LIVE main window below the Finder icons with a koffi NSWindow setLevel: call, then uses a
+// listen-only CGEventTap to forward clicks that macOS routes to the bare desktop into the
+// renderer. All of the FFI + Dock logic lives in macWallpaperController.cjs; this file only wires
+// it to the Electron window and to the same wallpaper_mode setting the other platforms use.
+let macWallpaperControllerInstance = null;
+let isMacWallpaperActive = false;
+let isMacWallpaperInteractionEnabled = false;
+let macWallpaperTapFailures = 0;
+let macWallpaperTapRetryTimer = null;
+let macWallpaperSavedState = null; // { bounds, resizable, movable, maximizable, nativeBlurEnabled }
+let macWallpaperMouseDownAt = { at: 0, x: 0, y: 0 };
+let macWallpaperPendingDrag = null;
+let macWallpaperDragTimer = null;
+// Deferred-entry state: entering wallpaper mode while the window is in native (Space-based)
+// full screen must wait for the exit animation to land before sinking the window (see
+// deferMacWallpaperEnterUntilFullScreenExit). These timers/flags are single-flight and bounded
+// so they can never reschedule themselves off resize events (that looped once before).
+let macWallpaperPendingEnter = false; // posture deferred until a full-screen exit has landed
+let macWallpaperEnterPollElapsed = 0;
+let macWallpaperEnterPollTimer = null;
+let macWallpaperSettleTimer = null;
+let macWallpaperSettleAttempts = 0;
+const MAC_WALLPAPER_TAP_RETRY_DELAY_MS = 2000;
+const MAC_WALLPAPER_TAP_FAILURE_THRESHOLD = 3;
+const MAC_WALLPAPER_DRAG_FLUSH_MS = 16;
+const MAC_WALLPAPER_FULLSCREEN_EXIT_POLL_MS = 250;
+const MAC_WALLPAPER_FULLSCREEN_EXIT_MAX_WAIT_MS = 6000;
+const MAC_WALLPAPER_FRAME_SETTLE_DELAY_MS = 1000;
+const MAC_WALLPAPER_FRAME_SETTLE_MAX_ATTEMPTS = 4;
+
+function isMacWallpaperMode() {
+  return process.platform === 'darwin' && isWallpaperModeEnabled();
+}
+
+// The controller needs app.getPath('userData') (Dock crash marker), which is only available
+// after app ready; it is created lazily on first use.
+function getMacWallpaperController() {
+  if (process.platform !== 'darwin') {
+    return null;
+  }
+  if (!macWallpaperControllerInstance) {
+    try {
+      macWallpaperControllerInstance = macWallpaperModule.createMacWallpaperController({
+        store,
+        userDataPath: () => app.getPath('userData'),
+      });
+    } catch (error) {
+      console.warn('[WallpaperMac] controller init failed:', error && error.message);
+      macWallpaperControllerInstance = null;
+    }
+  }
+  return macWallpaperControllerInstance;
+}
+
+function isMacSimpleFullScreen(win) {
+  if (!win || win.isDestroyed() || typeof win.isSimpleFullScreen !== 'function') {
+    return false;
+  }
+  try {
+    return win.isSimpleFullScreen();
+  } catch (error) {
+    return false;
+  }
+}
+
+// Ambient wallpaper posture: present on every Space, sunk below the Finder icons, click-through.
+// The all-spaces + FullScreenAuxiliary collection bits come from Electron's own API here; a raw
+// koffi setCollectionBehavior(81) would clobber the FullScreenAuxiliary bit (controller note).
+function applyMacAmbientLevel() {
+  const controller = getMacWallpaperController();
+  if (!controller || !mainWindow || mainWindow.isDestroyed()) {
+    return false;
+  }
+  try {
+    mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  } catch (error) {
+    // ignore
+  }
+  controller.setLevel(mainWindow, controller.desktopLevel());
+  try {

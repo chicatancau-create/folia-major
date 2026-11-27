@@ -1,0 +1,143 @@
+    base?.al?.id ??
+    base?.album?.id ??
+    raw?.al?.id ??
+    raw?.album?.id ??
+    0
+  );
+
+  const picUrl = toHttps(getCloudCoverFallback(raw));
+  const duration = Number(
+    base?.durationMs ??
+    base?.dt ??
+    base?.duration ??
+    raw?.duration ??
+    raw?.songLength ??
+    0
+  );
+
+  return {
+    id: Number(base?.id ?? raw?.id ?? 0),
+    name: base?.name || raw?.songName || raw?.fileName || 'Unknown Song',
+    artists,
+    album: {
+      id: albumId,
+      name: albumName,
+      coverUrl: picUrl || undefined,
+    },
+    durationMs: duration,
+    aliases: Array.isArray(base?.alia) ? base.alia : [],
+    translatedNames: Array.isArray(base?.tns) ? base.tns : [],
+    t: tValue,
+    sourceType,
+    sourceRef: {
+      kind: 'online',
+      providerId: 'netease',
+      mediaId: String(Number(base?.id ?? raw?.id ?? 0)),
+      ...(sourceType === 'cloud' ? { variant: 'cloud' } : {}),
+    },
+    fee: typeof (base?.fee ?? raw?.fee) === 'number' ? Number(base?.fee ?? raw?.fee) : undefined,
+    noCopyrightRcmd: normalizeNoCopyrightRecommendation(base?.noCopyrightRcmd ?? raw?.noCopyrightRcmd),
+    resourceState: typeof (base?.resourceState ?? raw?.resourceState) === 'boolean'
+      ? Boolean(base?.resourceState ?? raw?.resourceState)
+      : undefined,
+    privilege: normalizeSongPrivilege(base?.privilege ?? raw?.privilege),
+  };
+};
+
+export const isSongMarkedUnavailable = (
+  song?: Pick<SongResult, 'privilege'> | null
+): boolean => {
+  if (!song) {
+    return false;
+  }
+
+  return typeof song.privilege?.st === 'number' && song.privilege.st < 0;
+};
+
+export const getSongUnavailableTagText = (
+  song: Pick<SongResult, 'privilege' | 'noCopyrightRcmd'> | null | undefined,
+  fallbackLabel: string
+): string => {
+  if (!isSongMarkedUnavailable(song)) {
+    return fallbackLabel;
+  }
+
+  const typeDesc = song?.noCopyrightRcmd?.typeDesc;
+  return typeof typeDesc === 'string' && typeDesc.trim()
+    ? typeDesc.trim()
+    : fallbackLabel;
+};
+
+export const getSongAlternativeVersionId = (
+  song?: Pick<SongResult, 'privilege' | 'noCopyrightRcmd'> | null
+): number | null => {
+  if (!song || !isSongMarkedUnavailable(song)) {
+    return null;
+  }
+
+  const candidate = song.noCopyrightRcmd?.songId;
+  if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0) {
+    return candidate;
+  }
+
+  if (typeof candidate === 'string' && candidate.trim()) {
+    const parsed = Number(candidate);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return parsed;
+    }
+  }
+
+  return null;
+};
+
+const getReplacementSongFromDetailResponse = (
+  response: any,
+  replacementSongId: number
+): SongResult | null => {
+  const replacementSong = response?.songs?.find((candidate: SongResult) => candidate.id === replacementSongId)
+    || response?.songs?.[0];
+
+  if (!replacementSong || isSongMarkedUnavailable(replacementSong)) {
+    return null;
+  }
+
+  return replacementSong;
+};
+
+const normalizeUnavailableSongReplacement = (response: any): UnavailableSongReplacement | null => {
+  if (response?.code !== 200) {
+    return null;
+  }
+
+  const rawReplacementSong = response?.data?.rcmd;
+  if (!rawReplacementSong || typeof rawReplacementSong !== 'object') {
+    return null;
+  }
+
+  const replacementSong = applyPrivilegeToSong(
+    normalizeSongResult(rawReplacementSong),
+    normalizeSongPrivilege(response?.data?.sp)
+  );
+
+  if (!replacementSong.id || isSongMarkedUnavailable(replacementSong)) {
+    return null;
+  }
+
+  const typeDesc = typeof response?.data?.originSong?.noCopyrightRcmd?.typeDesc === 'string'
+    ? response.data.originSong.noCopyrightRcmd.typeDesc
+    : undefined;
+
+  return {
+    replacementSong,
+    replacementSongId: Number(replacementSong.id),
+    typeDesc,
+  };
+};
+
+const getSongDetail = async (ids: number[] | number) => {
+  const idParam = Array.isArray(ids) ? ids.join(',') : String(ids);
+  const res = await fetchWithCreds(`/song/detail?ids=${idParam}`);
+  res.songs = mergeSongsWithPrivileges(res.songs, res.privileges);
+  return res;
+};
+

@@ -1,0 +1,107 @@
+      isDefault: !store.has(CACHE_DIRECTORY_SETTING_KEY),
+    };
+  }
+
+  const selectedPath = result.filePaths[0];
+  store.set(CACHE_DIRECTORY_SETTING_KEY, selectedPath);
+
+  return {
+    canceled: false,
+    path: selectedPath,
+    isDefault: false,
+  };
+});
+
+ipcMain.handle('reset-cache-directory', () => {
+  store.delete(CACHE_DIRECTORY_SETTING_KEY);
+  return {
+    path: getConfiguredCacheDirectory(),
+    isDefault: true,
+  };
+});
+
+// Where a fetched model is written: the directory the user pointed us at, or the app's own under
+// userData. Never the bundled copy - that lives in the install folder and is not ours to write into.
+// The settings page reads the live location off `automix-model-status`, so these handlers only DO
+// the change and let the page re-read; their own return value is not consumed.
+const modelsDownloadDir = () => getConfiguredModelsDirectory() ?? getDefaultModelsDirectory();
+
+ipcMain.handle('choose-models-directory', async () => {
+  if (!mainWindow || mainWindow.isDestroyed()) return { canceled: true };
+
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: 'Choose model directory',
+    properties: ['openDirectory', 'createDirectory'],
+    defaultPath: modelsDownloadDir(),
+  });
+  if (result.canceled || result.filePaths.length === 0) return { canceled: true };
+
+  store.set(MODELS_DIRECTORY_SETTING_KEY, result.filePaths[0]);
+  // The running worker took its directories as argv, so it has to be restarted to see the new one.
+  analysisHost.reload();
+  return { canceled: false };
+});
+
+ipcMain.handle('reset-models-directory', () => {
+  store.delete(MODELS_DIRECTORY_SETTING_KEY);
+  analysisHost.reload();
+});
+
+// Getting the weights onto this machine. Everything about HOW is in analysis/modelStore.cjs; what
+// is here is the window it reports progress to and the file picker it cannot open for itself.
+const modelStore = createModelStore({
+  getModelsDirs: getModelsDirectories,
+  // Never the bundled directory: that one lives inside the install folder and is not ours to write
+  // into, and on a packaged app it may not even be writable.
+  getDownloadDir: modelsDownloadDir,
+  onProgress: (event) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('automix-model-progress', event);
+    }
+  },
+  // A model appearing or moving has to reach the worker, which took its directories as argv when it
+  // was forked. Restarting is how; it is what the idle timer does anyway.
+  onChanged: () => { analysisHost.reload(); },
+});
+
+ipcMain.handle('automix-model-status', () => modelStore.status());
+ipcMain.handle('automix-model-download', (_event, name) => modelStore.download(name));
+ipcMain.handle('automix-model-cancel', (_event, name) => modelStore.cancel(name));
+ipcMain.handle('automix-model-scan', () => modelStore.scan(scanHintDirectories()));
+ipcMain.handle('automix-model-install', (_event, name, source) => modelStore.installLocal(name, source));
+
+ipcMain.handle('automix-model-remove-all', () => modelStore.removeAll());
+
+// Where a manually downloaded file is likely to be. Passed to the scan rather than baked into it,
+// because these come from Electron's own path lookups and modelStore is plain Node.
+function scanHintDirectories() {
+  return ['downloads', 'desktop', 'documents']
+    .map((key) => { try { return app.getPath(key); } catch { return null; } })
+    .filter(Boolean);
+}
+
+ipcMain.handle('updates-get-status', () => {
+  return getUpdateStatus();
+});
+
+ipcMain.handle('updates-check', () => {
+  return checkForUpdates({ manual: true });
+});
+
+ipcMain.handle('updates-mark-seen', (event, version) => {
+  return markUpdateSeen(version);
+});
+
+ipcMain.handle('updates-open-release-page', (event, version) => {
+  return openUpdateReleasePage(version);
+});
+
+ipcMain.handle('open-external-url', (event, url) => {
+  return openExternalUrl(url);
+});
+
+ipcMain.handle('updates-download', () => {
+  return downloadAvailableUpdate();
+});
+
+ipcMain.handle('updates-quit-and-install', () => {

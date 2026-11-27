@@ -1,0 +1,80 @@
+        useOnlineProviderAccountStore.getState().setActiveProviderId(providerId);
+
+        await expect(omni.searchSongs('query', { limit: 10, offset: 0 })).resolves.toMatchObject({ items: [{ name: `${providerId}:1` }] });
+        await expect(omni.getAudioSource(song(otherProviderId, '9'), 'standard')).resolves.toMatchObject({ url: `https://${otherProviderId}/9` });
+        expect(activeSearch).toHaveBeenCalledWith('query', 10, 0);
+    });
+
+    it('forwards normalized provider ReplayGain metadata through the audio facade', async () => {
+        registerOnlineMusicProvider({
+            ...provider(providerId, { searchSongs: async () => ({ items: [], hasMore: false, nextOffset: 0 }) }),
+            playback: {
+                getSongDetail: async mediaId => song(providerId, String(mediaId)),
+                getAudioSource: async target => ({
+                    url: `https://${providerId}/${target.sourceRef?.mediaId}`,
+                    fetchedAt: 1,
+                    quality: 'standard',
+                    replayGain: { trackGain: -4.5 },
+                }),
+            },
+        });
+
+        await expect(omni.getAudioSource(song(providerId, 'gain-song'), 'standard')).resolves.toMatchObject({
+            replayGain: { trackGain: -4.5 },
+        });
+    });
+
+    it('routes chorus range lookup through the song owner', async () => {
+        const getChorusRanges = vi.fn(async () => [{ startTime: 10, endTime: 20 }]);
+        registerOnlineMusicProvider({
+            ...provider(providerId, { searchSongs: async () => ({ items: [], hasMore: false, nextOffset: 0 }) }),
+            lyrics: {
+                getLyrics: async () => ({ lyrics: null, isPureMusic: false }),
+                getChorusRanges,
+            },
+        });
+
+        const target = song(providerId, 'chorus-song');
+        await expect(omni.getChorusRanges(target)).resolves.toEqual([{ startTime: 10, endTime: 20 }]);
+        expect(getChorusRanges).toHaveBeenCalledWith('chorus-song');
+    });
+
+    it('rejects a late active-provider result after invalidation', async () => {
+        let resolveSearch!: (value: { items: UnifiedSong[]; hasMore: false; nextOffset: number }) => void;
+        registerOnlineMusicProvider(provider(providerId, {
+            searchSongs: () => new Promise(resolve => { resolveSearch = resolve; }),
+        }));
+        useOnlineProviderAccountStore.getState().setActiveProviderId(providerId);
+        const pending = omni.searchSongs('late', { limit: 10, offset: 0 });
+        omni.invalidateActiveRequests();
+        resolveSearch({ items: [song(providerId)], hasMore: false, nextOffset: 1 });
+        await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    });
+
+    it('reads provider song likes through the Omni facade', () => {
+        const target = song(providerId, 'liked-song');
+        useOnlineProviderAccountStore.getState().updateAccount(providerId, {
+            likedSongIds: ['liked-song'],
+        });
+
+        expect(omni.isSongLiked(target)).toBe(true);
+        expect(omni.isSongLiked(song(providerId, 'other-song'))).toBe(false);
+        expect(omni.isSongLiked({ ...target, sourceRef: { kind: 'local', mediaId: 'liked-song' } })).toBe(false);
+    });
+
+    it('returns only the owning provider playlists for an online song', () => {
+        const playlist: ProviderCollection = {
+            providerId,
+            id: 'kugou-playlist',
+            name: 'KuGou playlist',
+            type: 'playlist',
+        };
+        useOnlineProviderAccountStore.getState().updateAccount(providerId, {
+            collections: [playlist, { ...playlist, id: 'kugou-album', type: 'album' }],
+        });
+        registerOnlineMusicProvider({
+            ...provider(providerId, { searchSongs: async () => ({ items: [], hasMore: false, nextOffset: 0 }) }),
+            capabilities: { ...capabilities, mutations: true, playlistTrackMutations: true },
+            mutations: { updatePlaylistTracks: async () => undefined },
+        });
+

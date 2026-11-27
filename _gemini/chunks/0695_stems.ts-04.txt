@@ -1,0 +1,64 @@
+ * is guaranteed to be EMPTY: the effect fires when the track starts, and the file arrives only when
+ * analysis downloads it - which for the incoming track is behind a URL resolve of its own, seconds
+ * later. Giving up there made stems a coin flip decided by whether some unrelated re-render happened
+ * to fall inside those few seconds.
+ *
+ * Measured on a real queue, two consecutive pairs, both uncached: the first was asked four times and
+ * the fourth landed after the download, so it separated; the second was asked three times, all three
+ * inside one second, all three before it - and that transition ran with no stems while the bytes had
+ * been on disk for over three minutes. Nothing distinguished the two but timing.
+ *
+ * So the request waits instead. There is no deadline to miss: the whole design has minutes of lead,
+ * and the reason the wait is bounded at all is `setWantedStems`, not a timer.
+ */
+const parked = new Map<string, StemRequest>();
+
+// Subscribed at module scope. The listener has to be in place before the first request can park,
+// and the first request parks inside the first call to `ensureStems` - there is no earlier hook.
+onAudioCached((cacheKey) => {
+    for (const [key, request] of [...parked]) {
+        if (getSongResourceCacheKey('audio', request.song) !== cacheKey) continue;
+        parked.delete(key);
+        // Asked here as well as inside `ensureStems`, because this can fire long after the request
+        // was parked. The check in there sits after the decode, which is tens of megabytes spent to
+        // learn something already known at this line.
+        if (request.stillWanted && !request.stillWanted()) continue;
+        void ensureStems(request);
+    }
+});
+
+/** The key a window is cached under, so a caller can name the pair it still needs. */
+export const stemWindowKey = (song: SongResult, role: StemRole) => keyOf(song, role);
+
+/** Names the pair the next transition would use. Anything else becomes evictable. */
+export const setWantedStems = (keys: readonly string[]) => {
+    wanted = new Set(keys);
+    // The same rule `pickStemVictim` applies to stored windows, applied to waiting ones. This runs on
+    // every track change with the pair that is now coming, so it is also what bounds `parked`: a
+    // listener skipping through an album would otherwise leave one entry per track they passed,
+    // each waiting on a file nothing will ever ask for.
+    for (const key of [...parked.keys()]) {
+        if (!wanted.has(key)) parked.delete(key);
+    }
+};
+
+/**
+ * Which window to drop when the budget is full: the oldest one NOBODY IS WAITING ON.
+ *
+ * Age alone gets this exactly backwards, and was measured doing so. Separation for a transition the
+ * listener had already skipped away from finished twenty seconds later, and storing that dead result
+ * evicted the tail of the track playing at that moment - the one window the next transition was
+ * certain to ask for. That transition then fell back to the crossfade without even re-separating,
+ * because the other half of the pair was still cached.
+ *
+ * The budget was never the problem. The slots hold the pair that is coming and the pair that just
+ * played, as the MAX_WINDOWS comment says; what it could not survive was throwing the pair that is
+ * coming away to make room for one nobody is waiting on.
+ *
+ * Falls back to the oldest when everything is wanted, so a stale or empty `wanted` degrades to the
+ * plain LRU this replaced rather than to nothing being evictable.
+ *
+ * `arriving` is the window being stored right now, and it is here because "not wanted" covers two
+ * things that are worth opposite amounts. A window the listener has merely STEPPED PAST is next
+ * door to where they are and will be asked for again - it is the Previous hit MAX_WINDOWS exists to
+ * hold. A window that finished for an excursion they have already LEFT will not be. Age cannot

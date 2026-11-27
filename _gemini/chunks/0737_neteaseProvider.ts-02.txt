@@ -1,0 +1,83 @@
+        .map(normalizeArtistSummary)
+        .filter((artist: ProviderArtistSummary | null): artist is ProviderArtistSummary => Boolean(artist));
+    const aliases = normalizeStringList(raw?.alias || raw?.aliases);
+    const publishedAt = Number(raw?.publishedAt ?? raw?.publishTime);
+    const playCount = Number(raw?.playCount);
+    const updatedAt = Number(raw?.updatedAt ?? raw?.updateTime);
+    const tracksUpdatedAt = Number(raw?.tracksUpdatedAt ?? raw?.trackUpdateTime);
+
+    return {
+        providerId: 'netease',
+        id: raw?.id ?? 0,
+        name: raw?.name || '',
+        type: raw?.type || (raw?.specialType === 'cloud' ? 'cloud' : type),
+        coverUrl: raw?.coverUrl || raw?.coverImgUrl || raw?.picUrl,
+        description: raw?.description || raw?.briefDesc || raw?.briefDescription || raw?.copywriter,
+        trackCount: raw?.trackCount ?? raw?.size,
+        ...(type === 'artist' && Number(raw?.albumSize) > 0 ? { albumCount: Number(raw.albumSize) } : {}),
+        creator: raw?.creator ? normalizeUser(raw.creator) : undefined,
+        ...(artists.length > 0 ? { artists } : {}),
+        ...(aliases.length > 0 ? { aliases } : {}),
+        ...(Number.isFinite(publishedAt) && publishedAt > 0 ? { publishedAt } : {}),
+        ...(typeof (raw?.publisher || raw?.company) === 'string' && (raw.publisher || raw.company)
+            ? { publisher: raw.publisher || raw.company }
+            : {}),
+        ...(Number.isFinite(playCount) && playCount >= 0 ? { playCount } : {}),
+        ...(Number.isFinite(updatedAt) && updatedAt > 0 ? { updatedAt } : {}),
+        ...(Number.isFinite(tracksUpdatedAt) && tracksUpdatedAt > 0 ? { tracksUpdatedAt } : {}),
+        ...(raw?.specialType === 'liked' || raw?.isLiked === true ? { isLiked: true } : {}),
+    };
+};
+
+// 扫码接口失败时给日志与诊断时间线的一行：返回码 + 后端原文。
+const describeQrResponse = (response: any): string => (
+    `code ${response?.code ?? 'none'}: ${response?.message || response?.msg || 'no message'}`
+);
+
+/**
+ * 扫码接口没给出预期结果时交给会话的失败：原文与原始返回码；本地 API 把上游的网络错误转成 { code: 502, msg }，
+ * 这类失败没拿到网易的回应、二维码仍然有效（transient，会话会接着轮询），其中连接被重置单独标出原因。
+ */
+const qrFailureOf = (response: any): Extract<QrLoginState, { state: 'error' }> => {
+    const networkFailure = response?.code === 502 && isNetworkFailureMessage(response?.msg);
+    return {
+        state: 'error',
+        message: describeQrResponse(response),
+        ...(response?.code === 502 && isConnectionResetMessage(response?.msg) ? { reason: 'connection-reset' as const } : {}),
+        ...(networkFailure ? { transient: true } : {}),
+        detail: { code: response?.code ?? null, message: response?.message ?? response?.msg ?? null },
+    };
+};
+
+const yesNo = (value: boolean): string => (value ? 'yes' : 'no');
+
+// 最近一次登录态检查的结论。扫码确认后账户没加载出来（account-refresh-failed）时，报告靠它说明是哪个接口拿不到登录态。
+let lastLoginStatusCheck: string | null = null;
+const noteLoginStatusCheck = (summary: string): void => {
+    lastLoginStatusCheck = `${formatDiagnosticClock(Date.now())} ${summary}`;
+};
+
+const extractCloudLyricText = (response: any): string => (
+    response?.lrc || response?.data?.lrc || response?.lyric || response?.data?.lyric || ''
+);
+
+const neteaseChorusRangesCache = new Map<string, Promise<Array<{ startTime: number; endTime: number }>>>();
+
+const getNeteaseChorusRanges = async (songId: MediaId): Promise<Array<{ startTime: number; endTime: number }>> => {
+    const parsedId = toNeteaseId(songId);
+    const cacheKey = String(parsedId);
+    const cached = neteaseChorusRangesCache.get(cacheKey);
+    if (cached) return cached;
+
+    if (typeof neteaseApi.getChorus !== 'function') return [];
+
+    const request = Promise.resolve(neteaseApi.getChorus(parsedId))
+        .then(parseNeteaseChorusRanges)
+        .catch(error => {
+            console.warn(`[NeteaseProvider] Failed to fetch chorus ranges for song ${songId}:`, error);
+            return [];
+        });
+    neteaseChorusRangesCache.set(cacheKey, request);
+    return request;
+};
+

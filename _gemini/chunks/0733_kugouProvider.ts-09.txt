@@ -1,0 +1,99 @@
+        id: String(candidate.id),
+        accesskey: String(candidate.accesskey),
+        fmt: 'krc',
+        decode: true,
+    });
+    const lyricText = typeof (response as any)?.decodeContent === 'string'
+        ? (response as any).decodeContent
+        : '';
+    if (isPureMusicLyricText(lyricText)) {
+        return { lyrics: null, mainText: lyricText, wordByWordText: lyricText, isPureMusic: true, chorusRanges: [] };
+    }
+    const parsed = lyricText ? parseLyricsByFormat('krc', lyricText, '') : null;
+    if (!hasRenderableLyrics(parsed)) {
+        return { lyrics: null, mainText: lyricText || null, wordByWordText: lyricText || null, isPureMusic: false, chorusRanges: [] };
+    }
+    parsed.isWordByWord = true;
+    const songId = song.kgHash ?? song.id;
+    return {
+        lyrics: parsed,
+        mainText: lyricText,
+        wordByWordText: lyricText,
+        isPureMusic: false,
+        chorusRanges: await getKugouChorusRanges(songId),
+    };
+};
+
+const getKugouUserPlaylistItems = async (userId: MediaId): Promise<any[]> => {
+    const response = await requestKugou('user_playlist', {
+        userid: String(userId),
+        page: 1,
+        pagesize: 100,
+    });
+    return listOf(response);
+};
+
+// Loads the raw album metadata needed by KuGou's playlist-based album subscription endpoint.
+const getKugouAlbumDetailRaw = async (id: MediaId): Promise<any | null> => {
+    const response = await requestKugou('album_detail', { id: String(id) });
+    const data = dataOf(response);
+    const rawAlbum = listOf(response)[0] ?? data?.album ?? data;
+    return rawAlbum && typeof rawAlbum === 'object' && !Array.isArray(rawAlbum) ? rawAlbum : null;
+};
+
+// Identifies KuGou's built-in "我喜欢" playlist, which is the provider's song-like collection.
+const isKugouLikedPlaylist = (raw: any): boolean => {
+    if (getKugouUserCollectionType(raw) !== 'playlist') return false;
+    const name = String(valueOf(raw, 'name', 'listname') || '').trim();
+    return name === '我喜欢' || name === '我喜欢的音乐' || valueOf(raw, 'listid', 'list_id') === 2;
+};
+
+type KugouLikedPlaylistRef = { listId: MediaId; globalCollectionId?: MediaId };
+
+const kugouLikedPlaylistRefCache = new Map<string, KugouLikedPlaylistRef>();
+
+let lastSeenKugouUserId: string | null = null;
+
+// 登出、切号和会话失效都要清：歌单引用和行号都只对写下它们的那个账号有效。
+const clearKugouLikedCaches = (): void => {
+    kugouLikedPlaylistRefCache.clear();
+    kugouLikedTrackCache.clear();
+};
+
+// 收藏相关入口在动缓存之前先对一次账号，换号就把上一个账号的引用和行号丢掉。
+const syncKugouSessionUser = (): void => {
+    const userId = getKugouUserId();
+    if (lastSeenKugouUserId === userId) return;
+    lastSeenKugouUserId = userId;
+    clearKugouLikedCaches();
+};
+
+// 只缓存完整的引用：缺 global_collection_id 的残缺状态会一直粘到登出，取消收藏从此必失败。
+const rememberKugouLikedPlaylistRef = (userId: MediaId, ref: KugouLikedPlaylistRef): void => {
+    if (!ref.globalCollectionId) return;
+    kugouLikedPlaylistRefCache.set(String(userId), ref);
+};
+
+// Finds KuGou's built-in "我喜欢" playlist, which is the provider's song-like collection.
+const getKugouLikedPlaylist = async (userId: MediaId): Promise<any | null> => {
+    const items = await getKugouUserPlaylistItems(userId);
+    return items.find(isKugouLikedPlaylist) ?? null;
+};
+
+// 解析失败一律抛错：返回空数组会被上层写成"这个账号一首收藏都没有"，连快照一起清掉。
+const getKugouLikedPlaylistTracks = async (userId: MediaId): Promise<UnifiedSong[]> => {
+    syncKugouSessionUser();
+    const playlist = await getKugouLikedPlaylist(userId);
+    const listId = valueOf(playlist, 'listid', 'list_id');
+    const globalCollectionId = valueOf(playlist, 'global_collection_id', 'globalCollectionId');
+    if (listId === undefined || listId === null || !globalCollectionId) {
+        throw new OnlineProviderError(
+            'invalid-response',
+            'KuGou liked playlist could not be resolved',
+            'kugou',
+        );
+    }
+    rememberKugouLikedPlaylistRef(userId, { listId, globalCollectionId });
+    return getKugouPlaylistTrackSongs(String(globalCollectionId));
+};
+

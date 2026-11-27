@@ -1,0 +1,95 @@
+ * （制造「后发的请求先回来、先发的晚到」），或者全部放行。
+ */
+const heldEndpoints = new Map<string, Array<() => void>>();
+
+export const holdNavidromeEndpoint = (endpoint: string): void => {
+    if (!heldEndpoints.has(endpoint)) heldEndpoints.set(endpoint, []);
+};
+
+/** 放行：'newest' 只放最后一个排队的应答（仍然按住），'all' 全部放行并解除按住。返回放行的个数。 */
+export const releaseNavidromeEndpoint = (endpoint: string, which: 'newest' | 'all' = 'all'): number => {
+    const queue = heldEndpoints.get(endpoint);
+    if (!queue) return 0;
+    if (which === 'newest') {
+        const next = queue.pop();
+        next?.();
+        return next ? 1 : 0;
+    }
+    heldEndpoints.delete(endpoint);
+    queue.forEach(resolve => resolve());
+    return queue.length;
+};
+
+/** 某个端点此刻排队等放行的应答数。 */
+export const heldNavidromeResponses = (endpoint: string): number => heldEndpoints.get(endpoint)?.length ?? 0;
+
+const resetArtists = () => {
+    artistNames = new Map(NAVIDROME_HOME_ARTISTS.map(artist => [artist.id, artist.name]));
+    [...heldEndpoints.keys()].forEach(endpoint => releaseNavidromeEndpoint(endpoint, 'all'));
+};
+
+const resetPlaylists = () => {
+    playlists = new Map([
+        [NAVIDROME_PLAYLIST_ID, { name: 'Navi Playlist', entries: [...NAVIDROME_PLAYLIST_SONGS] }],
+        [NAVIDROME_DUPES_PLAYLIST_ID, { name: 'Navi Duplicates', entries: [...NAVIDROME_DUPES_PLAYLIST_SONGS] }],
+    ]);
+};
+
+const respond = (body: unknown) => new Response(JSON.stringify({ 'subsonic-response': { status: 'ok', ...body as object } }), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+});
+
+const coverSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#7c3aed"/></svg>';
+
+// 应答一条 Subsonic 请求；未知端点按空的 ok 应答，和真实服务器的宽松程度一致。
+const handle = (url: URL): Response => {
+    const endpoint = url.pathname.replace('/rest/', '');
+    if (endpoint === 'getCoverArt') {
+        return new Response(coverSvg, { status: 200, headers: { 'Content-Type': 'image/svg+xml' } });
+    }
+
+    const id = url.searchParams.get('id') ?? url.searchParams.get('playlistId') ?? undefined;
+    const removing = url.searchParams.getAll('songIndexToRemove').map(Number);
+    recordProbeRequest({
+        provider: 'navidrome',
+        op: endpoint,
+        // 列表端点没有 id：用 getAlbumList2 的 type 当 target，并记下分页参数。
+        target: id ?? url.searchParams.get('type') ?? undefined,
+        ...(url.searchParams.has('offset') ? { offset: Number(url.searchParams.get('offset')) } : {}),
+        ...(url.searchParams.has('size') ? { limit: Number(url.searchParams.get('size')) } : {}),
+        ...(removing.length > 0 ? { ids: removing.map(String) } : {}),
+        outcome: 'ok',
+    });
+
+    const overview = handleOverview(endpoint, url);
+    if (overview) return overview;
+
+    if (endpoint === 'getAlbum' && id && NAVIDROME_ALBUM_TRACKS[id]) {
+        const album = NAVIDROME_HOME_ALBUMS.find(candidate => candidate.id === id);
+        const owner = artistOfAlbum(id);
+        const name = album?.name ?? id;
+        return respond({
+            album: {
+                id,
+                name,
+                artist: owner.name,
+                artistId: owner.id,
+                songCount: NAVIDROME_ALBUM_TRACKS[id].length,
+                duration: 1200,
+                created: '2026-01-01T00:00:00Z',
+                song: NAVIDROME_ALBUM_TRACKS[id].map((songId, index) => makeSubsonicSong(songId, index, name, id, owner)),
+            },
+        });
+    }
+    if (endpoint === 'getArtist' && id && NAVIDROME_ARTIST_ALBUMS[id]) {
+        const owner = { id, name: artistNames.get(id) ?? id };
+        return respond({
+            artist: {
+                id,
+                name: owner.name,
+                albumCount: NAVIDROME_ARTIST_ALBUMS[id].length,
+                album: albumsById(NAVIDROME_ARTIST_ALBUMS[id]).map(album => ({
+                    ...album,
+                    artist: owner.name,
+                    artistId: owner.id,

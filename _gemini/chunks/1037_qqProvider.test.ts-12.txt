@@ -1,0 +1,74 @@
+            const error = await rejectionOf(qqProvider.playback!.getAudioSource(SONG, 'lossless'));
+
+            expect(requestMock).toHaveBeenCalledTimes(3);
+            expect(error.code).toBe('not-playable');
+            expect(error.httpStatus).toBeUndefined();
+            expect(error.details?.attempts).toEqual([
+                expect.objectContaining({ quality: 'lossless', outcome: 'error', code: 'network', upstreamCode: 104003 }),
+                expect.objectContaining({ quality: 'high', outcome: 'error', code: 'network', upstreamCode: 104003 }),
+                expect.objectContaining({ quality: 'standard', outcome: 'error', code: 'network', upstreamCode: 104003 }),
+            ]);
+            const { classifyPlaybackError } = await import('@/services/playbackRecovery/onlinePlaybackFailure');
+            expect(classifyPlaybackError(error, { stage: 'resolve-url', providerId: 'qq' }).reason).toBe('unknown');
+        });
+
+        it('never turns an empty play link into a takedown, membership, region or preview reason', async () => {
+            transportState.hasSession = false;
+            requestMock.mockResolvedValue(EMPTY_PLAY_LINK);
+
+            const error = await rejectionOf(qqProvider.playback!.getAudioSource(SONG, 'hires'));
+
+            expect([
+                'taken-down', 'membership-required', 'purchase-required', 'entitlement-required',
+                'region-restricted', 'preview-only',
+            ]).not.toContain(error.code);
+            // QQ 不声明歌曲级的静态可用性，运行时失败也不会回写到那里。
+            expect(qqProvider.playback?.getAvailability).toBeUndefined();
+        });
+    });
+
+    it('loads regular playlists normally but uses the encrypted-UIN endpoint for liked songs', async () => {
+        requestMock
+            .mockResolvedValueOnce({
+                // 上游成功时一定带 `dissname`；不公开歌单给的空壳正是少了它（`disstid` 两种情况都会回声）。
+                response: { cdlist: [{ disstid: '7', dissname: '公开歌单', songnum: 1, total_song_num: 1, songlist: [SEARCH_ITEM] }] },
+            })
+            .mockResolvedValue({ code: 200, songs: [SEARCH_ITEM], total: 1, more: false });
+
+        await expect(qqProvider.catalog!.getPlaylistTracks!(7, 50, 0)).resolves.toMatchObject({
+            total: 1,
+            hasMore: false,
+            nextOffset: 1,
+            items: [expect.objectContaining({ qqMid: '003rJSwm3TechU' })],
+        });
+        await expect(qqProvider.library!.getLikedSongIds!(123)).resolves.toEqual(['003rJSwm3TechU']);
+        await expect(qqProvider.catalog!.getPlaylistTracks!(7, 50, 0, normalizeQqCollection(PLAYLIST_ITEM))).resolves.toMatchObject({
+            total: 1,
+            hasMore: false,
+            nextOffset: 1,
+            items: [expect.objectContaining({ qqMid: '003rJSwm3TechU' })],
+        });
+        expect(requestMock.mock.calls).toEqual([
+            ['song_list_detail', { disstid: '7' }],
+            ['user_liked_songs', { offset: 0, limit: 100 }],
+            ['user_liked_songs', { offset: 0, limit: 50 }],
+        ]);
+    });
+
+    // 「歌单读不到」和「歌单是空的」必须分开，判据是 `dissname` 在不在。
+    it('fails loudly when the playlist detail carries no cdlist entry', async () => {
+        requestMock.mockResolvedValue({ response: { code: 0, cdlist: [] } });
+
+        await expect(qqProvider.catalog!.getPlaylistTracks!(7, 50, 0)).rejects.toMatchObject({
+            code: 'invalid-response',
+            message: expect.stringContaining('7'),
+        });
+    });
+
+    // 🔴 旧后端 + 不公开的自建歌单，也就是这个 bug 被报上来时的处境：没有带凭据的路由可用，
+    // 匿名 CGI 回 `code: 0` 加一个空壳，按长度判断完全看不出问题。空壳是 2026-09-11 用真实账号抓的：
+    // `disstid` 照样回声，缺的是 `dissname`。
+    it('fails loudly on the stub a non-public playlist answers with', async () => {
+        requestMock
+            .mockRejectedValueOnce(new OnlineProviderError('unsupported', 'QQMusicApi has no route', 'qq'))
+            .mockResolvedValue({ response: { code: 0, cdlist: [{ disstid: '9777066643', songlist: [] }] } });

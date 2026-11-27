@@ -1,0 +1,70 @@
+        expect(new Uint8Array(await source.arrayBuffer())).toEqual(original);
+        expect(await repairFlacMetadata(repaired, true)).toBe(repaired);
+    });
+
+    it('corrects a valid-looking MIME that disagrees with the image bytes', async () => {
+        const source = metadataWithPicture(picture({ mime: 'image/jpeg', image: webp }));
+        const repaired = await repairFlacMetadata(source, true);
+        expect(await repaired.slice(54, 64).text()).toBe('image/webp');
+        expect((await parseBlob(repaired)).common.picture?.[0]).toMatchObject({ format: 'image/webp', data: webp });
+    });
+
+    it.each([
+        ['unknown', new Uint8Array([1, 2, 3, 4])],
+        ['truncated PNG', png.subarray(0, 12)],
+        ['non-image', encoder.encode('%PDF-1.7\n')],
+    ] as const)('skips an unidentifiable %s cover while retaining tags and audio', async (_, image) => {
+        const source = metadataWithPicture(picture({ mime: '', image }));
+        const repaired = await repairFlacMetadata(source, true);
+        const parsed = await parseBlob(repaired);
+        expect(parsed.common.picture).toBeUndefined();
+        expect(parsed.common.title).toBe('Recovered Title');
+        expect(new Uint8Array(await repaired.slice(-audio.length).arrayBuffer())).toEqual(audio);
+    });
+
+    it('preserves linked pictures without trying to identify a URL as image bytes', async () => {
+        const source = picture({ mime: '-->', image: encoder.encode('https://example.com/cover.png') });
+        expect(await repairFlacPicture(source)).toBe(source);
+    });
+
+    it.each(['mime', 'description'])('skips a picture with an unrecoverable %s boundary and retains following metadata/audio', async field => {
+        const broken = picture();
+        new DataView(broken.buffer).setUint32(field === 'mime' ? 4 : 8 + 'image/png'.length, 0xffffffff);
+        const source = metadataWithPicture(broken);
+        await expect(parseBlob(source)).rejects.toThrow();
+        const repaired = await repairFlacMetadata(source, true);
+        const parsed = await parseBlob(repaired);
+        expect(parsed.common.picture).toBeUndefined();
+        expect(parsed.common.title).toBe('Recovered Title');
+        expect(parsed.common.artist).toBe('Local Artist');
+        expect(parsed.format.duration).toBe(10);
+        expect(new Uint8Array(await repaired.slice(-audio.length).arrayBuffer())).toEqual(audio);
+    });
+
+    it('keeps another valid cover when a broken picture is skipped', async () => {
+        const source = flac([block(6, new Uint8Array(3)), block(6, picture(), true)]);
+        expect((await parsedCover(source)).common.picture).toHaveLength(1);
+        expect((await parsedCover(source)).common.picture?.[0].data).toEqual(png);
+    });
+
+    it('preserves the final-block flag when the final broken picture becomes padding', async () => {
+        const source = flac([block(4, tags()), block(6, new Uint8Array(2), true)]);
+        const parsed = await parsedCover(source);
+        expect(parsed.common.title).toBe('Recovered Title');
+        expect(parsed.format.bitrate).toBe(audio.length * 8 / 10);
+    });
+
+    it('repairs base64 picture comments and removes only malformed covers', async () => {
+        const pictureComment = btoa(String.fromCharCode(...picture({ type: 100, dataLength: 1 })));
+        const source = flac([block(4, comments(['TITLE=Comment Title', `METADATA_BLOCK_PICTURE=${pictureComment}`, 'METADATA_BLOCK_PICTURE=%%%broken%%%', 'ARTIST=Retained Artist']), true)]);
+        await expect(parseBlob(source)).rejects.toThrow();
+        const parsed = await parsedCover(source);
+        expect(parsed.common.title).toBe('Comment Title');
+        expect(parsed.common.artist).toBe('Retained Artist');
+        expect(parsed.common.picture?.[0]).toMatchObject({ type: 'Other', data: png });
+    });
+
+    it.each([
+        ['image/jpeg', jpeg],
+        ['image/png', png],
+        ['image/webp', webp],

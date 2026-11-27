@@ -1,0 +1,99 @@
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `version=${target}\ntag=v${target}\nversion_valid=true\nshould_build=true\n`);
+          NODE
+
+  prepare-release:
+    name: Prepare Realeco draft
+    needs: validate-release
+    if: needs.validate-release.outputs.should_build == 'true' && github.event.inputs.publish_aur_only != 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out Git repository
+        uses: actions/checkout@v6
+
+      - name: Clean up orphaned release tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.validate-release.outputs.tag }}
+        shell: bash
+        run: |
+          if ! gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1 && gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${RELEASE_TAG}"
+          fi
+
+  build:
+    name: Build Realeco on ${{ matrix.os }}
+    needs: [validate-release, prepare-release]
+    if: needs.validate-release.outputs.should_build == 'true' && github.event.inputs.publish_aur_only != 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    steps:
+      - name: Check out Git repository
+        uses: actions/checkout@v6
+
+      - name: Install Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Rust toolchain
+        if: runner.os == 'Linux' || runner.os == 'Windows'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo build
+        if: runner.os == 'Linux'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .windowtolayer-src
+
+      - name: Cache wallpaper-helper Cargo build
+        if: runner.os == 'Windows'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packaging/windows/wallpaper-helper
+
+      - name: Build wallpaper helper (Windows only)
+        if: runner.os == 'Windows'
+        run: |
+          # Builds packaging/windows/wallpaper-helper (WorkerW attach + raw-input mouse forward)
+          # into build/folia-wallpaper-helper.exe for the win extraResources. No-op elsewhere.
+          node packaging/windows/build-wallpaper-helper.mjs
+
+      - name: Build windowtolayer from upstream + patch (Linux only)
+        if: runner.os == 'Linux'
+        run: |
+          # Shared with local `npm run build:electron*`: fetches the pinned upstream source,
+          # applies packaging/linux/patches/windowtolayer-popup-resilience.patch (git apply fails loudly instead
+          # of shipping a broken build if the revision drifts) and produces
+          # build/windowtolayer + build/windowtolayer-COPYING for extraResources.
+          node packaging/linux/build-windowtolayer.mjs
+
+      - name: Stamp Realeco package metadata
+        shell: bash
+        env:
+          TARGET_VERSION: ${{ needs.validate-release.outputs.version }}
+        run: |
+          node -e "const fs=require('fs'); const pkg=require('./package.json'); pkg.version=process.env.TARGET_VERSION; pkg.foliaReleaseChannel='realeco'; fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');"
+
+      - name: Generate release notes
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.validate-release.outputs.version }}
+          RELEASE_TAG: ${{ needs.validate-release.outputs.tag }}
+          MACOS_UNSIGNED_HELP_URL: https://github.com/${{ github.repository }}/blob/${{ github.sha }}/docs/desktop/macos-app-damaged.md
+        run: |
+          node <<'NODE'
+          const fs = require('fs');
+          const template = fs.readFileSync('.github/release-draft-template.md', 'utf8');
+          const replacements = {
+            VERSION: process.env.RELEASE_VERSION,

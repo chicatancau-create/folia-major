@@ -1,0 +1,78 @@
+const { createDebugLogWriter, logsRoot } = require('./debugLogWriter.cjs');
+const { createMemoryMonitor } = require('./memoryMonitor.cjs');
+const fs = require('fs');
+
+// electron/debug/debugHost.cjs
+// The developer debug module: what is recorded, where it lands, and how the renderer switches it.
+//
+// This replaces the temporary automix instrument (`analysis/diag.cjs`) that was wired straight into
+// the analysis host and could not be turned off, renamed, or pointed anywhere else. Everything that
+// used it now goes through `runtimeLine`, and the whole module is removable by deleting this folder
+// and the four call sites that reference it - which was the standing condition on keeping it.
+//
+// Two logs, two directories, two switches:
+//
+//   logs/runtime/<date>.log     what the app said while it ran (console, both processes)
+//   logs/memory/<date>.jsonl    what it cost, one JSON object per sample
+//
+// They are never merged. A memory curve at one sample every two seconds is forty thousand lines a
+// day; a runtime log sharing that file is unreadable, and the two are opened to answer different
+// questions anyway.
+
+const DEFAULTS = {
+    // Off by default. The Developer section is visible to everyone, and a diagnostic that writes a
+    // file all session without being asked is disk and a trace of activity a normal listener never
+    // opted into. Anyone debugging turns it on first - it persists once flipped - which is a smaller
+    // cost than every install logging to disk unprompted. (It was on by default to catch a problem
+    // before it was reproduced; that trade is not worth making on behalf of users who will never look.)
+    runtimeLogEnabled: false,
+    runtimeLogMode: 'append',
+    // Off by default: this one costs a timer and a metrics call across every process. It is
+    // switched on to answer a question, not left running.
+    memoryMonitorEnabled: false,
+    // Writing the curve down is its own switch, the way the runtime log's is. Sampling is what the
+    // live window reads; a file that grows all session is a separate cost, opted into separately.
+    memoryLogEnabled: false,
+    memoryLogMode: 'overwrite',
+    memoryIntervalMs: 2000,
+};
+
+const STORE_KEYS = {
+    runtimeLogEnabled: 'debug_runtime_log_enabled',
+    runtimeLogMode: 'debug_runtime_log_mode',
+    memoryMonitorEnabled: 'debug_memory_monitor_enabled',
+    memoryLogEnabled: 'debug_memory_log_enabled',
+    memoryLogMode: 'debug_memory_log_mode',
+    memoryIntervalMs: 'debug_memory_interval_ms',
+};
+
+const MODES = ['append', 'overwrite'];
+/** Below a second the samples say more about the sampler than the app; above a minute it is not a curve. */
+const clampInterval = (value) => Math.min(60_000, Math.max(1000, Math.round(Number(value) || DEFAULTS.memoryIntervalMs)));
+
+/**
+ * Seeds the new file switch from the old combined monitor switch exactly once.
+ *
+ * Before the split, enabling the monitor necessarily wrote every sample to disk. An explicit value
+ * for the new switch always wins; only an absent key means this install still needs migrating.
+ */
+const migrateMemoryLogEnabled = (store, stored) => {
+    if (typeof stored.memoryLogEnabled === 'boolean') return stored.memoryLogEnabled;
+    const inherited = stored.memoryMonitorEnabled === true;
+    store.set(STORE_KEYS.memoryLogEnabled, inherited);
+    return inherited;
+};
+
+/**
+ * The live host, or null before startup / after quit.
+ *
+ * A module-level singleton on purpose: `runtimeLine` is called from subsystems that are constructed
+ * during main's own startup and have no business being handed a logger. Before the host exists, and
+ * after it is gone, those calls are no-ops rather than errors.
+ */
+let host = null;
+
+/**
+ * Open fd count per pid, read from /proc. Linux only - elsewhere, and for any process that has gone
+ * away or is not ours to read, the pid is simply left out and its row keeps null.
+ */

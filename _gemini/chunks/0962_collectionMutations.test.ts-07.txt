@@ -1,0 +1,75 @@
+
+        expect(await controller.setDailyDate('', { afresh: true })).toEqual({ ok: true });
+        expect(omni.getDailySongs).toHaveBeenCalledWith(true);
+        expect(controller.getSnapshot().dailyDate).toBe('');
+
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+        vi.mocked(omni.getRecommendationHistorySongs).mockRejectedValueOnce(new Error('offline'));
+        expect(await controller.setDailyDate('2024-01-03')).toEqual({ ok: false, reason: 'failed' });
+        expect(controller.getSnapshot().dailyDate).toBe('');
+        expect(ids(resource.getSnapshot().tracks)).toEqual(['fresh-0']);
+    });
+
+    it('answers busy while a switch is loading', async () => {
+        const { resource } = await onlineResource(daily, [onlineSong('d0')]);
+        const history = deferred<SongResult[]>();
+        const { controller, omni } = setup({
+            descriptor: daily,
+            resource,
+            omni: fakeOmni({ getRecommendationHistorySongs: vi.fn(() => history.promise) }),
+        });
+
+        const first = controller.setDailyDate('2024-01-02');
+        expect(controller.getSnapshot().capabilities.dailyDate).toMatchObject({ enabled: false, pending: true });
+        expect(await controller.setDailyDate('2024-01-03')).toEqual({ ok: false, reason: 'busy' });
+        history.resolve([onlineSong('h')]);
+        expect(await first).toEqual({ ok: true });
+        expect(omni.getRecommendationHistorySongs).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('subscription', () => {
+    const publicPlaylist = ownedPlaylist({ creator: { id: 'u2', nickname: 'them' } });
+
+    it('asks for the status once, when the first renderer subscribes', async () => {
+        const { resource } = await onlineResource(publicPlaylist, [onlineSong('s0')]);
+        const omni = fakeOmni({ getSubscriptionStatus: vi.fn(async () => true) });
+        const { controller } = setup({ descriptor: publicPlaylist, resource, omni });
+        expect(controller.getSnapshot().subscribed).toBeNull();
+        expect(omni.getSubscriptionStatus).not.toHaveBeenCalled();
+
+        controller.subscribe(() => {});
+        controller.subscribe(() => {});
+        await settle();
+        expect(omni.getSubscriptionStatus).toHaveBeenCalledTimes(1);
+        expect(controller.getSnapshot().subscribed).toBe(true);
+    });
+
+    it('toggles through omni, refreshes the account and answers busy meanwhile', async () => {
+        const { resource } = await onlineResource(publicPlaylist, [onlineSong('s0')]);
+        const upstream = deferred<void>();
+        const omni = fakeOmni({ subscribe: vi.fn(() => upstream.promise) });
+        const { controller, port } = setup({ descriptor: publicPlaylist, resource, omni });
+
+        const first = controller.toggleSubscribe();
+        expect(controller.getSnapshot()).toMatchObject({ subscribing: true, capabilities: { subscribe: { enabled: false, pending: true } } });
+        expect(await controller.toggleSubscribe()).toEqual({ ok: false, reason: 'busy' });
+        upstream.resolve();
+        expect(await first).toEqual({ ok: true });
+
+        // 状态还不知道时按「未订阅」处理，所以第一次是订阅。
+        expect(omni.subscribe).toHaveBeenCalledTimes(1);
+        expect(omni.subscribe).toHaveBeenCalledWith(publicPlaylist, true);
+        expect(controller.getSnapshot()).toMatchObject({ subscribed: true, subscribing: false });
+        expect(port.onCollectionMutated).toHaveBeenCalledTimes(1);
+        expect(port.notifyFavoriteAlbumsChanged).not.toHaveBeenCalled();
+
+        expect(await controller.toggleSubscribe()).toEqual({ ok: true });
+        expect(omni.subscribe).toHaveBeenLastCalledWith(publicPlaylist, false);
+        expect(controller.getSnapshot().subscribed).toBe(false);
+    });
+
+    it('tells the favorite albums list when an album changes', async () => {
+        const { resource } = await onlineResource(onlineAlbum, [onlineSong('s0')]);
+        const { controller, port } = setup({ descriptor: onlineAlbum, resource });
+

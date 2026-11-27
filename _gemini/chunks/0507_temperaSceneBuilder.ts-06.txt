@@ -1,0 +1,98 @@
+            flowAngle: shot.flowAngle,
+        });
+        blocks.container.visible = tuning.showBlocks;
+
+        const images = buildTemperaImageLayer(pixi, {
+            pool: tuning.layerImages,
+            frequency: tuning.layerImageFrequency,
+            depth: tuning.layerImageDepth,
+            textures: options.imageTextures,
+            width,
+            height,
+            seed: shotSeed,
+            flowAngle: shot.flowAngle,
+            previousId: lastImageId,
+        });
+        lastImageId = images.chosenId ?? lastImageId;
+        const watermarkLayer = new Container();
+        const textLayer = new Container();
+        const echoLayer = new Container();
+        const keywordLayer = new Container();
+        // Order matters. Everything the inversion filter should read must render before the
+        // text layer - that includes the decorative watermark, which is the point of it: the
+        // lyric flips colour where it crosses those strokes. Nothing glyph-shaped may go there
+        // though, or each glyph inverts against its own ghost and shatters into patches.
+        // Echoes and keyword-coloured glyphs render after it, unfiltered, keeping their colour.
+        // A `back` image joins the artwork the inversion reads; a `front` one sits over
+        // everything, including the lyric.
+        shotContainer.addChild(
+            blocks.container,
+            images.back,
+            watermarkLayer,
+            textLayer,
+            echoLayer,
+            keywordLayer,
+            images.front,
+        );
+
+        const placements = resolveTemperaLayout({
+            lines: linesSegments,
+            shotKind: shot.kind,
+            width,
+            height,
+            baseFontSize,
+            fontFamily,
+            fontWeight,
+            seed: shotSeed,
+            segmentColors,
+            settleStretch: tuning.glyphSettleStretch,
+        });
+        const glyphs = buildTemperaTextViews(pixi, {
+            placements,
+            palette,
+            fontFamily,
+            fontWeight,
+            shadowEnabled: tuning.showDecor,
+            echoCount: tuning.showDecor && !options.staticMode ? 2 : 0,
+            textLayer,
+            echoLayer,
+            keywordLayer,
+        });
+        if (shot.decor.watermark && tuning.showDecor) {
+            buildTemperaWatermark(pixi, {
+                watermark: shot.decor.watermark,
+                palette,
+                fontFamily,
+                fontWeight,
+                baseFontSize,
+                width,
+                height,
+                layer: watermarkLayer,
+            });
+        }
+        if (shot.decor.fragments.length > 0 && tuning.showDecor) {
+            buildTemperaFragmentViews(pixi, {
+                fragments: shot.decor.fragments,
+                palette,
+                fontFamily,
+                fontWeight,
+                baseFontSize,
+                width,
+                height,
+                layer: textLayer,
+            });
+        }
+        // Scoped to the text layer only: blendRequired copies the pixels under these bounds
+        // every frame, so a full-scene filter here would be a viewport-sized blit. In gradient
+        // colour mode the ramp rides along as a tint - the filter still decides the luminance,
+        // which is the only thing keeping the lyric readable over arbitrary artwork. With the
+        // inversion switched off the same ramp is applied on its own, with no backdrop read.
+        const textFilter = createTemperaTextFilter(pixi, palette, tuning.textInversion);
+        if (textFilter) {
+            textLayer.filters = [textFilter];
+            postProcessFilters.push(textFilter);
+        }
+        // A bridge shot has no type to reveal, so the camera breath may start immediately -
+        // an instrumental gap should not hold a rigid frame.
+        const revealDoneTime = glyphs.length > 0
+            ? Math.max(...glyphs.map(glyph => glyph.motion.settleTime))

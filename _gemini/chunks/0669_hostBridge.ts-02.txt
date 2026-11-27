@@ -1,0 +1,88 @@
+     * While an automix blend holds the picture the clock is the outgoing deck's,
+     * and its only jumps are the host's own corrections at the edges of the hold
+     * (App.tsx re-reads the displayed deck there). A seek during a blend cancels
+     * it first, so ignoring the clock for the hold loses no seek. When the hold
+     * ends on the arriving track, its first position write is a resync too.
+     * Same rule the remote window and the media session follow: during a blend,
+     * trust the displayed deck. This hook only observes; it never touches playback.
+     */
+    useEffect(() => {
+        const displaySongKey = () => {
+            const displayed = selectDisplaySong(usePlaybackStore.getState());
+            return displayed ? getPlaybackSongKey(displayed) : null;
+        };
+        let last = currentTime.get();
+        let lastAt = performance.now();
+        // The displayed song as of the last settled tick; refreshed a microtask after a change.
+        let settledSongKey = displaySongKey();
+        let settlePending = false;
+        let holdEndedThisTick = false;
+        let resyncPending = false;
+        const rebase = () => {
+            last = currentTime.get();
+            lastAt = performance.now();
+        };
+        const settle = () => {
+            settlePending = false;
+            const songKey = displaySongKey();
+            if (holdEndedThisTick && songKey !== settledSongKey) resyncPending = true;
+            holdEndedThisTick = false;
+            settledSongKey = songKey;
+        };
+        const unsubscribeStore = usePlaybackStore.subscribe((state, previous) => {
+            const songChanged = selectDisplaySong(state) !== selectDisplaySong(previous);
+            const holdChanged = selectIsShowingTail(state) !== selectIsShowingTail(previous);
+            if (holdChanged && !selectIsShowingTail(state)) holdEndedThisTick = true;
+            if ((songChanged || holdChanged) && !settlePending) {
+                settlePending = true;
+                queueMicrotask(settle);
+            }
+            if (songChanged || holdChanged || selectDisplayPlayerState(state) !== selectDisplayPlayerState(previous)) {
+                rebase();
+            }
+        });
+        const unsubscribeTime = currentTime.on('change', (value) => {
+            const now = performance.now();
+            const state = usePlaybackStore.getState();
+            const expected = selectDisplayPlayerState(state) === PlayerState.PLAYING
+                ? last + (now - lastAt) / 1000
+                : last;
+            last = value;
+            lastAt = now;
+            if (selectIsShowingTail(state)) return;
+            if (resyncPending) {
+                resyncPending = false;
+                return;
+            }
+            if (Math.abs(value - expected) <= SEEK_JUMP_SEC) return;
+            const songKeyBefore = settledSongKey;
+            queueMicrotask(() => {
+                if (displaySongKey() !== songKeyBefore) return;
+                setSeekRevision((revision) => revision + 1);
+                emitFoliumEvent('playback.seeked', { position: value });
+            });
+        });
+        return () => {
+            unsubscribeStore();
+            unsubscribeTime();
+        };
+    }, []);
+
+    // theme.changed lives here because the theme is App state, not a store.
+    const themePrimedRef = useRef(false);
+    useEffect(() => {
+        if (!themePrimedRef.current) {
+            themePrimedRef.current = true;
+            return;
+        }
+        emitFoliumEvent('theme.changed', { theme: toFoliumTheme(theme, isDaylight) });
+    }, [theme, isDaylight]);
+
+    useEffect(() => {
+        if (!isModsBridgeAvailable()) return undefined;
+        const timer = window.setTimeout(() => {
+            const songMeta = {
+                title: song?.name ?? '',
+                artist: (song?.artists ?? []).map((artist) => artist?.name).filter(Boolean).join(' / '),
+            };
+            void pushRuntimeSnapshot({

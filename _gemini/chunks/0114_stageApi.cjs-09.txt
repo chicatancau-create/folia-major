@@ -1,0 +1,129 @@
+    const requestToken = getStageBearerTokenFromRequest(req, requestUrl);
+    const expectedToken = getStageToken();
+    return Boolean(requestToken && expectedToken && requestToken === expectedToken);
+  };
+
+  const parseStageMultipartPayload = (req, workingDirectory) =>
+    new Promise((resolve, reject) => {
+      const files = {};
+      const fields = {};
+      const pendingFileWrites = [];
+      const busboy = Busboy({
+        headers: req.headers,
+        limits: {
+          fieldNameSize: 100,
+          fieldSize: STAGE_MULTIPART_FIELD_LIMIT_BYTES,
+          fields: STAGE_MULTIPART_FIELD_COUNT_LIMIT,
+          fileSize: STAGE_MULTIPART_FILE_LIMIT_BYTES,
+          files: STAGE_MULTIPART_FILE_COUNT_LIMIT,
+          parts: STAGE_MULTIPART_PART_COUNT_LIMIT,
+        },
+      });
+
+      let isSettled = false;
+      const fail = (error) => {
+        if (isSettled) {
+          return;
+        }
+        isSettled = true;
+        reject(error);
+      };
+
+      busboy.on('field', (fieldName, value) => {
+        if (typeof fieldName !== 'string' || !fieldName.trim()) {
+          return;
+        }
+        fields[fieldName] = value;
+      });
+
+      busboy.on('file', (fieldName, file, fileInfo) => {
+        const safeFieldName = normalizeStageText(fieldName);
+        if (!safeFieldName) {
+          file.resume();
+          return;
+        }
+
+        const originalFileName = normalizeStageText(fileInfo?.filename) || safeFieldName;
+        const contentType = normalizeStageText(fileInfo?.mimeType) || 'application/octet-stream';
+        const safeBaseName = path.basename(originalFileName).replace(/[^\w.-]+/g, '_') || safeFieldName;
+        const filePath = path.join(workingDirectory, `${safeFieldName}-${Date.now()}-${safeBaseName}`);
+        const writeStream = fs.createWriteStream(filePath, { flags: 'wx' });
+        let totalBytes = 0;
+
+        file.on('data', (chunk) => {
+          totalBytes += chunk.length;
+        });
+
+        file.on('limit', () => {
+          writeStream.destroy();
+          void fsp.rm(filePath, { force: true });
+          fail(new StageApiError(`Multipart file ${safeFieldName} exceeded the size limit.`, {
+            statusCode: 413,
+            code: 'STAGE_FILE_TOO_LARGE',
+            details: {
+              fieldName: safeFieldName,
+              maxBytes: STAGE_MULTIPART_FILE_LIMIT_BYTES,
+            },
+          }));
+        });
+
+        file.on('error', (error) => {
+          writeStream.destroy(error);
+          fail(error);
+        });
+
+        writeStream.on('error', (error) => {
+          fail(error);
+        });
+
+        file.pipe(writeStream);
+
+        const writeTask = finished(writeStream).then(() => {
+          files[safeFieldName] = {
+            fieldName: safeFieldName,
+            fileName: originalFileName,
+            contentType,
+            filePath,
+            size: totalBytes,
+          };
+        });
+
+        pendingFileWrites.push(writeTask);
+      });
+
+      busboy.on('error', (error) => {
+        fail(error);
+      });
+
+      busboy.on('finish', async () => {
+        try {
+          await Promise.all(pendingFileWrites);
+          isSettled = true;
+          resolve({
+            fields,
+            files,
+            sessionId: path.basename(workingDirectory),
+            workingDirectory,
+          });
+        } catch (error) {
+          fail(new StageApiError('Failed to finalize multipart Stage upload.', {
+            statusCode: 500,
+            code: 'SESSION_COMMIT_FAILED',
+            details: {
+              reason: error instanceof Error ? error.message : String(error),
+            },
+          }));
+        }
+      });
+
+      req.pipe(busboy);
+    });
+
+  const parseStagePayloadFromJson = (buffer, workingDirectory) => {
+    const raw = buffer.toString('utf-8') || '{}';
+    let payload;
+    try {
+      payload = JSON.parse(raw);
+    } catch (error) {
+      throw new StageApiError('Failed to parse Stage JSON payload.', {
+        statusCode: 400,

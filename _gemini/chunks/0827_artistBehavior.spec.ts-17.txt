@@ -1,0 +1,66 @@
+        await expect.poll(() => calls(page, 'playAll')).toHaveLength(1);
+        expect((await lastCall(page, 'playAll'))?.ids).toEqual(playable);
+
+        await page.evaluate(keys => window.__libraryProbe!.seedQueue(keys), playable.slice(0, 4));
+        await clearLog(page);
+        await pressOnPage(page, 'Control+Shift+Enter');
+        await expect.poll(() => calls(page, 'addAllToQueue')).toHaveLength(1);
+        expect(await lastCall(page, 'addAllToQueue')).toMatchObject({ ids: playable, suppressToast: true, accepted: playable.length - 4 });
+        await expect.poll(async () => (await calls(page, 'toast')).map(call => call.text)).toEqual([
+            `Added ${playable.length - 4} top songs to the play queue`,
+        ]);
+    });
+
+    test('Tab moves to the albums, Enter opens the focused album, and going back restores the focus', async ({ mount, page }) => {
+        await mountProbe(mount, page, 'tui');
+        await openArtist(page, 'artist-main');
+        await waitForArtist(page, main.albumCount);
+
+        await pressOnPage(page, 'Tab');
+        await expect(artistLayer(page).locator('[data-tui-pane="albums"]')).toHaveAttribute('aria-current', 'true');
+        await pressOnPage(page, 'ArrowDown');
+        await pressOnPage(page, 'ArrowDown');
+        const albumId = `${main.albumPrefix}-2`;
+        await expect(artistLayer(page).locator(`[data-library-entry="album:${albumId}"]`)).toHaveAttribute('aria-selected', 'true');
+        await pressOnPage(page, 'Enter');
+        await expect.poll(() => stack(page)).toEqual([main.name, artistAlbumName(2)]);
+        expect(await topDescriptor(page)).toEqual({ source: 'online', providerId: PROBE_PROVIDER_A, type: 'album', id: albumId, name: artistAlbumName(2) });
+
+        // 压栈前写回了会话：返回时 TUI 按条目键回到这张专辑，焦点仍在专辑栏。
+        await back(page);
+        await waitForArtist(page, main.albumCount);
+        expect(await artistFocus(page)).toBe(`album:${albumId}`);
+        await expect(artistLayer(page).locator(`[data-library-entry="album:${albumId}"]`)).toHaveAttribute('aria-selected', 'true');
+        await expect(artistLayer(page).locator('[data-tui-pane="albums"]')).toHaveAttribute('aria-current', 'true');
+    });
+
+    // P4.4：与集合视图同一组键。歌曲栏里 Alt+Enter 打开焦点歌曲的专辑；Alt+Shift+Enter 打开它的第一个歌手——
+    // 这里每首都是本歌手的歌，打开的就是当前这一层，宿主不再压栈。
+    test("Alt+Enter opens the focused song's album; Alt+Shift+Enter on this artist's own song stays put", async ({ mount, page }) => {
+        await mountProbe(mount, page, 'tui');
+        await openArtist(page, 'artist-main');
+        await waitForArtist(page, main.albumCount);
+        await pressOnPage(page, 'ArrowDown');
+        await pressOnPage(page, 'ArrowDown');
+        await expect(tuiSongRow(page, topKeys(main)[2])).toHaveAttribute('aria-selected', 'true');
+        await expect(artistLayer(page).locator('footer')).toContainText('Alt+Enter album');
+
+        await pressOnPage(page, 'Alt+Shift+Enter');
+        await page.waitForTimeout(300);
+        expect(await stack(page)).toEqual([main.name]);
+
+        await pressOnPage(page, 'Alt+Enter');
+        await expect.poll(() => stack(page)).toEqual([main.name, PROBE_ALBUM.name]);
+        expect(await topDescriptor(page)).toMatchObject({ source: 'online', providerId: PROBE_PROVIDER_A, type: 'album', id: PROBE_ALBUM.id });
+        await back(page);
+        await waitForArtist(page, main.albumCount);
+        await expect(tuiSongRow(page, topKeys(main)[2])).toHaveAttribute('aria-selected', 'true');
+    });
+
+    test('Escape collapses the biography, then clears the filter, then leaves', async ({ mount, page }) => {
+        await mountProbe(mount, page, 'tui');
+        await openArtist(page, 'artist-main');
+        await waitForArtist(page, main.albumCount);
+        await artistLayer(page).locator('[data-tui-bio-toggle]').click();
+        await expect(artistLayer(page).locator('[data-tui-bio]')).toHaveAttribute('data-tui-bio', 'expanded');
+        expect(await setQuery(page, 'cedar')).toBe(true);

@@ -1,0 +1,48 @@
+/** 落在选中范围的歌上的动作：范围里没歌、或别的动作还在进行时都不可用。 */
+const TRACK_SCOPE_ACTIONS = new Set<LibraryDirectoryBatchActionId>(['play', 'enqueue', 'create-playlist', 'remove']);
+
+/** 批量能力：面板的按钮与目录命令面板都读它（同一个来源，不各自判断）。 */
+export const resolveDirectoryBatchCapabilities = (
+    config: { selectionType: LibraryDirectorySelectionType },
+    context: Pick<LibraryDirectoryBatchContext, 'trackIds'>,
+    pending: LibraryDirectoryBatchPending | null,
+): LibraryDirectoryBatchCapabilities => ({
+    actions: resolveDirectoryBatchActions(config),
+    pending,
+    canUseTracks: context.trackIds.length > 0 && !pending,
+});
+
+/** 这个动作此刻能不能对选中范围用（只看范围类动作；根上的动作由目录树那一行自己判断）。 */
+export const canRunDirectoryBatchAction = (
+    capabilities: LibraryDirectoryBatchCapabilities,
+    action: LibraryDirectoryBatchActionId,
+): boolean => capabilities.actions.includes(action)
+    && (!TRACK_SCOPE_ACTIONS.has(action) || capabilities.canUseTracks);
+
+const UNSUPPORTED: LibraryMutationResult = { ok: false, reason: 'unsupported' };
+
+/**
+ * 把一个批量动作分派到配置里的控制器（面板按钮、命令面板、探针走同一个入口）。
+ * section 不支持的动作、根上的动作缺参数时返回 unsupported，不调控制器。
+ * 删除与恢复忽略目录之后的视图收尾（afterAction）在控制器的 pending 期间执行。
+ */
+export const runDirectoryBatchAction = (
+    config: LibraryDirectoryBatchConfig,
+    action: LibraryDirectoryBatchActionId,
+    context: LibraryDirectoryBatchContext,
+    arg?: string,
+): Promise<LibraryMutationResult> => {
+    if (!resolveDirectoryBatchActions(config).includes(action)) return Promise.resolve(UNSUPPORTED);
+    const { controller } = config;
+    const after = config.afterAction ? { after: () => config.afterAction?.(action) } : undefined;
+    switch (action) {
+        case 'play': return controller.play(context);
+        case 'enqueue': return controller.enqueue(context);
+        case 'create-playlist': return arg?.trim() ? controller.createPlaylist(arg, context) : Promise.resolve(UNSUPPORTED);
+        case 'remove': return controller.remove(context, after);
+        case 'rescan-root': return arg ? controller.rescanRoot(arg, after) : Promise.resolve(UNSUPPORTED);
+        case 'remove-root': return arg ? controller.removeRoot(arg, after) : Promise.resolve(UNSUPPORTED);
+        case 'clear-ignore': return arg ? controller.clearIgnore(arg, after) : Promise.resolve(UNSUPPORTED);
+    }
+    return Promise.resolve(UNSUPPORTED);
+};

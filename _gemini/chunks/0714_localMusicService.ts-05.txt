@@ -1,0 +1,113 @@
+        }
+    };
+
+    const workerCount = Math.min(concurrency, items.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    return results;
+}
+
+async function extractEmbeddedMetadata(file: File, includeCover = false): Promise<EmbeddedMetadata> {
+    const parsed = await parseEmbeddedMetadataAsync(file, includeCover);
+    if (!parsed) {
+        throw new Error('Metadata worker returned null');
+    }
+    return parsed;
+}
+
+async function buildSnapshotTree(
+    handle: FileSystemDirectoryHandle,
+    currentPath: string,
+    rootFolderName: string,
+    inheritedIgnoreMatchers: readonly FoliaIgnoreMatcher[],
+    filesByPath = new Map<string, SnapshotTraversalFile>(),
+    ignoredFolderPaths: ReadonlySet<string> = new Set(),
+): Promise<SnapshotTraversalResult> {
+    const files: LocalLibrarySnapshotFile[] = [];
+    const children: LocalLibrarySnapshotNode[] = [];
+    let relevantFileCount = 0;
+
+    const directoryRelativePath = currentPath === rootFolderName
+        ? ''
+        : currentPath.slice(rootFolderName.length + 1);
+    const childEntries: Array<FileSystemHandle> = [];
+
+    try {
+        // @ts-ignore
+        for await (const entry of handle.values()) {
+            childEntries.push(entry);
+        }
+    } catch (error) {
+        console.warn(`[LocalMusic][Import] Skip unreadable directory "${currentPath}":`, error);
+
+        return {
+            tree: {
+                name: handle.name,
+                relativePath: currentPath,
+                hash: hashSnapshotNode(currentPath, [], []),
+                files: [],
+                children: []
+            },
+            relevantFileCount: 0,
+            filesByPath,
+        };
+    }
+
+    childEntries.sort((a, b) => a.name.localeCompare(b.name));
+    const ignoreHandle = childEntries.find(entry => entry.kind === 'file' && entry.name === '.foliaignore');
+    const localIgnoreMatcher = await loadFoliaIgnoreMatcher(
+        ignoreHandle as FileSystemFileHandle | undefined,
+        directoryRelativePath,
+        handle.name,
+    );
+    const ignoreMatchers = localIgnoreMatcher.ruleCount > 0
+        ? [...inheritedIgnoreMatchers, localIgnoreMatcher]
+        : inheritedIgnoreMatchers;
+
+    for (const entry of childEntries) {
+        if (entry.name === '.foliaignore') {
+            continue;
+        }
+
+        const entryPath = `${currentPath}/${entry.name}`;
+        if (entry.kind === 'directory' && ignoredFolderPaths.has(entryPath)) {
+            children.push({ name: entry.name, relativePath: entryPath, ignored: true, hash: '', files: [], children: [] });
+            continue;
+        }
+        const importRelativePath = entryPath.startsWith(`${rootFolderName}/`)
+            ? entryPath.slice(rootFolderName.length + 1)
+            : entryPath;
+        if (isIgnoredByFoliaMatchers(ignoreMatchers, importRelativePath, entry.kind === 'directory')) {
+            continue;
+        }
+
+        if (entry.kind === 'directory') {
+            const childPath = entryPath;
+
+            try {
+                const childResult = await buildSnapshotTree(
+                    entry as FileSystemDirectoryHandle,
+                    childPath,
+                    rootFolderName,
+                    ignoreMatchers,
+                    filesByPath,
+                    ignoredFolderPaths,
+                );
+                children.push(childResult.tree);
+                relevantFileCount += childResult.relevantFileCount;
+            } catch (error) {
+                console.warn(`[LocalMusic][Import] Skip failed child directory "${childPath}":`, error);
+            }
+
+            continue;
+        }
+
+        const kind = getSnapshotFileKind(entry.name);
+        if (kind === 'other') {
+            continue;
+        }
+
+        const fileHandle = entry as FileSystemFileHandle;
+
+        try {
+            const file = await fileHandle.getFile();
+            const relativePath = `${currentPath}/${file.name}`;

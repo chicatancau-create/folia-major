@@ -1,0 +1,64 @@
+    // who turns up mid-blend, so a ten-second preview landing on top of a twenty-second mix would
+    // hand the next renderer the preview's length and have it draw a clock the audio is not on.
+    // The remote window guards the same way for its own reasons - see useElectronPlaybackBridge.
+    // Only this direction is blocked: a real handover always replaces a preview.
+    if (cue?.preview) {
+        const running = getActiveTransitionCue();
+        if (running && !running.cue.preview) return;
+    }
+    active = cue === null ? null : { cue, startedAt: performance.now() };
+    listeners.forEach(listener => listener(cue));
+};
+
+/**
+ * The blend in flight, or null when there is none - including one whose own clock has run out
+ * without a settle ever being announced, so a renderer mounting late never picks up a stale cue and
+ * draws a finished transition. Pure: callers read it from a render-phase initialiser.
+ */
+export const getActiveTransitionCue = (): ActiveTransitionCue | null => {
+    if (!active) return null;
+    const elapsedMs = performance.now() - active.startedAt;
+    if (elapsedMs >= active.cue.seconds * 1000) return null;
+    return { cue: active.cue, elapsedMs };
+};
+
+/**
+ * The shortest blend worth drawing.
+ *
+ * Below this a renderer spends most of its life entering and leaving and the listener gets a flash
+ * rather than a picture. Automix's short shapes - the beat cut, the splice - are all well under it,
+ * which is the point: those are meant to pass unnoticed, and an animation is the opposite.
+ */
+export const MIN_DRAWN_SECONDS = 5;
+
+/**
+ * Whether a cue is one to draw. Asked by both animations, so they can never disagree about it.
+ *
+ * Two of the four parts belong to the caller: `switchedOn` is its setting, `renderer` is which of
+ * the two drawings it is. The other two are properties of the transition itself - a plain fade is
+ * not a mix and nothing on screen should say it is, and a blend too short to watch is a flash
+ * rather than a picture.
+ *
+ * `renderer` is what holds the two switches apart. A settings preview goes out on the same channel
+ * as every real handover, so without a name on it the drawing that was already switched on replays
+ * itself whenever the other switch is touched.
+ *
+ * The remote's subscriber does not ask this, deliberately: see `plain` above.
+ */
+export const shouldDrawCue = (
+    cue: TransitionCue,
+    switchedOn: boolean,
+    renderer: TransitionRenderer,
+): boolean => (
+    switchedOn
+    && !cue.plain
+    && cue.seconds >= MIN_DRAWN_SECONDS
+    && (!cue.preview || cue.preview === renderer)
+);
+
+export const subscribeToTransitionCue = (listener: TransitionCueListener): (() => void) => {
+    listeners.add(listener);
+    return () => {
+        listeners.delete(listener);
+    };
+};

@@ -1,0 +1,62 @@
+    await expect.poll(async () => (await playbackSnapshot(page)).currentSongName).toBe('Midnight Train');
+    // 播放会切到播放页，网格和筛选框随之离场，所以这里不再检查筛选框的值。
+});
+
+test('a filter with no flag never reaches the grid with the flag token in it', async ({ page }) => {
+    await openTrackGrid(page);
+    await typeUntilFilterOpens(page, 'm');
+
+    // 半截 flag 不是动作，但它也不能被当成筛选词——否则输到一半网格就空了。
+    await filterInput(page).fill('--pl');
+    await expect(trackCard(page).first()).toBeVisible();
+});
+
+/** 根命令列表（遮罩态），与筛选药丸是两个不同的呈现。 */
+const openRootPalette = async (page: Page) => {
+    await expect.poll(async () => {
+        await page.keyboard.press('ControlOrMeta+k');
+        return page.getByTestId('command-palette-panel').count();
+    }).toBeGreaterThan(0);
+};
+
+test('offers the grid commands only where a track grid is on screen', async ({ page }) => {
+    await installBaseState(page, { neteaseMode: 'guest', localImportFixture });
+    await mockNeteaseApi(page, 'guest');
+    await openApp(page);
+
+    await page.getByRole('button', { name: 'Folder' }).last().click();
+    await page.getByRole('button', { name: 'Import Folder' }).last().click();
+    await expect(page.getByText('All Songs').first()).toBeVisible();
+
+    // 合集这一层还没有网格注册自己，排序这类命令连匹配都不该产生。
+    const panel = page.getByTestId('command-palette-panel');
+    await openRootPalette(page);
+    await panel.getByRole('combobox').fill('sort by file name');
+    // 队列在两层都可用，用它当锚：它出现了才说明排序确实按新查询跑过一遍。
+    await expect(panel.getByText('Queue', { exact: true }).first()).toBeVisible();
+    await expect(panel.getByText('Sort by file name', { exact: true })).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await expect(panel).toHaveCount(0);
+
+    // 进到曲目网格里，同一条查询就该命中——本地「所有歌曲」是支持排序的分支。
+    await page.getByRole('heading', { name: 'All Songs' }).first().click();
+    await expect(trackCard(page).first()).toBeVisible();
+
+    await openRootPalette(page);
+    await panel.getByRole('combobox').fill('sort by file name');
+    await expect(panel.getByText('Sort by file name', { exact: true }).first()).toBeVisible();
+});
+
+
+test('runs a grid command against the grid it was offered on', async ({ page }) => {
+    await openTrackGrid(page);
+
+    const panel = page.getByTestId('command-palette-panel');
+    await openRootPalette(page);
+    await panel.getByRole('combobox').fill('reverse sort order');
+    await panel.getByText('Reverse sort order', { exact: true }).first().click();
+
+    // 方向存在 localStorage 里，所以命令真的打到网格自己的 setter 上，而不是只关掉了面板。
+    await expect.poll(() => page.evaluate(() => localStorage.getItem('local_track_sort_direction'))).toBe('desc');
+    await expect(panel).toHaveCount(0);
+});

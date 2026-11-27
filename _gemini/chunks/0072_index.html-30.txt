@@ -1,0 +1,98 @@
+    panBy(e.deltaX / state.scale * .9, e.deltaY / state.scale * .9);
+    clearTimeout(stage._wt);
+    stage._wt = setTimeout(settleCamera, 140);
+}, { passive: false });
+
+/* ───────────── 帧循环 ───────────── */
+
+let lastT = performance.now();
+function frame(now) {
+    const dt = Math.min(40, now - lastT);
+    lastT = now;
+    stepTweens(now);
+    if (inertia) {
+        const r = cameraRange();
+        const outside = r && (state.cam.x < r.xlo || state.cam.x > r.xhi || state.cam.y < r.ylo || state.cam.y > r.yhi);
+        if (couplingFor(cur()) === 'axis' && state.seamW > 1) vel.x = 0;
+        state.cam.x += vel.x * dt; state.cam.y += vel.y * dt;
+        const decay = outside ? .7 : .935;
+        vel.x *= decay; vel.y *= decay;
+        dirty = true;
+        if (Math.hypot(vel.x, vel.y) < .02) { inertia = false; settleCamera(); }
+    }
+    if (dirty) {
+        dirty = false;
+        applyTransforms();
+        cull();
+        updateHud();
+    }
+    requestAnimationFrame(frame);
+}
+
+/* ───────────── 浮层 UI ───────────── */
+
+function updateHud() {
+    const l = cur();
+    if (!l) return;
+    const mode = l.mode === 'finite' ? `有限 · ${l.count} 项 / ${l.order.length} slot 候选` : `无限 · ${l.items.length} 项（重复铺满）`;
+    $('hud').textContent = `${state.stack.map(x => x.crumb).join(' › ')}  ·  ${mode}  ·  DOM 磁贴 ${tiles.size}×2  ·  缝 ${Math.round(seamGeom().w)}px${cur().seamTarget === SPINE_W ? '（书脊）' : ''}${cur().cutThrough ? (opts.fallback === 'squeeze' ? '（挤压磁贴）' : '（切开磁贴）') : ''}${seamCollapsed() ? '（已收起）' : ''}`;
+}
+function updateChrome() {
+    $('floating-back').style.display = cur().kind === 'queue' ? 'block' : 'none';
+    const now = state.nowKey && allTracks.find(t => t.key === state.nowKey);
+    $('now').style.display = now ? 'flex' : 'none';
+    if (now) $('nowTxt').textContent = `${now.title} — ${now.artist}`;
+    if (cur().kind === 'home' && !cur().searchOpen) renderSeam();
+}
+$('floating-back').onclick = async () => {
+    if (cur().kind !== 'queue' || busy) return;
+    busy = true;
+    state.stack.pop();
+    const parent = cur();
+    if (parent.savedCam) tweenCam(parent.savedCam, 380);
+    flipWall(seamPoint());
+    renderSeam();
+    await tweenSeam(parent.seamTarget, 360);
+    settleCamera();
+    updateChrome();
+    busy = false;
+};
+$('nowQueue').onclick = openQueue;
+$('fpClose').onclick = () => $('fakeplayer').classList.remove('open');
+// 缝收起后不拉回原锚点：在当前视口里裂开一道新缝（内容不重排，只在下次过滤时围绕新缝排）
+async function reopenSeamHere() {
+    const layer = cur();
+    if (busy || !seamCollapsed(layer)) return;
+    const pick = opts.seamPick === 'block' ? blockSeamPlan(layer.seamTarget) : findSeamLineX(layer.seamTarget);
+    layer.anchor = { x: pick.x, y: state.cam.y };
+    layer.cutThrough = pick.cut;
+    if (layer.mode === 'finite') layer.orderStale = true;
+    state.seamW = 0;
+    dirty = true;
+    // 相机让位和裂开同时进行：边界滑到放得下的位置，缝在它上面张开
+    if (pick.camX !== undefined && Math.abs(pick.camX - state.cam.x) > .5) tweenCam({ x: pick.camX, y: state.cam.y }, 420);
+    await tweenSeam(layer.seamTarget, 420);
+}
+seamTab.onclick = onSeamTab;
+// 对比用：假装视口里没有干净的线，按兜底代价函数选一条必然切到磁贴的线重新裂开
+async function forceCutHere() {
+    const layer = cur();
+    if (busy || !layer.seamTarget) return;
+    // 和真实兜底走同一个代价函数，只是排除不切断磁贴的线
+    const X = findSeamLineX(layer.seamTarget, { forceCut: true }).x;
+    state.seamW = 0;
+    dirty = true;
+    await sleep(60);
+    layer.anchor = { x: X, y: state.cam.y };
+    layer.cutThrough = true;
+    if (layer.mode === 'finite') layer.orderStale = true;
+    tweenCam({ x: X, y: state.cam.y }, 300);
+    await tweenSeam(layer.seamTarget, 420);
+}
+
+const OPTS = [
+    ['跨缝处理', 'seamCut', [['split', '断开（墙两半滑开）'], ['occlude', '遮挡（缝盖住墙）']]],
+    ['push 时缝', 'pushMode', [['A', 'A 合拢再裂开'], ['B', 'B 保持张开']]],
+    ['过滤稳定性', 'stability', [['strict', '严格 rank'], ['sticky', '粘滞']]],
+    ['缝与墙耦合', 'coupling', [['follow', '随墙移动（边缘收起）'], ['hybrid', '混合'], ['axis', '沿缝滑动'], ['fixed', '固定']]],
+    ['缝位置', 'seamPos', [[.5, '中央'], [.36, '偏左']]],

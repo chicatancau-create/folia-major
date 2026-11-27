@@ -1,0 +1,82 @@
+  // real-time playback position with no offset applied.
+  describe('position as the clock anchor (real rc.7 capture)', () => {
+    const DURATION = 201.334;
+    const atPosition = (positionSec: number, nowMs: number) => ({
+      ...initialPlayerCapSession(),
+      playerState: 'playing' as const,
+      clock: { positionSec, durationSec: DURATION, anchoredAtMs: nowMs, playing: true },
+    });
+
+    // resume is also the seek notification, and the jumped-to position is carried nowhere else.
+    it('re-anchors on a seek instead of waiting for the next lyric_update', () => {
+      const beforeSeek = atPosition(59.919067, 75486); // position at the pause before the jump
+      const seeked = reducePlayerCapEvent(
+        beforeSeek,
+        { type: 'playback_resume', player: 'cloudmusicv3', data: { position: 106, progress: 0.5264883 } },
+        opts(83879),
+      );
+      expect(seeked.clock.positionSec).toBeCloseTo(106, 3);
+      // The lyric_update 84ms later reported position 106.084175, so the extrapolated anchor is right.
+      expect(currentPosition(seeked.clock, 83963)).toBeCloseTo(106.084, 2);
+    });
+
+    // A normal pause holds the position it reported; resume from it keeps the same position.
+    it('holds position across a pause and resumes from it', () => {
+      const paused = reducePlayerCapEvent(
+        atPosition(0, 40000),
+        { type: 'playback_pause', player: 'cloudmusicv3', data: { position: 32.299557, progress: 0.16042773 } },
+        opts(40666),
+      );
+      expect(paused.clock.positionSec).toBeCloseTo(32.3, 2);
+      const resumed = reducePlayerCapEvent(
+        paused,
+        { type: 'playback_resume', player: 'cloudmusicv3', data: { position: 32.299557, progress: 0.16042773 } },
+        opts(47867),
+      );
+      expect(resumed.clock.positionSec).toBeCloseTo(32.3, 2);
+      expect(resumed.clock.playing).toBe(true);
+    });
+
+    it('keeps the previous anchor when position is missing', () => {
+      const before = atPosition(100, 10000);
+      const resumed = reducePlayerCapEvent(
+        before,
+        { type: 'playback_resume', player: 'cloudmusicv3', data: {} as never },
+        opts(12000),
+      );
+      expect(resumed.clock.positionSec).toBeCloseTo(102, 3); // extrapolated, as before this change
+      expect(resumed.clock.playing).toBe(true);
+    });
+  });
+
+  it('player_clear wipes all content', () => {
+    const cleared = reducePlayerCapEvent(playThrough(sequence), { type: 'player_clear', player: '', data: {} }, opts(3000));
+    expect(cleared.track).toBeNull();
+    expect(cleared.lyrics).toBeNull();
+    expect(cleared.playerState).toBe('idle');
+    expect(cleared.activePlayer).toBeNull();
+  });
+
+  it('lyric_idle only clears lyrics, leaves track/playback state untouched (weaker than player_clear)', () => {
+    const before = playThrough(sequence); // playerState=playing, track populated
+    const idled = reducePlayerCapEvent(before, { type: 'lyric_idle', player: 'wesing', data: {} }, opts(3000));
+    expect(idled.lyrics).toBeNull();
+    expect(idled.track).toEqual(before.track); // track retained
+    expect(idled.playerState).toBe('playing'); // not forced by lyric_idle; driven by status_update
+    expect(idled.activePlayer).toBe('wesing');
+  });
+});
+
+describe('sticky (lyrics persist): ignore clears, only honor real source switches', () => {
+  const stickyOpts = (nowMs: number) => ({ timeBasis: 'play_time' as const, nowMs, sticky: true });
+
+  it('under sticky, player_clear retains all content', () => {
+    const before = playThrough(sequence);
+    const after = reducePlayerCapEvent(before, { type: 'player_clear', player: '', data: {} }, stickyOpts(3000));
+    expect(after.lyrics).not.toBeNull();
+    expect(after.track).toEqual(before.track);
+    expect(after.activePlayer).toBe('wesing');
+  });
+
+  it('under sticky, player_switch(to="") does not clear the display', () => {
+    const before = playThrough(sequence);

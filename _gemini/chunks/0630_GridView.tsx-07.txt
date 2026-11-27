@@ -1,0 +1,87 @@
+            const result = await mutations.rename(editableTitle);
+            if (!result.ok) return;
+        }
+        setIsEditMode(false);
+    }, [
+        canRename,
+        collection,
+        collectionName,
+        editableTitle,
+        isEditMode,
+        mutations,
+        title,
+    ]);
+
+    // 删除成功才返回上一层（文件夹先经确认对话框）。
+    const handleDeleteSourceCollection = useCallback(async () => {
+        const result = await mutations?.deleteCollection();
+        if (result?.ok) onBack();
+    }, [mutations, onBack]);
+
+    const handleResyncLocalFolder = useCallback(() => void mutations?.resyncFolder(), [mutations]);
+    const handleResyncAllLocalFolders = useCallback(() => void mutations?.resyncAllFolders(), [mutations]);
+    const handleExportLocalPlaylist = useCallback(() => void mutations?.exportPlaylist(), [mutations]);
+    const handleOrganizeSongInfo = useCallback(() => void mutations?.organizeSongInfo(), [mutations]);
+    const handleEditEntity = useCallback(() => void mutations?.editEntity(), [mutations]);
+
+    const handleAddNavidromeCollectionToPlaylist = useCallback(async (playlistId: string | number) => {
+        await mutations?.addToPlaylist(playlistId, playableTracks);
+    }, [mutations, playableTracks]);
+
+    const handleCreateNavidromePlaylist = useCallback(async (name: string) => {
+        const result = await mutations?.createPlaylist(name, playableTracks);
+        if (result?.ok) setIsCreatePlaylistOpen(false);
+    }, [mutations, playableTracks]);
+
+    // 续传、重新拉取都交给资源；资源负责作废晚到的旧结果。
+    const resumeBackgroundSync = () => resource?.resumeSync();
+    const reloadOnlineCollection = () => resource?.reload();
+
+    // An owned online playlist edits in place; a local or Navidrome one commits a rename on the way
+    // out. Shared so the command palette and the panel button cannot end up meaning different things.
+    const handleEditModeToggle = useCallback(() => {
+        if (canEditOwnedPlaylist || canEditProviderPlaylist) {
+            setIsEditMode(prev => !prev);
+            return;
+        }
+        void handleSourceEditToggle();
+    }, [canEditOwnedPlaylist, canEditProviderPlaylist, handleSourceEditToggle]);
+
+    // 订阅状态在控制器第一次被订阅时取；进行中再点由控制器挡掉（按钮也禁用）。
+    const playlistSubscribed = mutationSnapshot.subscribed;
+    const handleToggleSubscribe = () => {
+        void mutations?.toggleSubscribe();
+    };
+
+    // Switches the virtual playlist between today's recommendations and a supported history date.
+    const handleDailyRecommendationDateChange = useCallback(async (date: string, afresh = false) => {
+        if (!mutations || !mutationCapabilities.dailyDate.supported) return;
+        setIsEditMode(false);
+        // 整表替换经控制器交给资源（加载中状态、作废晚到结果都在那里）；失败时保持原样，日期也不切。
+        await mutations.setDailyDate(date, { afresh });
+    }, [mutationCapabilities.dailyDate.supported, mutations]);
+
+    // 删一个条目（每日推荐是「不喜欢并换一首」）：先按住展示，控制器在上游确认后立即提交给资源；成功就给卡片
+    // 打上 removing 播退出动画，动画结束再放开展示，失败立即放开。entryKey 就是卡片 id：重复序号在完整的
+    // 展示列表上算（不受筛选影响），控制器自己在资源里解出原始下标。
+    const handleRemoveTrack = useCallback(async (track: SongResult, entryKey: string) => {
+        if (!mutations || trackRemovalTimeoutsRef.current.has(entryKey)) return;
+        trackRemovalSeqRef.current += 1;
+        // 每次点击一个 token：同一张卡连点时，被挡掉（busy）的那一次只放开自己的，不会提前放开第一次的。
+        const holdToken = `remove:${entryKey}:${trackRemovalSeqRef.current}`;
+        holdPresentation(holdToken);
+        let result: LibraryMutationResult;
+        try {
+            result = await mutations.removeEntry({ entryKey, track });
+        } catch (error) {
+            console.error('Failed to remove track in GridView', error);
+            result = { ok: false, reason: 'failed' };
+        }
+        if (!isMountedRef.current) return;
+        if (result.ok) {
+            playTrackRemovalAnimation(entryKey, holdToken);
+            return;
+        }
+        releasePresentation(holdToken);
+        if (result.reason === 'limit-reached') {
+            onStatusMessage?.({

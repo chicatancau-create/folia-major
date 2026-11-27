@@ -1,0 +1,79 @@
+            request.time,
+        );
+        // Early by the lead, not on the dot: everything between here and `outStart` is what the
+        // next track gets to load in, instead of taking it out of the blend.
+        if (nextPlan.kind !== 'fade' || request.time < nextPlan.outStart - AUTOMIX_ARM_LEAD_SEC) {
+            return nextPlan;
+        }
+
+        const context = ports.getContext();
+        const incoming = otherDeck(activeDeck);
+        const incomingElement = ports.getElement(incoming);
+        const incomingChain = ports.getChain(incoming);
+        // Without both chains there is nothing to fade with, and swapping anyway would put two
+        // tracks through the default output at full level - the worst outcome available here.
+        if (!context || !incomingElement || !incomingChain || !ports.getChain(activeDeck)) {
+            return nextPlan;
+        }
+
+        // Silence the incoming deck before it is allowed to make a sound, so the blend owns its
+        // first sample instead of the track punching in at full level.
+        rampGain(context, incomingChain.fade, 0);
+        seekTo(incomingElement, nextPlan.inStart);
+        // Its old readings describe wherever this deck was left after the last transition.
+        clocks[incoming].reset();
+
+        phase = 'armed';
+        diagMark(`armed -> ${request.nextKey}`);
+        plan = nextPlan;
+        plannedNextKey = request.nextKey;
+        plannedFromKey = request.fromKey;
+        plannedFrom = request.from.profile ?? null;
+        plannedTo = request.to.profile ?? null;
+
+        // The order matters: pin the outgoing source to the deck it is already playing on before
+        // the roles change, so that deck's src string never changes and its playback is never
+        // interrupted. Then advance, which is what eventually swaps in the new source.
+        activeDeck = incoming;
+        ports.onTailSrcChange(request.audioSrc);
+        ports.onActiveDeckChange(incoming);
+
+        // Off the media clock rather than a stopwatch started later: this is how much of the
+        // outgoing track is left over once the blend has had its share, which is exactly how long
+        // the incoming deck may load for. Set before the advance, because the advance is what
+        // eventually reaches the autoplay this is holding back.
+        //
+        // Read off the plan rather than re-derived from the duration. The two agreed for as long as
+        // a blend ended where the file did; now that it ends where the MUSIC does, re-deriving it
+        // here would release the hold a track's worth of trailing silence too late and the fade
+        // would be clipped by exactly the amount the plan just moved.
+        const startIn = nextPlan.outStart - request.time;
+        if (startIn > RELEASE_MARGIN_SEC) {
+            setAutoplayHold(true);
+            releaseTimer = setTimeout(
+                () => {
+                    // Last write before play(): whatever else touched this element during the
+                    // advance, the entry point is what it starts from.
+                    seekTo(incomingElement, nextPlan.inStart);
+                    setAutoplayHold(false);
+                },
+                (startIn - RELEASE_MARGIN_SEC) * 1000,
+            );
+        }
+
+        ports.advanceTrack();
+        return nextPlan;
+    };
+
+    /** The active deck started making sound. The last moment the blend can still be refused. */
+    const handleActiveDeckPlaying = (currentKey: string | null) => {
+        // Whatever started this deck - the released hold, the stall check, the listener - it is
+        // making a sound now, so there is nothing left to hold back.
+        setAutoplayHold(false);
+
+        const context = ports.getContext();
+        const activeChain = ports.getChain(activeDeck);
+
+        // A deck that just started is playing something new; its old measurements describe a
+        // track nobody is listening to any more.
+        activeChain?.analyser.reset();

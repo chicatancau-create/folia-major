@@ -1,0 +1,88 @@
+        const existing = previousById.get(summary.providerId);
+        return existing && sameSummary(existing, summary) ? existing : summary;
+    });
+    return reconciled.length === previous.length && reconciled.every((summary, index) => summary === previous[index])
+        ? previous
+        : reconciled;
+};
+
+const sameLoginSnapshot = (a: LibraryLoginSessionSnapshot, b: LibraryLoginSessionSnapshot): boolean => (
+    a.id === b.id
+    && a.providerId === b.providerId
+    && a.phase === b.phase
+    && a.methods === b.methods
+    && a.selectedMethodId === b.selectedMethodId
+    && a.qrImageUrl === b.qrImageUrl
+    && a.failure === b.failure
+    && a.retryCooldownSeconds === b.retryCooldownSeconds
+    && a.selfCheck === b.selfCheck
+    && a.backend.failed === b.backend.failed
+    && a.backend.detail === b.backend.detail
+    && a.backend.restarting === b.backend.restarting
+    && a.backend.canRestart === b.backend.canRestart
+    // copy 由 providerId / phase / methods / selectedMethodId / failure / retryCooldownSeconds / backend.failed 派生，
+    // 上面都相等时它也相等。
+);
+
+/** 建在线账户 controller；寿命由宿主决定（首页外壳），dispose 之后的调用安全无效。 */
+export const createProviderAccountController = (deps: LibraryAccountControllerDeps): LibraryAccountController => {
+    const { auth, accounts, providerAccounts, switchCleanup, neteaseBackend } = deps;
+    const log = deps.log ?? consoleAccountLogger;
+    const listeners = new Set<() => void>();
+
+    let disposed = false;
+    let providers = reconcileProviders([], accounts.listProviders());
+    let login: LoginState | null = null;
+    // 登录代次：startLogin / closeLogin / 每次要码 / dispose 都前进；方式解析与后端重启 await 之后按它作废。
+    let loginSeq = 0;
+    let pending: PendingSwitch | null = null;
+    let switchSeq = 0;
+    let logout: LibraryAccountLogoutState = IDLE_LOGOUT;
+    let lastLoginCompletion: LibraryLoginCompletion | null = null;
+    let snapshot: LibraryAccountSnapshot;
+    // 内部一次改多处时只在最外层结束后重建一次快照，避免中间态（例如会话 start 同步发出的通知）漏到界面。
+    let batchDepth = 0;
+
+    const session = createProviderLoginSession({
+        auth,
+        clock: deps.clock,
+        diagnostics: deps.diagnostics,
+        log: deps.log,
+        onConfirmed: event => handleConfirmed(event),
+    });
+
+    const activeProviderId = (): OnlineProviderId => resolveActiveProviderId(providers, accounts.getStoredActiveProviderId());
+    const findProvider = (providerId: OnlineProviderId) => providers.find(provider => provider.providerId === providerId);
+
+    // 会话属于当前登录时取它的原始状态；还没要码（或会话快照还没换到这一轮）时视为 loading。
+    const deriveLogin = (previous: LibraryLoginSessionSnapshot | null): LibraryLoginSessionSnapshot | null => {
+        if (!login) return null;
+        let phase: LibraryLoginPhase = login.stage === 'session' ? 'loading' : login.stage;
+        let qrImageUrl = '';
+        let failure: LibraryLoginSessionSnapshot['failure'] = null;
+        let retryCooldownSeconds: number | null = null;
+        let selfCheck: LibraryLoginSessionSnapshot['selfCheck'] = null;
+        if (login.stage === 'session') {
+            const raw: ProviderLoginSessionSnapshot = session.getSnapshot();
+            if (raw.sessionId === login.sessionId) {
+                phase = raw.phase === 'idle' ? 'loading' : raw.phase;
+                qrImageUrl = raw.qrImageUrl;
+                failure = raw.failure;
+                retryCooldownSeconds = raw.retryCooldownSeconds;
+                selfCheck = raw.selfCheck;
+            }
+        }
+        const backend = resolveLoginBackendState(login.providerId, neteaseBackend.getHealth());
+        const base = {
+            id: login.id,
+            providerId: login.providerId,
+            phase,
+            methods: login.methods,
+            selectedMethodId: login.selectedMethodId,
+            qrImageUrl,
+            failure,
+            retryCooldownSeconds,
+            selfCheck,
+            backend,
+        };
+        const next: LibraryLoginSessionSnapshot = { ...base, copy: resolveLoginSessionCopy(base) };

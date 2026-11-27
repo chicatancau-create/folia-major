@@ -1,0 +1,97 @@
+     * onto the card this level was pushed from. */
+    to: CollectionMorphPending | null;
+    /** Every other visible card with its cover + title, captured the instant
+     * back is pressed — replayed as real-looking ghost cards that scatter
+     * outward, the reverse of the fly-in. */
+    squad: CollectionMorphSquadGhost[];
+    /** True when this back returns to the previous collection instead of home. */
+    nested: boolean;
+    /**
+     * For nested backs: the sourceKey (`item:<id>`) of the card this level was
+     * pushed FROM. The previous grid remounts underneath only AFTER back is
+     * pressed, so the destination cannot be measured at arm time — the overlay
+     * polls for this card and retargets the hero onto it once it renders.
+     * Null when no trustworthy source exists (async push whose capture was
+     * discarded): the hero falls back to the in-place shrink.
+     */
+    sourceKey: string | null;
+    armedAt: number;
+}
+
+/** 确定性抖动的输入：一次飞入里同时给位移、旋转和延迟用。 */
+export interface CollectionMorphFlyIn {
+    x: number;
+    y: number;
+    rotate: number;
+    delay: number;
+}
+
+// zIndex sits above the detail backdrop (z-[49]) so the flying elements ride in
+// front of it while the backdrop fades in underneath. It is below the detail
+// grids' own z-index (GridView z-[110] / ArtistGridView z-50) on purpose: the
+// overlay is portalled to <body> while the whole home surface sits inside the
+// home mount point's `z-10` stacking context, so the composite still paints
+// above the detail view. Raising this constant past the home mount point would
+// put the flight on top of the app chrome instead.
+export const COLLECTION_MORPH_Z_INDEX = 50;
+export const COLLECTION_MORPH_MIN_RECT_WIDTH = 48;
+export const COLLECTION_MORPH_OBSERVATION_WINDOW_MS = 450;
+// A fly-in plan auto-expires after the entrance window so a stale plan can
+// never re-trigger entrances on later grid mounts. Generous enough to cover a
+// remounting previous grid whose data restore takes a moment. Note that it only
+// bounds how long a plan may START an entrance — the overlay's own lifecycle is
+// deliberately independent of it (see CollectionMorphOverlay's finishLifecycle).
+export const COLLECTION_MORPH_PLAN_TTL_MS = 2400;
+
+/** Card frames closer than this to the viewport centre count as the hero. */
+const SQUAD_HERO_EXCLUSION_RADIUS = 100;
+
+/**
+ * 级联入场的推进距离。**刻意比视口对角线短得多。**
+ *
+ * Apple 的网格入场是「就位」，不是「从屏幕外飞进来」：短距离 + 轻微缩放 + 紧错峰，读起来是
+ * 被安排好的；把几十张卡从屏幕外甩进来则是爆炸感，而且要同时喂饱几十条长距离运动。上限 260px
+ * 同时压掉两件事：观感（不再是爆炸）和单帧成本（并发的动画量与总时长都下来了）。
+ */
+export const collectionMorphEntranceTravel = (viewport: { width: number; height: number }): number => (
+    Math.min(Math.min(viewport.width, viewport.height) * 0.32, 260)
+);
+
+/** 反向四散的推进距离：比入场略短，读作「散开并淡出」，而不是「炸出去」。 */
+export const collectionMorphScatterTravel = (viewport: { width: number; height: number }): number => (
+    Math.min(Math.min(viewport.width, viewport.height) * 0.3, 220)
+);
+
+/** 确定性的字符串种子（0..1），跨 render 稳定，所以卡片不会每次重渲染都换一个歪角。 */
+export const collectionMorphSeed = (key: string): number => {
+    let hash = 0;
+    for (let i = 0; i < key.length; i += 1) {
+        hash = (hash * 31 + key.charCodeAt(i)) >>> 0;
+    }
+    return (hash % 1000) / 1000;
+};
+
+/** 反向四散用的矩形种子：整数部分留给 rotate 的正负与档位。 */
+export const collectionMorphRectSeed = (rect: CollectionMorphRect): number => (
+    ((Math.round(rect.x) * 73856093) ^ (Math.round(rect.y) * 19349663)) >>> 0
+);
+
+/**
+ * 一张卡片推进到网格槽位所需的 transform 与错峰。
+ *
+ * 三条都是 Apple 那套「就位」的语言：
+ * - **不倾斜**：网格入场让每一格各自歪一个角度，读起来是「随机」而不是「被安排好的」；
+ * - 距离越远启动越晚（ease-out 归一化），但错峰上限收在 0.32s 内，整片网格是一起到达的；
+ * - 只留 0.04s 的确定性抖动做呼吸感，不给「机械横扫」留余地。
+ */
+export const collectionMorphFlyIn = (
+    card: { x: number; y: number },
+    origin: { x: number; y: number },
+    spacing: number,
+    reach: number,
+    seed: number,
+): CollectionMorphFlyIn => {
+    const dx = card.x - origin.x;
+    const dy = card.y - origin.y;
+    const distance = Math.hypot(dx, dy);
+    const direction = distance > 1

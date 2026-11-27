@@ -1,0 +1,90 @@
+    const cover = String(value).trim().replace('{size}', String(KUGOU_CANONICAL_COVER_SIZE));
+    if (/^\d{8,}\.(?:jpe?g|png|webp)$/i.test(cover)) {
+        return `https://c1.kgimg.com/stdmusic/${KUGOU_CANONICAL_COVER_SIZE}/${cover.slice(0, 8)}/${cover}`;
+    }
+    const secureCover = cover.startsWith('//') ? `https:${cover}` : cover.replace(/^http:/i, 'https:');
+    return getSizedCoverUrl(secureCover, KUGOU_CANONICAL_COVER_SIZE);
+};
+
+const hashOf = (raw: any): string => String(
+    valueOf(raw, 'FileHash', 'fileHash', 'hash', 'Hash', 'audio_hash', 'audioHash', 'kgHash')
+    ?? valueOf(raw?.audio_info, 'hash', 'hash_128')
+    ?? '',
+).toUpperCase();
+
+const isKugouSongPayload = (raw: any): boolean => Boolean(
+    valueOf(raw, 'FileHash', 'fileHash', 'hash', 'Hash', 'songid', 'songId', 'SongName', 'songname', 'songName', 'ori_audio_name', 'audio_name')
+    ?? valueOf(raw?.base, 'songid', 'songId', 'songname', 'songName')
+);
+
+// Finds song arrays even when KuGou wraps recommendations in several data/card envelopes.
+const songListOf = (raw: any): any[] => {
+    const queue: any[] = [dataOf(raw)];
+    const listKeys = [
+        'song_list', 'songlist', 'songList', 'songs', 'audios', 'list', 'lists', 'info', 'items',
+        'records', 'song_info', 'songInfo', 'data', 'result', 'response',
+    ];
+    const visited = new Set<object>();
+
+    while (queue.length > 0) {
+        const current = queue.shift();
+        if (Array.isArray(current)) {
+            if (current.some(isKugouSongPayload)) return current;
+            current.forEach(item => {
+                if (item && typeof item === 'object') queue.push(item);
+            });
+            continue;
+        }
+        if (!current || typeof current !== 'object' || visited.has(current)) continue;
+        visited.add(current);
+        if (isKugouSongPayload(current)) return [current];
+
+        for (const key of listKeys) {
+            const value = current[key];
+            if (Array.isArray(value)) queue.push(value);
+            else if (value && typeof value === 'object') queue.push(value);
+        }
+    }
+
+    return [];
+};
+
+const jsonData = (entries: Array<[string, unknown]>): Record<string, JsonValue> => Object.fromEntries(
+    entries.filter((entry): entry is [string, JsonValue] => (
+        entry[1] === null || ['string', 'number', 'boolean'].includes(typeof entry[1])
+    )),
+);
+
+const catalogRef = (
+    kind: ProviderCatalogRef['kind'],
+    id: unknown,
+): ProviderCatalogRef | undefined => (
+    id !== undefined && id !== null && String(id) !== ''
+        ? { providerId: 'kugou', kind, id: id as MediaId }
+        : undefined
+);
+
+const normalizeArtists = (raw: any) => {
+    const singers = valueOf(raw, 'Singers', 'singers', 'singerinfo', 'authors', 'artists');
+    const usesSingerInfo = singers === raw?.singerinfo;
+    if (Array.isArray(singers)) {
+        return singers.map((artist: any, index: number) => {
+            const base = artist?.base ?? artist;
+            const authorId = valueOf(base, 'author_id', 'authorId')
+                ?? (usesSingerInfo ? valueOf(base, 'id') : undefined);
+            return {
+                id: authorId ?? `kugou-artist-${index}`,
+                name: String(valueOf(base, 'name', 'author_name', 'singername') || ''),
+                ...(catalogRef('artist', authorId) ? { catalogRef: catalogRef('artist', authorId) } : {}),
+            };
+        }).filter(artist => artist.name);
+    }
+    const names = String(valueOf(raw, 'SingerName', 'singername', 'author_name', 'Singer') || '')
+        .split(/[、,&/]/).map(name => name.trim()).filter(Boolean);
+    return names.map((name, index) => ({ id: `kugou-artist-${index}-${name}`, name }));
+};
+
+const normalizeTimestamp = (value: unknown): number | undefined => {
+    if (value === undefined || value === null || value === '') return undefined;
+    const numeric = Number(value);
+    if (Number.isFinite(numeric)) {

@@ -1,0 +1,121 @@
+import { temperaHash01 } from './temperaRandom';
+
+// src/components/visualizer/tempera/temperaHatch.ts
+// Pure, seed-driven generators for the screentone graphic language: diagonal hatch fills,
+// hand-drawn scribble polylines and repeated decor rows. No Pixi, no Math.random.
+export interface TemperaHatchSpec {
+    /** Radians; the hatch direction inside the shape. */
+    angle: number;
+    /** Distance between two parallel strokes, in pixels. */
+    spacing: number;
+    /** Stroke width, in pixels. */
+    width: number;
+}
+
+export interface TemperaHatchLine {
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+}
+
+export interface TemperaDecorMark {
+    x: number;
+    y: number;
+    size: number;
+    rotation: number;
+}
+
+const TAU = Math.PI * 2;
+const MAX_HATCH_LINES = 320;
+
+// Picks a hatch angle/spacing/width triple from the seed; density steps stay coarse so the
+// same shape reads as one tone rather than as moiré.
+export const buildHatchSpec = (seed: number, salt: number, scale = 1): TemperaHatchSpec => {
+    const angleIndex = Math.floor(temperaHash01(seed, 1, salt) * 4);
+    const angle = [-Math.PI / 4, Math.PI / 4, -Math.PI / 3, Math.PI / 6][angleIndex] ?? Math.PI / 4;
+    const density = Math.floor(temperaHash01(seed, 2, salt) * 3);
+    const spacing = ([9, 13, 18][density] ?? 13) * scale;
+    const width = Math.max(0.8, spacing * (0.16 + temperaHash01(seed, 3, salt) * 0.14));
+    return { angle, spacing, width };
+};
+
+export const rectPolygon = (x: number, y: number, width: number, height: number): number[] => [
+    x, y,
+    x + width, y,
+    x + width, y + height,
+    x, y + height,
+];
+
+// Convex polygon approximation of a circle, so the hatch clipper can fill round windows too.
+export const circlePolygon = (cx: number, cy: number, radius: number, segments = 28): number[] => {
+    const points: number[] = [];
+    const count = Math.max(6, Math.round(segments));
+    for (let index = 0; index < count; index += 1) {
+        const angle = (index / count) * TAU;
+        points.push(cx + Math.cos(angle) * radius, cy + Math.sin(angle) * radius);
+    }
+    return points;
+};
+
+export const diamondPolygon = (cx: number, cy: number, rx: number, ry: number): number[] => [
+    cx, cy - ry,
+    cx + rx, cy,
+    cx, cy + ry,
+    cx - rx, cy,
+];
+
+// Clips an infinite line against a convex polygon by intersecting the edge half-planes;
+// returns null when the line misses the shape entirely.
+const clipToConvex = (
+    polygon: number[],
+    ax: number,
+    ay: number,
+    dx: number,
+    dy: number,
+    span: number,
+): TemperaHatchLine | null => {
+    const count = polygon.length / 2;
+    let cx = 0;
+    let cy = 0;
+    for (let index = 0; index < count; index += 1) {
+        cx += polygon[index * 2];
+        cy += polygon[index * 2 + 1];
+    }
+    cx /= count;
+    cy /= count;
+
+    let tMin = -span;
+    let tMax = span;
+    for (let index = 0; index < count; index += 1) {
+        const x0 = polygon[index * 2];
+        const y0 = polygon[index * 2 + 1];
+        const x1 = polygon[((index + 1) % count) * 2];
+        const y1 = polygon[((index + 1) % count) * 2 + 1];
+        let nx = y1 - y0;
+        let ny = -(x1 - x0);
+        // Force the normal outward by testing it against the polygon centroid.
+        if (nx * (cx - x0) + ny * (cy - y0) > 0) {
+            nx = -nx;
+            ny = -ny;
+        }
+        const denominator = nx * dx + ny * dy;
+        const numerator = nx * (ax - x0) + ny * (ay - y0);
+        if (Math.abs(denominator) < 1e-9) {
+            if (numerator > 0) return null;
+            continue;
+        }
+        const t = -numerator / denominator;
+        if (denominator > 0) tMax = Math.min(tMax, t);
+        else tMin = Math.max(tMin, t);
+        if (tMin > tMax) return null;
+    }
+    if (tMax - tMin < 0.5) return null;
+    return {
+        x1: ax + dx * tMin,
+        y1: ay + dy * tMin,
+        x2: ax + dx * tMax,
+        y2: ay + dy * tMax,
+    };
+};
+

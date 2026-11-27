@@ -1,0 +1,90 @@
+    await pressUntilPaletteOpens(page, 's');
+    await openVisualizerPicker(page);
+
+    const rows = palette(page).locator('[data-picker-mode]');
+    const modes = await rows.evaluateAll(nodes => nodes.map(node => node.getAttribute('data-picker-mode')));
+    expect(modes.length).toBeGreaterThan(2);
+
+    // 当前生效的模式带勾选标记，且只有一个。
+    await expect(palette(page).locator('[data-picker-selected="true"]')).toHaveCount(1);
+    expect(await palette(page).locator('[data-picker-selected="true"]').getAttribute('data-picker-mode')).toBe('classic');
+
+    const activeMode = () => palette(page).locator('[data-picker-active="true"]').getAttribute('data-picker-mode');
+    expect(await activeMode()).toBe(modes[0]);
+
+    // 单列列表，上下一次一行；首行再往上停在边界。
+    await page.keyboard.press('ArrowDown');
+    expect(await activeMode()).toBe(modes[1]);
+
+    await page.keyboard.press('ArrowUp');
+    expect(await activeMode()).toBe(modes[0]);
+
+    await page.keyboard.press('ArrowUp');
+    expect(await activeMode()).toBe(modes[0]);
+
+    // 走到第一个不是初始模式的行再回车，避免断言被「本来就是 classic」蒙混过去。
+    const targetIndex = modes.findIndex(mode => mode !== 'classic');
+    expect(targetIndex).toBeGreaterThanOrEqual(0);
+    for (let step = 0; step < targetIndex; step += 1) {
+        await page.keyboard.press('ArrowDown');
+    }
+    expect(await activeMode()).toBe(modes[targetIndex]);
+
+    await page.keyboard.press('Enter');
+    await expect.poll(() => readStore(page, 'visualizerMode')).toBe(modes[targetIndex]);
+});
+
+test('typing -- documents a command\'s flags, for any command that declares them', async ({ page }) => {
+    await openPlayerPage(page);
+    await pressUntilPaletteOpens(page, 's');
+
+    // The sleep timer, deliberately: it has always had flags and never had a way to discover them —
+    // it only rejected an unknown one with an error. Nothing about it is segmentation-specific.
+    // Click rather than Enter: Enter runs whatever sits at activeIndex, which is not necessarily
+    // the row just asserted to exist.
+    await paletteInput(page).fill('睡眠定时');
+    const sleepRow = palette(page).getByRole('button').filter({ hasText: '睡眠定时' }).first();
+    await expect(sleepRow).toBeVisible();
+    await sleepRow.click();
+    await paletteInput(page).fill('--');
+
+    const hints = palette(page).getByTestId('command-palette-syntax-hints');
+    await expect(hints).toBeVisible();
+    await expect(hints.locator('[data-syntax-flag]')).toHaveCount(2);
+    await expect(hints.getByText('--on', { exact: true })).toBeVisible();
+    await expect(hints.getByText('开启睡眠定时器')).toBeVisible();
+    // Aliases are listed too, so `--enable` is discoverable without guessing.
+    await expect(hints.getByText('--enable', { exact: true })).toBeVisible();
+
+    // Narrowing the draft narrows the list.
+    await paletteInput(page).fill('--of');
+    await expect(hints.locator('[data-syntax-flag]')).toHaveCount(1);
+
+    // Enter completes the highlighted flag rather than running a half-typed command.
+    await page.keyboard.press('Enter');
+    await expect(paletteInput(page)).toHaveValue('--off');
+    await expect(hints).toBeHidden();
+});
+
+test('execute mode runs a command from a single key', async ({ page }) => {
+    await openPlayerPage(page);
+    await openExecuteMode(page);
+
+    // d 是明暗切换；敲下去应立即执行并关闭面板，不需要回车。
+    const before = await readStore(page, 'isDaylight');
+    await paletteInput(page).pressSequentially('d');
+
+    await expect.poll(() => readStore(page, 'isDaylight')).not.toBe(before);
+    await expect(palette(page)).toBeHidden();
+});
+
+test('execute mode reports an unknown key instead of guessing', async ({ page }) => {
+    await openPlayerPage(page);
+    await openExecuteMode(page);
+    await paletteInput(page).pressSequentially('z');
+
+    await expect(palette(page).getByText(/没有命令使用/)).toBeVisible();
+    await expect(palette(page)).toBeVisible();
+});
+
+const readPersonalFmSelection = (page: import('@playwright/test').Page) => page.evaluate(async () => {

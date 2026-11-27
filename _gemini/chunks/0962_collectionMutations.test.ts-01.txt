@@ -1,0 +1,93 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { SongResult } from '@/types';
+import type { OmniPage } from '@/types/onlineMusic';
+import type {
+    LibraryCollectionDescriptor,
+    LocalGridViewCollectionDescriptor,
+    NavidromeGridViewCollectionDescriptor,
+    OnlineGridViewCollectionDescriptor,
+} from '@/library/core/contracts/collection';
+import type { CollectionResource } from '@/library/core/contracts/resource';
+import type { LibraryMutationPort } from '@/library/core/contracts/ports';
+import type { LibraryEntryRef } from '@/library/core/contracts/mutations';
+import {
+    createCollectionMutationController,
+    type CollectionMutationOmni,
+} from '@/library/core/services/collectionMutations';
+import { createOnlineCollectionResource } from '@/library/core/services/onlineCollectionResource';
+import { createNavidromeCollectionResource } from '@/library/core/services/navidromeCollectionResource';
+import { createStaticCollectionResource } from '@/library/core/services/staticCollectionResource';
+import { buildDuplicateOccurrences, entryKeyAt } from '@/library/core/model/collectionEntries';
+
+// test/unit/library/core/collectionMutations.test.ts
+// 变更动作层：每个来源的删条目（重复条目的语义、原始下标、过期拒绝）、重复提交只发一次、
+// 订阅切换、每日推荐的次数上限与换日期、共用的来源动作标记，以及 dispose 之后晚到的结果。
+// omni 与宿主端口都是假的；资源用真实实现（在线资源的依赖照样注入），这样权威提交也一并验证。
+
+type Deferred<T> = { promise: Promise<T>; resolve: (value: T) => void; reject: (error: unknown) => void };
+const deferred = <T,>(): Deferred<T> => {
+    let resolve!: (value: T) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+};
+const settle = async () => {
+    for (let i = 0; i < 60; i += 1) await Promise.resolve();
+};
+
+// 失败用例会把 console.error 静音，别让它漏到后面的用例。
+afterEach(() => {
+    vi.restoreAllMocks();
+});
+
+const onlineSong = (id: string): SongResult => ({
+    id,
+    name: id,
+    artists: [],
+    album: { id: 0, name: '' },
+    durationMs: 1,
+    sourceRef: { kind: 'online', providerId: 'p', mediaId: id },
+} as SongResult);
+const localSong = (songId: string): SongResult => ({
+    id: `local-${songId}`,
+    name: songId,
+    artists: [],
+    album: { id: 0, name: '' },
+    durationMs: 1,
+    isLocal: true,
+    localRef: { songId },
+    sourceRef: { kind: 'local', mediaId: songId },
+} as unknown as SongResult);
+const naviSong = (id: string): SongResult => ({
+    id,
+    name: id,
+    artists: [],
+    album: { id: 0, name: '' },
+    durationMs: 1,
+    sourceRef: { kind: 'navidrome', mediaId: id },
+} as SongResult);
+const ids = (tracks: readonly SongResult[]) => tracks.map(track => String(track.id));
+
+/** 第 index 个条目的引用（条目键按重复序号，与网格卡片 id 同格式）。 */
+const entryOf = (tracks: SongResult[], index: number): LibraryEntryRef => ({
+    entryKey: entryKeyAt(tracks, buildDuplicateOccurrences(tracks, null).occurrences, index)!,
+    track: tracks[index],
+});
+const entryIn = (resource: CollectionResource, index: number) => entryOf(resource.getSnapshot().tracks, index);
+
+const ownedPlaylist = (overrides: Partial<OnlineGridViewCollectionDescriptor> = {}): OnlineGridViewCollectionDescriptor => ({
+    source: 'online',
+    providerId: 'p',
+    id: 'pl',
+    name: 'Mine',
+    type: 'playlist',
+    creator: { id: 'u1', nickname: 'me' },
+    tracksUpdatedAt: 1000,
+    ...overrides,
+});
+const onlineAlbum: OnlineGridViewCollectionDescriptor = { source: 'online', providerId: 'p', id: 'al', name: 'Album', type: 'album' };
+const daily: OnlineGridViewCollectionDescriptor = { source: 'online', providerId: 'p', id: 'daily', name: 'Daily', type: 'daily_recommendations' };
+const localPlaylist: LocalGridViewCollectionDescriptor = {
+    source: 'local', id: 'lp', name: 'Playlist', type: 'playlist', songIds: [], playlistId: 'pl-1',
+};
+const localFolder: LocalGridViewCollectionDescriptor = { source: 'local', id: 'f', name: 'Folder', type: 'folder', songIds: [] };

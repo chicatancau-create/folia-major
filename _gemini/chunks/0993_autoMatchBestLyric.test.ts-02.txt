@@ -1,0 +1,102 @@
+            sourceRef: { kind: 'online' as const, providerId: 'qq', mediaId: 'qq-mid' },
+        };
+        const lyrics = createLyrics(true);
+
+        const result = await autoMatchBestLyric('Song Title', 'Artist Name', 200000, {
+            preferredSource: 'qq',
+            providerCandidate: {
+                providerId: 'qq',
+                song: qqSong,
+                lyricsResult: { lyrics, isPureMusic: false },
+            },
+        });
+
+        expect(result).toMatchObject({ source: 'qq', id: 201, qqMid: 'qq-mid', lyrics });
+        expect(searchQQLyricsMock).not.toHaveBeenCalled();
+        expect(fetchQQLyricsMock).not.toHaveBeenCalled();
+    });
+
+    it('bridges a KuGou baseline through a scored NetEase id before probing AMLLDB', async () => {
+        searchQQLyricsMock.mockResolvedValue([]);
+        cloudSearchMock.mockResolvedValue({ result: { songs: [{
+            id: 101,
+            name: 'Song Title',
+            dt: 200000,
+            ar: [{ id: 1, name: 'Artist Name' }],
+            al: { id: 2, name: 'Album' },
+        }] } });
+        processNeteaseLyricsMock.mockResolvedValue({
+            lyrics: createLyrics(false),
+            mainLrc: '[00:00.00]line',
+            yrcLrc: null,
+            transLrc: null,
+            isPureMusic: false,
+            chorusRanges: [],
+        });
+        fetchAmllDbLyricsMock.mockResolvedValue(createLyrics(true));
+        const kugouSong = {
+            id: 'KUGOU-HASH',
+            kgHash: 'KUGOU-HASH',
+            name: 'Song Title',
+            artists: [{ id: 1, name: 'Artist Name' }],
+            album: { id: 2, name: 'Album' },
+            durationMs: 200000,
+            sourceRef: { kind: 'online' as const, providerId: 'kugou', mediaId: 'KUGOU-HASH' },
+        };
+
+        const result = await autoMatchBestLyric('Song Title', 'Artist Name', 200000, {
+            album: 'Album',
+            providerCandidate: {
+                providerId: 'kugou',
+                song: kugouSong,
+                lyricsResult: { lyrics: createLyrics(false), isPureMusic: false },
+            },
+        });
+
+        expect(result && 'lyrics' in result ? result.source : null).toBe('amll');
+        expect(fetchAmllDbLyricsMock).toHaveBeenCalledWith('ncm', ['101']);
+        expect(fetchAmllDbLyricsMock).not.toHaveBeenCalledWith('ncm', ['KUGOU-HASH']);
+    });
+
+    it('prioritizes NetEase when perfect word-by-word match exists', async () => {
+        cloudSearchMock.mockResolvedValue({
+            result: {
+                songs: [
+                    { id: 101, name: 'Song Title', dt: 200000, ar: [{ name: 'Artist Name' }] }
+                ]
+            }
+        });
+        getLyricMock.mockResolvedValue({ lyric: '[00:00.00]test' });
+        processNeteaseLyricsMock.mockResolvedValue({
+            lyrics: createLyrics(true),
+            mainLrc: 'test',
+            yrcLrc: 'test',
+            transLrc: '',
+            isPureMusic: false
+        });
+
+        const result = await autoMatchBestLyric('Song Title', 'Artist Name', 200000, { preferredSource: 'netease' }) as any;
+        expect(result).not.toBeNull();
+        expect(result.source).toBe('netease');
+        expect(result.id).toBe(101);
+        expect(cloudSearchMock).toHaveBeenCalled();
+        expect(searchQQLyricsMock).not.toHaveBeenCalled();
+    });
+
+    it('accepts the selected NetEase lyric directly when best-lyric selection is disabled', async () => {
+        getLyricMock.mockResolvedValue({ lyric: '[00:00.00]selected' });
+        processNeteaseLyricsMock.mockResolvedValue({
+            lyrics: createLyrics(false),
+            mainLrc: 'selected',
+            yrcLrc: null,
+            transLrc: '',
+            isPureMusic: false,
+            chorusRanges: [],
+        });
+
+        const result = await autoMatchBestLyric('Correct title', 'Correct artist', 200000, {
+            album: 'Correct album',
+            metadataCandidate: { source: 'netease', songId: 987 },
+            exactMatchOnly: true,
+        }) as any;
+

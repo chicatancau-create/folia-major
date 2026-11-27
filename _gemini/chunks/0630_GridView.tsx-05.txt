@@ -1,0 +1,66 @@
+    const tracks = resourceSnapshot?.tracks ?? EMPTY_TRACKS;
+    const isOnlineResource = resource?.kind === 'online';
+    const loading = resourceSnapshot ? resourceSnapshot.status === 'idle' || resourceSnapshot.status === 'loading' : false;
+    const backgroundLoading = resourceSnapshot?.sync.status === 'syncing';
+    // 后台补齐中断时记下原因和上游 offset：界面要能说明为什么少了歌，重试要从中断处续上。
+    const backgroundLoadError = resourceSnapshot?.sync.status === 'interrupted'
+        ? { message: resourceSnapshot.sync.message, offset: resourceSnapshot.sync.offset }
+        : null;
+    // 在线集合加载失败必须和「集合确实是空的」分开显示：两者都渲染成空网格的话，
+    // provider 侧的鉴权、协议或网络故障在界面上就完全不可见。
+    // 存判别式而不是成品文案：翻译要在渲染时做，切换语言才能跟着变。
+    const loadError = resourceSnapshot?.error ?? null;
+    const collectionDetail = resourceSnapshot?.detail ?? null;
+    // 变更动作的状态（订阅、每日推荐的日期与次数、进行中标记、候选歌单）、来源分支与能力都在控制器里，
+    // 网格只订阅；按钮的可见 / 可点条件是原先 GridView 的分支布尔逐字搬过去的（见 collectionMutationCapabilities）。
+    const mutationSnapshot = useCollectionMutationSnapshot(mutations);
+    const { branches: mutationBranches, capabilities: mutationCapabilities } = mutationSnapshot;
+    const isSourceActionPending = mutationSnapshot.sourceActionPending;
+    const [removingTrackKeys, setRemovingTrackKeys] = useState<Set<string>>(() => new Set());
+    const trackRemovalTimeoutsRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+    const trackRemovalSeqRef = useRef(0);
+    // 本地排序选择跨 renderer 共用（见 useLocalTrackSortStore）。
+    const localTrackSortField = useLocalTrackSortStore(state => state.field);
+    const localTrackSortDirection = useLocalTrackSortStore(state => state.direction);
+    const handleLocalTrackSortFieldChange = useLocalTrackSortStore(state => state.setField);
+    const handleLocalTrackSortDirectionChange = useLocalTrackSortStore(state => state.setDirection);
+    const [isEditMode, setIsEditMode] = useState(false);
+    const [editableTitle, setEditableTitle] = useState(title);
+    const [isPlaylistPickerOpen, setIsPlaylistPickerOpen] = useState(false);
+    const [isCreatePlaylistOpen, setIsCreatePlaylistOpen] = useState(false);
+    const [isDeleteFolderOpen, setIsDeleteFolderOpen] = useState(false);
+    const [showCutInPanel, setShowCutInPanel] = useState(false);
+    const [showSidePanel, setShowSidePanel] = useState(false);
+    // 退场动画期间旧网格仍挂着：只有在场的那一个接键盘、筛选框和命令面板，
+    // 否则在上一个网格还没退完时按下的 Enter 会落到它身上。
+    const isPresent = useIsPresent();
+    const isActive = isInteractive && isPresent;
+    // The filter box is the command palette now; this grid only says who owns typing and where the
+    // box belongs. See useGridCommandFilter for why all three grids stopped carrying their own.
+    // 筛选词存在浏览会话里（见 useLibrarySessionQuery），换 renderer 不丢。
+    const { query: searchQuery, setQuery: setSearchQuery, port: searchQueryPort } = useLibrarySessionQuery(sessionKey);
+    const isFiltering = useGridCommandFilter({
+        isInteractive: isActive,
+        port: searchQueryPort,
+        // The box used to be an absolutely positioned child of the canvas; it still is.
+        anchorRef: containerRef,
+        reopenIfFiltered: true,
+    });
+    const deferredSearchQuery = useCommittedQuery(searchQuery);
+
+    // 删除的结果可能在网格卸载之后才回来（控制器属于集合会话，不随网格卸载）：那时什么都不用做。
+    const isMountedRef = useRef(false);
+    useEffect(() => {
+        isMountedRef.current = true;
+        return () => {
+            isMountedRef.current = false;
+        };
+    }, []);
+
+    // Keeps a successfully removed card on screen until its flip-and-fade transition finishes: the resource
+    // has already dropped it, the held presentation keeps showing the frame from before until the release.
+    const playTrackRemovalAnimation = useCallback((trackKey: string, holdToken: string) => {
+        setRemovingTrackKeys(current => new Set(current).add(trackKey));
+        const timeout = setTimeout(() => {
+            trackRemovalTimeoutsRef.current.delete(trackKey);
+            releasePresentation(holdToken);

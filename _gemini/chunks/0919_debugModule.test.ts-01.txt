@@ -1,0 +1,77 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+
+// test/unit/electron/debugModule.test.ts
+// The two halves of the debug module that have arithmetic or a filesystem in them. The wiring in
+// debugHost.cjs is left to the app - it is IPC registration and timers, and mocking Electron to
+// watch a setInterval fire proves nothing the code does not already say.
+
+const { createMemoryMonitor } = require('../../../electron/debug/memoryMonitor.cjs');
+const { createDebugLogWriter } = require('../../../electron/debug/debugLogWriter.cjs');
+const { migrateMemoryLogEnabled, readFdCounts } = require('../../../electron/debug/debugHost.cjs');
+
+/** A metrics row shaped like Electron's, sizes in KB. */
+const metric = (pid: number, type: string, workingSetMB: number, peakMB = workingSetMB, privateMB: number | null = null) => ({
+    pid,
+    type,
+    cpu: { percentCPUUsage: 1 },
+    memory: {
+        workingSetSize: workingSetMB * 1024,
+        peakWorkingSetSize: peakMB * 1024,
+        ...(privateMB === null ? {} : { privateBytes: privateMB * 1024 }),
+    },
+});
+
+describe('the memory monitor', () => {
+    it('reports the peak of the simultaneous total, never the sum of per-process peaks', () => {
+        const monitor = createMemoryMonitor();
+
+        // Two processes that each peaked at 1000MB, but never at the same moment: one was at its
+        // peak in the first sample and the other in the second. Summing their own high-water marks
+        // would claim 2000MB, a state this app was never in. That mistake is exactly the one the
+        // automix memory work spent an afternoon on.
+        monitor.sample({ metrics: [metric(1, 'Browser', 1000, 1000), metric(2, 'Tab', 100, 1000)] });
+        const second = monitor.sample({ metrics: [metric(1, 'Browser', 100, 1000), metric(2, 'Tab', 1000, 1000)] });
+
+        expect(second.peakMB).toBe(1100);
+        expect(second.totalWorkingSetMB).toBe(1100);
+        // The per-process high-water marks are still carried - they are worth reading, just not
+        // worth adding up.
+        expect(second.processes.map((row: { peakWorkingSetMB: number }) => row.peakWorkingSetMB)).toEqual([1000, 1000]);
+    });
+
+    it('tracks floor and mean across the run, and resets with it', () => {
+        const monitor = createMemoryMonitor();
+        monitor.sample({ metrics: [metric(1, 'Browser', 400)] });
+        monitor.sample({ metrics: [metric(1, 'Browser', 800)] });
+        const third = monitor.sample({ metrics: [metric(1, 'Browser', 600)] });
+
+        expect(third.floorMB).toBe(400);
+        expect(third.peakMB).toBe(800);
+        expect(third.avgMB).toBe(600);
+        expect(third.samples).toBe(3);
+
+        // Switching the monitor off and on again starts a new run; carrying the old peak forward
+        // would make the first sample of the new one report a number nothing in it produced.
+        monitor.reset();
+        const fresh = monitor.sample({ metrics: [metric(1, 'Browser', 500)] });
+        expect(fresh.peakMB).toBe(500);
+        expect(fresh.floorMB).toBe(500);
+        expect(fresh.samples).toBe(1);
+    });
+
+    it('keeps an unreported private figure as null rather than zero', () => {
+        const monitor = createMemoryMonitor();
+        // privateBytes is Windows-only in Chromium. A zero here would be read months later as "this
+        // process shares everything", which is a different and false claim.
+        const absent = monitor.sample({ metrics: [metric(1, 'Browser', 400)] });
+        expect(absent.processes[0].privateMB).toBeNull();
+        expect(absent.totalPrivateMB).toBeNull();
+
+        const present = monitor.sample({ metrics: [metric(1, 'Browser', 400, 400, 300)] });
+        expect(present.processes[0].privateMB).toBe(300);
+        expect(present.totalPrivateMB).toBe(300);
+
+        // And the total is all-or-nothing: summing only the processes that answered produces a

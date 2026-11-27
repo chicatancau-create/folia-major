@@ -1,0 +1,107 @@
+    console.warn('[AudioCache] Failed to clear cache directory', error);
+  }
+}
+
+async function ensureCoverCacheDirectory() {
+  await fsp.mkdir(getCoverCacheDirectory(), { recursive: true });
+}
+
+async function readCoverCacheEntry(cacheKey) {
+  const { dataPath, metaPath } = getCoverCachePaths(cacheKey);
+  try {
+    const [dataBuffer, rawMeta] = await Promise.all([
+      fsp.readFile(dataPath),
+      fsp.readFile(metaPath, 'utf-8').catch(() => null),
+    ]);
+    if (dataBuffer.byteLength === 0) {
+      await Promise.allSettled([fsp.rm(dataPath, { force: true }), fsp.rm(metaPath, { force: true })]);
+      return { found: false, data: null, mimeType: null };
+    }
+    try {
+      const parsedMeta = rawMeta ? JSON.parse(rawMeta) : null;
+      const validMeta = parsedMeta
+        && parsedMeta.cacheKey === cacheKey
+        && typeof parsedMeta.mimeType === 'string'
+        && parsedMeta.mimeType.startsWith('image/')
+        && parsedMeta.size === dataBuffer.byteLength;
+      if (!validMeta) throw new Error('Invalid cover cache metadata');
+      return { found: true, data: dataBuffer, mimeType: parsedMeta.mimeType };
+    } catch {
+      await Promise.allSettled([fsp.rm(dataPath, { force: true }), fsp.rm(metaPath, { force: true })]);
+      return { found: false, data: null, mimeType: null };
+    }
+  } catch {
+    return { found: false, data: null, mimeType: null };
+  }
+}
+
+async function writeCoverCacheEntry(cacheKey, data, mimeType) {
+  const { dataPath, metaPath } = getCoverCachePaths(cacheKey);
+  await ensureCoverCacheDirectory();
+  const buffer = Buffer.isBuffer(data)
+    ? data
+    : Buffer.from(data instanceof ArrayBuffer ? new Uint8Array(data) : data);
+  if (buffer.byteLength === 0) throw new Error('Cannot persist an empty cover payload');
+  if (typeof mimeType !== 'string' || !mimeType.startsWith('image/')) {
+    throw new Error('Cover cache only accepts image payloads');
+  }
+  await Promise.all([
+    fsp.writeFile(dataPath, buffer),
+    fsp.writeFile(metaPath, JSON.stringify({
+      cacheKey,
+      mimeType: mimeType || 'application/octet-stream',
+      size: buffer.byteLength,
+      updatedAt: Date.now(),
+    }), 'utf-8'),
+  ]);
+}
+
+async function removeCoverCacheEntry(cacheKey) {
+  const { dataPath, metaPath } = getCoverCachePaths(cacheKey);
+  await Promise.allSettled([fsp.rm(dataPath, { force: true }), fsp.rm(metaPath, { force: true })]);
+}
+
+async function getCoverCacheUsageBytes() {
+  try {
+    const entries = await fsp.readdir(getCoverCacheDirectory(), { withFileTypes: true });
+    let total = 0;
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.bin')) continue;
+      total += (await fsp.stat(path.join(getCoverCacheDirectory(), entry.name))).size;
+    }
+    return total;
+  } catch {
+    return 0;
+  }
+}
+
+async function clearCoverCacheDirectory() {
+  try {
+    await fsp.rm(getCoverCacheDirectory(), { recursive: true, force: true });
+  } catch (error) {
+    console.warn('[CoverCache] Failed to clear cache directory', error);
+  }
+}
+
+const { createNetworkRecorder } = require('./networkRecorder.cjs');
+const { createNeteaseBackend } = require('./neteaseBackend.cjs');
+const { createQqBackend } = require('./qqBackend.cjs');
+const { registerLoginBackendIpc } = require('./loginBackendIpc.cjs');
+
+// 内嵌后端（网易、QQ）的出站连接记录：要在任何后端发出请求之前开始订阅。
+const networkRecorder = createNetworkRecorder();
+networkRecorder.start();
+
+function broadcastToWindows(channel, payload) {
+  BrowserWindow.getAllWindows().forEach((win) => {
+    if (!win.isDestroyed()) {
+      win.webContents.send(channel, payload);
+    }
+  });
+}
+
+// 必须在任何代码 require 网易上游之前创建：它先准备匿名 token 文件、替换上游模块，再加载上游（见 neteaseBackend.cjs）。
+// 拉起本身（网络请求）在 app ready 之后由 start() 进行。
+const neteaseBackend = createNeteaseBackend({ broadcast: broadcastToWindows, networkRecorder });
+
+// Runs @yakult-green-tea/qq-music-api in-process. Device identifiers remain in their existing file;

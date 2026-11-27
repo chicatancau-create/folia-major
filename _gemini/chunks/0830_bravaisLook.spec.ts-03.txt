@@ -1,0 +1,61 @@
+        await expect(stage(page)).toHaveAttribute('data-bravais-look', 'solid');
+        await expect(stage(page)).not.toHaveClass(/is-see-through/);
+        await expect(plates(page)).toHaveCount(0);
+        await expect.poll(() => windowsPerRenderedBlock(page)).toEqual([0]);
+        await expect(page.locator('.bravais-tile[data-bravais-see-through], .bravais-tile[data-bravais-kind="window"]')).toHaveCount(0);
+        expect(await stage(page).evaluate(element => getComputedStyle(element).backgroundImage)).toContain('radial-gradient');
+        // 窗数动作只在部分透明时可用；循环档位从实色进到部分透明。
+        await expect.poll(() => chromeAvailable(page)).toContain('wall-look');
+        expect(await chromeAvailable(page)).not.toContain('more-windows');
+        expect(await runChrome(page, 'wall-look')).toBe(true);
+        await expect(stage(page)).toHaveAttribute('data-bravais-look', 'partial');
+        await expect.poll(() => windowsPerRenderedBlock(page)).toEqual([3]);
+    });
+});
+
+test.describe('[bravais] see-through wall', () => {
+    test.beforeEach(async ({ mount, page }) => {
+        await mountBravais(mount, page);
+    });
+
+    test('the partial look inserts three windows per block that cannot be focused', async ({ page }) => {
+        await expect(stage(page)).toHaveAttribute('data-bravais-look', 'partial');
+        await expect(stage(page)).toHaveClass(/is-see-through/);
+        expect(await stage(page).evaluate(element => getComputedStyle(element).backgroundImage)).toBe('none');
+        // 墙面的颗粒噪点（全屏 ::after）不画：否则它压在窗上，等于给下面的 visualizer 蒙一层噪点。
+        expect(await noiseOverlay(page)).toBe('none');
+        await expect.poll(() => windowsPerRenderedBlock(page)).toEqual([3]);
+        // 底板：每个已挂载的块一张 SVG（evenodd 路径 = 外框减去 3 个窗洞），在世界层里、磁贴之前；整个 stage 没有 CSS 遮罩。
+        await expect(plates(page).first()).toBeAttached();
+        const plateShape = await page.evaluate(() => {
+            const all = [...document.querySelectorAll<SVGSVGElement>('[data-bravais-plate-block]')];
+            return {
+                holes: [...new Set(all.map(svg => svg.dataset.bravaisPlateHoles))],
+                subpaths: [...new Set(all.map(svg => svg.querySelector('path')!.getAttribute('d')!.match(/M/g)!.length))],
+                fillRule: getComputedStyle(all[0].querySelector('path')!).fillRule,
+                beforeTiles: all.every(svg => svg.parentElement!.classList.contains('lattice-world')
+                    && !svg.previousElementSibling?.classList.contains('bravais-tile')),
+                masked: [...document.querySelectorAll('[data-library-stage="bravais"], [data-library-stage="bravais"] *')]
+                    .filter(element => getComputedStyle(element).maskImage !== 'none').length,
+            };
+        });
+        expect(plateShape).toEqual({ holes: ['3'], subpaths: [4], fillRule: 'evenodd', beforeTiles: true, masked: 0 });
+        await expect(page.locator('.bravais-tile[data-bravais-kind="window"][data-library-card]')).toHaveCount(0);
+
+        // 点窗：不聚焦、不展开、不打开下一层。
+        const windowSlot = await visibleSlot(page, '.bravais-tile[data-bravais-kind="window"]');
+        expect(windowSlot).not.toBeNull();
+        await tile(page, windowSlot!).locator('article').click();
+        await expect(page.locator('[data-bravais-focused]')).toHaveCount(0);
+        await expect(stage(page)).toHaveAttribute('data-bravais-layer', 'home:playlist');
+
+        // 方向键在墙上走，永远不落在窗上。
+        await page.locator('.bravais-field').focus();
+        for (const key of ['ArrowRight', 'ArrowRight', 'ArrowDown', 'ArrowLeft', 'ArrowDown', 'ArrowRight', 'ArrowUp', 'ArrowRight']) {
+            await page.keyboard.press(key);
+            await expect(page.locator('[data-bravais-focused]')).toHaveCount(1);
+            await expect(page.locator('[data-bravais-focused]')).not.toHaveAttribute('data-bravais-kind', 'window');
+        }
+    });
+
+    test('chrome actions step the windows and cycle solid, partial and clear', async ({ page }) => {

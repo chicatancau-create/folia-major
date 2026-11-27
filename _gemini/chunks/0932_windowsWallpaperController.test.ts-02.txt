@@ -1,0 +1,103 @@
+    spawnFn: overrides.spawnFn ?? ((cmd: string, args: string[], opts: { stdio: string[] }) => {
+      void cmd;
+      void opts;
+      const child = createFakeChild();
+      children.push(child);
+      spawnArgs.push(args);
+      return child;
+    }),
+  });
+  return { controller, children, spawnArgs, store, onDegrade, onReattachNeeded };
+}
+
+describe('parseHelperEventLine', () => {
+  it('parses well-formed helper events', () => {
+    expect(parseHelperEventLine('{"event":"attached","hwnd":1,"workerw":2,"mode":"classic"}')).toEqual({
+      event: 'attached',
+      hwnd: 1,
+      workerw: 2,
+      mode: 'classic',
+    });
+    expect(parseHelperEventLine('{"event":"heartbeat"}')).toEqual({ event: 'heartbeat' });
+  });
+
+  it('returns null for malformed or non-event lines', () => {
+    expect(parseHelperEventLine('not json')).toBeNull();
+    expect(parseHelperEventLine('{"nope":1}')).toBeNull();
+    expect(parseHelperEventLine('')).toBeNull();
+    expect(parseHelperEventLine(null)).toBeNull();
+    expect(parseHelperEventLine(42)).toBeNull();
+  });
+});
+
+describe('attach lifecycle', () => {
+  it('spawns the helper with the parsed hwnd and default-on flags', () => {
+    const { controller, spawnArgs } = createHarness();
+    expect(controller.attach()).toBe('spawned');
+    expect(spawnArgs[0]).toEqual(['attach', '--hwnd', '1234', '--forward-mouse', '--zguard']);
+  });
+
+  it('passes --forward-mouse / --zguard only when enabled in the store', () => {
+    const { controller, spawnArgs } = createHarness({
+      store: createFakeStore({
+        [WALLPAPER_MODE_SETTING_KEY]: true,
+        wallpaper_forward_mouse: false,
+        wallpaper_zguard: true,
+      }),
+    });
+    controller.attach();
+    expect(spawnArgs[0]).toContain('--zguard');
+    expect(spawnArgs[0]).not.toContain('--forward-mouse');
+  });
+
+  it('reports missing helper without spawning', () => {
+    const { controller, children } = createHarness({ helperPath: () => null });
+    expect(controller.attach()).toBe('missing');
+    expect(children).toHaveLength(0);
+  });
+
+  it('marks itself attached on the attached event', () => {
+    const { controller, children } = createHarness();
+    controller.attach();
+    children[0].writeStdout('{"event":"attached","hwnd":1234,"workerw":9,"mode":"raised"}\n');
+    expect(controller.isAttached()).toBe(true);
+  });
+
+  it('feeds partial stdout chunks through the JSONL splitter', () => {
+    const { controller, children } = createHarness();
+    controller.attach();
+    // One event split across two chunks, followed by a non-event line to ignore.
+    children[0].writeStdout('{"event":"atta');
+    children[0].writeStdout('ched","mode":"classic"}\ngarbage\n');
+    expect(controller.isAttached()).toBe(true);
+  });
+
+  it('refuses to attach when wallpaper_mode is not enabled', () => {
+    const { controller, children } = createHarness({
+      store: createFakeStore({ [WALLPAPER_MODE_SETTING_KEY]: false }),
+    });
+    expect(controller.attach()).toBe('disabled');
+    expect(children).toHaveLength(0);
+  });
+
+  it('detach writes the detach command and forgets the process', () => {
+    const { controller, children } = createHarness();
+    controller.attach();
+    children[0].writeStdout('{"event":"attached"}\n');
+    controller.detach();
+    expect(children[0].stdinWrites.join('')).toContain('detach');
+    expect(controller.isAttached()).toBe(false);
+  });
+
+  it('detach during an unconfirmed spawn resets the attach latch (re-enable still works)', () => {
+    const { controller, children } = createHarness();
+    controller.attach();
+    // Detach races the helper before it emitted `attached` (e.g. the user toggles the mode
+    // off within the probe window): the latch must not stay stuck or every future attach()
+    // would be a silent 'already'.
+    controller.detach();
+    expect(controller.attach()).toBe('spawned');
+    expect(children).toHaveLength(2);
+  });
+
+  it('stdout from a superseded child is ignored (no false failure accounting)', () => {

@@ -1,0 +1,84 @@
+        || Boolean(onlineLyricsState?.hasOnlineOverride);
+    if (preferredCachedLyrics && (hasAuthoritativeLyricsSelection || !initialSettingsLyricSettings.autoUseBestLyric)) {
+        const cachedText = preferredCachedLyrics.lines.map(line => line.fullText).join('\n');
+        onPureMusicChange?.(resolveOnlineLyricsPureMusic(onlineLyricsState, cachedText));
+        onLyrics(preferredCachedLyrics);
+        onDone();
+        return;
+    }
+
+    if (prefetched?.lyricRaw?.isPureMusic && !prefetched.lyrics
+        && (hasAuthoritativeLyricsSelection || !initialSettingsLyricSettings.autoUseBestLyric)) {
+        onPureMusicChange?.(true);
+        onLyrics(null);
+        onDone();
+        return;
+    }
+
+    if (prefetched?.lyrics) {
+        const preferredPrefetchedLyrics = resolveOnlineLyrics(onlineLyricsState, prefetched.lyrics);
+        const effectiveLyrics = preferredPrefetchedLyrics ?? prefetched.lyrics;
+
+  const settingsLyricSettings = useLyricSettingsStore.getState();
+        const shouldAutoMatch = settingsLyricSettings.autoUseBestLyric && !onlineLyricsState?.hasOnlineOverride;
+
+        if (!shouldAutoMatch) {
+            const effectiveText = effectiveLyrics?.lines.map(line => line.fullText).join('\n') ?? '';
+            onPureMusicChange?.(
+                onlineLyricsState?.lyricsSource === 'online' && typeof onlineLyricsState.matchedIsPureMusic === 'boolean'
+                    ? onlineLyricsState.matchedIsPureMusic
+                    : (prefetched.lyricRaw?.isPureMusic || isPureMusicLyricText(effectiveText) || isPureMusicLyricText(prefetched.lyricRaw?.mainLrc))
+            );
+            onLyrics(effectiveLyrics);
+            saveToCache(lyricCacheKey, prefetched.lyrics);
+            saveLyricCacheSongMetadata(song);
+            onDone();
+            return;
+        }
+    }
+
+    const processed = prefetched?.lyrics
+        ? {
+            mainLrc: prefetched.lyricRaw?.mainLrc ?? null,
+            yrcLrc: prefetched.lyricRaw?.yrcLrc ?? null,
+            transLrc: prefetched.lyricRaw?.transLrc ?? null,
+            isPureMusic: prefetched.lyricRaw?.isPureMusic ?? false,
+            lyrics: prefetched.lyrics,
+            chorusRanges: [],
+          }
+        : await (async () => {
+            const result = await omni.getLyrics(song, { userId });
+            return {
+                mainLrc: result.mainText ?? null,
+                yrcLrc: result.wordByWordText ?? null,
+                transLrc: result.translationText ?? null,
+                isPureMusic: result.isPureMusic,
+                lyrics: result.lyrics,
+                chorusRanges: result.chorusRanges || [],
+            };
+        })();
+    const parsedLyrics = processed.lyrics;
+
+    if (!isCurrent()) return;
+
+    let resolvedLyrics = resolveOnlineLyrics(onlineLyricsState, parsedLyrics);
+    let finalState = onlineLyricsState;
+
+  const settingsLyricSettings = useLyricSettingsStore.getState();
+    const shouldAutoMatch = settingsLyricSettings.autoUseBestLyric && !onlineLyricsState?.hasOnlineOverride;
+
+    if (shouldAutoMatch) {
+        // The lyrics in hand are already displayable, so hand them over and report done BEFORE the
+        // search below. `onDone` is what releases the audio: playback waits on it, and this search
+        // asks every provider for a better lyric file - seconds when it finds none, which is
+        // exactly what an instrumental interlude does. Holding the audio for an OPTIONAL upgrade
+        // is what turned a song change into several seconds of silence, and with blended changes
+        // the outgoing track has already ended by then, so the silence is all the listener gets.
+        // A better match, if one turns up, replaces these below.
+        if (resolvedLyrics) onLyrics(resolvedLyrics);
+        onDone();
+
+        try {
+            onAutoMatchStart?.();
+            const metadata = getProviderSongMetadata(song);
+            const artistName = metadata.artists.map(a => a.name).join(', ');

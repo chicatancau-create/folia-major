@@ -1,0 +1,46 @@
+ * being the right SIZE is not the same as being right. This is the check that was missing.
+ */
+const playable = (bytes: Buffer): string => {
+    const declared = bytes.readUInt32LE(40);
+    const actual = bytes.length - 44;
+    let peak = 0;
+    for (let i = 44; i + 1 < bytes.length; i += 2) peak = Math.max(peak, Math.abs(bytes.readInt16LE(i)));
+    if (declared !== actual) return `BROKEN: header says ${declared} bytes, file holds ${actual}`;
+    if (peak === 0) return 'BROKEN: silent';
+    return `ok, peak ${(peak / 32767).toFixed(2)}`;
+};
+
+const outDir = process.argv[2] ?? '.';
+mkdirSync(outDir, { recursive: true });
+const source = kit();
+
+// The control. Without a do-nothing arm the four strengths can be ranked against each other but
+// not priced against leaving the transition alone - see the round-ten verdict.
+const control = wav(source);
+writeFileSync(join(outDir, `expansion-${BPM}bpm-00-control.wav`), control);
+console.log(`control @ ${BPM} BPM : ${TOTAL.toFixed(2)}s, swap at ${SWAP.toFixed(2)}s - ${playable(control)}`);
+
+for (const intensity of [0.25, 0.5, 0.75, 1]) {
+    const plan = planExpansion(intensity, SWAP, BAR, TOTAL);
+    if (!plan) {
+        console.log(`${String(intensity * 100).padStart(3)}%               : no room`);
+        continue;
+    }
+    const [built] = renderExpansion([source], plan, RATE);
+    // Same substitution the session does: the stem the build took over is silenced across
+    // [from, to) and the rendered material plays there instead.
+    const mixed = Float32Array.from(source);
+    const from = Math.round(plan.from * RATE);
+    for (let i = 0; i < built.length && from + i < mixed.length; i += 1) mixed[from + i] = built[i];
+
+    const name = `expansion-${BPM}bpm-${String(Math.round(intensity * 100)).padStart(2, '0')}.wav`;
+    const bytes = wav(mixed);
+    writeFileSync(join(outDir, name), bytes);
+    // The shortest slice, printed, because it is the quantity being judged and it is not in
+    // `plan.reason` - which counts levels and repeats and says nothing about how long one is.
+    const shortest = Math.min(...plan.repeats.map(repeat => repeat.length));
+    console.log(
+        `${String(Math.round(intensity * 100)).padStart(3)}% ${name} : ${plan.reason}`
+        + `, shortest slice ${(shortest * 1000).toFixed(0)}ms - ${playable(bytes)}`,
+    );
+}

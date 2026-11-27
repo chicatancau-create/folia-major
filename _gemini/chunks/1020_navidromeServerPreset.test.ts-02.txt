@@ -1,0 +1,86 @@
+        stubPresetResponse(PRESET);
+        const { service, preset } = await loadModules();
+        await preset.applyNavidromeServerPreset();
+        service.clearNavidromeConfig();
+        service.dismissNavidromeServerPreset();
+
+        await expect(preset.applyNavidromeServerPreset()).resolves.toBe('skipped');
+        expect(service.getNavidromeConfig()).toBeNull();
+
+        await expect(preset.restoreNavidromeServerPreset()).resolves.toMatchObject({ username: 'family' });
+        expect(service.getNavidromeConfigOrigin()).toBe('server');
+        expect(service.isNavidromeServerPresetDismissed()).toBe(false);
+    });
+
+    it('a programmatic clear without dismissing lets the preset come back', async () => {
+        stubPresetResponse(PRESET);
+        const { service, preset } = await loadModules();
+        await preset.applyNavidromeServerPreset();
+        service.clearNavidromeConfig();
+
+        await expect(preset.applyNavidromeServerPreset()).resolves.toBe('applied');
+    });
+
+    it('boot turns Navidrome on for a first-time browser', async () => {
+        stubPresetResponse(PRESET);
+        const { service, preset } = await loadModules();
+
+        await expect(preset.bootNavidromeServerPreset()).resolves.toBe('applied');
+        expect(service.isNavidromeEnabled()).toBe(true);
+    });
+
+    it('boot keeps an explicit off switch', async () => {
+        stubPresetResponse(PRESET);
+        const { service, preset } = await loadModules();
+        service.setNavidromeEnabled(false);
+
+        await expect(preset.bootNavidromeServerPreset()).resolves.toBe('applied');
+        expect(service.isNavidromeEnabled()).toBe(false);
+    });
+
+    it('boot gives up after the timeout and leaves storage alone', async () => {
+        vi.useFakeTimers();
+        vi.stubGlobal('fetch', vi.fn((_url: string, init?: RequestInit) => new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+        })));
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const { service, preset } = await loadModules();
+
+        const pending = preset.bootNavidromeServerPreset();
+        await vi.advanceTimersByTimeAsync(preset.NAVIDROME_PRESET_BOOT_TIMEOUT_MS);
+        await expect(pending).resolves.toBe('skipped');
+        expect(service.getNavidromeConfig()).toBeNull();
+        vi.useRealTimers();
+    });
+
+    it('the boot deadline does not abort the shared request', async () => {
+        vi.useFakeTimers();
+        let respond: (value: unknown) => void = () => {};
+        vi.stubGlobal('fetch', vi.fn(() => new Promise((resolve) => { respond = resolve; })));
+        const { preset } = await loadModules();
+
+        const boot = preset.bootNavidromeServerPreset();
+        await vi.advanceTimersByTimeAsync(preset.NAVIDROME_PRESET_BOOT_TIMEOUT_MS);
+        await expect(boot).resolves.toBe('skipped');
+
+        const later = preset.fetchNavidromeServerPreset();
+        respond({ ok: true, json: async () => PRESET });
+        await expect(later).resolves.toMatchObject({ username: 'family' });
+    });
+
+    it('re-marks a hand-entered copy of the preset as server-owned, ignoring URL spelling', async () => {
+        stubPresetResponse(PRESET);
+        const { service, preset } = await loadModules();
+        const typed = { serverUrl: 'HTTP://NAS:4533//', username: 'family', passwordHash: 'pw1' };
+        service.saveNavidromeConfig(typed);
+
+        await expect(preset.markNavidromeConfigAsPresetIfMatching(typed)).resolves.toBe(true);
+        expect(service.getNavidromeConfigOrigin()).toBe('server');
+    });
+
+    it('leaves a different hand-entered account as manual', async () => {
+        stubPresetResponse(PRESET);
+        const { service, preset } = await loadModules();
+        const typed = { serverUrl: 'http://nas:4533', username: 'me', passwordHash: 'pw1' };
+        service.saveNavidromeConfig(typed);
+

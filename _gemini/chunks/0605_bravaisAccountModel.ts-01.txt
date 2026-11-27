@@ -1,0 +1,105 @@
+import type { TFunction } from 'i18next';
+import type { OnlineProviderId, ProviderAccountSummary } from '../../../types/onlineMusic';
+import type {
+    LibraryAccountLogoutState,
+    LibraryLoginPhase,
+    LibraryProviderSwitchReason,
+    LoginSelfCheckItem,
+} from '../../core/contracts/account';
+import type {
+    LibraryLoginSelfCheckView,
+    LibraryLoginView,
+    LibraryProviderSwitchView,
+} from '../../core/bindings/useLibraryAccount';
+import { canLogoutProvider, isAwaitingLoginMethod, resolveProviderSelectLabel } from '../../core/model/accountRules';
+import { canSwitchToProviderDirectly } from '../../core/model/onlineProviderAccountView';
+import { translateHomeMessage } from '../../core/model/homeSources';
+
+// src/library/suites/bravais/bravaisAccountModel.ts
+// B10 账户（设计稿 §10.7）的纯投影：
+// - 缝里的表单态：登录态（二维码 / 选登录方式 / 后端故障、状态行、重试 / 重启 / 关闭、失败帮助）与确认态（切换 / 取消），
+//   由 account surface 从账户 controller 的已翻译视图投影出来，交给 stage 画；
+// - 首页在线页签窄缝里的平台切换（account-select / account-logout）的行：当前标记、账户状态、选它会做什么、能不能登出。
+// 这里只有数据（已翻译的文案与判定），回调另给；规则都来自 core/model/accountRules，与 grid 的弹窗 / 切换器一致。
+
+// ─── 表单态：登录 ──────────────────────────────────────────────────────
+
+/** 二维码位上画什么：二维码、还在要码、选方式的占位（不要码）、后端故障的原因（取代二维码）。 */
+export type BravaisLoginQr =
+    | { kind: 'image'; url: string }
+    | { kind: 'loading' }
+    | { kind: 'choose-method'; text: string }
+    | { kind: 'backend-failure'; title: string; detail: string | null };
+
+export type BravaisLoginMethodOption = { id: string; label: string; iconKey: string; selected: boolean };
+
+/** 自检的一项：失败 / 提示项的文字带上错误码与域名，悬停提示是完整内容（与 grid 的自检摘要同一取法）。 */
+export type BravaisLoginSelfCheckItem = {
+    id: LoginSelfCheckItem['id'];
+    state: LoginSelfCheckItem['state'];
+    text: string;
+    title: string;
+};
+
+/**
+ * 失败后的自检：running 时 summary 是「正在检查」，自检本身出错时是出错说明，跑完是结论（卡在哪一层、该怎么做）；
+ * 代理提示与逐项结果只在跑完时有。
+ */
+export type BravaisLoginSelfCheck = {
+    state: 'running' | 'failed' | 'done';
+    title: string;
+    summary: string;
+    proxyNote: string | null;
+    items: readonly BravaisLoginSelfCheckItem[];
+};
+
+/**
+ * 失败帮助（account-login-diagnostics）：按用户该做的顺序——简单办法（重启；换网络再重启）→ 自检结论 →
+ * 收在「还是不行？」下面的诊断与反馈（escalation 的 label 是展开项的文字，prompt 是展开后的那句提示，
+ * 扫过码才过期时单独一句）。
+ */
+export type BravaisLoginFailureHelp = {
+    tips: { title: string; items: readonly string[] };
+    selfCheck: BravaisLoginSelfCheck | null;
+    /** elsewhere 非 null 时不给去 GitHub 反馈的按钮（网页版部署问题、非官方构建），prompt 已是这句。 */
+    escalation: { label: string; prompt: string; elsewhere: string | null };
+};
+
+export type BravaisLoginForm = {
+    kind: 'login';
+    providerId: OnlineProviderId;
+    /** 会话代次：诊断复制的反馈只属于这一轮。 */
+    sessionId: number;
+    phase: LibraryLoginPhase;
+    title: string;
+    note: string;
+    /** 状态行；选方式的第一步与后端故障时为 null。 */
+    status: string | null;
+    tone: 'normal' | 'success' | 'error';
+    qr: BravaisLoginQr;
+    /** provider 声明了多种方式（QQ 两步式）；current 是已选方式的说明，还没选时为 null。 */
+    methods: { title: string; hint: string; current: string | null; options: readonly BravaisLoginMethodOption[] } | null;
+    /**
+     * 重试：过期 / 失败、不在选方式的第一步、后端没有故障时出现；后端要求冷却时按钮在但禁用，并显示秒数
+     * （retryCooldownSeconds，按失败那一刻算，与状态行一致；冷却结束时快照清掉它，按钮随之可用）。
+     */
+    retry: { label: string; disabled: boolean; cooldownSeconds: number | null } | null;
+    /** 网易本地后端故障时的重启（account-backend-restart 声明了才有）；重启中禁用。 */
+    restart: { label: string; restarting: boolean } | null;
+    /**
+     * 失败后的帮助（account-login-diagnostics 声明了、且视图给了 failureTips / diagnosticsPrompt 才有——什么时候给由
+     * core 的 canShowLoginDiagnostics 决定，不按 provider 判断；后端没拉起来时也给）。
+     */
+    failureHelp: BravaisLoginFailureHelp | null;
+    closeLabel: string;
+};
+
+export type BravaisLoginFeatures = {
+    diagnostics: boolean;
+    backendRestart: boolean;
+};
+
+/** 状态行的语气：扫码确认是成功；失败（error，或扫过码之后过期）是错误。 */
+const resolveLoginTone = (view: LibraryLoginView): BravaisLoginForm['tone'] => {
+    const { phase, failure } = view.session;
+    if (phase === 'confirmed') return 'success';

@@ -1,0 +1,100 @@
+            method: isMethod,
+            type: squash(isMethod ? rest : rest.replace(/^:\s*/, '')),
+            doc: doc.join('\n\n'),
+        });
+        doc = [];
+    }
+    return members;
+};
+
+/*
+ * Reads the contract into sections of declarations. Declarations before the
+ * first `// ----` marker land in a 'Basics' section.
+ */
+export const parseContract = (text) => {
+    const sections = [{ title: 'Basics', items: [] }];
+    let i = 0;
+    let doc = [];
+    while (i < text.length) {
+        if (text[i] === '\n' && /^\n[ \t]*\n/.test(text.slice(i))) doc = [];
+        if (/\s/.test(text[i])) {
+            i += 1;
+            continue;
+        }
+        const marker = /^\/\/ -{8,} (.+)$/m.exec(text.slice(i, text.indexOf('\n', i) === -1 ? undefined : text.indexOf('\n', i)));
+        if (marker && text.startsWith('// --', i)) {
+            sections.push({ title: marker[1].trim(), items: [] });
+            i = text.indexOf('\n', i);
+            doc = [];
+            continue;
+        }
+        if (text.startsWith('/*', i) || text.startsWith('//', i)) {
+            const end = skipCommentOrString(text, i);
+            doc.push(cleanComment(text.slice(i, end)));
+            i = end;
+            continue;
+        }
+        const head = /^export (interface|type|const) ([A-Za-z_$][\w$]*)/.exec(text.slice(i, i + 200));
+        if (!head) {
+            const lineEnd = text.indexOf('\n', i);
+            i = lineEnd === -1 ? text.length : lineEnd;
+            doc = [];
+            continue;
+        }
+        const [, kind, name] = head;
+        const section = sections[sections.length - 1];
+        const description = doc.join('\n\n');
+        doc = [];
+        if (kind === 'interface') {
+            const open = text.indexOf('{', i);
+            const header = squash(text.slice(i + 'export interface '.length, open));
+            const close = findAtDepthZero(text, open + 1, ['}']);
+            section.items.push({ kind, name, header, doc: description, members: parseMembers(text.slice(open + 1, close)) });
+            i = close + 1;
+        } else {
+            const end = findAtDepthZero(text, i, [';']);
+            const source = text.slice(i + 'export '.length, end).trim();
+            section.items.push({ kind, name, source: kind === 'type' ? squash(source) : source, doc: description });
+            i = end + 1;
+        }
+    }
+    return sections.filter((section) => section.items.length > 0);
+};
+
+// ---------------------------------------------------------------- rendering
+
+// Contract section → reference heading, lookup order, and a short orientation.
+const SECTION_INFO = {
+    'Client API': {
+        order: 1,
+        title: '客户端入口',
+        intro: '模组的 `client` 入口默认导出 `activate(folium)`，参数就是 [FoliumClientApi](#foliumclientapi)，所有能力都从这里取。',
+    },
+    'Registry definitions': {
+        order: 2,
+        title: '注册表与条目',
+        intro: '`folium.registries.<名称>.register(def)` 返回 [FoliumRegistryHandle](#foliumregistryhandle)。条目 id 由宿主加上命名空间成为 `<modid>:<id>`；模组停用时宿主自动撤下它注册的一切。',
+    },
+    'Host containers': {
+        order: 3,
+        title: '宿主容器与上下文',
+        intro: '界面类条目都是 `mount(container, ctx) => dispose?`：宿主创建并回收容器，通过 `ctx` 提供时钟、主题、设置、音频等只读信息与订阅。',
+    },
+    Events: {
+        order: 4,
+        title: '事件',
+        intro: '`folium.events.on(type, handler, { priority })`。通知只读、事后发出；钩子让处理器依次修改同一个事件对象。`omni.*` 需要选用实验接口 `omni.hooks`。',
+    },
+    Services: {
+        order: 5,
+        title: '服务',
+        intro: '`folium.playback` / `folium.ui` / `folium.net`。标注需要权限的方法未在 `mod.json` 声明对应权限时抛 `permission-denied:<权限>`；导出窗口里调用会抛 `*-unavailable-in-export-context`（`ui.icon` 除外）。',
+    },
+    'Shared helpers': {
+        order: 6,
+        title: '共享工具',
+        intro: '`folium.lyrics` 与 `folium.theme`：内置歌词动画使用的同一批函数，主窗口与导出窗口都可用。`folium.lyrics.parse`（1.4）是唯一的异步方法，走本地歌词文件的解析流程。',
+    },
+    Parameters: {
+        order: 7,
+        title: '参数 schema',

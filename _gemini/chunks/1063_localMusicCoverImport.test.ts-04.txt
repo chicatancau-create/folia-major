@@ -1,0 +1,88 @@
+            cover: new Blob(['retry-cover'], { type: 'image/png' }),
+            coverAssetId: assetId,
+        });
+
+        await resyncFolder('Music');
+        const [hydratedSong] = await waitForHydratedSave(1);
+
+        expect(parseEmbeddedMetadataAsync).toHaveBeenCalledOnce();
+        expect(hydratedSong.localCoverAssetId).toBe(assetId);
+        expect(hydratedSong.localCoverNeedsAssetMigration).toBeUndefined();
+        expect(hydratedSong.embeddedMetadataVersion).toBe(EMBEDDED_METADATA_VERSION);
+    });
+
+    it('re-parses embedded covers when a previously indexed folder cover is removed', async () => {
+        const handle = createLibrary(false);
+        const existingSongs: LocalSong[] = ['01 First.mp3', '02 Second.mp3'].map((fileName, index) => ({
+            id: `existing-${index}`,
+            fileName,
+            filePath: `Music/Album/${fileName}`,
+            folderName: 'Music/Album',
+            title: fileName,
+            titleOrigin: 'import',
+            importedMetadata: { title: fileName, titleSource: 'filename', artistNames: [] },
+            duration: 1,
+            fileSize: 5,
+            fileLastModified: 1000,
+            fileSignature: `Music/Album/${fileName}::5::1000`,
+            mimeType: 'audio/mpeg',
+            addedAt: 1,
+            embeddedMetadataVersion: EMBEDDED_METADATA_VERSION,
+            localCoverAssetId: `sha256:${'a'.repeat(64)}`,
+            localCoverSource: 'folder',
+        }));
+        const previousSnapshot: LocalLibrarySnapshot = {
+            rootFolderName: 'Music',
+            scannedAt: 1,
+            tree: {
+                name: 'Music',
+                relativePath: 'Music',
+                hash: 'old-root',
+                files: [],
+                children: [{
+                    name: 'Album',
+                    relativePath: 'Music/Album',
+                    hash: 'old-album',
+                    files: [
+                        ...existingSongs.map(song => ({
+                            name: song.fileName,
+                            relativePath: song.filePath,
+                            kind: 'audio' as const,
+                            size: 5,
+                            lastModified: 1000,
+                            signature: song.fileSignature!,
+                        })),
+                        {
+                            name: 'cover.jpg',
+                            relativePath: 'Music/Album/cover.jpg',
+                            kind: 'cover' as const,
+                            size: 12,
+                            lastModified: 1000,
+                            signature: 'Music/Album/cover.jpg::12::1000',
+                        },
+                    ],
+                    children: [],
+                }],
+            },
+        };
+        vi.mocked(getDirHandles).mockResolvedValue({ Music: handle as unknown as FileSystemDirectoryHandle });
+        vi.mocked(getLocalSongs).mockResolvedValue(existingSongs);
+        vi.mocked(getLocalLibrarySnapshot).mockResolvedValue(previousSnapshot);
+        vi.mocked(parseEmbeddedMetadataAsync).mockImplementation(async (file, includeCover) => ({
+            duration: 1,
+            cover: includeCover ? new Blob([file.name], { type: 'image/png' }) : undefined,
+            coverAssetId: includeCover ? `sha256:${file.name.startsWith('01') ? '4'.repeat(64) : '5'.repeat(64)}` : undefined,
+        }));
+
+        await resyncFolder('Music');
+        const hydratedSongs = await waitForHydratedSave(2);
+
+        expect(vi.mocked(parseEmbeddedMetadataAsync).mock.calls.every(([, includeCover]) => includeCover === true)).toBe(true);
+        expect(hydratedSongs.every(song => song.localCoverSource === 'embedded')).toBe(true);
+        expect(new Set(hydratedSongs.map(song => song.localCoverAssetId))).toEqual(new Set([
+            `sha256:${'4'.repeat(64)}`,
+            `sha256:${'5'.repeat(64)}`,
+        ]));
+    });
+
+    it('applies backpressure while a hydration batch is being saved', async () => {

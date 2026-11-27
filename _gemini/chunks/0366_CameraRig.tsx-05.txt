@@ -1,0 +1,59 @@
+        // Longer smooth-time at the start easing to normal; a sin^2 envelope for the arc/bank/sweep. sin^2
+        // is zero in BOTH value AND velocity at te=0 and te=1 (unlike plain sin, whose velocity is nonzero
+        // at the ends) - so the arc offset releases with zero speed as the flight lands, instead of being
+        // dropped mid-motion and kicking the camera (the little bounce right before the next lyric).
+        const followSmooth = flying
+            ? FLIGHT_SMOOTH_TIME + (motion.smoothTime - FLIGHT_SMOOTH_TIME) * transitionEase(te)
+            : motion.smoothTime;
+        const swayEnv = flying ? Math.sin(Math.PI * te) ** 2 : 0;
+        const arcMag = swayEnv * flight.flightLen * FLIGHT_ARC_FRAC;
+        const sweepMag = swayEnv * flight.flightLen * TRANSITION_AIM_SWEEP * flight.side;
+        const bank = swayEnv * TRANSITION_BANK * flight.side;
+
+        // SmoothDamp the camera toward the pose (critically damped, carries velocity -> smooth ease in and
+        // out even when the read-head steps at a line change). Snap only on a real seek (a big jump while
+        // NOT flying); a flight's far jump is flown by the stretched smooth-time above.
+        const posGap = Math.hypot(poseX - posRef.current.x, poseY - posRef.current.y, poseZ - posRef.current.z);
+        const snapped = !flying && posGap > DIORAMA_SNAP_DISTANCE;
+        if (snapped) {
+            posRef.current.set(poseX, poseY, poseZ);
+            posVelRef.current.set(0, 0, 0);
+        } else {
+            const sx = smoothDamp(posRef.current.x, poseX, posVelRef.current.x, followSmooth, delta);
+            const sy = smoothDamp(posRef.current.y, poseY, posVelRef.current.y, followSmooth, delta);
+            const sz = smoothDamp(posRef.current.z, poseZ, posVelRef.current.z, followSmooth, delta);
+            posRef.current.set(sx.value, sy.value, sz.value);
+            posVelRef.current.set(sx.velocity, sy.velocity, sz.velocity);
+        }
+        // The bowed ARC is a decaying visual offset ON TOP of the damped follow (never stored in posRef, so
+        // it can't accumulate or kink the handoff): a perpendicular bow plus an upward crane lift.
+        camera.position.set(
+            posRef.current.x + flight.perp.x * arcMag,
+            posRef.current.y + flight.perp.y * arcMag + arcMag * 0.5,
+            posRef.current.z + flight.perp.z * arcMag
+        );
+
+        // Aim beside the read-head by the line's compositional look offset (rule-of-thirds framing: the
+        // text sits off-centre, the formation fills the rest), SmoothDamped the same way so the look flows
+        // with the camera. During a flight the aim also SWEEPS sideways (a graceful mid-flight reframe).
+        const lookOff = placement.lookR * settle;
+        const lookX = baseX + R.x * lookOff + flight.perp.x * sweepMag;
+        const lookY = baseY + R.y * lookOff + flight.perp.y * sweepMag;
+        const lookZ = baseZ + R.z * lookOff + flight.perp.z * sweepMag;
+        const lookGap = Math.hypot(lookX - lookRef.current.x, lookY - lookRef.current.y, lookZ - lookRef.current.z);
+        if (!flying && lookGap > DIORAMA_SNAP_DISTANCE) {
+            lookRef.current.set(lookX, lookY, lookZ);
+            lookVelRef.current.set(0, 0, 0);
+        } else {
+            const lx = smoothDamp(lookRef.current.x, lookX, lookVelRef.current.x, followSmooth, delta);
+            const ly = smoothDamp(lookRef.current.y, lookY, lookVelRef.current.y, followSmooth, delta);
+            const lz = smoothDamp(lookRef.current.z, lookZ, lookVelRef.current.z, followSmooth, delta);
+            lookRef.current.set(lx.value, ly.value, lz.value);
+            lookVelRef.current.set(lx.velocity, ly.velocity, lz.velocity);
+        }
+
+        // Reset up before every lookAt: three.js derives roll from `camera.up` at lookAt time. Forcing
+        // world-up keeps the horizon level (no roll/dutch tilt) even as the aim swings along the path.
+        camera.up.copy(UP);
+        camera.lookAt(lookRef.current);
+

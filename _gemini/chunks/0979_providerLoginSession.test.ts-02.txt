@@ -1,0 +1,96 @@
+    // ─── 旧 hook 测试的逐条迁移 ──────────────────────────────────────────
+
+    it('[hook] cancels the session with the provider that started it', async () => {
+        const session = createSession();
+
+        await session.start('netease').settled;
+        await session.start('qq', 'wechat').settled;
+
+        expect(auth.createQrLogin.mock.calls).toEqual([['netease', undefined], ['qq', 'wechat']]);
+        expect(session.getSnapshot().phase).toBe('waiting');
+        // 换 provider 重开：上一轮按它自己的 provider 取消。
+        expect(auth.cancelQrLogin).toHaveBeenCalledExactlyOnceWith('netease', 'qr-key-1');
+
+        session.stop();
+
+        // 活跃会话把 provider 与 key 一起记着，才知道该向谁取消。
+        expect(auth.cancelQrLogin).toHaveBeenLastCalledWith('qq', 'qr-key-1');
+        expect(auth.cancelQrLogin).toHaveBeenCalledTimes(2);
+    });
+
+    it('[hook] sends no cancel at all when there is no session to release', () => {
+        const session = createSession();
+
+        session.stop();
+        session.stop();
+
+        // 取消必须是 keyed 的：没有活跃会话就什么都不发，绝不存在「清空全部」这条路径。
+        expect(auth.cancelQrLogin).not.toHaveBeenCalled();
+    });
+
+    it('[hook] releases the live session on dispose (the old unmount) and ignores later starts', async () => {
+        const session = createSession();
+        const listener = vi.fn();
+        await session.start('qq').settled;
+        session.subscribe(listener);
+
+        session.dispose();
+
+        expect(auth.cancelQrLogin).toHaveBeenCalledExactlyOnceWith('qq', 'qr-key-1');
+        expect(manual.pendingTimers()).toBe(0);
+        const ticket = session.start('qq');
+        await ticket.settled;
+        expect(auth.createQrLogin).toHaveBeenCalledTimes(1);
+        expect(ticket.sessionId).toBe(session.getSnapshot().sessionId);
+        expect(listener).not.toHaveBeenCalled();
+    });
+
+    it('[hook] turns the QR expired and releases the session once the front-end TTL elapses', async () => {
+        const session = createSession();
+        await session.start('qq').settled;
+
+        await manual.advance(QR_TTL_MS - 1);
+        expect(session.getSnapshot().phase).toBe('waiting');
+        const pollsBeforeExpiry = auth.checkQrLogin.mock.calls.length;
+
+        await manual.advance(1);
+
+        expect(session.getSnapshot().phase).toBe('expired');
+        expect(auth.cancelQrLogin).toHaveBeenCalledExactlyOnceWith('qq', 'qr-key-1');
+
+        // 过期之后不该继续空转轮询：用户看到的是可重试的「已过期」，不是一个还在转的二维码。
+        await manual.advance(10 * QR_POLL_INTERVAL_MS);
+        expect(auth.checkQrLogin.mock.calls.length).toBe(pollsBeforeExpiry);
+    });
+
+    it('[hook] runs no front-end timer for a provider that declares no QR lifetime', async () => {
+        auth.getQrTtlMs.mockReturnValue(null);
+        const session = createSession();
+
+        await session.start('netease').settled;
+        await manual.advance(4 * QR_TTL_MS);
+
+        // netease / kugou 的二维码寿命无从得知，仍旧只认后端报出的过期状态。
+        expect(session.getSnapshot().phase).toBe('waiting');
+        expect(auth.cancelQrLogin).not.toHaveBeenCalled();
+    });
+
+    it('[hook] keeps exactly one active session when start runs twice, e.g. on a login-method switch', async () => {
+        auth.createQrLogin
+            .mockResolvedValueOnce({ key: 'qr-key-1', imageUrl: 'qr-1.png' })
+            .mockResolvedValueOnce({ key: 'qr-key-2', imageUrl: 'qr-2.png' });
+        const session = createSession();
+
+        await session.start('qq', 'qq').settled;
+        await session.start('qq', 'wechat').settled;
+
+        expect(auth.cancelQrLogin).toHaveBeenCalledExactlyOnceWith('qq', 'qr-key-1');
+        expect(session.getSnapshot().qrImageUrl).toBe('qr-2.png');
+
+        session.stop();
+        expect(auth.cancelQrLogin.mock.calls).toEqual([['qq', 'qr-key-1'], ['qq', 'qr-key-2']]);
+    });
+
+    it('[hook] hands back a session that was superseded while its request was still in flight', async () => {
+        const first = deferred<{ key: string; imageUrl: string }>();
+        auth.createQrLogin

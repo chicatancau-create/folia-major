@@ -1,0 +1,71 @@
+                context, tailChain, activeChain, referenceDb(plannedTo, activeChain),
+            );
+        }
+
+        cleanupTimer = setTimeout(
+            () => settle({ pauseTail: true }),
+            (hold + wall) * 1000 + FADE_CLEANUP_MARGIN_MS,
+        );
+    };
+
+    /** The non-active deck reached its end, or failed to load. */
+    const handleTailEnded = () => {
+        // Outside a transition the non-active deck is not a tail at all - it is the idle deck, holding the
+        // next track's source so it can buffer ahead. If that source fails to load there is no transition
+        // to end, and settling one that was never started would pause a deck and fire the stall check for
+        // nothing.
+        if (phase === 'idle') return;
+
+        // Mid-blend this is just the outgoing track running out on schedule. Leave it to the scheduled
+        // ramp, which still owns the incoming deck's fade-in; resetting gains here would jump that fade to
+        // full a fraction early.
+        if (phase === 'fading') return;
+
+        // Still armed means the outgoing track ran out before the next one managed to make a sound - a slow
+        // URL resolve, a cold buffer. There is no blend left to have, but the deck loading the next track
+        // keeps the role: it is where audioSrc is already headed and the only element anything will press
+        // play on.
+        settle({ pauseTail: false });
+    };
+
+    /**
+     * The app committed to a track this transition is not about - someone skipped, mid-blend.
+     *
+     * A transition owns two decks for as long as it lasts, and only one is the one the rest of the app can
+     * see. Pick a different song while the two are overlapping and the active deck takes the new source,
+     * as it should - while the other plays on with its scheduled fade still running, because nothing was
+     * watching for this. The listener hears the track they chose underneath the tail of a track they
+     * skipped away from, and no control on screen points at the second one.
+     *
+     * `handleActiveDeckPlaying` already refuses a blend whose queue moved, but only once, at the moment
+     * the incoming deck starts. This is the same check for the rest of the blend, where a listener
+     * actually does the skipping.
+     *
+     * The incoming key always passes - that advance is this transition's own doing. The OUTGOING key
+     * passes only while armed, and the asymmetry is the point: until the advance commits, the app is still
+     * legitimately showing the track that is finishing. Once the incoming deck is sounding, seeing the
+     * outgoing track's key again means a listener asked for it back, and that is worse than an ordinary
+     * skip - the app's source then matches the source pinned to the OTHER deck, `resolveDeckSrc` has
+     * nothing distinct left to give the active one, and a media element handed an empty source raises an
+     * error the listener sees as a failed track.
+     */
+    const handleSongChanged = (key: string | null): void => {
+        if (phase === 'idle' || key === plannedNextKey) return;
+        if (phase === 'armed' && key === plannedFromKey) return;
+        console.log(`[Automix] transition dropped: the queue moved to "${key}" mid-blend`);
+        diagMark(`dropped -> ${key}`);
+        settle({ pauseTail: true });
+    };
+
+    /**
+     * Any pause, from the UI, a media key or the OS.
+     *
+     * Returns true when it interrupted an armed transition, which the caller has to act on: the
+     * early advance is already in flight and cannot be recalled, so without suppressing its
+     * autoplay the listener would press pause and hear the next song start anyway.
+     */
+    const abort = (keepTail = false): boolean => {
+        if (phase === 'idle') return false;
+        const wasArmed = phase === 'armed';
+        if (keepTail) {
+            // Cancel the blend back onto the OUTGOING deck instead of the incoming one. Making the

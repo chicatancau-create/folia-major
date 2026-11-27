@@ -1,0 +1,58 @@
+    // clears lyrics to [] on the switch and fills them in a few renders / seconds later. Flying the moment
+    // the song id changes lands on an empty scene whose words pop in afterward. Instead, the whole diorama
+    // below runs on a COMMITTED song that lags the real one: on a switch it keeps showing the current scene
+    // and only advances to the new song once that song is READY - its lyrics have loaded (a non-empty lines
+    // array that differs from the outgoing song's), or a grace window elapsed (instrumental / no-lyric /
+    // pathologically slow). So the camera holds on the old scene, then flies once onto a scene that already
+    // has its words. (Late lyrics after a grace-commit are still caught by the in-place rebuild below.)
+    const [committedSong, setCommittedSong] = useState<{ seed: string | number | undefined; lines: Line[] }>(
+        () => ({ seed, lines })
+    );
+    // Latest lines behind a ref so the async commit paths read the newest value WITHOUT the effect having to
+    // depend on `lines` - the parent hands a FRESH `[]` every render for a lyric-less/loading song, so a
+    // `lines` dependency would re-run the effect (and reset the grace timer) every render and it would never
+    // fire = the transition hangs on instrumental songs. The effect keys on CONTENT signatures instead.
+    const linesRef = useRef(lines);
+    linesRef.current = lines;
+    const lyricsSig = lines.length === 0 ? '' : `${lines.length}|${lines[0]?.fullText ?? ''}`;
+    const committedSig = committedSong.lines.length === 0 ? '' : `${committedSong.lines.length}|${committedSong.lines[0]?.fullText ?? ''}`;
+    useEffect(() => {
+        // Same song already committed: re-commit only when the lyric CONTENT actually changed (a late load or
+        // reprocess), so the in-place rebuild picks it up - never on a fresh-[] re-render.
+        if (seed === committedSong.seed) {
+            if (lyricsSig !== committedSig) setCommittedSong({ seed, lines: linesRef.current });
+            return undefined;
+        }
+        // New song pending: commit the instant its lyrics load.
+        if (lyricsSig !== '') {
+            setCommittedSong({ seed, lines: linesRef.current });
+            return undefined;
+        }
+        // No lyrics yet: it is EITHER instrumental OR still loading - indistinguishable now (both are []).
+        // So watch PLAYBACK: once the new song has actually PLAYED past INSTRUMENTAL_COMMIT_SECONDS with still
+        // no lyrics, treat it as instrumental and fly; while it is merely loading (time not yet advancing) we
+        // keep waiting so we never fly early. A wall-clock cap guarantees the gate can never truly hang.
+        let raf = 0;
+        let sawReset = false;
+        const startWall = performance.now();
+        const watch = () => {
+            const t = currentTime.get();
+            const capped = performance.now() - startWall >= READY_GRACE_MS;
+            if (!sawReset && t < 1) sawReset = true; // new song's playback confirmed near its start
+            if ((sawReset && t >= INSTRUMENTAL_COMMIT_SECONDS) || capped) {
+                setCommittedSong({ seed, lines: linesRef.current });
+                return;
+            }
+            raf = requestAnimationFrame(watch);
+        };
+        raf = requestAnimationFrame(watch);
+        return () => cancelAnimationFrame(raf);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [seed, lyricsSig, committedSong.seed, committedSig, currentTime]);
+    const gatedSeed = committedSong.seed;
+    const gatedLines = committedSong.lines;
+
+    // ── Instrumental / pure-music path ──────────────────────────────────────────────────────────
+    // No lyric lines -> drive the corridor with synthesised phantom lines so the scene is a rich flythrough
+    // instead of a blank frame. The parent hands a FRESH `[]` (lyrics?.lines || []) every render for a
+    // lyric-less song, so the phantom set must be keyed on the song (seed) - never on the empty `lines`

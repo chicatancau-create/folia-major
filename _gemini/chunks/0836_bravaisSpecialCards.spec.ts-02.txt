@@ -1,0 +1,66 @@
+        .map(tile => [tile.dataset.bravaisSlot ?? '', tile.dataset.libraryCard ?? tile.dataset.libraryEntry ?? ''])
+        .filter(([, entry]) => entry),
+));
+
+/** 装一个记录器：换层翻牌里错开延迟最小（= 起点）的那张磁贴的 slot。 */
+const watchFlipOrigin = (page: Page) => page.evaluate(() => {
+    const probe = window as unknown as { __flipOrigin: { slot: string | null; delay: number } };
+    probe.__flipOrigin = { slot: null, delay: Number.POSITIVE_INFINITY };
+    const started = performance.now();
+    const look = () => {
+        for (const animation of document.getAnimations()) {
+            if (animation instanceof CSSTransition || animation instanceof CSSAnimation) continue;
+            const effect = animation.effect as KeyframeEffect | null;
+            const target = effect?.target;
+            if (!(target instanceof Element) || !target.classList.contains('bravais-tile-face')) continue;
+            const rotates = effect!.getKeyframes().some(frame => /rotateY\(-?90deg\)/.test(String(frame.transform ?? '')));
+            if (!rotates) continue;
+            const delay = Number(effect!.getTiming().delay ?? 0);
+            if (delay < probe.__flipOrigin.delay) {
+                probe.__flipOrigin = { slot: target.closest<HTMLElement>('.bravais-tile')?.dataset.bravaisSlot ?? null, delay };
+            }
+        }
+        if (performance.now() - started < 5000) requestAnimationFrame(look);
+    };
+    requestAnimationFrame(look);
+});
+const flipOrigin = (page: Page) => page.evaluate(() => (window as unknown as { __flipOrigin: { slot: string | null; delay: number } }).__flipOrigin);
+
+test.describe('[bravais-only] special collections', () => {
+    test.beforeEach(async ({ mount, page }) => {
+        await mountBravais(mount, page);
+    });
+
+    test('special cards wear an accent type label with an icon; ordinary cards keep the plain one', async ({ page }) => {
+        const badge = (itemKey: string) => card(page, itemKey).locator('.lattice-poster-badge');
+        const expectSpecial = async (itemKey: string, special: string, text: string) => {
+            await expect(card(page, itemKey)).toHaveAttribute('data-bravais-special', special);
+            await expect(badge(itemKey)).toHaveClass(/\bis-special\b/);
+            await expect(badge(itemKey)).toHaveAttribute('data-bravais-special', special);
+            await expect(badge(itemKey).locator('svg')).toHaveCount(1);
+            // 文字仍是种类；集合的曲目数已知时带在后面（「Playlist · 12」，设计稿 §7.7）。
+            await expect(badge(itemKey)).toHaveText(new RegExp(`^${text}( · \\d+)?$`));
+        };
+        const expectPlain = async (itemKey: string) => {
+            await expect(card(page, itemKey)).not.toHaveAttribute('data-bravais-special', /.*/);
+            await expect(badge(itemKey)).not.toHaveClass(/\bis-special\b/);
+            await expect(badge(itemKey).locator('svg')).toHaveCount(0);
+        };
+
+        await expectSpecial('card:playlist:public', 'liked', 'Playlist');
+        await expectSpecial('card:cloud:cloud', 'cloud', 'Playlist');
+        await expectPlain('card:playlist:owned');
+        // 强调色底：与普通标签的底色不同；层级与普通标签相同（2026-10-09 起叠色与熄灯一律盖住集合的标记）。
+        const look = (itemKey: string) => badge(itemKey).evaluate(node => ({ background: getComputedStyle(node).backgroundColor, z: getComputedStyle(node).zIndex }));
+        const special = await look('card:playlist:public');
+        const plain = await look('card:playlist:owned');
+        expect(special.background).not.toBe(plain.background);
+        expect(special.z).toBe('auto');
+
+        // 种类区分（设计稿 §7.7）：歌单类的特殊卡照样是集合（叠页边），标签在普通位置。
+        await expect(card(page, 'card:playlist:public')).toHaveAttribute('data-bravais-form', 'stack');
+        expect(await badge('card:playlist:public').evaluate(node => getComputedStyle(node).left)).toBe('14px');
+
+        await showTab(page, 'radio');
+        await expectSpecial('card:radio:personal_fm', 'personal-fm', 'Radio');
+        await expectSpecial('card:daily_recommendations:daily_recommendations', 'daily', 'Radio');

@@ -1,0 +1,72 @@
+            return (await layerKey(page))!;
+        };
+        const expectArtistBack = async () => {
+            await expect.poll(() => stack(page)).toEqual([main.name]);
+            await expect.poll(() => layerKey(page)).toBe(mainSessionKey);
+            await waitForArtist(page, main.albumCount);
+            await settle(page);
+            const after = await wallContent(page);
+            for (const [key, entry] of Object.entries(artistWall)) {
+                if (key in after) expect(after[key], key).toBe(entry);
+            }
+            return stageWatch(page);
+        };
+
+        await watchStage(page);
+        const album = await openAlbum();
+        expect(await stageWatch(page)).toEqual({ flips: 1, layers: [album] });
+
+        // 参照：专辑上普通返回一次。
+        await watchStage(page);
+        await back(page);
+        const backWatch = await expectArtistBack();
+        expect(backWatch).toEqual({ flips: 1, layers: [mainSessionKey] });
+
+        // 专辑上点曲目的歌手（正好是上一层）：N1 折成一次返回，与上面的返回一样——反向翻一次，不按 push 翻。
+        await openAlbum();
+        await page.locator('[data-bravais-seam-action="list"]').dispatchEvent('click');
+        await page.locator(`[data-bravais-list-row="${albumTrackEntry(1)}"]`).click();
+        const card = page.locator(`[data-bravais-focus-card="${albumTrackEntry(1)}"]`);
+        await expect(card).toBeVisible();
+        await settle(page);
+        await watchStage(page);
+        await card.getByRole('button', { name: main.name, exact: true }).dispatchEvent('click');
+        const foldWatch = await expectArtistBack();
+        expect(foldWatch).toEqual(backWatch);
+        expect(await stack(page)).toEqual([main.name]);
+    });
+
+    test('album ↔ artist: the artist page folds back into the album below it with one reverse flip', async ({ mount, page }) => {
+        // 歌单（根）→ 专辑（曲目聚焦卡上的专辑链接）→ 歌手（专辑曲目上的歌手链接）→ 热门歌曲上点这张专辑（正好是上一层）。
+        await mountProbe(mount, page, 'bravais');
+        await page.evaluate(() => window.__libraryProbe!.open('online-public'));
+        await expect.poll(() => stack(page)).toEqual(['Public Playlist']);
+        await settle(page);
+        const publicEntry = `${onlinePlaybackKey(PROBE_PROVIDER_A, onlineSongId('public', 1))}-0`;
+        await page.locator('[data-bravais-seam-action="list"]').dispatchEvent('click');
+        await page.locator(`[data-bravais-list-row="${publicEntry}"]`).click();
+        await page.locator(`[data-bravais-focus-card="${publicEntry}"]`).getByRole('button', { name: PROBE_ALBUM.name, exact: true }).dispatchEvent('click');
+        await expect.poll(() => stack(page)).toEqual(['Public Playlist', PROBE_ALBUM.name]);
+        await expect.poll(() => scopeCount(page)).toBe(PROBE_ALBUM.rawIndexes.length);
+        await settle(page);
+        const album = (await layerKey(page))!;
+        const albumWall = await wallContent(page);
+
+        // 专辑 → 歌手：push 翻一次，换到 bravais 的歌手页（不再回退 grid）。
+        await page.locator('[data-bravais-seam-action="list"]').dispatchEvent('click');
+        await page.locator(`[data-bravais-list-row="${albumTrackEntry(1)}"]`).click();
+        await expect(page.locator(`[data-bravais-focus-card="${albumTrackEntry(1)}"]`)).toBeVisible();
+        await settle(page);
+        await watchStage(page);
+        await page.locator(`[data-bravais-focus-card="${albumTrackEntry(1)}"]`)
+            .getByRole('button', { name: main.name, exact: true }).dispatchEvent('click');
+        await expect.poll(() => stack(page)).toEqual(['Public Playlist', PROBE_ALBUM.name, main.name]);
+        await expect(artistAnchor(page)).toHaveCount(1);
+        await waitForArtist(page, main.albumCount);
+        await settle(page);
+        expect(await stageWatch(page)).toEqual({ flips: 1, layers: [mainSessionKey] });
+
+        // 歌手页上点这张专辑：折成一次返回——换回专辑那一层、反向翻一次，墙回到离开专辑时的布局。
+        const link = await revealSongLink(page, 'bravais', onlineSongId(main.topSongPrefix, 22), PROBE_ALBUM.name);
+        await settle(page);
+        await watchStage(page);

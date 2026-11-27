@@ -1,0 +1,105 @@
+        const postResponse = await fetch(`${context.baseUrl}/stage/player/queue`, {
+            method: 'POST',
+            headers: {
+                Authorization: `Bearer ${context.token}`,
+                'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ action: 'insert-next', songId: 99 }),
+        });
+        const postPayload = await postResponse.json();
+        expect(postPayload).toMatchObject({
+            domain: 'player-playback',
+            direction: 'outside-in',
+            accepted: true,
+            action: 'insert-next',
+        });
+        expect(postPayload.queue).toMatchObject({
+            currentIndex: 1,
+            length: 3,
+        });
+        expect(postPayload.queue.items).toBeUndefined();
+        expect(receivedQueueRequests[0]).toMatchObject({
+            action: 'insert-next',
+            songId: 99,
+        });
+
+        const selectResponse = await fetch(`${context.baseUrl}/stage/player/queue`, {
+            method: 'POST',
+            headers: {
+                Authorization: `Bearer ${context.token}`,
+                'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ action: 'select', index: 0 }),
+        });
+        const selectPayload = await selectResponse.json();
+        expect(selectPayload).toMatchObject({
+            domain: 'player-playback',
+            direction: 'outside-in',
+            accepted: true,
+            action: 'select',
+        });
+        expect(receivedQueueRequests[1]).toMatchObject({
+            action: 'select',
+            index: 0,
+        });
+    });
+
+    it('streams player WebSocket events with token authentication', async () => {
+        const context = await withStageApi();
+        activeCleanups.push(context.cleanup);
+        publishNormalPlayerSnapshot(context.stageApi);
+
+        const socket = new WebSocket(`${context.baseUrl.replace('http://', 'ws://')}/stage/player/ws?token=${context.token}`);
+        activeCleanups.push(async () => {
+            socket.close();
+        });
+
+        const firstMessage = await waitForWebSocketMessage(socket);
+        expect(firstMessage).toMatchObject({
+            event: 'STATUS',
+            domain: 'player-playback',
+            direction: 'inside-out',
+        });
+        expect(firstMessage.queue.items).toBeUndefined();
+
+        publishNormalPlayerSnapshot(context.stageApi, {
+            playerState: 'PLAYING',
+            positionMs: 2000,
+            durationMs: 30024,
+            sampledAtMs: Date.now(),
+        });
+        await expectNoWebSocketMessage(socket);
+
+        const seekMessagePromise = waitForWebSocketMessage(socket);
+        publishNormalPlayerSnapshot(context.stageApi, {
+            playerState: 'PLAYING',
+            positionMs: 5000,
+            durationMs: 30024,
+            sampledAtMs: Date.now(),
+        }, { forcePlaybackEvent: true });
+        const seekMessage = await seekMessagePromise;
+        expect(seekMessage).toMatchObject({
+            event: 'PLAYBACK_UPDATED',
+            domain: 'player-playback',
+            direction: 'inside-out',
+            playbackContext: 'normal-playback',
+            playerState: 'PLAYING',
+            durationMs: 30024,
+        });
+        expect(seekMessage.positionMs).toBeGreaterThanOrEqual(5000);
+        expect(seekMessage.positionMs).toBeLessThanOrEqual(10000);
+        expect(seekMessage.current).toBeUndefined();
+        expect(seekMessage.controlCapabilities).toBeUndefined();
+        expect(seekMessage.queue).toBeUndefined();
+
+        const pauseMessagePromise = waitForWebSocketMessage(socket);
+        publishNormalPlayerSnapshot(context.stageApi, {
+            playerState: 'PAUSED',
+            positionMs: 2500,
+            durationMs: 30024,
+            sampledAtMs: Date.now(),
+        });
+        const pauseMessage = await pauseMessagePromise;
+        expect(pauseMessage).toMatchObject({
+            event: 'PLAYBACK_UPDATED',
+            domain: 'player-playback',

@@ -1,0 +1,98 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { ImagePlus, Settings2 } from 'lucide-react';
+import type { TemperaLayerImage } from '../../../types';
+import { DEFAULT_TEMPERA_LAYER_IMAGE, TEMPERA_MAX_LAYER_IMAGES } from '../../../types';
+import {
+    clearTemperaLayerImage,
+    isSupportedTemperaLayerImageFile,
+    prepareTemperaLayerImage,
+    saveTemperaLayerImage,
+    type StoredTemperaLayerImage,
+} from '../../../services/temperaLayerImages';
+import {
+    createTemperaImageArchive,
+    readTemperaImageArchiveFile,
+    TemperaArchiveTooLargeError,
+} from '../../../services/temperaImageArchive';
+import { createSafeObjectUrl } from '../../../utils/blobGuards';
+import { setStatusMessage } from '../../../stores/useStatusMessageStore';
+import { formatLocalDateStamp, sanitizeDownloadFileName } from '../../../utils/downloadFileName';
+import TemperaImageLayerDialog, {
+    isTemperaPoolWriteLocked,
+    type TemperaPoolBusyAction,
+} from './TemperaImageLayerDialog';
+import { useTemperaLayerImageThumbnails } from './useTemperaLayerImageThumbnails';
+
+// src/components/visualizer/tempera/TemperaImageLayerControls.tsx
+// Summary row for the user's own canvas images (character art, logos, textures): a strip of
+// previews and the way into the dialog where they are actually managed. The files go straight
+// to IndexedDB; only ids and placement are written back to the tuning.
+//
+// Everything the dialog edits is held here as a draft and written to the tuning only when the
+// dialog closes. Editing the live tuning instead meant a synchronous localStorage write and a
+// global store update on every pointermove of a slider, which pinned a core; the card preview
+// is what gives feedback during the edit, so nothing is lost by holding the commit back.
+export interface TemperaImageLayerCommit {
+    layerImages: TemperaLayerImage[];
+    layerImageDepth: 'back' | 'front';
+    layerImageFrequency: number;
+}
+
+interface TemperaImageLayerControlsProps {
+    images: TemperaLayerImage[];
+    depth: 'back' | 'front';
+    frequency: number;
+    rangeInputClass: string;
+    isDaylight: boolean;
+    /** One patch for the whole layer, so a session of edits costs a single store write. */
+    onCommit: (next: TemperaImageLayerCommit) => void;
+}
+
+/**
+ * The two ways the pool is refilled, and the wording each gets in the result toast. They are the
+ * same two numbers either way - what landed and what did not - but sharing one line across a
+ * drag-and-drop and a backup restore misdescribes one of them.
+ */
+const POOL_RESULT_WORDS = {
+    add: {
+        addedKey: 'options.temperaLayerImagesAdded',
+        addedDefault: '已添加 {{count}} 张图片',
+        notAddedKey: 'options.temperaLayerImagesNotAdded',
+        notAddedDefault: '未添加 {{count}} 张图片',
+    },
+    import: {
+        addedKey: 'options.temperaPoolImported',
+        addedDefault: '已导入 {{count}} 张图片',
+        notAddedKey: 'options.temperaPoolImportNotAdded',
+        notAddedDefault: '未导入 {{count}} 张图片',
+    },
+} as const;
+
+type PoolResultVerb = keyof typeof POOL_RESULT_WORDS;
+
+const sameImages = (a: TemperaLayerImage[], b: TemperaLayerImage[]) => (
+    a.length === b.length && a.every((image, index) => (
+        image.id === b[index].id
+        && image.align === b[index].align
+        && image.verticalAlign === b[index].verticalAlign
+        && image.scale === b[index].scale
+        && image.opacity === b[index].opacity
+    ))
+);
+
+const TemperaImageLayerControls: React.FC<TemperaImageLayerControlsProps> = ({
+    images,
+    depth,
+    frequency,
+    rangeInputClass,
+    isDaylight,
+    onCommit,
+}) => {
+    const { t } = useTranslation();
+    const [isDialogOpen, setDialogOpen] = useState(false);
+    const [draft, setDraft] = useState<TemperaImageLayerCommit>({
+        layerImages: images,
+        layerImageDepth: depth,
+        layerImageFrequency: frequency,
+    });

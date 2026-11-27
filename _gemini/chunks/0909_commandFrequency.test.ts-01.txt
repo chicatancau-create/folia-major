@@ -1,0 +1,101 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+    FREQUENCY_BONUS_MAX,
+    createEmptyCommandFrequencyState,
+    decayCommandFrequencyState,
+    getCommandFrequencyBonus,
+    readCommandFrequencyState,
+    recordCommandUse,
+} from '../../../src/components/command-palette/commandFrequency';
+import { COMMAND_PALETTE_COMMANDS, rankCommands } from '../../../src/components/command-palette/commandRegistry';
+
+// test/unit/command-palette/commandFrequency.test.ts
+// 频次加成的衰减、上界，以及最重要的那条保证：它不能动最近使用的排序规则。
+
+const DAY = 24 * 60 * 60 * 1000;
+
+// 单测跑在 node 环境里，没有 window。和 recentCommands.test.ts 一样自己搭一个 localStorage。
+const createStorage = (initial: Record<string, string> = {}) => {
+    const values = new Map(Object.entries(initial));
+    return {
+        getItem: (key: string) => values.get(key) ?? null,
+        setItem: (key: string, value: string) => { values.set(key, value); },
+    };
+};
+
+describe('command frequency state', () => {
+    beforeEach(() => {
+        vi.stubGlobal('window', { localStorage: createStorage() });
+    });
+
+    afterEach(() => {
+        vi.unstubAllGlobals();
+    });
+
+    it('starts empty and yields no bonus', () => {
+        const state = readCommandFrequencyState();
+        expect(state.counts).toEqual({});
+        expect(getCommandFrequencyBonus(state.counts, 'queue')).toBe(0);
+    });
+
+    it('falls back to an empty state on malformed storage', () => {
+        vi.stubGlobal('window', { localStorage: createStorage({ command_palette_frequency_v1: '{not json' }) });
+        expect(readCommandFrequencyState().counts).toEqual({});
+
+        vi.stubGlobal('window', {
+            localStorage: createStorage({
+                command_palette_frequency_v1: JSON.stringify({ v: 99, counts: { queue: 3 } }),
+            }),
+        });
+        expect(readCommandFrequencyState().counts).toEqual({});
+    });
+
+    it('drops non-numeric and non-positive counts when reading', () => {
+        vi.stubGlobal('window', {
+            localStorage: createStorage({
+                command_palette_frequency_v1: JSON.stringify({
+                    v: 1,
+                    anchor: Date.now(),
+                    counts: { queue: 3, broken: 'lots', negative: -2, zero: 0 },
+                }),
+            }),
+        });
+
+        expect(readCommandFrequencyState().counts).toEqual({ queue: 3 });
+    });
+
+    it('counts uses and saturates instead of growing without bound', () => {
+        let state = createEmptyCommandFrequencyState(0);
+        for (let i = 0; i < 500; i += 1) {
+            state = recordCommandUse('queue', state, i);
+        }
+
+        expect(state.counts.queue).toBeLessThanOrEqual(32);
+        expect(getCommandFrequencyBonus(state.counts, 'queue')).toBeLessThanOrEqual(FREQUENCY_BONUS_MAX);
+    });
+
+    it('keeps the bonus inside its bounds for any input', () => {
+        const absurd = { a: Number.MAX_SAFE_INTEGER, b: 1e308, c: 0.4 };
+        Object.keys(absurd).forEach(key => {
+            const bonus = getCommandFrequencyBonus(absurd, key);
+            expect(bonus).toBeGreaterThanOrEqual(0);
+            expect(bonus).toBeLessThanOrEqual(FREQUENCY_BONUS_MAX);
+        });
+        expect(getCommandFrequencyBonus({}, 'missing')).toBe(0);
+        expect(getCommandFrequencyBonus({ nan: Number.NaN }, 'nan')).toBe(0);
+    });
+
+    it('halves counts across the half life and prunes what is left over', () => {
+        const start = 1_000_000;
+        const state = { v: 1 as const, anchor: start, counts: { heavy: 32, light: 0.6 } };
+
+        const decayed = decayCommandFrequencyState(state, start + 14 * DAY);
+
+        expect(decayed.counts.heavy).toBeCloseTo(16, 5);
+        // 0.6 减半后低于 MIN_KEPT_COUNT，直接丢弃而不是留一个趋近于零的残留。
+        expect(decayed.counts.light).toBeUndefined();
+        expect(decayed.anchor).toBe(start + 14 * DAY);
+    });
+
+    it('does not decay more than once a day', () => {
+        const start = 1_000_000;

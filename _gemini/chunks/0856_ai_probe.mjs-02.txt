@@ -1,0 +1,102 @@
+    console.log(`  app client: FAILED after ${ms(start)} — ${error.message}`);
+    return null;
+  }
+};
+
+/** DNS, TCP and TLS timed on their own, before any HTTP is involved. */
+const probeConnection = async (hostname, port = 443) => {
+  let start = performance.now();
+  let address;
+  try {
+    address = (await dns.lookup(hostname)).address;
+    console.log(`  DNS   ${hostname} -> ${address}  ${ms(start)}`);
+  } catch (error) {
+    console.log(`  DNS   FAILED: ${error.message}`);
+    return false;
+  }
+
+  start = performance.now();
+  const connected = await new Promise((resolve) => {
+    const socket = net.connect({ host: address, port }, () => { socket.end(); resolve(true); });
+    socket.setTimeout(20_000, () => { socket.destroy(); resolve(false); });
+    socket.on('error', () => resolve(false));
+  });
+  console.log(`  TCP   ${connected ? 'connected' : 'FAILED / timed out'}  ${ms(start)}`);
+  if (!connected) return false;
+
+  start = performance.now();
+  const handshook = await new Promise((resolve) => {
+    const socket = tls.connect({ host: address, port, servername: hostname }, () => {
+      socket.end();
+      resolve(true);
+    });
+    socket.setTimeout(20_000, () => { socket.destroy(); resolve(false); });
+    socket.on('error', () => resolve(false));
+  });
+  console.log(`  TLS   ${handshook ? 'handshake ok' : 'FAILED / timed out'}  ${ms(start)}`);
+  return handshook;
+};
+
+/** One request, with time-to-headers and body read reported separately. */
+const timedRequest = async (label, url, init) => {
+  const start = performance.now();
+  let response;
+  try {
+    response = await fetch(url, { ...init, signal: AbortSignal.timeout(180_000) });
+  } catch (error) {
+    console.log(`  ${label}: FAILED after ${ms(start)} — ${error.message}`);
+    return null;
+  }
+  const headersAt = Math.round(performance.now() - start);
+
+  let body;
+  try {
+    body = await response.text();
+  } catch (error) {
+    console.log(`  ${label}: headers ${response.status} in ${headersAt}ms, body FAILED — ${error.message}`);
+    return null;
+  }
+  const totalAt = Math.round(performance.now() - start);
+
+  console.log(
+    `  ${label}: ${response.status} · headers ${headersAt}ms · body +${totalAt - headersAt}ms · total ${totalAt}ms · ${body.length} bytes`,
+  );
+  if (!response.ok) {
+    console.log(`    body: ${body.slice(0, 400)}`);
+  }
+  return { response, body, totalAt };
+};
+
+const SAMPLE_LINE = '把回忆拼好给你';
+
+const main = async () => {
+  const { path: configPath, values: config } = readConfig();
+  console.log(`config: ${configPath ?? 'NOT FOUND — falling back to env vars'}`);
+
+  const provider = argValue('provider', config.AI_PROVIDER || process.env.AI_PROVIDER || 'gemini');
+  const lineCount = Number(argValue('lines', '12'));
+  const repeat = Math.max(1, Number(argValue('repeat', '1')));
+  const useAppClient = args.includes('--app-client');
+  const lines = Array.from({ length: lineCount }, (_, i) => `${SAMPLE_LINE}${i}`);
+
+  console.log(`provider: ${provider}`);
+  console.log(`system proxy for AI: ${config.USE_SYSTEM_PROXY_FOR_AI === true ? 'ON' : 'OFF'}`
+    + '  (this script always goes direct; Electron uses its own session when ON)');
+  for (const name of ['HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy']) {
+    if (process.env[name]) console.log(`env ${name}=${process.env[name]}`);
+  }
+  console.log(`lines: ${lineCount}\n`);
+
+  const systemPrompt = buildSegmentationSystemPrompt();
+  const sourcePrompt = buildSegmentationSourcePrompt(lines);
+
+  if (provider === 'openai') {
+    const apiKey = config.OPENAI_API_KEY || process.env.OPENAI_API_KEY;
+    if (!apiKey) return console.log('No OPENAI_API_KEY configured.');
+    const base = (config.OPENAI_API_URL || 'https://api.openai.com').replace(/\/+$/, '');
+    const url = /\/chat\/completions$/.test(base)
+      ? base
+      : `${base}${/\/v\d+$/.test(base) ? '' : '/v1'}/chat/completions`;
+    const model = config.OPENAI_API_MODEL || 'gpt-5.6-luna';
+    console.log(`url: ${url}\nmodel: ${model}\n`);
+

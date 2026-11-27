@@ -1,0 +1,138 @@
+import { parseColorChannels } from '../colorMix';
+import {
+    buildPendoloClockworkCacheKey,
+    buildPendoloClockworkCachedScene,
+    fillPendoloTransformTables,
+    PENDOLO_MAX_PARTS,
+    PENDOLO_MESH_STRIDE,
+    type PendoloCachedScene,
+    type PendoloMotionSample,
+} from './pendoloClockworkMeshes';
+import { resolvePendoloClockworkAnchors, type PendoloClockworkFrameInput } from './pendoloClockworkScene';
+
+// src/components/visualizer/pendolo/pendoloClockworkWebGL.ts
+// WebGL2 renderer for Pendolo clockwork; falls back when context/shaders fail.
+
+const VERT = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec4 a_color;
+layout(location = 2) in float a_part;
+uniform vec2 u_resolution;
+uniform float u_dpr;
+uniform vec2 u_origins[${PENDOLO_MAX_PARTS}];
+uniform float u_rotations[${PENDOLO_MAX_PARTS}];
+out vec4 v_color;
+void main() {
+  v_color = a_color;
+  int id = int(a_part + 0.5);
+  vec2 origin = u_origins[id];
+  float rotation = u_rotations[id];
+  float c = cos(rotation);
+  float s = sin(rotation);
+  vec2 world = vec2(a_pos.x * c - a_pos.y * s, a_pos.x * s + a_pos.y * c) + origin;
+  vec2 px = world * u_dpr;
+  vec2 clip = vec2(
+    (px.x / u_resolution.x) * 2.0 - 1.0,
+    1.0 - (px.y / u_resolution.y) * 2.0
+  );
+  gl_Position = vec4(clip, 0.0, 1.0);
+}
+`;
+
+const FRAG = `#version 300 es
+precision highp float;
+in vec4 v_color;
+out vec4 outColor;
+void main() {
+  outColor = vec4(v_color.rgb * v_color.a, v_color.a);
+}
+`;
+
+const GRAD_VERT = `#version 300 es
+precision highp float;
+const vec2 pos[4] = vec2[4](
+  vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(-1.0, 1.0), vec2(1.0, 1.0)
+);
+out vec2 v_uv;
+void main() {
+  v_uv = pos[gl_VertexID] * 0.5 + 0.5;
+  gl_Position = vec4(pos[gl_VertexID], 0.0, 1.0);
+}
+`;
+
+const GRAD_FRAG = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform vec2 u_center;
+uniform float u_radius;
+uniform vec2 u_resolution;
+uniform vec3 u_bg;
+out vec4 outColor;
+// Match Canvas2D stops: 0→0.72, 0.35→0.52, 0.7→0.20, 1→0
+float radialAlpha(float t) {
+  if (t <= 0.35) return mix(0.72, 0.52, t / 0.35);
+  if (t <= 0.7) return mix(0.52, 0.20, (t - 0.35) / 0.35);
+  return mix(0.20, 0.0, (t - 0.7) / 0.3);
+}
+void main() {
+  // u_center is measured from the top like every CSS coordinate here; v_uv.y runs bottom-up.
+  vec2 px = vec2(v_uv.x, 1.0 - v_uv.y) * u_resolution;
+  float t = clamp(distance(px, u_center) / max(u_radius, 1.0), 0.0, 1.0);
+  float a = radialAlpha(t);
+  outColor = vec4(u_bg * a, a);
+}
+`;
+
+const COVER_VERT = `#version 300 es
+precision highp float;
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec2 a_uv;
+uniform vec2 u_resolution;
+uniform float u_dpr;
+out vec2 v_uv;
+void main() {
+  v_uv = a_uv;
+  vec2 px = a_pos * u_dpr;
+  vec2 clip = vec2(
+    (px.x / u_resolution.x) * 2.0 - 1.0,
+    1.0 - (px.y / u_resolution.y) * 2.0
+  );
+  gl_Position = vec4(clip, 0.0, 1.0);
+}
+`;
+
+const COVER_FRAG = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_tex;
+uniform float u_opacity;
+out vec4 outColor;
+void main() {
+  vec2 c = v_uv * 2.0 - 1.0;
+  if (dot(c, c) > 1.0) discard;
+  vec4 tex = texture(u_tex, v_uv);
+  float a = tex.a * u_opacity;
+  outColor = vec4(tex.rgb * a, a);
+}
+`;
+
+const compileShader = (gl: WebGL2RenderingContext, type: number, source: string) => {
+    const shader = gl.createShader(type);
+    if (!shader) return null;
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+        console.warn('[pendoloClockworkWebGL] shader compile', gl.getShaderInfoLog(shader));
+        gl.deleteShader(shader);
+        return null;
+    }
+    return shader;
+};
+
+const linkProgram = (gl: WebGL2RenderingContext, vert: string, frag: string) => {
+    const vs = compileShader(gl, gl.VERTEX_SHADER, vert);
+    const fs = compileShader(gl, gl.FRAGMENT_SHADER, frag);
+    if (!vs || !fs) return null;
+    const program = gl.createProgram();
+    if (!program) return null;

@@ -1,0 +1,75 @@
+        setPendingUnavailableReplacement,
+        handleUnavailableReplacementConfirm,
+        settingsDialog,
+    });
+
+    useEffect(() => {
+        isNowPlayingControlDisabledRef.current = isNowPlayingControlDisabled;
+    }, [isNowPlayingControlDisabled]);
+
+    // Buffer progress debug helper reset. Keep commented out unless
+    // buffered percent logging is explicitly needed during troubleshooting.
+    // useEffect(() => {
+    //     lastBufferedPercentLogRef.current = null;
+    // }, [audioSrc]);
+
+    // Optimize background layout cost: completely hide home surface when player is active.
+    // Keep the mount state separate from opacity so transparent player mode never reveals Home during delayed unmount.
+    // 翻牌交接（资料库墙 ↔ Lattice，设计稿 §7「进入队列」）：director 在视图切换的同一刻开会话，这里按会话决定首页层 /
+    // Lattice 要不要留着、visualizer 要不要垫着。grid / TUI 没有会话，下面的一切照旧。
+    useWallHandoffDirector();
+    const wallHandoffSession = useWallHandoffStore(state => state.session);
+    const wallHandoff = resolveWallHandoffPresentation(wallHandoffSession);
+    // 首页墙能交接（bravais 的 stage 挂着）时空闲里先把 Lattice 的 chunk 取下来：第一次进 Lattice 也不用等它加载才开翻。
+    const hasHomeWallPeer = useWallHandoffStore(state => state.homePeer !== null);
+    useEffect(() => {
+        if (!hasHomeWallPeer) return undefined;
+        const timer = setTimeout(() => { void loadLattice(); }, 1500);
+        return () => clearTimeout(timer);
+    }, [hasHomeWallPeer]);
+    const { shouldKeepHomeMounted, shouldShowHomeSurface, shouldRevealHomeSurface } = buildHomeSurfacePresentation({
+        currentView,
+        isSettingsModalOpen,
+        isPanelOpen,
+        keepsHomeForHandoff: wallHandoff.keepsHome,
+    });
+    useEffect(() => {
+        if (shouldKeepHomeMounted) {
+            setIsHomeFullyHidden(false);
+        } else {
+            // Wait for the 300ms opacity transition to finish before applying display: none
+            const timer = setTimeout(() => setIsHomeFullyHidden(true), 350);
+            return () => clearTimeout(timer);
+        }
+    }, [shouldKeepHomeMounted]);
+    // 资料库 stage 完全遮挡播放页时（bravais 实色档，stage 自己报告）也卸载 visualizer：首页淡入结束后才卸载，
+    // 首页一被面板盖住 / 离开就立即重挂；设置弹窗盖着时首页仍显示在遮罩下面，不重挂。App 只认报告，不认识 suite。
+    const libraryOccludesPlayer = useLibraryPlayerOcclusionStore(selectLibraryOccludesPlayer);
+    const hasLibraryOcclusionSettled = useLibraryOcclusionSettled(shouldRevealHomeSurface && libraryOccludesPlayer);
+    const shouldMountVisualizer = shouldMountPlayerVisualizer({
+        currentView,
+        hasLatticeExited,
+        shouldRevealHomeSurface,
+        libraryOccludesPlayer,
+        hasLibraryOcclusionSettled,
+        handoffKeepsVisualizer: wallHandoff.keepsVisualizer,
+    });
+    // 首页墙透出来的 visualizer 加模糊（bravais「墙后的画面」，stage 报告；只在首页墙露着时）。
+    const libraryBackdropBlur = useLibraryPlayerOcclusionStore(state => selectLibraryPlayerBackdrop(state).blur);
+    const blursVisualizerBackdrop = resolveVisualizerBackdropBlur({ shouldRevealHomeSurface, backdropBlur: libraryBackdropBlur });
+
+    // The two automix decks are identical and interchangeable. Every handler below ignores the
+    // deck that is not currently active, so a track fading out in the background can never drive
+    // the progress bar, the duration, the queue, or the player state.
+    const renderAudioDeck = (deck: AutomixDeckId, register: (element: HTMLAudioElement | null) => void) => (
+        <audio
+            key={deck}
+            ref={register}
+            src={automix.deckSrc(deck)}
+            preload="auto"
+            crossOrigin="anonymous"
+            loop={effectiveLoopMode === 'one' && automix.activeDeck === deck}
+            onLoadStart={(e) => {
+                // Silent unless the invariant breaks. A deck is only ever handed the source the
+                // app is currently on, so the active deck loading anything else means the ref and
+                // audioSrc have drifted apart - the state that once had a deck "start playing"

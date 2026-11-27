@@ -1,0 +1,73 @@
+            { id: '2', name: 'B', artistImageUrl: 'img' },
+        ];
+        expect(buildNavidromeArtistCards(artists, { t, coverArtUrl }).map(card => [card.coverUrl, card.description, card.trackCount])).toEqual([
+            ['cover:k@600', 't:navidrome.artists', 2],
+            ['img', 't:navidrome.artists', undefined],
+        ]);
+    });
+
+    it('section cards follow the section', () => {
+        const data = { ...EMPTY_NAVIDROME_HOME_DATA, albums: [album('a')], recentlyAddedAlbums: [album('n')], recentlyPlayedAlbums: [album('r')] };
+        expect(buildNavidromeSectionCards('albums', data, { t, coverArtUrl }).map(card => card.id)).toEqual(['a']);
+        expect(buildNavidromeSectionCards('recently-added', data, { t, coverArtUrl }).map(card => card.id)).toEqual(['n']);
+        expect(buildNavidromeSectionCards('recently-played', data, { t, coverArtUrl }).map(card => card.id)).toEqual(['r']);
+        expect(buildNavidromeSectionCards('playlists', data, { t, coverArtUrl })).toHaveLength(2);
+        expect(buildNavidromeSectionCards('artists', data, { t, coverArtUrl })).toEqual([]);
+    });
+
+    it('opening resolves album, artist, random, favorites and playlist types', () => {
+        expect(resolveNavidromeCollectionType('albums', 'x')).toBe('album');
+        expect(resolveNavidromeCollectionType('recently-added', 'x')).toBe('album');
+        expect(resolveNavidromeCollectionType('recently-played', 'x')).toBe('album');
+        expect(resolveNavidromeCollectionType('artists', 'x')).toBe('artist');
+        expect(resolveNavidromeCollectionType('playlists', '__navi_random__')).toBe('random');
+        expect(resolveNavidromeCollectionType('playlists', '__navi_favorites__')).toBe('favorites');
+        expect(resolveNavidromeCollectionType('playlists', 'pl')).toBe('playlist');
+    });
+
+    it('refresh is disabled while loading', () => {
+        expect(resolveNavidromeHomeActions(false)).toEqual([{ id: 'refresh', labelKey: 'options.audioOutputRefresh', fallbackLabel: 'Refresh', pending: false, disabled: false }]);
+        expect(resolveNavidromeHomeActions(true)[0]).toMatchObject({ pending: true, disabled: true });
+    });
+});
+
+const deferred = <T>() => {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>(res => {
+        resolve = res;
+    });
+    return { promise, resolve };
+};
+
+const createDeps = (patch: Partial<NavidromeHomeLibraryDeps> = {}): NavidromeHomeLibraryDeps => ({
+    getConfig: () => config,
+    getAlbumList2: vi.fn(async (_config, type, size, offset = 0) => {
+        if (type !== 'alphabeticalByName') return [album(`${type}-1`)];
+        const total = 2 * NAVIDROME_ALBUM_PAGE_SIZE + 3;
+        return Array.from({ length: Math.max(0, Math.min(size, total - offset)) }, (_, index) => album(`al-${offset + index}`));
+    }),
+    getPlaylists: vi.fn(async () => [{ id: 'pl', name: 'P', songCount: 1, duration: 1 }]),
+    getArtists: vi.fn(async () => [{ id: 'ar', name: 'Ar' }]),
+    getRandomSongs: vi.fn(async () => [songWithCover('r')]),
+    getStarred2: vi.fn(async () => [songWithCover('f')]),
+    ...patch,
+});
+
+describe('createNavidromeHomeLibrary', () => {
+    let error: ReturnType<typeof vi.spyOn>;
+    beforeEach(() => {
+        error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    });
+    afterEach(() => error.mockRestore());
+
+    it('pages through every alphabetical album, then reads the rest in parallel', async () => {
+        const deps = createDeps();
+        const library = createNavidromeHomeLibrary(deps);
+        await library.load();
+        const { data, isLoading } = library.getSnapshot();
+        expect(isLoading).toBe(false);
+        expect(data.albums).toHaveLength(2 * NAVIDROME_ALBUM_PAGE_SIZE + 3);
+        expect((deps.getAlbumList2 as ReturnType<typeof vi.fn>).mock.calls.map(call => [call[1], call[2], call[3]])).toEqual([
+            ['alphabeticalByName', 500, 0],
+            ['alphabeticalByName', 500, 500],
+            ['alphabeticalByName', 500, 1000],

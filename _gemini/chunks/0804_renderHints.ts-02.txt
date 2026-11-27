@@ -1,0 +1,113 @@
+        ? Math.max(line.startTime + transitionTiming.enterDuration + 0.01, linePassStart, line.endTime - transitionTiming.exitDuration)
+        : Math.max(linePassStart, line.endTime - transitionTiming.exitDuration);
+
+    return Math.max(line.endTime, exitStart + transitionTiming.exitDuration);
+};
+
+export function buildLineRenderHints(line: RenderHintLineLike): LineRenderHints;
+export function buildLineRenderHints(startTime: number, endTime: number): LineRenderHints;
+export function buildLineRenderHints(lineOrStart: RenderHintLineLike | number, endTime?: number): LineRenderHints {
+    const line = typeof lineOrStart === 'number'
+        ? { startTime: lineOrStart, endTime: endTime ?? lineOrStart }
+        : lineOrStart;
+    const rawDuration = Math.max(line.endTime - line.startTime, 0);
+    const timingClass = getTimingClass(rawDuration);
+    const lineTransitionMode = getLineTransitionMode(timingClass);
+    const wordRevealMode = getWordRevealMode(timingClass);
+
+    return {
+        rawDuration,
+        timingClass,
+        renderEndTime: buildLineRenderEndTime(line, rawDuration, lineTransitionMode, wordRevealMode),
+        lineTransitionMode,
+        wordRevealMode,
+    };
+}
+
+export const getLineRenderHints = <T extends RenderHintLineLike>(line: T | null | undefined): LineRenderHints | null => {
+    if (!line) {
+        return null;
+    }
+
+    return line.renderHints ?? buildLineRenderHints(line);
+};
+
+export const getLineRenderEndTime = <T extends RenderHintLineLike>(line: T | null | undefined): number => {
+    if (!line) {
+        return Number.NEGATIVE_INFINITY;
+    }
+
+    return getLineRenderHints(line)?.renderEndTime ?? line.endTime;
+};
+
+const hasExpectedRenderHints = (line: RenderHintLineLike, expected: LineRenderHints): boolean => {
+    const current = line.renderHints;
+
+    return Boolean(
+        current
+        && current.rawDuration === expected.rawDuration
+        && current.timingClass === expected.timingClass
+        && current.renderEndTime === expected.renderEndTime
+        && current.lineTransitionMode === expected.lineTransitionMode
+        && current.wordRevealMode === expected.wordRevealMode
+    );
+};
+
+export const migrateLyricLinesRenderHints = <T extends RenderHintLineLike>(lines: T[]): MigrationResult<T[]> => {
+    let changed = false;
+
+    const nextLines = lines.map(line => {
+        const renderHints = buildLineRenderHints(line);
+        if (hasExpectedRenderHints(line, renderHints)) {
+            return line;
+        }
+
+        changed = true;
+        return {
+            ...line,
+            renderHints,
+        };
+    });
+
+    return {
+        value: changed ? nextLines : lines,
+        changed,
+    };
+};
+
+export const annotateLyricLines = <T extends RenderHintLineLike>(lines: T[]): T[] => {
+    return migrateLyricLinesRenderHints(lines).value;
+};
+
+export const ensureLyricLinesRenderHints = <T extends RenderHintLineLike>(lines: T[]): T[] => {
+    return migrateLyricLinesRenderHints(lines).value;
+};
+
+export function migrateLyricDataRenderHints<T extends RenderHintLyricDataLike>(lyrics: T): MigrationResult<T>;
+export function migrateLyricDataRenderHints<T extends RenderHintLyricDataLike>(
+    lyrics: T | null | undefined
+): MigrationResult<T | null>;
+export function migrateLyricDataRenderHints<T extends RenderHintLyricDataLike>(
+    lyrics: T | null | undefined
+): MigrationResult<T | null> {
+    if (!lyrics) {
+        return { value: null, changed: false };
+    }
+
+    const migration = migrateLyricLinesRenderHints(lyrics.lines);
+    if (!migration.changed) {
+        return { value: lyrics, changed: false };
+    }
+
+    return {
+        value: {
+            ...lyrics,
+            lines: migration.value,
+        },
+        changed: true,
+    };
+}
+
+export const ensureLyricDataRenderHints = <T extends RenderHintLyricDataLike>(lyrics: T | null | undefined): T | null => {
+    return migrateLyricDataRenderHints(lyrics).value;
+};

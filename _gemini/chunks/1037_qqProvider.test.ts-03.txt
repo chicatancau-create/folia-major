@@ -1,0 +1,91 @@
+        const song = normalizeQqSong({
+            songmid: '000B3Ekk1I79hc',
+            songid: 449195,
+            songname: '稻香',
+            albumid: 36062,
+            albummid: '002Neh8l0uciQZ',
+            albumname: '魔杰座',
+            singer: [{ id: 4558, mid: '0025NhlN2yWrP4', name: '周杰伦' }],
+        });
+
+        expect(song.album).toMatchObject({
+            id: '002Neh8l0uciQZ',
+            catalogRef: { providerId: 'qq', kind: 'album', id: '002Neh8l0uciQZ' },
+        });
+        expect(song.artists[0]).toMatchObject({ id: '0025NhlN2yWrP4' });
+    });
+
+    // 上游一个 mid 都不给时，数字 id 只能留作显示用的键，且不得伪装成可导航的集合。
+    it('keeps a mid-less entry unnavigable instead of falling back to the numeric id', () => {
+        const song = normalizeQqSong({
+            songmid: '003rJSwm3TechU',
+            songname: '海阔天空',
+            album: { id: 8112, name: '乐与怒' },
+            singer: [{ id: 4558, name: 'Beyond' }],
+        });
+
+        expect(song.album.id).toBe(8112);
+        expect(song.album.catalogRef).toBeUndefined();
+        // 歌手连显示用的数字 id 都不保留：下标够用，而数字 id 会被误当成 singermid。
+        expect(song.artists).toEqual([{ id: 0, name: 'Beyond' }]);
+    });
+
+    // 缓存水合会把正规化结果再喂回来，mid 必须原样活下来。
+    it('keeps album and artist mids across a normalize round trip', () => {
+        const once = normalizeQqSong(SEARCH_ITEM);
+        expect(normalizeQqSong(once)).toEqual(once);
+    });
+
+    it('keeps a normalized song stable when it is normalized again from cache', () => {
+        const song = normalizeQqSong(SEARCH_ITEM);
+
+        expect(normalizeQqSong(song)).toEqual(song);
+    });
+
+    // 「我喜欢」= 自建目录 201：首页特殊集合靠 isLiked 认它。收藏条目也带 dirId（创建者的目录号），不算。
+    it('marks only the owned dirId 201 playlist as the liked collection', () => {
+        expect(normalizeQqCollection(PLAYLIST_ITEM).isLiked).toBe(true);
+        expect(normalizeQqCollection({ tid: 8, dirId: 202, dirName: '自建歌单', songNum: 1 }).isLiked).toBeUndefined();
+        expect(normalizeQqCollection({ dissid: 9, dirId: 201, name: '别人的我喜欢', songnum: 1 }).isLiked).toBeUndefined();
+    });
+
+    it('normalizes the playlist and profile payloads, including a profile without a display name', () => {
+        expect(normalizeQqCollection(PLAYLIST_ITEM)).toEqual({
+            providerId: 'qq',
+            id: 7,
+            name: '我喜欢',
+            type: 'playlist',
+            coverUrl: 'https://img.example.test/big.jpg',
+            trackCount: 2,
+            providerData: { tid: 7, dirId: 201, owned: true },
+            isLiked: true,
+        });
+        expect(normalizeQqCollection(normalizeQqCollection(PLAYLIST_ITEM))).toEqual(normalizeQqCollection(PLAYLIST_ITEM));
+        expect(normalizeQqCollection({ id: 8, title: '收藏歌单', picurl: 'https://img.example.test/fav.jpg', songnum: 3 })).toEqual({
+            providerId: 'qq',
+            id: 8,
+            name: '收藏歌单',
+            type: 'playlist',
+            coverUrl: 'https://img.example.test/fav.jpg',
+            trackCount: 3,
+            providerData: { dissid: 8 },
+        });
+
+        expect(normalizeQqUser({ data: { profile: { musicid: 123, nickname: '我的 QQ 账号' } } })).toEqual({
+            id: 123,
+            nickname: '我的 QQ 账号',
+        });
+        // The acceptance test account answered with a profile that carries no display name at all.
+        expect(normalizeQqUser({ info: {}, banner: {}, errMsg: '' })).toEqual({ id: '', nickname: '' });
+    });
+
+    // 🔴 微信凭据的 `musicid` 是占位的 0，真正的账号 ID 只在 `str_musicid` 里。
+    it('ignores the placeholder account id a WeChat credential carries', () => {
+        expect(normalizeQqUser({ data: { profile: { musicid: 0, str_musicid: '456' } } }))
+            .toMatchObject({ id: '456' });
+        // 占位值是「这个字段没给」，不是一个可用的账号 ID。
+        expect(normalizeQqUser({ data: { profile: { musicid: 0, str_musicid: '0' } } }))
+            .toMatchObject({ id: '' });
+    });
+
+    it('reads the display name and avatar out of the nested GetLoginUserInfo profile', () => {

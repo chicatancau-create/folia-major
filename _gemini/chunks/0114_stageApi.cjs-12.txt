@@ -1,0 +1,99 @@
+      resolvedCoverUrl = buildStageSessionMediaUrl(sessionId, 'cover', sessionVersion);
+    } else if (!resolvedCoverUrl && embeddedMetadata?.coverBuffer) {
+      const extension = path.extname(embeddedMetadata.coverMimeType || '') || '.bin';
+      const embeddedCoverPath = path.join(workingDirectory, `embedded-cover${extension}`);
+      await fsp.writeFile(embeddedCoverPath, embeddedMetadata.coverBuffer);
+      resolvedCoverPath = embeddedCoverPath;
+      resolvedCoverUrl = buildStageSessionMediaUrl(sessionId, 'cover', sessionVersion);
+      resolvedCoverMimeType = embeddedMetadata.coverMimeType || undefined;
+      logStage('info', 'Using embedded cover art from uploaded audio metadata.');
+    }
+
+    const nextSession = {
+      id: sessionId,
+      title: requestedTitle || normalizeStageText(embeddedMetadata?.title) || 'Stage Session',
+      artist: requestedArtist || normalizeStageText(embeddedMetadata?.artist) || 'Stage',
+      album: requestedAlbum || normalizeStageText(embeddedMetadata?.album) || '',
+      durationMs: Number.isFinite(embeddedMetadata?.durationMs) ? embeddedMetadata.durationMs : null,
+      coverUrl: resolvedCoverUrl,
+      coverArtUrl: resolvedCoverUrl,
+      audioUrl: requestedAudioUrl || null,
+      audioSrc: resolvedAudioSrc,
+      audioMimeType: audioFile?.contentType || undefined,
+      coverMimeType: resolvedCoverMimeType,
+      lyricsText: normalizedResolvedLyricsText || null,
+      lyricsFormat: detectedLyricsFormat || null,
+      updatedAt: sessionVersion,
+    };
+
+    return {
+      mediaSession: nextSession,
+      activeSessionId: sessionId,
+      activeSessionFiles: {
+        audioPath: resolvedAudioPath,
+        coverPath: resolvedCoverPath,
+      },
+      workingDirectory,
+    };
+  };
+
+  const normalizeStageNeteaseLyricBranch = (value) => {
+    if (!value || typeof value !== 'object') {
+      return null;
+    }
+
+    const lyric = normalizeStageText(value.lyric);
+    const pureMusic = typeof value.pureMusic === 'boolean' ? value.pureMusic : undefined;
+    if (!lyric && pureMusic === undefined) {
+      return null;
+    }
+
+    return {
+      ...(lyric ? { lyric } : {}),
+      ...(pureMusic !== undefined ? { pureMusic } : {}),
+    };
+  };
+
+  const normalizeStageLyricsSessionPayload = (payload = {}) => {
+    const rawLyricSource = payload?.lyricSource;
+    if (!rawLyricSource || typeof rawLyricSource !== 'object') {
+      throw createStageValidationError(
+        'Stage lyrics payload requires a parser-compatible lyricSource object.',
+        'INVALID_STAGE_LYRICS',
+      );
+    }
+
+    const sourceType = normalizeStageText(rawLyricSource.type);
+    if (!sourceType) {
+      throw createStageValidationError(
+        'Stage lyricSource.type is required.',
+        'INVALID_STAGE_LYRICS',
+      );
+    }
+
+    let lyricSource = null;
+
+    if (sourceType === 'local') {
+      const lrcContent = typeof rawLyricSource.lrcContent === 'string' ? rawLyricSource.lrcContent : '';
+      const tLrcContent = typeof rawLyricSource.tLrcContent === 'string' ? rawLyricSource.tLrcContent : '';
+      const formatHint = normalizeStageText(rawLyricSource.formatHint);
+      if (!lrcContent.trim()) {
+        throw createStageValidationError(
+          'Stage local lyricSource requires lrcContent.',
+          'INVALID_STAGE_LYRICS',
+        );
+      }
+
+      lyricSource = {
+        type: 'local',
+        lrcContent,
+        ...(tLrcContent.trim() ? { tLrcContent } : {}),
+        ...(formatHint && isStageLyricsFormat(formatHint) ? { formatHint } : {}),
+      };
+    } else if (sourceType === 'embedded') {
+      const textContent = typeof rawLyricSource.textContent === 'string' ? rawLyricSource.textContent : '';
+      const translationContent = typeof rawLyricSource.translationContent === 'string' ? rawLyricSource.translationContent : '';
+      const usltTags = Array.isArray(rawLyricSource.usltTags)
+        ? rawLyricSource.usltTags
+          .map((tag) => {
+            const text = typeof tag?.text === 'string' ? tag.text : '';

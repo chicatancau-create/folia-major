@@ -1,0 +1,90 @@
+        && (candidate.fontStyle === 'sans' || candidate.fontStyle === 'serif' || candidate.fontStyle === 'mono')
+        && (candidate.animationIntensity === 'calm' || candidate.animationIntensity === 'normal' || candidate.animationIntensity === 'chaotic');
+};
+
+const readStoredCustomTheme = (): DualTheme | null => {
+    const saved = localStorage.getItem(CUSTOM_DUAL_THEME_KEY);
+    if (!saved) {
+        return null;
+    }
+
+    try {
+        const parsed = JSON.parse(saved) as Partial<DualTheme>;
+        if (!isValidTheme(parsed.light) || !isValidTheme(parsed.dark)) {
+            return null;
+        }
+
+        return applyStoredAnimationIntensityToDualTheme(sanitizeCustomDualTheme({
+            light: parsed.light,
+            dark: parsed.dark,
+        }));
+    } catch {
+        return null;
+    }
+};
+
+const readStoredCustomPreferred = () => localStorage.getItem(CUSTOM_THEME_PREFERRED_KEY) === 'true';
+
+const getSelectedDualTheme = (dualTheme: DualTheme, isDaylight: boolean) => (
+    isDaylight ? dualTheme.light : dualTheme.dark
+);
+
+export function useThemeController({
+    defaultTheme,
+    daylightTheme,
+    isDaylight,
+    setDaylightPreference,
+    coverUrl,
+    t,
+}: {
+    defaultTheme: Theme;
+    daylightTheme: Theme;
+    isDaylight: boolean;
+    setDaylightPreference: (enabled: boolean) => void;
+    coverUrl?: string | null;
+    t: (key: string, options?: Record<string, unknown>) => string;
+}) {
+    const getBaseTheme = () => getBaseThemeForMode({ defaultTheme, daylightTheme, isDaylight });
+    const storedCustomTheme = useMemo(readStoredCustomTheme, []);
+    const initialCustomTheme = useMemo(() => (
+        storedCustomTheme ?? buildDefaultCustomDualTheme({ defaultTheme, daylightTheme })
+    ), [daylightTheme, defaultTheme, storedCustomTheme]);
+    const initialThemePreferenceState = useMemo<ThemePreferenceSwitchState>(() => {
+        const customPreferred = Boolean(initialCustomTheme && readStoredCustomPreferred());
+        if (customPreferred) {
+            return {
+                isCustomThemePreferred: true,
+                songThemeAutoSwitchEnabled: false,
+                songThemeAutoGenerateEnabled: false,
+            };
+        }
+
+        const autoSwitchEnabled = readStoredThemeAutoSwitchEnabled();
+        return {
+            isCustomThemePreferred: false,
+            songThemeAutoSwitchEnabled: autoSwitchEnabled,
+            songThemeAutoGenerateEnabled: autoSwitchEnabled && readStoredThemeAutoGenerateEnabled(),
+        };
+    }, [initialCustomTheme]);
+
+    const [theme, setTheme] = useState<Theme>(() => applyStoredAnimationIntensityToTheme(getBaseTheme()));
+    const [aiTheme, setAiTheme] = useState<DualTheme | null>(null);
+    const [legacyTheme, setLegacyTheme] = useState<Theme | null>(null);
+    const [customTheme, setCustomTheme] = useState<DualTheme | null>(initialCustomTheme);
+    const [isCustomThemePreferred, setIsCustomThemePreferred] = useState(initialThemePreferenceState.isCustomThemePreferred);
+    const [songThemeAutoSwitchEnabled, setSongThemeAutoSwitchEnabled] = useState(initialThemePreferenceState.songThemeAutoSwitchEnabled);
+    const [songThemeAutoGenerateEnabled, setSongThemeAutoGenerateEnabled] = useState(initialThemePreferenceState.songThemeAutoGenerateEnabled);
+    const [themeGenerationSource, setThemeGenerationSource] = useState<ThemeGenerationSource>(() => readStoredThemeGenerationSource());
+    const [bgMode, setBgMode] = useState<ThemeMode>(() => (
+        initialCustomTheme && initialThemePreferenceState.isCustomThemePreferred ? 'custom' : 'default'
+    ));
+    const [currentSongHasLocalAiTheme, setCurrentSongHasLocalAiTheme] = useState(false);
+    const [isGeneratingTheme, setIsGeneratingTheme] = useState(false);
+    const activeThemeGenerationCountRef = useRef(0);
+    const themeGenerationSongKeysRef = useRef(new Set<string>());
+
+    const themeSourceModel = useMemo(() => buildThemeSourceModel({
+        bgMode,
+        aiTheme,
+        legacyTheme,
+        customTheme,

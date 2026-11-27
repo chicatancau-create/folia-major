@@ -1,0 +1,88 @@
+    const samples = await landing;
+
+    // 至少采到落点：盒子真的落在了头像那个方形槽位上。
+    expect(samples.length).toBeGreaterThan(0);
+    for (const sample of samples) {
+        expect(sample.cover).not.toBeNull();
+        for (const reading of [sample.frame, sample.cover!]) {
+            expect(reading.isPercent).toBe(true);
+            expect(reading.value).toBeGreaterThan(49);
+            expect(reading.value).toBeLessThan(51);
+        }
+    }
+});
+
+test('the artist flight never squeezes the cover through a non-uniform scale', async ({ mount, page }) => {
+    const root = await mount('collectionMorph');
+    await root.locator('[data-probe-action="destination"]').click();
+    await root.locator('[data-probe-home-card]').click();
+    await expect(page.locator(COVER)).toHaveCount(1);
+
+    // 起点是 200×260 的封面、落点是 232×232 的圆形头像：只要用 scaleX/scaleY 做形变，
+    // 这两个方向的比例就会不同（1.16 / 0.89），封面内容被拉扁。动画盒子则不会有任何非等比变换。
+    const readings = await sampleTransforms(page.locator(COVER), 12, 60);
+    expect(readings.length).toBeGreaterThan(8);
+    for (const { a, d } of readings) {
+        expect(Math.abs(a - d)).toBeLessThan(0.02);
+    }
+});
+
+test('a nested back flies onto the card while the card is still flying in', async ({ mount, page }) => {
+    const root = await mount('collectionMorph');
+
+    // 采样先起，再点按钮：外框落定后只停留约 400ms 就随整层卸载，必须在页内逐帧看（见
+    // measureNestedLanding）。
+    const landing = measureNestedLanding(page);
+    await root.locator('[data-probe-action="nested-back"]').click();
+    const result = await landing;
+
+    // 落点卡片的外框在 (620,420) 尺寸 200×260（中心 720,550），它自己还在做 1.4s 的飞入；
+    // hero 起点是 (500,300) 的 232×232 圆形头像。旧实现要等内层封面落定才肯起飞，hero 会僵在
+    // 原地直到 1.8s 的放弃线 —— 也就是「歌手页退出动画严重滞后」。现在靠外框（挂载即在最终
+    // 槽位）判定，两拍就起飞，位置和比例都在 1.2s 内落到卡片的外框上。
+    expect(result.appeared).toBe(true);
+    // 原来的 toHaveCount(1) 顺带保证同一时刻只有一个外框，这里保留这层检查。
+    expect(result.maxFrames).toBe(1);
+    expect(result.landedAfterMs).not.toBeNull();
+    expect(result.landedAfterMs!).toBeLessThan(1200);
+});
+
+test('only the incoming grid carries the active mark while two grids overlap', async ({ mount, page }) => {
+    // 这条盖的是标记组件本身：collectionMorph 探针是手写属性的，测不到 useIsPresent 的翻转。
+    const root = await mount('activeGridMarker');
+    const active = page.locator('[data-folia-active-grid]');
+
+    await expect(active).toHaveCount(1);
+    await expect(active).toHaveAttribute('data-probe-grid', 'grid-0');
+
+    await root.locator('[data-probe-action="push"]').click();
+    await expect(root.locator('[data-probe-level]')).toHaveAttribute('data-probe-level', '1');
+
+    // 退出动画期间两层网格同时在 DOM 里：标记必须只在正在进入的那层上，
+    // 否则移形换影的测量会量到正在消失的上一页。
+    await expect(page.locator('[data-probe-grid]')).toHaveCount(2);
+    await expect(active).toHaveCount(1);
+    await expect(active).toHaveAttribute('data-probe-grid', 'grid-1');
+
+    await expect(page.locator('[data-probe-grid]')).toHaveCount(1);
+    await expect(active).toHaveAttribute('data-probe-grid', 'grid-1');
+});
+
+test('reduced motion never starts the transition', async ({ mount, page }) => {
+    // store 在模块 import 时读 localStorage，所以种子必须写在页面脚本之前。
+    await page.addInitScript(() => localStorage.setItem('reduce_motion_collectionMorph', 'true'));
+    const root = await mount('collectionMorph');
+    await expect(root.locator('[data-probe-enabled]')).toHaveAttribute('data-probe-enabled', 'false');
+
+    await root.locator('[data-probe-home-card]').click();
+    // 导航照常发生，只是没有任何合成层。
+    await expect(root.locator('[data-probe-open]')).toHaveAttribute('data-probe-open', 'true');
+    await expect(root.locator('[data-probe-detail-card]')).toBeVisible();
+
+    await expect(page.locator(MORPH_LAYER)).toHaveCount(0);
+    await page.waitForTimeout(900);
+    await expect(page.locator(MORPH_LAYER)).toHaveCount(0);
+    await expect(root.locator('[data-probe-plan]')).toHaveAttribute('data-probe-plan', 'none');
+});
+
+test('turning the surface off mid-flight finishes the lifecycle instead of stranding the composite', async ({ mount, page }) => {

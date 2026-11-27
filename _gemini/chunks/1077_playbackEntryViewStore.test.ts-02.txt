@@ -1,0 +1,76 @@
+        expect(singleSuite.getState().requestPlaybackEntryViewPrompt({ withLibrarySuite: false })).toBe(false);
+        expect((await loadStore()).getState().requestPlaybackEntryViewPrompt()).toBe(true);
+    });
+
+    it('recognises exactly the three values', () => {
+        for (const value of ['player', 'lattice', 'stay']) expect(isPlaybackEntryView(value)).toBe(true);
+        for (const value of ['home', '', null, undefined, 1]) expect(isPlaybackEntryView(value)).toBe(false);
+    });
+});
+
+describe('explicitly opening the playback view', () => {
+    it('sends stay to the player (it has no surface of its own)', () => {
+        expect(resolvePlaybackSurface('player')).toBe('player');
+        expect(resolvePlaybackSurface('lattice')).toBe('lattice');
+        expect(resolvePlaybackSurface('stay')).toBe('player');
+        expect(resolvePlayerCapsuleNavigationTarget('home', 'stay', false)).toBe('player');
+        expect(resolvePlayerCapsuleNavigationTarget('lattice', 'stay', false)).toBeNull();
+    });
+
+    it('launches stay into the player and never defers a Lattice launch for it', () => {
+        expect(resolveStartupView({ openPlayerOnLaunch: true, playbackEntryView: 'stay', isFmMode: false, queueLength: 3 })).toBe('player');
+        expect(resolveStartupView({ openPlayerOnLaunch: false, playbackEntryView: 'stay', isFmMode: false, queueLength: 3 })).toBe('home');
+        expect(isStartupLatticeDeferred({ openPlayerOnLaunch: true, playbackEntryView: 'stay', isFmMode: false })).toBe(false);
+    });
+});
+
+describe('playback entry view commands', () => {
+    const IDS: Record<PlaybackEntryView, string> = {
+        player: 'playback-entry-view-player',
+        lattice: 'playback-entry-view-lattice',
+        stay: 'playback-entry-view-stay',
+    };
+    const command = (id: string) => {
+        const found = COMMAND_PALETTE_COMMANDS.find(candidate => candidate.id === id);
+        if (!found) throw new Error(`missing command ${id}`);
+        return found;
+    };
+    const createContext = (state: { view: PlaybackEntryView }) => {
+        const setPlaybackEntryView = vi.fn((view: PlaybackEntryView) => { state.view = view; });
+        const context = {
+            shared: { t: (_key: string, fallback?: string) => fallback ?? '' },
+            settings: {
+                get playbackEntryView() { return state.view; },
+                setPlaybackEntryView,
+            },
+        } as unknown as CommandPaletteContext;
+        return { context, setPlaybackEntryView };
+    };
+
+    it('registers one settings command per value, without an execute shortcut', () => {
+        for (const id of Object.values(IDS)) {
+            expect(command(id).group).toBe('settings');
+            expect(command(id).executeShortcut).toBeUndefined();
+        }
+    });
+
+    it('offers each value only while it is not the current one', () => {
+        for (const current of Object.keys(IDS) as PlaybackEntryView[]) {
+            const { context } = createContext({ view: current });
+            for (const [value, id] of Object.entries(IDS)) {
+                expect(command(id).isAvailable?.(context)).toBe(value !== current);
+            }
+        }
+    });
+
+    it('switches to stay and refuses to switch to the value already chosen', async () => {
+        const state = { view: 'player' as PlaybackEntryView };
+        const { context, setPlaybackEntryView } = createContext(state);
+        expect(await command(IDS.stay).execute('', context)).toBe(true);
+        expect(setPlaybackEntryView).toHaveBeenCalledWith('stay');
+        expect(state.view).toBe('stay');
+        expect(await command(IDS.stay).execute('', context)).toBe(false);
+        expect(await command(IDS.lattice).execute('', context)).toBe(true);
+        expect(state.view).toBe('lattice');
+    });
+});

@@ -1,0 +1,92 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+    rampGain,
+    rampGainDb,
+    scheduleBandBlend,
+    scheduleCrossfade,
+    scheduleEchoThrow,
+    softLimit,
+} from '@/services/automix/crossfadeGraph';
+import { dbToGain, BLEND_HEADROOM_DB } from '@/services/automix/signalAnalysis';
+import {
+    asGain,
+    createFakeContext,
+    createFakeFilter,
+    createFakeGainNode,
+    finalTarget,
+    lastCurve,
+} from './fakeAudioGraph';
+
+// test/unit/automix/crossfadeGraph.test.ts
+
+describe('scheduleCrossfade', () => {
+    afterEach(() => vi.restoreAllMocks());
+
+    it('puts both ramps on the audio clock over the same window', () => {
+        const context = createFakeContext(12.5);
+        const outgoing = createFakeGainNode();
+        const incoming = createFakeGainNode();
+
+        expect(scheduleCrossfade(context, asGain(outgoing), asGain(incoming), 4)).toBe(true);
+
+        expect(lastCurve(outgoing)).toMatchObject({ time: 12.5, duration: 4 });
+        expect(lastCurve(incoming)).toMatchObject({ time: 12.5, duration: 4 });
+    });
+
+    it('hands loudness over at constant power rather than dipping in the middle', () => {
+        // Two uncorrelated songs summed on a linear pair lose about 3dB halfway through, and the
+        // blend audibly sags. That has to hold wherever the handover is put, not only at 50%.
+        //
+        // Constant power UNDER the headroom, which is the deliberate exception: both curves carry
+        // the same anti-clipping dip, so the ratio between them - which is what "constant power"
+        // is a statement about - is untouched by it.
+        const context = createFakeContext();
+        const outgoing = createFakeGainNode();
+        const incoming = createFakeGainNode();
+
+        scheduleCrossfade(context, asGain(outgoing), asGain(incoming), 4, 0.3);
+
+        const out = lastCurve(outgoing)!.curve;
+        const into = lastCurve(incoming)!.curve;
+        for (let index = 0; index < out.length; index += 1) {
+            const headroom = dbToGain(-BLEND_HEADROOM_DB * Math.sin((index / (out.length - 1)) * Math.PI));
+            expect(out[index] ** 2 + into[index] ** 2).toBeCloseTo(headroom ** 2, 5);
+        }
+    });
+
+    it('keeps a decibel and a half in hand where the two masters are stacked', () => {
+        // Equal power is a statement about power, not about peaks: two modern masters summed in
+        // the middle of a blend can and do go past full scale. The dip has to be gone by both
+        // ends, or it becomes a swell on the incoming track the moment it is alone.
+        const context = createFakeContext();
+        const outgoing = createFakeGainNode();
+        const incoming = createFakeGainNode();
+
+        scheduleCrossfade(context, asGain(outgoing), asGain(incoming), 4, 0.5);
+
+        const out = lastCurve(outgoing)!.curve;
+        const into = lastCurve(incoming)!.curve;
+        let quietest = Infinity;
+        for (let index = 0; index < out.length; index += 1) {
+            quietest = Math.min(quietest, out[index] ** 2 + into[index] ** 2);
+        }
+        expect(quietest).toBeCloseTo(dbToGain(-BLEND_HEADROOM_DB) ** 2, 3);
+        expect(out[0]).toBeCloseTo(1, 6);
+        expect(into.at(-1)).toBeCloseTo(1, 6);
+    });
+
+    it('starts and ends on full handover, moving one way the whole time', () => {
+        const context = createFakeContext();
+        const outgoing = createFakeGainNode();
+        const incoming = createFakeGainNode();
+
+        scheduleCrossfade(context, asGain(outgoing), asGain(incoming), 4, 0.35);
+
+        const out = lastCurve(outgoing)!.curve;
+        const into = lastCurve(incoming)!.curve;
+        expect(out[0]).toBeCloseTo(1, 6);
+        expect(out.at(-1)).toBeCloseTo(0, 6);
+        expect(into[0]).toBeCloseTo(0, 6);
+        expect(into.at(-1)).toBeCloseTo(1, 6);
+        for (let index = 1; index < out.length; index += 1) {
+            expect(out[index]).toBeLessThan(out[index - 1]);

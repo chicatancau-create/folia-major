@@ -1,0 +1,84 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import bravais from '@/library/suites/bravais/entry';
+import type { LibraryNavigationCrumb } from '@/library/core/contracts/suite';
+import type { BravaisLayer } from '@/library/suites/bravais/bravaisLayer';
+import { buildBravaisCrumbs, type BravaisCrumbsInput } from '@/library/suites/bravais/bravaisCrumbs';
+import { isSourceOrigin, layerMatchesNavigation, resolveShiftKind } from '@/library/suites/bravais/bravaisShift';
+import { resolveBravaisReducedTransitions } from '@/library/suites/bravais/bravaisMotion';
+import { recordPushOrigin, resetBravaisTransitions } from '@/library/suites/bravais/bravaisTransitions';
+import { setBravaisPendingOrigin, useBravaisStageStore } from '@/library/suites/bravais/bravaisStageStore';
+import { useBravaisUiStore } from '@/library/suites/bravais/bravaisUiStore';
+
+// test/unit/library/bravais/bravaisNavigationTransitions.test.ts
+// B11 导航与转场收尾的纯规则：
+// - 面包屑：根 / 中间层给 onPopTo 的 depth（按位置，栈有重复项时点哪一项退哪一层），中间层多于 1 层时折成「…」，
+//   展开后全部可点；面板开着时当前层可点（关面板）；trail 对不上正在画的层时退回不可点的「…」。
+// - 换层种类：push / back / replace，加上来源是搜索 / 播放页的整墙入场（enter）与回到来源的整墙出场（exit）；
+//   「同一个键、深度变了」只有 store 的层正是导航栈顶时才算换层。
+// - 降低动态效果：lattice 或 collectionMorph 任一降级。
+// - transitions：reset 丢掉起点与移除起点；beforePush 只在这一层还没记起点时用键盘焦点补上；entry 的钩子装上之前是空操作。
+
+const crumb = (key: string, name = key): LibraryNavigationCrumb => ({ key, name, type: 'album' });
+
+const input = (overrides: Partial<BravaisCrumbsInput>): BravaisCrumbsInput => ({
+    rootLabel: 'Library',
+    depth: 1,
+    trail: [crumb('a', 'A')],
+    layerKey: 'a',
+    currentLabel: 'A now',
+    expanded: false,
+    ...overrides,
+});
+
+const layer = (key: string, surface: BravaisLayer['surface'] = 'collection'): BravaisLayer => ({
+    key,
+    sessionKey: key,
+    surface,
+    mode: 'infinite',
+    items: [],
+    seam: { title: key, crumb: key, meta: '' },
+    isInteractive: true,
+    focusedEntryKey: null,
+    nowPlayingKey: null,
+    queuedKeys: new Set(),
+});
+
+afterEach(() => {
+    setBravaisPendingOrigin(null);
+    useBravaisUiStore.setState({ removalOrigin: null });
+});
+
+describe('bravais breadcrumbs', () => {
+    it('a root collection: the root jumps to depth 0, the current layer is plain text', () => {
+        expect(buildBravaisCrumbs(input({}))).toEqual([
+            { kind: 'root', label: 'Library', depth: 0 },
+            { kind: 'current', label: 'A now', closesPanel: false },
+        ]);
+    });
+
+    it('one middle layer stays visible and jumps to its position', () => {
+        expect(buildBravaisCrumbs(input({ depth: 2, trail: [crumb('a', 'A'), crumb('b', 'B')], layerKey: 'b', currentLabel: 'B' }))).toEqual([
+            { kind: 'root', label: 'Library', depth: 0 },
+            { kind: 'layer', label: 'A', depth: 1 },
+            { kind: 'current', label: 'B', closesPanel: false },
+        ]);
+    });
+
+    it('folds all but the nearest middle layer, and the expanded trail lists every position (duplicates included)', () => {
+        const trail = [crumb('a', 'A'), crumb('b', 'B'), crumb('a', 'A'), crumb('c', 'C')];
+        const folded = buildBravaisCrumbs(input({ depth: 4, trail, layerKey: 'c', currentLabel: 'C' }));
+        expect(folded).toEqual([
+            { kind: 'root', label: 'Library', depth: 0 },
+            { kind: 'more', hidden: [{ label: 'A', depth: 1 }, { label: 'B', depth: 2 }] },
+            { kind: 'layer', label: 'A', depth: 3 },
+            { kind: 'current', label: 'C', closesPanel: false },
+        ]);
+        const expanded = buildBravaisCrumbs(input({ depth: 4, trail, layerKey: 'c', currentLabel: 'C', expanded: true }));
+        expect(expanded.filter(item => item.kind === 'layer')).toEqual([
+            { kind: 'layer', label: 'A', depth: 1 },
+            { kind: 'layer', label: 'B', depth: 2 },
+            { kind: 'layer', label: 'A', depth: 3 },
+        ]);
+        expect(expanded.some(item => item.kind === 'more')).toBe(false);
+    });
+

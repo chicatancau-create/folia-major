@@ -1,0 +1,82 @@
+      CGRectMakeWithDictionaryRepresentation: cg.func('bool CGRectMakeWithDictionaryRepresentation(void *dict, _Out_ void *rect)'),
+      CGGetDisplaysWithPoint: cg.func('uint32 CGGetDisplaysWithPoint(uint32 maxDisplays, FOLIA_CGPoint point, _Out_ void *displays, _Out_ void *count)'),
+      CGDisplayBounds: cg.func('FOLIA_CGRect CGDisplayBounds(uint32 display)'),
+      CFMachPortCreateRunLoopSource: cf.func('void *CFMachPortCreateRunLoopSource(void *allocator, void *port, long order)'),
+      CFRunLoopGetMain: cf.func('void *CFRunLoopGetMain(void)'),
+      CFRunLoopAddSource: cf.func('void CFRunLoopAddSource(void *rl, void *source, void *mode)'),
+      CFRunLoopRemoveSource: cf.func('void CFRunLoopRemoveSource(void *rl, void *source, void *mode)'),
+      CFArrayGetCount: cf.func('long CFArrayGetCount(void *arr)'),
+      CFArrayGetValueAtIndex: cf.func('void *CFArrayGetValueAtIndex(void *arr, long i)'),
+      CFDictionaryGetValue: cf.func('void *CFDictionaryGetValue(void *d, void *k)'),
+      CFNumberGetValue: cf.func('bool CFNumberGetValue(void *num, int type, _Out_ void *out)'),
+      CFRelease: cf.func('void CFRelease(void *p)'),
+      dlopen: libc.func('void *dlopen(const char *path, int flags)'),
+      dlsym: libc.func('void *dlsym(void *handle, const char *name)'),
+    };
+
+    const handle = fn.dlopen(null, 1);
+    const exportedConst = (name) => koffi.decode(fn.dlsym(handle, name), 'void *'); // deref the exported CFStringRef var
+    const consts = {
+      commonModes: exportedConst('kCFRunLoopCommonModes'),
+      kWindowLayer: exportedConst('kCGWindowLayer'),
+      kWindowBounds: exportedConst('kCGWindowBounds'),
+      kWindowOwnerPID: exportedConst('kCGWindowOwnerPID'),
+      kWindowAlpha: exportedConst('kCGWindowAlpha'),
+    };
+
+    const TapProto = koffi.proto('void *FOLIA_TapCb(void *proxy, uint32 type, void *event, void *userInfo)');
+    eventTapState = {
+      ok: true,
+      koffi,
+      fn,
+      consts,
+      TapProto,
+      tap: null,
+      source: null,
+      cb: null,
+      forward: null,
+      hitTest: null,
+      leftDownDesktop: false,
+      rightDownDesktop: false,
+      lastMoveAt: 0,
+    };
+  } catch (e) {
+    eventTapState = { ok: false, reason: e && e.message };
+  }
+  return eventTapState;
+}
+
+// Cached pid of the Dock process: isDesktopPoint restricts the Dock pass-through to its
+// full-display surface (see DOCK_UI_LAYER_LIMIT), so the pid is resolved lazily once and
+// re-resolved if the cached pid goes away (killall Dock).
+let dockOwnerPid = null;
+function currentDockOwnerPid() {
+  if (dockOwnerPid !== null) {
+    try {
+      process.kill(dockOwnerPid, 0); // 0 = existence probe
+      return dockOwnerPid;
+    } catch (e) {
+      dockOwnerPid = null;
+    }
+  }
+  try {
+    const { execFileSync } = require('child_process');
+    const out = String(execFileSync('/usr/bin/pgrep', ['-x', 'Dock'], { encoding: 'utf8', timeout: 3000 })).trim();
+    const pid = Number(out.split('\n')[0]);
+    dockOwnerPid = Number.isInteger(pid) && pid > 0 ? pid : null;
+  } catch (e) {
+    dockOwnerPid = null;
+  }
+  return dockOwnerPid;
+}
+
+// Is the global screen point on the bare desktop (no app/Dock/widget window on top)? Reads the
+// live on-screen window list and returns false when any window with a layer above the Finder
+// desktop covers the point. Only layer + bounds + owner pid + alpha are read — never window
+// names — so this does not trigger Screen Recording permission.
+//
+// The Finder desktop surface (icons + empty desktop) sits AT FINDER_DESKTOP_LAYER and spans the
+// whole display. It must not be treated as a covering window — that would make every point
+// "covered" and the wallpaper dead to input — so only the full-display Finder backdrop passes
+// through. Smaller surfaces at that layer (per-icon Finder windows on macOS versions that list
+// them, desktop widgets) still cover the point and stop forwarding, so a click on a desktop file

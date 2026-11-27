@@ -1,0 +1,114 @@
+// ---------------------------------------------------------------------------
+// Incremental rescans
+// ---------------------------------------------------------------------------
+
+const pendingScanRoots = new Set<string>();
+let scanRunning = false;
+
+/** Runs the queued rescans one at a time, coalescing repeat requests for the same root. */
+const drainScanQueue = async (): Promise<void> => {
+    if (scanRunning) return;
+
+    scanRunning = true;
+    patchState({ scanning: true });
+
+    try {
+        while (pendingScanRoots.size > 0) {
+            const rootFolderName = pendingScanRoots.values().next().value as string;
+            pendingScanRoots.delete(rootFolderName);
+
+            try {
+                await resyncFolder(rootFolderName);
+                patchState({ lastScanAt: Date.now(), lastScanRootFolderName: rootFolderName, lastError: null });
+            } catch (error) {
+                console.error(`[LocalLibraryWatch] Auto rescan failed for "${rootFolderName}":`, error);
+                patchState({
+                    lastScanAt: Date.now(),
+                    lastScanRootFolderName: rootFolderName,
+                    lastError: (error as Error)?.message || 'scan-failed',
+                });
+            }
+        }
+    } finally {
+        scanRunning = false;
+        patchState({ scanning: false });
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Observation
+// ---------------------------------------------------------------------------
+
+const watches = new Map<string, RootWatch>();
+
+const clearWatchTimers = (watch: RootWatch) => {
+    if (watch.quietTimer) {
+        clearTimeout(watch.quietTimer);
+        watch.quietTimer = null;
+    }
+    if (watch.maxTimer) {
+        clearTimeout(watch.maxTimer);
+        watch.maxTimer = null;
+    }
+};
+
+const flushWatch = (watch: RootWatch) => {
+    clearWatchTimers(watch);
+    const changeCount = watch.pendingCount;
+    watch.pendingCount = 0;
+
+    if (changeCount === 0 || watches.get(watch.rootFolderName) !== watch) return;
+
+    console.log(`[LocalLibraryWatch] ${changeCount} change(s) under "${watch.rootFolderName}", queueing an incremental rescan.`);
+    pendingScanRoots.add(watch.rootFolderName);
+    void drainScanQueue();
+};
+
+const scheduleWatchFlush = (watch: RootWatch) => {
+    if (watch.quietTimer) clearTimeout(watch.quietTimer);
+    watch.quietTimer = setTimeout(() => flushWatch(watch), QUIET_PERIOD_MS);
+    if (!watch.maxTimer) {
+        watch.maxTimer = setTimeout(() => flushWatch(watch), MAX_BATCH_DELAY_MS);
+    }
+};
+
+const detachWatch = (rootFolderName: string) => {
+    const watch = watches.get(rootFolderName);
+    if (!watch) return;
+
+    clearWatchTimers(watch);
+    try {
+        watch.observer.disconnect();
+    } catch (error) {
+        console.warn(`[LocalLibraryWatch] Failed to disconnect the observer for "${rootFolderName}":`, error);
+    }
+    watches.delete(rootFolderName);
+};
+
+const detachAllWatches = () => {
+    [...watches.keys()].forEach(detachWatch);
+};
+
+const handleRecords = (rootFolderName: string, records: readonly LocalLibraryChangeRecordLike[]) => {
+    const watch = watches.get(rootFolderName);
+    if (!watch || !state.enabled) return;
+
+    const summary = summarizeLocalLibraryChanges(records);
+
+    if (summary.errored) {
+        // The observation itself stopped. Drop it and let the next root refresh re-attach, which is
+        // also what recovers a folder that was temporarily unavailable.
+        detachWatch(rootFolderName);
+        patchRootState(rootFolderName, { watching: false, skipReason: 'error', error: 'observer-errored' });
+        scheduleRefresh();
+        return;
+    }
+
+    if (summary.relevantCount === 0) return;
+
+    watch.pendingCount += summary.relevantCount;
+    scheduleWatchFlush(watch);
+};
+
+/**
+ * Attaches one observer, preferring a recursive observation and falling back to the root level.

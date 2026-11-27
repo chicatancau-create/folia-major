@@ -1,0 +1,87 @@
+                if (preloadedOnlineAudioResult.kind === 'ok' && preloadedOnlineAudioResult.blobUrl) {
+                    URL.revokeObjectURL(preloadedOnlineAudioResult.blobUrl);
+                }
+                return;
+            }
+
+            // 只有 taken-down 走替代版本与倒计时；其余原因按策略表停播并给出重试 / 跳过，保留队列。
+            if (preloadedOnlineAudioResult.kind === 'failed') {
+                if (preloadedOnlineAudioResult.failure.reason === 'taken-down') await presentTakenDown(preloadedOnlineAudioResult.failure);
+                else presentOnlineFailure(preloadedOnlineAudioResult.failure);
+                return;
+            }
+        } catch (error) {
+            if (!isLatestPlaybackRequest()) return;
+            console.error('[App] Failed to fetch song URL:', error);
+            presentOnlineFailure(classifyPlaybackError(error, { stage: 'resolve-url', providerId }));
+            return;
+        }
+
+        // 先等歌词状态，再确认仍是最新请求，之后才写各个 ref：被取代的请求不得改动当前歌曲。
+        const onlineLyricsState = await loadOnlineLyricsState(song);
+        const audioResult = preloadedOnlineAudioResult;
+        if (!isLatestPlaybackRequest()) {
+            if (audioResult.blobUrl) URL.revokeObjectURL(audioResult.blobUrl);
+            return;
+        }
+        // 加载期间上一首的播放中失败可能已弹出常驻消息或倒计时；新歌落地后它们不再适用，与开头的清理一致。
+        clearPendingUnavailableSkip();
+        setStatusMsg(prev => prev?.persistent ? null : prev);
+
+        fmModeBeforePendingPlayRef.current = null;
+        shouldAutoPlayRef.current = true;
+        const songKey = getPlaybackSongKey(song);
+        const resolvedSong = applyOnlineAudioSourceMetadata(song, audioResult.replayGain);
+        const resolvedQueue = replacePlaybackSongInQueue(newQueue, resolvedSong);
+        currentSongRef.current = songKey;
+        // 同一首歌重新点播也是一次新的播放：之前那次播放在途的刷新和失败据此作废（见 usePlaybackRuntimeRefs）。
+        const landedGeneration = ++playbackGenerationRef.current;
+        pendingResumeTimeRef.current = null;
+        lastAudioRecoverySourceRef.current = null;
+        currentOnlineAudioUrlFetchedAtRef.current = null;
+
+        setLyrics(null);
+        setCurrentLineIndex(-1);
+        currentTime.set(0);
+        setDuration(0);
+        setCurrentSong({ ...resolvedSong, onlineLyricsState: onlineLyricsState ?? undefined });
+        setCachedCoverUrl(null);
+        setAudioSrc(null);
+        setIsLyricsLoading(true);
+
+        // Handed over rather than revoked here: during a blend the song this replaces is still
+        // sounding on the other deck, and taking its URL away leaves that deck unable to seek. See
+        // `retireBlobUrl` - the failure is silent and permanent, with no error event to notice it by.
+        retireBlobUrl(blobUrlRef.current);
+        blobUrlRef.current = null;
+
+        if (queue.length > 0 || playQueue.length === 0) {
+            setPlayQueue(resolvedQueue);
+        }
+
+        void persistLastPlaybackCache({ ...resolvedSong, onlineLyricsState: onlineLyricsState ?? undefined }, resolvedQueue);
+
+        if (shouldNavigateToPlayer) {
+            navigateToPlaybackView();
+        }
+        setPlayerState(PlayerState.IDLE);
+
+        const cachedCoverUrl = await getCachedSongCoverUrl(song);
+        // 本次请求已经落地（当前歌曲、队列都已写入、audioSrc 已置空）：只有别的播放也落地了才放弃，
+        // 并回收这个还没交给任何 deck 的 blob。更新的请求只是开始、尚未落地不算取代，仍要接上音源，
+        // 否则那次请求失败时，当前歌会停在没有音源的半落地状态。
+        if (currentSongRef.current !== songKey || playbackGenerationRef.current !== landedGeneration) {
+            if (audioResult.blobUrl) URL.revokeObjectURL(audioResult.blobUrl);
+            return;
+        }
+        if (cachedCoverUrl) {
+            setCachedCoverUrl(cachedCoverUrl);
+        } else if (prefetched?.coverUrl) {
+            setCachedCoverUrl(prefetched.coverUrl);
+        }
+
+        if (audioResult.blobUrl) {
+            blobUrlRef.current = audioResult.blobUrl;
+            currentOnlineAudioUrlFetchedAtRef.current = null;
+        } else if (audioResult.audioSrc.startsWith('http')) {
+            currentOnlineAudioUrlFetchedAtRef.current =

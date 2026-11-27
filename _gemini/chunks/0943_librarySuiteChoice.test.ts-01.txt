@@ -1,0 +1,96 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import '@/library/registry';
+import {
+    chooseLibrarySuite,
+    getActiveLibrarySuiteId,
+    hasOnboardingLibrarySuiteChoice,
+    LIBRARY_HOME_SESSION_KEY,
+    listLibrarySuiteOptions,
+    listOnboardingLibrarySuiteIds,
+    pickOnboardingLibrarySuiteIds,
+    resolveCurrentLibrarySessionKey,
+} from '@/library/app/librarySuiteChoice';
+import { switchLibrarySuite } from '@/library/app/switchLibrarySuite';
+import { hasLibrarySuiteChoice, resolveActiveLibrarySuiteId } from '@/library/registry';
+import { useLibrarySuiteStore } from '@/library/core/state/useLibrarySuiteStore';
+import { registerLibrarySessionFlush } from '@/library/core/state/useLibraryBrowseSessionStore';
+import { useCollectionNavigationStore } from '@/stores/useCollectionNavigationStore';
+import { COMMAND_PALETTE_COMMANDS } from '@/components/command-palette/commandRegistry';
+import type { CommandPaletteContext } from '@/components/command-palette/types';
+import type { GridViewCollectionDescriptor } from '@/library/core/contracts/collection';
+
+// test/unit/library/app/librarySuiteChoice.test.ts
+// 正式 suite 选项（B0）的 app 层：store 里的选择可能不可用（开发阶段的初始选择 bravais 还没合入、旧记录），
+// 展示与比较一律用实际生效的 suite；切换经当前会话 key 走 switchLibrarySuite；只有一套可用时没得选。
+// 真实 registry：测试配置启用了 TUI，B6 起 bravais 也在，所以有 grid、bravais 与 tui 三套。
+// 「不可用的选择」改用一个本构建没有的 id（'retired'）：bravais 已经可用。
+
+const album = (id: string): GridViewCollectionDescriptor => ({
+    source: 'online',
+    providerId: 'netease',
+    id,
+    name: `Album ${id}`,
+    type: 'album',
+} as unknown as GridViewCollectionDescriptor);
+
+let storage: Map<string, string>;
+
+beforeEach(() => {
+    storage = new Map();
+    vi.stubGlobal('localStorage', {
+        getItem: (key: string) => storage.get(key) ?? null,
+        setItem: (key: string, value: string) => storage.set(key, value),
+    });
+    useCollectionNavigationStore.getState().clear();
+});
+
+afterEach(() => {
+    vi.unstubAllGlobals();
+    useLibrarySuiteStore.setState({ suite: 'grid' });
+    useCollectionNavigationStore.getState().clear();
+});
+
+describe('effective library suite', () => {
+    it('resolves an unavailable initial choice and unknown ids to grid', () => {
+        expect(resolveActiveLibrarySuiteId('retired')).toBe('grid');
+        expect(resolveActiveLibrarySuiteId('renderer')).toBe('grid');
+        expect(resolveActiveLibrarySuiteId('tui')).toBe('tui');
+        expect(resolveActiveLibrarySuiteId('bravais')).toBe('bravais');
+
+        useLibrarySuiteStore.setState({ suite: 'retired' });
+        expect(getActiveLibrarySuiteId()).toBe('grid');
+        useLibrarySuiteStore.setState({ suite: 'tui' });
+        expect(getActiveLibrarySuiteId()).toBe('tui');
+    });
+
+    it('lists the available suites as options, default first', () => {
+        expect(listLibrarySuiteOptions()).toEqual([
+            { id: 'grid', labelKey: 'libraryTui.rendererGrid' },
+            { id: 'bravais', labelKey: 'libraryBravais.suiteName' },
+            { id: 'tui', labelKey: 'libraryTui.rendererTui' },
+        ]);
+        expect(listLibrarySuiteOptions()).toBe(listLibrarySuiteOptions());
+    });
+});
+
+describe('switching suites', () => {
+    it('treats choosing the suite already in effect as no choice: nothing flushed, nothing written', () => {
+        useLibrarySuiteStore.setState({ suite: 'retired' });
+        const flush = vi.fn();
+        const unregister = registerLibrarySessionFlush('home', flush);
+
+        switchLibrarySuite('home', 'grid');
+
+        expect(flush).not.toHaveBeenCalled();
+        expect(useLibrarySuiteStore.getState().suite).toBe('retired');
+        expect(storage.has('library_suite')).toBe(false);
+        unregister();
+    });
+
+    it('flushes the session, then stores and persists a real switch', () => {
+        useLibrarySuiteStore.setState({ suite: 'retired' });
+        const flush = vi.fn();
+        const unregister = registerLibrarySessionFlush('home', flush);
+
+        switchLibrarySuite('home', 'tui');
+

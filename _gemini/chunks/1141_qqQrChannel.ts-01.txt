@@ -1,0 +1,107 @@
+import { createMqttListenOver, type MqttConnect, type QrEvent, type QrEventListener } from '@yakult-green-tea/qq-music-api/mqtt';
+
+// worker/qqQrChannel.ts
+
+/**
+ * QQ 扫码登录通道在 Cloudflare 上的宿主：一个 Durable Object，持有一条出向 MQTT WebSocket。
+ *
+ * 为什么非要 DO 不可：这条通道的 CONNECT 请求的是 clean session、订阅是 unicast，断连期间上游
+ * 既不保留也不补送。Worker 的一次调用结束连接就没了，下一次 `/login/qr/check` 重新连上时
+ * `scanned`、`cookies` 已经错过——`cookies` 里装的是换凭证用的令牌，漏掉就是死局。所以必须有个
+ * 能跨调用活着的东西握住这条连接，Cloudflare 上只有 DO 能做到。
+ *
+ * 🔴 它只搬运登录阶段的暂态：`qrcodeID`、二维码图、以及到目前为止收到的 MQTT 事件。凭证交换留在
+ * 请求侧（后端的 `exchangeQqLogin` 用的是请求作用域的 HTTP client 与 device），所以这里从头到尾
+ * 看不到 credential、musickey 或 sealed token，也就没有什么值得长存的东西。
+ *
+ * 🔴 成本：出向 WebSocket 不支持 hibernation，二维码活着的时候按 wall-clock 计费。所以「一个二维码
+ * 只开一条 socket」和「一定关得掉」是硬要求，不是优化——三重保险见 `open` 的幂等、`close` 的显式
+ * 释放，以及 `alarm` 的兜底。
+ *
+ * 平台类型在这里自己声明：仓库没有装 `@cloudflare/workers-types`，而 DO 与出向 WebSocket 都不在
+ * DOM lib 里。声明面刻意收到只用得到的那几个成员。
+ */
+
+interface DurableObjectStateLike {
+    storage: {
+        setAlarm(scheduledTime: number): Promise<void>;
+        deleteAlarm(): Promise<void>;
+    };
+}
+
+/** 二维码最长活 3 分钟（后端 `QR_TTL_MS`）；再长的 ttl 一律截断，计费面不能靠调用方自觉。 */
+const MAX_TTL_MS = 180_000;
+
+/**
+ * Cloudflare 的 `MqttConnect`。
+ *
+ * Cloudflare 支持标准的出向 WebSocket constructor。这里必须等 `open` 才 resolve：协议层会在
+ * `MqttConnect` resolve 后立刻发送 CONNECT，提早 resolve 会把第一帧丢在握手期间。
+ */
+export const cloudflareMqttConnect: MqttConnect = (url, protocol, handlers) =>
+    new Promise((resolve, reject) => {
+        const socket = new WebSocket(url, protocol);
+        socket.binaryType = 'arraybuffer';
+        let opened = false;
+        const timer = setTimeout(() => {
+            socket.close();
+            reject(new Error('MQTT handshake timeout'));
+        }, 20_000);
+        const onOpen = (): void => {
+            opened = true;
+            clearTimeout(timer);
+            socket.removeEventListener('open', onOpen);
+            resolve({
+                // 🔴 只发这个视图覆盖的字节，不是它背后的 ArrayBuffer。协议侧的包是 Node `Buffer` 语义的
+                // 分配，可能是一块共享池的切片；直接把 `data.buffer` 交出去会把池里无关的内存一起发上线。
+                send: data => {
+                    const frame = new Uint8Array(data.byteLength);
+                    frame.set(data);
+                    socket.send(frame.buffer);
+                },
+                close: () => socket.close(),
+            });
+        };
+        socket.addEventListener('open', onOpen);
+        socket.addEventListener('message', event => handlers.message(event.data));
+        socket.addEventListener('close', () => {
+            clearTimeout(timer);
+            if (opened) handlers.close();
+            else reject(new Error('MQTT WebSocket closed before opening'));
+        });
+        socket.addEventListener('error', () => {
+            clearTimeout(timer);
+            const error = new Error('MQTT WebSocket error');
+            if (opened) handlers.error(error);
+            else reject(error);
+        });
+    });
+
+/** 只有这些事件代表「调用方还不知道的状态变化」；`waiting` 是它重建会话时就假定了的。 */
+const isStateChange = (event: QrEvent): boolean => event.type !== 'waiting';
+
+const json = (body: unknown, status = 200): Response =>
+    new Response(JSON.stringify(body), {
+        status,
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+    });
+
+export class QqQrChannel {
+    private readonly state: DurableObjectStateLike;
+    private readonly connect: MqttConnect;
+    private listener: QrEventListener | null = null;
+    private opening: Promise<void> | null = null;
+    private events: QrEvent[] = [];
+    private image = '';
+    private waiters: Array<() => void> = [];
+
+    // 第三个参数只有测试会传；Cloudflare 具现化 DO 时只给前两个。
+    public constructor(state: DurableObjectStateLike, _env: unknown, connect: MqttConnect = cloudflareMqttConnect) {
+        this.state = state;
+        this.connect = connect;
+    }
+
+    public async fetch(request: Request): Promise<Response> {
+        const url = new URL(request.url);
+        try {
+            if (url.pathname === '/open') {

@@ -1,0 +1,65 @@
+        const resource = createArtistResource('k', navi, deps);
+        resource.ensure(navi);
+        await flush();
+        expect(resource.getSnapshot()).toMatchObject({ status: 'ready', detail: { name: 'Navi', coverUrl: 'cover:art-a1', albumCount: 2 }, albumSync: { state: 'none' } });
+        expect(resource.getSnapshot().albums.map(album => album.id)).toEqual(['a1', 'a2']);
+        expect(resource.getSnapshot().topSongs.map(item => item.id)).toEqual(['a1-s1', 'a1-s2', 'a2-s1', 'a2-s2']);
+    });
+
+    it('drops a late getArtist from a superseded load (the old fixme)', async () => {
+        const replies: Deferred<{ id: string; name: string; album: never[] } | null>[] = [];
+        const deps = naviDeps({
+            getArtist: () => { const d = deferred<{ id: string; name: string; album: never[] } | null>(); replies.push(d); return d.promise; },
+        });
+        const resource = createArtistResource('k', navi, deps);
+        resource.ensure(navi);
+        resource.reload();
+        replies[1].resolve({ id: 'navi-ar', name: 'Renamed', album: [] });
+        await flush();
+        expect(resource.getSnapshot().detail?.name).toBe('Renamed');
+        replies[0].resolve({ id: 'navi-ar', name: 'Stale', album: [] });
+        await flush();
+        expect(resource.getSnapshot().detail?.name).toBe('Renamed');
+    });
+
+    it('reports a missing configuration and a missing artist as errors', async () => {
+        const unconfigured = createArtistResource('k', navi, naviDeps(null));
+        unconfigured.ensure(navi);
+        expect(unconfigured.getSnapshot()).toMatchObject({ status: 'error', error: 'source-unavailable' });
+        const missing = createArtistResource('k', navi, naviDeps({}));
+        missing.ensure(navi);
+        await flush();
+        expect(missing.getSnapshot()).toMatchObject({ status: 'error', error: 'load-failed' });
+    });
+});
+
+describe('local artist resource', () => {
+    const catalog = (ready: boolean) => ({
+        ready,
+        entities: [{ id: 'ar1', kind: 'artist' as const, displayName: 'Local Artist', aliases: [], normalizedAliases: [], createdAt: 0, updatedAt: 0 }],
+        assignments: [{ songId: 's1', artistEntityIds: ['ar1'], artistOrigin: 'import' as const, albumOrigin: 'import' as const, updatedAt: 0 }],
+    });
+    const songs = [{ id: 's1' }] as unknown as LocalSong[];
+
+    it('stays loading (never empty) while the host catalog is not ready, then derives synchronously', () => {
+        const { deps } = onlineDeps();
+        const resource = createArtistResource('k', localArtist, deps);
+        const seen: string[] = [];
+        resource.subscribe(() => seen.push(`${resource.getSnapshot().status}:${resource.getSnapshot().detail?.name ?? '-'}`));
+        resource.ensure(localArtist, { catalog: catalog(false), songs });
+        expect(resource.getSnapshot().status).toBe('loading');
+        const ready: LibraryArtistLocalLibrary = { catalog: catalog(true), songs };
+        resource.ensure(localArtist, ready);
+        expect(resource.getSnapshot()).toMatchObject({ status: 'ready', detail: { name: 'Local Artist', trackCount: 1 } });
+        expect(seen).toEqual(['loading:-', 'ready:Local Artist']);
+        // 同一份输入不重复派生、不重复通知；新的 catalog 重新派生。
+        resource.ensure(localArtist, ready);
+        expect(seen).toHaveLength(2);
+        resource.ensure(localArtist, { catalog: { ...catalog(true), entities: [{ ...catalog(true).entities[0], displayName: 'Renamed' }] }, songs });
+        expect(resource.getSnapshot().detail?.name).toBe('Renamed');
+    });
+
+    it('is ready without a detail when the entity no longer exists (the empty state)', () => {
+        const { deps } = onlineDeps();
+        const resource = createArtistResource('k', { ...localArtist, entityId: 'gone' } as LibraryCollectionDescriptor, deps);
+        resource.ensure({ ...localArtist, entityId: 'gone' } as LibraryCollectionDescriptor, { catalog: catalog(true), songs });

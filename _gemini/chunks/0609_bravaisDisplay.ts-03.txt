@@ -1,0 +1,66 @@
+        if (!accept(slot)) continue;
+        const distance = (slot.centerX - point.x) ** 2 + (slot.centerY - point.y) ** 2;
+        if (distance < bestDistance) {
+            bestDistance = distance;
+            best = slot;
+        }
+    }
+    return best;
+};
+
+/** 翻牌的起点：push 是被点的磁贴（起点磁贴），其余（back、换页签、数据到达）是缝点。 */
+export const pointOrigin = (point: { x: number; y: number }): FlipOrigin => ({ kind: 'point', x: point.x, y: point.y });
+
+/**
+ * 单张磁贴怎么从「正在显示的」换到「该显示的」（翻牌状态机的纯部分）：
+ * - none：内容没变（同一 key 的数据更新就地刷新）；
+ * - flip：这次翻牌安排了它、目标正是现在该显示的那一项——转到 90° 时换（整墙波次是抬起 → 落回）；
+ * - fade：同上，但降低了动态效果（B11）：淡出 → 换内容 → 淡入，合计 0.18s，不错开；
+ * - swap：其余（屏外、超出 400 张上限、目标又变了）直接换。
+ */
+export const resolveTileTransition = (
+    shownKey: string | null,
+    targetKey: string | null,
+    step: BravaisFlipStep | undefined,
+    reducedMotion: boolean,
+): 'none' | 'flip' | 'fade' | 'swap' => {
+    if (shownKey === targetKey) return 'none';
+    if (step && step.to === targetKey) return reducedMotion ? 'fade' : 'flip';
+    return 'swap';
+};
+
+/**
+ * 离一个世界点最近、显示着某一项的 slot（无限拼贴上同一项有好几份）：只在周围 `radius` 圈块里找（原型的 locateNowPlaying），
+ * 找不到就是 null（那一项不在这一层，或离得太远）。
+ */
+export const findItemSlotNear = (
+    display: BravaisDisplay | null,
+    itemKey: string,
+    point: { x: number; y: number },
+    blockSize: { width: number; height: number },
+    collectBlock: (column: number, row: number) => readonly WallSlot[],
+    radius = 4,
+): WallSlot | null => {
+    if (!display) return null;
+    const column = Math.floor(point.x / blockSize.width);
+    const row = Math.floor(point.y / blockSize.height);
+    const candidates: WallSlot[] = [];
+    for (let y = row - radius; y <= row + radius; y += 1) {
+        for (let x = column - radius; x <= column + radius; x += 1) {
+            for (const slot of collectBlock(x, y)) {
+                if (resolveSlotItem(display, slot)?.key === itemKey) candidates.push(slot);
+            }
+        }
+    }
+    return findNearestSlot(candidates, point);
+};
+
+const NO_REFLOW: ReadonlyMap<string, WallSlot> = new Map();
+
+/** 聚焦卡展开时它所在块的 12 个新矩形（slot key → 矩形）。 */
+export const resolveFocusReflow = (expandedSlotKey: string | null): ReadonlyMap<string, WallSlot> => {
+    const address = expandedSlotKey ? parseWallSlotKey(expandedSlotKey) : null;
+    if (!address) return NO_REFLOW;
+    const slots = layoutFocusedBlock(address.column, address.row, address.slotIndex, BRAVAIS_METRICS);
+    return slots ? new Map(slots.map(slot => [slot.key, slot])) : NO_REFLOW;
+};

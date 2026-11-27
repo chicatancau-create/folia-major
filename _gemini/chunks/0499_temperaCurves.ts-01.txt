@@ -1,0 +1,106 @@
+import { temperaHash01 } from './temperaRandom';
+
+// src/components/visualizer/tempera/temperaCurves.ts
+// Pure, seed-driven generators for Tempera's rounded vocabulary: discs, lobed medallions,
+// scalloped frills, arced ribbons and sticker plates. Same contract as `temperaHatch.ts` -
+// no Pixi, no Math.random, geometry only - and every curve is emitted as a flat polygon so
+// the existing fill/outline factories take them unchanged.
+//
+// Convexity is load bearing: `buildHatchLines` clips a line against edge half-planes, which
+// only holds for convex shapes. `ellipsePolygon` and `roundedRectPolygon` are convex and may
+// be handed to `drawHatchFill`; everything else here is concave (lobes, tips, notches) and is
+// fill/outline only. Pixi triangulates concave polygons with earcut, so filling them is fine.
+const TAU = Math.PI * 2;
+
+/** A circle in composition space. `drawDiscs` / `drawRings` take arrays of these. */
+export interface TemperaDisc {
+    x: number;
+    y: number;
+    radius: number;
+}
+
+/** Convex. */
+export const ellipsePolygon = (
+    cx: number,
+    cy: number,
+    rx: number,
+    ry: number,
+    segments = 32,
+): number[] => {
+    const count = Math.max(8, Math.round(segments));
+    const points: number[] = [];
+    for (let index = 0; index < count; index += 1) {
+        const angle = (index / count) * TAU;
+        points.push(cx + Math.cos(angle) * rx, cy + Math.sin(angle) * ry);
+    }
+    return points;
+};
+
+/** Convex. The sticker plate: a rectangle whose corners are quarter arcs. */
+export const roundedRectPolygon = (
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    radius: number,
+    cornerSegments = 6,
+): number[] => {
+    const limit = Math.max(0, Math.min(radius, Math.min(width, height) / 2));
+    const steps = Math.max(1, Math.round(cornerSegments));
+    const corners: Array<[number, number, number]> = [
+        [x + width - limit, y + limit, -Math.PI / 2],
+        [x + width - limit, y + height - limit, 0],
+        [x + limit, y + height - limit, Math.PI / 2],
+        [x + limit, y + limit, Math.PI],
+    ];
+    const points: number[] = [];
+    corners.forEach(([ccx, ccy, start]) => {
+        for (let step = 0; step <= steps; step += 1) {
+            const angle = start + (step / steps) * (Math.PI / 2);
+            points.push(ccx + Math.cos(angle) * limit, ccy + Math.sin(angle) * limit);
+        }
+    });
+    return points;
+};
+
+/** Rotates a polygon about a pivot. Convexity is preserved, so hatchable shapes stay hatchable. */
+export const rotatePolygon = (polygon: number[], cx: number, cy: number, angle: number): number[] => {
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    const points: number[] = [];
+    for (let index = 0; index < polygon.length; index += 2) {
+        const dx = polygon[index] - cx;
+        const dy = polygon[index + 1] - cy;
+        points.push(cx + dx * cos - dy * sin, cy + dx * sin + dy * cos);
+    }
+    return points;
+};
+
+/**
+ * Concave. An outline with `lobes` sinusoidal bumps, normalised so it still fits exactly in
+ * rx/ry. A small amplitude reads as a cloud or a lace medallion, a large one as a rosette.
+ */
+export const lobedPolygon = (
+    cx: number,
+    cy: number,
+    rx: number,
+    ry: number,
+    lobes: number,
+    amplitude: number,
+    segments = 96,
+): number[] => {
+    const count = Math.max(24, Math.round(segments));
+    const petals = Math.max(1, Math.round(lobes));
+    const swell = Math.max(0, amplitude);
+    const points: number[] = [];
+    for (let index = 0; index < count; index += 1) {
+        const angle = (index / count) * TAU;
+        const scale = (1 + Math.cos(angle * petals) * swell) / (1 + swell);
+        points.push(cx + Math.cos(angle) * rx * scale, cy + Math.sin(angle) * ry * scale);
+    }
+    return points;
+};
+
+/**
+ * Concave. A band with a flat edge at `flatY` and a row of tangent half-round bumps hanging
+ * off `baseY` - the frill. Bump radius is half the bump width, so the count alone sets how

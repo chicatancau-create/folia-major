@@ -1,0 +1,60 @@
+        await link.dispatchEvent('click');
+        await expect.poll(() => stack(page)).toEqual(['Public Playlist', PROBE_ALBUM.name]);
+        await expect.poll(() => layerKey(page)).toBe(album);
+        await expect.poll(() => scopeCount(page)).toBe(PROBE_ALBUM.rawIndexes.length);
+        await settle(page);
+        expect(await stageWatch(page)).toEqual({ flips: 1, layers: [album] });
+        const after = await wallContent(page);
+        for (const [key, entry] of Object.entries(albumWall)) {
+            if (key in after) expect(after[key], key).toBe(entry);
+        }
+    });
+
+    test('the seam carries the artist info, and a local artist edits its entity from "More"', async ({ mount, page }) => {
+        await mountProbe(mount, page, 'bravais');
+        await openArtist(page, 'artist-main');
+        await waitForArtist(page, main.albumCount);
+        await expect(stageRoot(page).locator('[data-bravais-seam-title]')).toHaveText(main.name);
+        await expect(stageRoot(page).locator('[data-bravais-artist-bio]')).toHaveText(main.description);
+        await expect(stageRoot(page).locator('[data-bravais-seam-artist] img')).toHaveAttribute('alt', main.name);
+        await expect(stageRoot(page).locator('[data-bravais-artist-name]')).toHaveText(main.name);
+        // 统计只有一行（详情的歌曲数 · 专辑数），是「关于艺术家」的附注；元数据行不再重复它，也没有「N 首热门」。
+        const stats = `${main.topSongIndexes.length} songs · ${main.albumCount} albums`;
+        await expect(stageRoot(page).locator('[data-bravais-artist-stats]')).toHaveText(stats);
+        await expect(stageRoot(page).locator('.bravais-seam-full .bravais-seam-meta')).toHaveCount(0);
+        await expect(stageRoot(page).locator('.bravais-seam-full')).not.toContainText('top songs ·');
+        // 在线歌手没有实体可编辑：「⋯ 更多」里只有重新拉取。
+        await stageRoot(page).locator('[data-bravais-seam-action="more"]').dispatchEvent('click');
+        await expect(stageRoot(page).locator('[data-bravais-seam-menu] [data-bravais-seam-action="reload"]')).toBeVisible();
+        await expect(stageRoot(page).locator('[data-bravais-seam-menu] [data-bravais-seam-action="edit-entity"]')).toHaveCount(0);
+        await back(page);
+        await expect(artistLayer(page)).toHaveCount(0);
+
+        await openArtist(page, 'local-artist');
+        await waitForArtist(page, LOCAL_ALBUM_NAMES.length);
+        await expect(stageRoot(page).locator('[data-bravais-seam-title]')).toHaveText(LOCAL_ARTIST_NAME);
+        // 「⋯ 更多」的展开状态留在缝里：已经开着就不再点（点一下会收起）。
+        const more = stageRoot(page).locator('[data-bravais-seam-action="more"]');
+        if (await more.getAttribute('aria-expanded') !== 'true') await more.dispatchEvent('click');
+        await expect(stageRoot(page).locator('[data-bravais-seam-menu] [data-bravais-seam-action="edit-entity"]')).toBeVisible();
+        await expect(stageRoot(page).locator('[data-bravais-seam-menu] [data-bravais-seam-action="reload"]')).toHaveCount(0);
+        await stageRoot(page).locator('[data-bravais-seam-menu] [data-bravais-seam-action="edit-entity"]').dispatchEvent('click');
+        await expect(page.getByRole('dialog')).toBeVisible();
+    });
+});
+
+test.describe('[grid-only] song cards and panels', () => {
+    test('a song card\'s play button plays with the playable top songs; its queue button enqueues through the port', async ({ mount, page }) => {
+        await mountProbe(mount, page);
+        await openArtist(page, 'artist-main');
+        await waitForArtist(page, main.albumCount);
+        const songId = onlineSongId(main.topSongPrefix, 22);
+
+        await songCard(page, songId).getByTitle('Play', { exact: true }).dispatchEvent('click');
+        await expect.poll(() => calls(page, 'playSong')).toHaveLength(1);
+        expect(await lastCall(page, 'playSong')).toMatchObject({
+            ids: [onlinePlaybackKey(PROBE_PROVIDER_A, songId)],
+            queueIds: topKeys(main, true),
+        });
+
+        await songCard(page, songId).getByTitle('Add to Queue', { exact: true }).dispatchEvent('click');

@@ -1,0 +1,74 @@
+        }
+    }
+
+    const edges = measureEdges(levels, hopSec, FFT_SIZE / sampleRate);
+    if (!edges) return null;
+
+    // Null whenever the model did not run, or ran and produced too few beats to fit a grid to -
+    // and then every line that reads it falls through to the estimator below, unchanged.
+    const measured = options.grid ? gridFromBeats(options.grid, { partial: options.partial }) : null;
+
+    const tempo = estimateTempo(envelope, hopSec);
+    // estimateTempo reports the phase relative to the END of the envelope; the grid is wanted from
+    // the start of the track, so it is walked back a whole number of periods.
+    const lastBeatSec = tempo
+        ? (envelope.length - 1 - tempo.beatOffsetHops) * hopSec + FFT_SIZE / (2 * sampleRate)
+        : 0;
+    const beatOffset = tempo && tempo.periodSec > 0
+        ? ((lastBeatSec % tempo.periodSec) + tempo.periodSec) % tempo.periodSec
+        : 0;
+
+    const key = keyFromChroma(chroma);
+
+    // Everything about the end of a truncated file describes the truncation, not the music.
+    const partial = options.partial === true;
+
+    // Which beat of the bar is the "one". Asked in the envelope's own time base and answered back
+    // in the track's, because every consumer of this counts from the start of the file.
+    const envelopeStartSec = FFT_SIZE / (2 * sampleRate);
+    const barSec = tempo && tempo.periodSec > 0 ? tempo.periodSec * BEATS_PER_BAR : 0;
+    // Skipped outright when the model answered: this is the estimate it replaces, it is the most
+    // expensive thing in this pass, and running it to throw the answer away is how an analysis
+    // budget gets spent on nothing.
+    const downbeat = !measured && tempo && barSec > 0
+        ? estimateDownbeat(
+            lowEnvelope,
+            hopSec,
+            tempo.periodSec,
+            ((beatOffset - envelopeStartSec) % tempo.periodSec + tempo.periodSec) % tempo.periodSec,
+            BEATS_PER_BAR,
+            chromaEnvelope,
+        )
+        : null;
+
+    // A second pass over the last half minute only. The same code, a different slice - which is
+    // the whole of what "a track has one tempo" was getting wrong.
+    const tempoFrames = Math.round(OUTRO_TEMPO_SEC / hopSec);
+    const outroTempo = partial || envelope.length <= tempoFrames
+        ? null
+        : estimateTempo(envelope.slice(-tempoFrames), hopSec);
+
+    // A third pass, at the other end, for the phase alone.
+    //
+    // The grid above is anchored on the newest beat in the file and everything before it is
+    // extrapolation. That is the right end to be exact at for the track being left, and the wrong one
+    // for the track being entered: `alignEntry` walks the incoming bar grid forward from the first few
+    // seconds, as far from the anchor as it is possible to get. Measuring the head directly turns that
+    // walk from five hundred periods into thirty seconds of them.
+    //
+    // Only the PHASE is taken. The period stays the whole-track one, so the result drops into the
+    // `barGrid(bpm, offset)` every consumer already calls without a second tempo entering the system -
+    // and a head window whose pulse is not the track's is dropped rather than reconciled, because a
+    // phase is only meaningful against the grid it was measured on.
+    const headTempo = tempo && envelope.length > tempoFrames
+        ? estimateTempo(envelope.slice(0, tempoFrames), hopSec)
+        : null;
+    // Everything inside the head window is counted in the head's OWN period, including the walk
+    // back from the beat it anchors on. Folding its phase with the whole-track period instead would
+    // reintroduce the error being removed, half a minute of it, which is most of what there is to
+    // lose here.
+    const headDownbeat = !measured && tempo && headTempo
+        && Math.abs(headTempo.periodSec / tempo.periodSec - 1) <= HEAD_TEMPO_TOLERANCE
+        ? estimateDownbeat(
+            lowEnvelope.slice(0, tempoFrames),
+            hopSec,

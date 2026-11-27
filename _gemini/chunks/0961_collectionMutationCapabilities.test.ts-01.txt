@@ -1,0 +1,81 @@
+import { describe, expect, it } from 'vitest';
+import type { MediaId } from '@/types/onlineMusic';
+import type { LibraryCollectionDescriptor } from '@/library/core/contracts/collection';
+import type { CollectionResourceKind } from '@/library/core/contracts/resource';
+import type { LibraryMutationPort } from '@/library/core/contracts/ports';
+import { isCloudDriveCollection } from '@/library/core/model/collectionIdentity';
+import {
+    EMPTY_COLLECTION_MUTATION_SNAPSHOT,
+    resolveCollectionMutationBranches,
+    resolveCollectionMutationCapabilities,
+    resolveEntryRemovalKind,
+    type CollectionMutationCapabilityState,
+} from '@/library/core/model/collectionMutationCapabilities';
+
+// test/unit/library/core/collectionMutationCapabilities.test.ts
+// 变更能力的规则与 GridView 原先的分支布尔逐项对照：下面的 gridViewReference 是 GridView.tsx 里
+// 那段代码的原样拷贝（只把 omni 换成注入的函数、sourceActions 换成由端口转接），
+// 在一组来源 × 资源 × 用户 × 日期 × 端口的组合上比对，任何一项改了语义都会在这里暴露。
+
+const canEditCollectionTracks = (collection: any) => collection.providerId === 'editable';
+const canSubscribeCollection = (collection: any) => collection.providerId !== 'nosub';
+
+const toSourceActions = (port: LibraryMutationPort) => ({
+    local: {
+        onResyncFolder: port.local?.resyncFolder,
+        onResyncAllFolders: port.local?.resyncAllFolders,
+        onOrganizeFolderSongInfo: port.local?.organizeFolder,
+        onExportPlaylist: port.local?.exportPlaylist,
+        onEditEntity: port.local?.editEntity,
+    },
+    navidrome: {
+        onAddToPlaylist: port.navidrome?.addToPlaylist,
+        onCreatePlaylist: port.navidrome?.createPlaylist,
+    },
+});
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+// GridView.tsx（P1 末）里的分支布尔与按钮条件，原样。
+const gridViewReference = ({
+    collection,
+    isOnlineResource,
+    currentUserId,
+    selectedDailyRecommendationDate,
+    sourceActions,
+}: {
+    collection: any;
+    isOnlineResource: boolean;
+    currentUserId: MediaId | null;
+    selectedDailyRecommendationDate: string;
+    sourceActions: ReturnType<typeof toSourceActions>;
+}) => {
+    const collectionSource = collection?.source as string | undefined;
+    const isLocalCollection = collectionSource === 'local';
+    const isNavidromeCollection = collectionSource === 'navidrome';
+    const isDailyRecommendationsCollection = collectionSource === 'online' && collection?.type === 'daily_recommendations';
+    const isLocalFolderCollection = isLocalCollection && collection?.type === 'folder' && !collection?.isVirtual;
+    const isLocalAllSongsCollection = isLocalCollection && collection?.type === 'folder' && Boolean(collection?.isVirtual);
+    const isLocalPlaylistCollection = isLocalCollection && collection?.type === 'playlist' && Boolean(collection?.playlistId) && !collection?.isVirtual;
+    const isLocalEntityCollection = isLocalCollection && Boolean(collection?.entityId);
+    const isNavidromePlaylistCollection = isNavidromeCollection && collection?.type === 'playlist' && Boolean(collection?.editable);
+    const canAddNavidromeToPlaylist = isNavidromeCollection
+        && collection?.type !== 'playlist'
+        && Boolean(sourceActions?.navidrome?.onAddToPlaylist || sourceActions?.navidrome?.onCreatePlaylist);
+    const isCloudDrive = collection ? isCloudDriveCollection(collection) : false;
+    const canEditOnlineCollectionTracks = Boolean(
+        collectionSource === 'online'
+        && collection
+        && canEditCollectionTracks(collection),
+    );
+    const canEditOwnedPlaylist = isOnlineResource
+        && collection
+        && collectionSource === 'online'
+        && collection.type === 'playlist'
+        && Boolean(currentUserId != null && collection.creator?.id === currentUserId)
+        && canEditOnlineCollectionTracks;
+    const canEditProviderPlaylist = isOnlineResource
+        && collectionSource === 'online'
+        && collection?.type === 'playlist'
+        && collection?.isOwned === true
+        && canEditOnlineCollectionTracks;
+    const canEditPlaylist = Boolean(

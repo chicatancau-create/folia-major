@@ -1,0 +1,75 @@
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return new TextDecoder().decode(bytes);
+};
+
+// Encode every image in a pack, keeping the {id, name, encoded} shape so the downgrade pass in
+// buildObsCustomCss can walk raw-GIF entries alongside single-asset raw-GIFs. Encoding is isolated
+// per entry so a single corrupt file cannot take down the rest of the pack.
+interface EncodedPackEntry {
+  id: string;
+  name: string;
+  encoded: EncodedAsset;
+}
+
+const encodeImagePack = async (
+  images: NamedImageAsset[],
+  canvasMaxSize: number,
+  rawBudget: number,
+): Promise<EncodedPackEntry[]> => {
+  const results = await Promise.all(images.map(async (image) => {
+    const encoded = await safeEncodeAssetDataUrl(image.url, canvasMaxSize, 'image/png', rawBudget);
+    return encoded ? { id: image.id, name: image.name, encoded } : null;
+  }));
+  return results.filter((entry): entry is EncodedPackEntry => entry !== null);
+};
+
+// Serialise the surviving pack entries into the base64(JSON) form the overlay parses. Reads the
+// current encoded.dataUrl, so a downgrade in the total-budget pass shows up here for free.
+const serialiseEncodedPack = (entries: EncodedPackEntry[]): string | null => {
+  if (entries.length === 0) return null;
+  const list = entries.map((entry) => ({ id: entry.id, name: entry.name, url: entry.encoded.dataUrl }));
+  return encodeBase64Utf8(JSON.stringify(list));
+};
+
+export interface BuildObsCustomCssResult {
+  css: string;
+  // Count of GIFs we had to downgrade to a canvas snapshot to stay under TOTAL_CSS_MAX_BYTES so the
+  // caller can warn the user "your animation was flattened".
+  degradedGifCount: number;
+}
+
+// Build the CSS snippet the user pastes into OBS Browser Source -> Custom CSS. Returns null when no
+// uploaded asset is actually in use, so callers can hide the affordance. Includes OBS's own
+// transparent-body reset so the snippet is a complete drop-in replacement, not an addition.
+export const buildObsCustomCss = async (): Promise<BuildObsCustomCssResult | null> => {
+  const storeVisualizer = useVisualizerSettingsStore.getState();
+  const storeAssets = useVisualizerAssetStore.getState();
+  const usesUploadedBackground = storeVisualizer.monetBackgroundTuning.backgroundSource === 'uploaded-global'
+    || storeVisualizer.nomandBackgroundTuning.imageSource === 'uploaded-global';
+  const usesCustomPortrait = storeVisualizer.monetTuning.portraitSource === 'custom';
+  const usesCustomEmojis = storeVisualizer.cappellaTuning.emojiPackSource === 'custom'
+    && storeAssets.cappellaCustomEmojiImages.length > 0;
+  const usesCustomAvatars = storeVisualizer.cappellaTuning.avatarSource === 'custom'
+    && storeAssets.cappellaCustomAvatarImages.length > 0;
+
+  const [background, portrait, emojiEntries, avatarEntries] = await Promise.all([
+    usesUploadedBackground && storeAssets.monetBackgroundImage
+      ? safeEncodeAssetDataUrl(storeAssets.monetBackgroundImage.url, BACKGROUND_MAX_SIZE, 'image/jpeg', 0, BACKGROUND_QUALITY)
+      : null,
+    usesCustomPortrait && storeAssets.monetPortraitImage
+      ? safeEncodeAssetDataUrl(storeAssets.monetPortraitImage.url, PORTRAIT_MAX_SIZE, 'image/png', RAW_PORTRAIT_MAX_BYTES)
+      : null,
+    usesCustomEmojis
+      ? encodeImagePack(storeAssets.cappellaCustomEmojiImages, CAPPELLA_EMOJI_MAX_SIZE, RAW_CAPPELLA_ITEM_MAX_BYTES)
+      : [] as EncodedPackEntry[],
+    usesCustomAvatars
+      ? encodeImagePack(storeAssets.cappellaCustomAvatarImages, CAPPELLA_AVATAR_MAX_SIZE, RAW_CAPPELLA_ITEM_MAX_BYTES)
+      : [] as EncodedPackEntry[],
+  ]);
+
+  // Total-budget downgrade pass. Every raw GIF we picked can still be re-encoded to a canvas snapshot
+  // if the whole snippet blows past TOTAL_CSS_MAX_BYTES; we shed the largest one at a time, in place,
+  // until we fit or nothing raw is left. The dataUrl length is a fine proxy for the CSS byte count -
+  // everything downstream is ASCII plus a fixed wrapper per slot.
+  const collectAssets = (): EncodedAsset[] => [

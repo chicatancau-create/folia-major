@@ -1,0 +1,70 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
+import { useTranslation } from 'react-i18next';
+import {
+    getActiveGridViewCollection,
+    subscribeCollectionPop,
+    useCollectionNavigationStore,
+    type CollectionNavigationSnapshot,
+} from '../../stores/useCollectionNavigationStore';
+import { LocalSong, SongResult, UnifiedSong } from '../../types';
+import { getNavidromeConfig, navidromeApi } from '../../services/navidromeService';
+import { getLocalCoverAssetUrl } from '../../services/localCoverAssetUrl';
+import {
+    collectionKey,
+    GridViewCollectionDescriptor,
+    LocalGridViewCollectionDescriptor,
+    isLocalGridViewCollection,
+    isNavidromeGridViewCollection,
+    refreshLocalGridViewCollection,
+    resolveLocalAlbumArtistDisplay,
+    resolveLocalGridViewTracks,
+} from '../../components/app/home/gridViewCollectionAdapters';
+import { createLibraryPlaybackPort } from './createLibraryPlaybackPort';
+import { createLibraryMutationPort } from './createLibraryMutationPort';
+import { useCollectionResource } from '../core/bindings/useCollectionResource';
+import { useCollectionMutations } from '../core/bindings/useCollectionMutations';
+import { useArtistResource } from '../core/bindings/useArtistResource';
+import type { LocalLibraryCatalogSnapshot } from '../../hooks/useLocalLibraryCatalog';
+import { LocalLibraryEntityPanel } from '../../components/modal/LocalLibraryEntityPanel';
+import { LocalFolderSongInfoPanel } from '../../components/modal/LocalFolderSongInfoPanel';
+import { LocalSongMetadataMatchDialog } from '../../components/modal/LocalSongMetadataMatchDialog';
+import { followEntityRedirect } from '../../utils/localLibraryIndex';
+import { buildLocalCatalogIndex, resolveLocalCatalogLink } from '../core/model/localCatalogLinks';
+import { resolveSongCatalogRef } from '../../services/onlineMusic/catalogRefs';
+import type { HomeSurfaceProps } from '../../components/app/home/homeSurfaceTypes';
+import { useThemeSettingsStore } from '../../stores/useThemeSettingsStore';
+import { countRender } from '../../dev/renderCount';
+import { useLibraryBackdrop } from './useLibraryBackdrop';
+import { useLibrarySuiteStore } from '../core/state/useLibrarySuiteStore';
+import { useLibraryBrowseSessionStore } from '../core/state/useLibraryBrowseSessionStore';
+import type { LibraryNavigationContext, LibrarySurfaceId } from '../core/contracts/suite';
+import {
+    forgetLibraryLayouts,
+    hasLibrarySuiteChoice,
+    listLibrarySuiteOverlays,
+    resolveLibraryStage,
+    resolveLibrarySurface,
+} from '../registry';
+import { resolveLibraryLayerPresentation } from '../core/model/libraryStage';
+import { projectNavigationTrail, resolveCollectionPush } from '../core/model/collectionNavigation';
+import { LIBRARY_HOME_SESSION_KEY } from './librarySuiteChoice';
+import LibrarySuiteStageSlot from './LibrarySuiteStageSlot';
+
+// src/library/app/GridViewOverlayHost.tsx
+// Hosts the GridView overlay outside Grid3D so it can be opened/restored independently.
+// R3 起集合层与歌手页经 registry 解析：当前选中的 suite 实现了就由它渲染，否则回退默认 suite（grid）。
+// 宿主只交出契约里的输入（core/contracts/suite）；网格专属的转场（移形换影的入场计划、返回时的测量、
+// 常驻的转场层）由网格 entry 的 transitions 提供，宿主不再直接 import 任何 suite。
+// B1 起还挂生效 suite 的常驻舞台（manifest 的 stage，见 LibrarySuiteStageSlot）：当前层归带 stage 的 suite 时
+// 不垫背景板、不藏首页（规则在 core/model/libraryStage）；grid / TUI 没有 stage，行为不变。
+//
+// 返回的语义（P4.5，同一个手势在每套 suite 里含义相同）：
+// - 返回按钮 = 完成（onDone）：清掉这一层的浏览会话，让每套 suite 忘掉这一层的布局记录，再返回；
+// - Escape 与浏览器后退 = 离开但保留（onBack / popstate）。
+// 两条返回路径都只让渲染这一层的 suite 跑一次 beforeBack：应用内返回在这里先跑，再走历史后退；浏览器后退
+// 不经过这里，由导航 store 在 popstate 弹栈之前通知（subscribeCollectionPop），界面那时还是返回前的样子。
+// N1 起「进入的正好是上一层」（歌手 ↔ 专辑来回点，折成一次返回）与面包屑跳层（onPopTo）也是弹栈：导航层走浏览器
+// 历史退回，beforeBack 同样由弹栈通知跑一次；这两条路径在宿主这里都不跑 beforePush / beforeBack。
+
+// suite 的切换浮层：懒加载、且只在 DEV 下引用，生产包不受影响（生产构建里也只有一套 suite）。

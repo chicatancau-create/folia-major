@@ -1,0 +1,117 @@
+    clearIntervalFn: clock.clearIntervalFn,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+  });
+
+  it('recovers when the parent pid changed — the process was reparented after wtl died', () => {
+    const clock = createFakeClock();
+    let ppid = 100;
+    const { watchdog, spawnCalls } = createHarness({
+      getPpid: () => ppid,
+      probeIntervalMs: 2000,
+      ...clockFns(clock),
+    });
+
+    watchdog.startParentLivenessProbe(); // parentPid captured once: 100
+    ppid = 999; // reparented to a subreaper
+    clock.advance(2000);
+    expect(spawnCalls).toHaveLength(1);
+  });
+
+  it('recovers when the captured parent pid raises ESRCH', () => {
+    const clock = createFakeClock();
+    let gone = false;
+    const { watchdog, spawnCalls } = createHarness({
+      getPpid: () => 100,
+      killFn: () => {
+        if (gone) throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+      },
+      probeIntervalMs: 2000,
+      ...clockFns(clock),
+    });
+
+    watchdog.startParentLivenessProbe({ parentPid: 100 });
+    clock.advance(2000); // parent alive → no recovery
+    expect(spawnCalls).toHaveLength(0);
+
+    gone = true;
+    clock.advance(2000);
+    expect(spawnCalls).toHaveLength(1);
+  });
+
+  it('ignores EPERM (parent exists but is not ours)', () => {
+    const clock = createFakeClock();
+    const { watchdog, spawnCalls } = createHarness({
+      getPpid: () => 100,
+      killFn: () => { throw Object.assign(new Error('nope'), { code: 'EPERM' }); },
+      probeIntervalMs: 2000,
+      ...clockFns(clock),
+    });
+
+    watchdog.startParentLivenessProbe({ parentPid: 100 });
+    clock.advance(6000);
+    expect(spawnCalls).toHaveLength(0);
+  });
+
+  it('keeps probing silently while the parent is alive', () => {
+    const clock = createFakeClock();
+    const { watchdog, spawnCalls } = createHarness({
+      getPpid: () => 100,
+      killFn: () => {},
+      probeIntervalMs: 2000,
+      ...clockFns(clock),
+    });
+
+    watchdog.startParentLivenessProbe({ parentPid: 100 });
+    clock.advance(10_000); // 5 ticks
+    expect(spawnCalls).toHaveLength(0);
+  });
+
+  it('stop() prevents further probes', () => {
+    const clock = createFakeClock();
+    const { watchdog, spawnCalls } = createHarness({
+      getPpid: () => 100,
+      killFn: () => { throw Object.assign(new Error('gone'), { code: 'ESRCH' }); },
+      probeIntervalMs: 2000,
+      ...clockFns(clock),
+    });
+
+    const probe = watchdog.startParentLivenessProbe({ parentPid: 100 });
+    probe.stop();
+    clock.advance(10_000);
+    expect(spawnCalls).toHaveLength(0);
+  });
+});
+
+describe('crash-loop breaker', () => {
+  const clockFns = (clock: ReturnType<typeof createFakeClock>) => ({
+    setIntervalFn: clock.setIntervalFn,
+    clearIntervalFn: clock.clearIntervalFn,
+    setTimeoutFn: clock.setTimeoutFn,
+    clearTimeoutFn: clock.clearTimeoutFn,
+  });
+
+  it('disables wallpaper mode after crashThreshold consecutive wrapped launches', () => {
+    const clock = createFakeClock();
+    const { watchdog } = createHarness({ ...clockFns(clock), healthyUptimeMs: 60_000, crashThreshold: 3 });
+
+    expect(watchdog.getWrappedCrashCount()).toBe(0);
+    expect(watchdog.recordWrappedLaunch()).toBe(1);
+    expect(watchdog.recordWrappedLaunch()).toBe(2);
+    expect(watchdog.recordWrappedLaunch()).toBe(3);
+    expect(watchdog.shouldDisableWallpaperMode()).toBe(true);
+  });
+
+  it('resets the counter once a session survives healthyUptimeMs', () => {
+    const clock = createFakeClock();
+    const { watchdog } = createHarness({ ...clockFns(clock), healthyUptimeMs: 60_000, crashThreshold: 3 });
+
+    watchdog.recordWrappedLaunch();
+    watchdog.recordWrappedLaunch();
+    expect(watchdog.shouldDisableWallpaperMode()).toBe(false); // 2 < 3
+
+    clock.advance(60_000); // healthy uptime reached → count cleared
+    expect(watchdog.getWrappedCrashCount()).toBe(0);
+    expect(watchdog.shouldDisableWallpaperMode()).toBe(false);
+  });
+

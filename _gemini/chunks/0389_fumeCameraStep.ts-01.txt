@@ -1,0 +1,102 @@
+import type { Theme } from '../../../types';
+import type { FumeBackgroundScene } from '../FumeBackground';
+import type { CameraRetargetState, CameraTarget, CameraViewTarget, FumeArticleLayout, ViewportSize } from './fumeTypes';
+import { clamp, easeInOutCubic, easeOutCubic, mix, quadraticBezier } from './fumeMath';
+import { resolvePrintedGraphemeCount, resolvePrintedGraphemeProgress } from './fumeReveal';
+import { CAMERA_SCALE_MAX, CAMERA_SCALE_MIN, OVERVIEW_CAMERA_SOURCE, resolveBlockEntryFocusPoint, resolveCameraRetargetDuration, resolveCameraScaleForBlock, resolveFocusBlock, resolveOverviewFlightBridge, resolveOverviewRetargetDuration, resolveSmoothBlockFocusPoint, resolveSteppedBlockFocusPoint } from './fumeCamera';
+
+// src/components/visualizer/fume/fumeCameraStep.ts
+// The fume camera's per-frame motion, independent of the renderer: pick the target (focus block, the
+// overview shot, or the page centre), add the idle float, then either fly the retarget bridge or run the
+// spring towards it. Mutates `FumeCameraState` in place, once per frame.
+
+export interface FumeCameraState {
+    camera: CameraTarget;
+    retarget: CameraRetargetState;
+    initialized: boolean;
+}
+
+export const createFumeCameraState = (): FumeCameraState => ({
+    initialized: false,
+    retarget: {
+        sourceLineIndex: -1,
+        startedAt: 0,
+        duration: 0.18,
+        fromX: 0,
+        fromY: 0,
+        fromScale: 1,
+        bridgeMode: 'none',
+        bridgeWaypointX: 0,
+        bridgeWaypointY: 0,
+        bridgeWaypointScale: 1,
+        bridgeWaypointPhase: 0.36,
+    },
+    camera: {
+        x: 0,
+        y: 0,
+        velocityX: 0,
+        velocityY: 0,
+        focusX: 0,
+        focusY: 0,
+        scale: 1,
+        velocityScale: 0,
+        focusScale: 1,
+    },
+});
+
+/** Places a fresh camera on a new article, or keeps a running one inside the article's bounds. */
+export const syncFumeCameraToArticle = (state: FumeCameraState, article: FumeArticleLayout | null) => {
+    if (article && !state.initialized) {
+        state.camera = {
+            x: article.width * 0.5,
+            y: article.height * 0.5,
+            velocityX: 0,
+            velocityY: 0,
+            focusX: article.width * 0.5,
+            focusY: article.height * 0.5,
+            scale: 1.18,
+            velocityScale: 0,
+            focusScale: 1.18,
+        };
+        state.initialized = true;
+    } else if (article) {
+        state.camera.x = clamp(state.camera.x, 0, article.width);
+        state.camera.y = clamp(state.camera.y, 0, article.height);
+        state.camera.focusX = clamp(state.camera.focusX, 0, article.width);
+        state.camera.focusY = clamp(state.camera.focusY, 0, article.height);
+        state.camera.scale = clamp(state.camera.scale, CAMERA_SCALE_MIN, CAMERA_SCALE_MAX);
+        state.camera.focusScale = clamp(state.camera.focusScale, CAMERA_SCALE_MIN, CAMERA_SCALE_MAX);
+    } else {
+        state.initialized = false;
+    }
+};
+
+export interface FumeCameraStepInput {
+    article: FumeArticleLayout;
+    /** Playback time, seconds. */
+    time: number;
+    /** Wall clock, milliseconds (drives the idle float). */
+    now: number;
+    /** Frame time, seconds. */
+    dt: number;
+    lineIndex: number;
+    viewport: ViewportSize;
+    overviewCamera: CameraViewTarget | null;
+    overviewStartTime: number;
+    cameraSpeed: number;
+    cameraTrackingMode: 'stepped' | 'smooth';
+    staticMode: boolean;
+    animationIntensity: Theme['animationIntensity'];
+}
+
+export interface FumeCameraStepResult {
+    shouldShowOverview: boolean;
+    /** 0..1 while the overview shot flies in: passed text restores its standard style. */
+    overviewTextRestoreProgress: number;
+}
+
+export const stepFumeCamera = (state: FumeCameraState, input: FumeCameraStepInput): FumeCameraStepResult => {
+    const {
+        article, time, now, dt, lineIndex, viewport, overviewCamera, overviewStartTime,
+        cameraSpeed, cameraTrackingMode, staticMode, animationIntensity,
+    } = input;

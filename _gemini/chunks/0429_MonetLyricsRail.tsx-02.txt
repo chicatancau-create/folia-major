@@ -1,0 +1,95 @@
+    const visibleEntries = useMemo(
+        () => manualScrollAnchorIndex === null
+            ? entries
+            : buildScrollableRailEntries(lines, manualScrollAnchorIndex, currentLineIndex),
+        [currentLineIndex, entries, lines, manualScrollAnchorIndex],
+    );
+    const isManualScrolling = manualScrollAnchorIndex !== null;
+
+    const positionedEntries = useMemo(
+        () => {
+            // A line measured against a fallback face wraps differently from what is painted, which
+            // under-reserves its height and drops the translation onto the next lyric. Invalidate
+            // here rather than in an effect, so the recompute below already sees fresh metrics.
+            if (handledFontsEpochRef.current !== fontsEpoch) {
+                handledFontsEpochRef.current = fontsEpoch;
+                clearMonetMeasurementCaches();
+                layoutCacheRef.current.clear();
+            }
+
+            return buildPositionedEntries(
+                visibleEntries,
+                railSize,
+                theme,
+                lyricFontPx,
+                inactiveFontPx,
+                {
+                    translationFontPx,
+                    fontStack,
+                    translationFontStack,
+                    fontWeight: lyricFontWeight,
+                    translationFontWeight,
+                    secondaryTranslationFontWeight,
+                    subtitleContentMode,
+                },
+                glowBufferPx,
+                layoutCacheRef.current,
+            );
+        },
+        [visibleEntries, railSize, theme, lyricFontPx, inactiveFontPx, translationFontPx, fontStack, translationFontStack, lyricFontWeight, translationFontWeight, secondaryTranslationFontWeight, glowBufferPx, subtitleContentMode, fontsEpoch],
+    );
+    const wordColorMatchers = useMemo(
+        () => prepareWordColorMatchers(theme.wordColors, keywordColoringEnabled),
+        [keywordColoringEnabled, theme.wordColors],
+    );
+    const getFallbackAnchorIndex = useCallback(() => {
+        if (manualScrollAnchorIndex !== null) {
+            return manualScrollAnchorIndex;
+        }
+        if (currentLineIndex >= 0) {
+            return currentLineIndex;
+        }
+        return entries.find(entry => entry.offset === 0)?.index ?? 0;
+    }, [currentLineIndex, entries, manualScrollAnchorIndex]);
+
+    const scheduleManualScrollReset = useCallback(() => {
+        if (manualScrollResetRef.current !== null) {
+            window.clearTimeout(manualScrollResetRef.current);
+        }
+        manualScrollResetRef.current = window.setTimeout(() => {
+            setManualScrollAnchorIndex(null);
+            wheelAccumulatorRef.current = 0;
+            wheelDirectionRef.current = 0;
+            touchAccumulatorRef.current = 0;
+            touchDirectionRef.current = 0;
+            manualScrollResetRef.current = null;
+        }, MONET_SCROLL_IDLE_RESET_MS);
+    }, []);
+
+    const moveManualScrollAnchor = useCallback((steps: number) => {
+        if (lines.length === 0) {
+            return;
+        }
+
+        setManualScrollAnchorIndex(current => {
+            const baseIndex = current ?? getFallbackAnchorIndex();
+            return Math.round(clamp(baseIndex + steps, 0, lines.length - 1));
+        });
+        scheduleManualScrollReset();
+    }, [getFallbackAnchorIndex, lines.length, scheduleManualScrollReset]);
+
+    const handleRailWheel = useCallback((event: WheelEvent) => {
+        if (lines.length === 0) {
+            return;
+        }
+
+        if (event.cancelable) {
+            event.preventDefault();
+        }
+        event.stopPropagation();
+        const direction = getScrollDirection(event.deltaY);
+        if (direction !== 0 && wheelDirectionRef.current !== 0 && direction !== wheelDirectionRef.current) {
+            wheelAccumulatorRef.current = 0;
+        }
+        wheelDirectionRef.current = direction || wheelDirectionRef.current;
+        wheelAccumulatorRef.current += event.deltaY;

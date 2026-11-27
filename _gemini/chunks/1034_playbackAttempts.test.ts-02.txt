@@ -1,0 +1,71 @@
+        ['membership-required', failed('membership-required'), 'continue'],
+        ['not-playable', failed('not-playable'), 'continue'],
+        ['invalid-response', failed('invalid-response'), 'continue'],
+    ])('%s -> %s', (_label, attempt, decision) => {
+        expect(attemptChainDecision(attempt)).toBe(decision);
+    });
+});
+
+describe('summarizePlaybackAttempts', () => {
+    it('reads all-empty as not-playable (unknown), never as taken-down', () => {
+        const summary = conclude([empty('hires'), empty('lossless')]);
+        expect(summary.code).toBe('not-playable');
+        expect(classifyPlaybackError(summary, { stage: 'resolve-url' }).reason).toBe('unknown');
+    });
+
+    it('lets a later network failure outrank an earlier membership refusal', () => {
+        const summary = conclude([failed('membership-required', {}, 'hires'), failed('network', {}, 'lossless')]);
+        expect(summary.code).toBe('network');
+    });
+
+    it('takes the refusal of the last tier', () => {
+        expect(conclude([empty('hires'), failed('entitlement-required', {}, 'standard')]).code).toBe('entitlement-required');
+    });
+
+    it('does not promote a refusal from an earlier tier', () => {
+        expect(conclude([failed('entitlement-required', {}, 'hires'), empty('standard')]).code).toBe('not-playable');
+    });
+
+    it('ranks a timeout above a network failure', () => {
+        expect(conclude([failed('timeout'), failed('network')]).code).toBe('timeout');
+    });
+
+    it('ranks a 5xx above a timeout and keeps the deciding HTTP status', () => {
+        const summary = conclude([failed('network', { httpStatus: 503 }), failed('timeout')]);
+        expect(summary).toMatchObject({ code: 'service-unavailable', httpStatus: 503 });
+        expect(classifyPlaybackError(summary, { stage: 'resolve-url' }).reason).toBe('service-unavailable');
+    });
+
+    it.each([0, 1, 2])('reads rate limiting anywhere (position %s) as rate-limited with the longest wait', position => {
+        const attempts = [empty(), failed('network'), failed('network', { retryAfterMs: 5_000 })];
+        attempts.splice(position, 0, failed('network', { httpStatus: 429, retryAfterMs: 25_000 }));
+        const summary = conclude(attempts);
+        expect(summary).toMatchObject({ code: 'rate-limited', retryAfterMs: 25_000 });
+        expect(classifyPlaybackError(summary, { stage: 'resolve-url' }).reason).toBe('rate-limited');
+    });
+
+    it('reads a missing service as unavailable and keeps transient:false', () => {
+        const summary = conclude([failed('network', { httpStatus: 501, details: { stage: 'config', transient: false } })]);
+        expect(summary).toMatchObject({ code: 'unavailable', httpStatus: 501, details: { transient: false } });
+        expect(classifyPlaybackError(summary, { stage: 'resolve-url' })).toMatchObject({ reason: 'service-unavailable', transient: false });
+    });
+
+    it('leaves transient unset for a missing service that was not proven permanent', () => {
+        const summary = conclude([failed('unavailable')]);
+        expect(summary.code).toBe('unavailable');
+        expect(summary.details?.transient).toBeUndefined();
+    });
+
+    it('reads all invalid responses as invalid-response', () => {
+        expect(conclude([failed('invalid-response'), failed('invalid-response')]).code).toBe('invalid-response');
+    });
+
+    it('reads mixed invalid and empty replies as not-playable', () => {
+        expect(conclude([failed('invalid-response'), empty()]).code).toBe('not-playable');
+    });
+
+    it('reads a network attempt with an HTTP 4xx as an answer, so the last attempt decides and the sign-in hint survives', () => {
+        const summary = conclude([empty(), failed('network', { httpStatus: 404 })], { signInMayHelp: true });
+        expect(summary).toMatchObject({ code: 'not-playable', details: { signInMayHelp: true } });
+        expect(summary.httpStatus).toBeUndefined();
+        const failure = classifyPlaybackError(summary, { stage: 'resolve-url' });

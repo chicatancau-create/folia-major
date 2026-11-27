@@ -1,0 +1,92 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { SongResult } from '@/types';
+import type { OmniPage, ProviderCollection } from '@/types/onlineMusic';
+import { OmniError } from '@/types/onlineMusic';
+import type { OnlineGridViewCollectionDescriptor } from '@/library/core/contracts/collection';
+import { createOnlineCollectionResource, type OnlineCollectionResourceDeps } from '@/library/core/services/onlineCollectionResource';
+import { ONLINE_TRACKS_CACHE_SCHEMA_VERSION, type OnlineTracksCacheEntry } from '@/library/core/services/onlineCollectionCache';
+import { getPlaybackSongKey } from '@/utils/appPlaybackGuards';
+
+// test/unit/library/core/onlineCollectionResource.test.ts
+// 在线集合资源：读缓存 → 首页 → 后台补页的规则与 GridView 原先一致；请求归属在资源上，
+// 重新加载、版本变化、销毁之后晚到的结果一律作废。依赖全部注入，不碰真实 omni 与 IndexedDB。
+
+const TARGET_TIME = 1000;
+const song = (index: number, prefix = 's'): SongResult => ({
+    id: `${prefix}-${index}`,
+    name: `${prefix} ${index}`,
+    artists: [],
+    album: { id: 0, name: '' },
+    durationMs: 1,
+    sourceRef: { kind: 'online', providerId: 'p', mediaId: `${prefix}-${index}` },
+} as SongResult);
+const songs = (count: number, prefix = 's') => Array.from({ length: count }, (_, index) => song(index, prefix));
+const ids = (tracks: SongResult[]) => tracks.map(track => String(track.id));
+
+const playlist = (overrides: Partial<OnlineGridViewCollectionDescriptor> = {}): OnlineGridViewCollectionDescriptor => ({
+    source: 'online',
+    providerId: 'p',
+    id: 'pl',
+    name: 'Playlist',
+    type: 'playlist',
+    trackCount: 300,
+    tracksUpdatedAt: TARGET_TIME,
+    ...overrides,
+});
+
+type Deferred<T> = { promise: Promise<T>; resolve: (value: T) => void; reject: (error: unknown) => void };
+const deferred = <T,>(): Deferred<T> => {
+    let resolve!: (value: T) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+};
+
+/** 让排队的微任务（含多层 await）全部跑完。 */
+const settle = async () => {
+    for (let i = 0; i < 60; i += 1) await Promise.resolve();
+};
+
+const pageOf = (all: SongResult[], limit: number, offset: number): OmniPage<SongResult> => {
+    const items = all.slice(offset, offset + limit);
+    return { items, total: all.length, hasMore: offset + items.length < all.length, nextOffset: offset + items.length };
+};
+
+type Harness = {
+    deps: OnlineCollectionResourceDeps;
+    pages: Array<{ offset: number; limit: number }>;
+    writes: Array<{ key: string; tracks: SongResult[]; snapshotTime: number }>;
+};
+
+const harness = (
+    all: SongResult[],
+    overrides: Partial<OnlineCollectionResourceDeps> = {},
+    cache: OnlineTracksCacheEntry = { tracks: [], snapshotTime: 0, schemaVersion: 0 },
+): Harness => {
+    const pages: Harness['pages'] = [];
+    const writes: Harness['writes'] = [];
+    return {
+        pages,
+        writes,
+        deps: {
+            getCollectionTracks: vi.fn(async (_collection, page) => {
+                pages.push(page);
+                return pageOf(all, page.limit, page.offset);
+            }),
+            getCollectionDetail: vi.fn(async () => null),
+            getPersonalFm: vi.fn(async () => songs(3, 'fm')),
+            getDailySongs: vi.fn(async () => songs(4, 'daily')),
+            readCache: vi.fn(async () => cache),
+            writeCache: vi.fn(async (key, tracks, snapshotTime) => {
+                writes.push({ key, tracks, snapshotTime });
+            }),
+            wait: async () => {},
+            ...overrides,
+        },
+    };
+};
+
+describe('online collection resource: loading', () => {
+    it('uses a valid cache without asking for the first page, then fills the rest from the cached cursor', async () => {
+        const all = songs(300);
+        const h = harness(all, {}, { tracks: all.slice(0, 200), snapshotTime: TARGET_TIME, schemaVersion: ONLINE_TRACKS_CACHE_SCHEMA_VERSION, nextOffset: 200, hasMore: true, total: 300 });

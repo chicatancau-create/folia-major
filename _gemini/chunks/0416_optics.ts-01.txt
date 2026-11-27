@@ -1,0 +1,95 @@
+// Copyright (c) 2026 chthollyphile
+import {
+    fiber, focusMark, interfaceLine, lens, mergeDiagrams, mirror, pinholeBox, rayPath, ruler, segment,
+} from '../lineart/diagrams';
+import type { LineArtSpec, Point } from '../lineart/lineArt';
+import { scatteredSparks } from '../lineart/recipes';
+import type { BeamSpec, LightRig } from '../light/rig';
+import type { LumiereProfile, RigContext } from '../types';
+import { FOG, familyOf, MOTES } from './base';
+
+// src/components/visualizer/lumiere/rigs/optics.ts
+// 光路族（光学图解）：光路图里的每一段光线是一条带射程的细光束，线稿画同一条路径与透镜、镜面、焦点。
+// 蓝图式，字多排在图解下方。排版 4 横 / 3 竖 / 3 纵横。
+const optics = familyOf('optics', {
+    region: { cx: 0.5, cy: 0.74, w: 0.72, h: 0.3 },
+    heroSize: 0.075,
+    motes: { ...MOTES, count: 180 },
+});
+
+type Frac = [number, number];
+
+/** 从 a 到 b（画面比例）的一段光线：细光束，射程正好到 b（b 为 null 时一直延伸）。 */
+const ray = (aspect: number, a: Frac, b: Frac, overrides: Partial<BeamSpec> = {}, open = false): BeamSpec => {
+    const dx = (b[0] - a[0]) * aspect;
+    const dy = b[1] - a[1];
+    return {
+        x: a[0], y: a[1], angle: Math.atan2(dy, dx), spread: 0.004, width: 0.008, length: 3, softness: 0.6,
+        intensity: 0.9, streaks: 0.1, streakFreq: 3, streakSpeed: 0.05, core: 0.8,
+        ...(open ? {} : { reach: Math.hypot(dx, dy) + 0.02 }),
+        ...overrides,
+    };
+};
+
+/** 同一条路径的线稿（画面比例 → 高度单位）。 */
+const rayArt = (aspect: number, points: Frac[], delay = 0.2): LineArtSpec => rayPath(points.map(([x, y]) => [x * aspect, y] as Point), { delay });
+
+const opticsRig = (beams: BeamSpec[], glare: LightRig['glare'] = null): LightRig => ({
+    beams,
+    fog: { ...FOG, density: 0.9, tyndallBase: 0.2, ambient: 0.02 },
+    glare,
+});
+
+const sparks = ({ aspect, random }: RigContext) => scatteredSparks({ aspect, count: 10, random, delay: 0.3, region: [0.05, 0.05, 0.95, 0.6] });
+
+const AXIS = 0.4;
+
+/** 会聚（n）：平行光经凸透镜会聚到焦点。 */
+export const opticsConvex = optics({
+    kind: 'optics-convex',
+    label: '会聚',
+    mood: 'neutral',
+    light: ({ aspect }) => opticsRig([0.3, 0.4, 0.5].flatMap(y => [
+        ray(aspect, [-0.02, y], [0.42, y]),
+        ray(aspect, [0.42, y], [0.7, AXIS], {}, true),
+    ]), { x: 0.7, y: AXIS, radius: 0.05, intensity: 0.9, streak: 0.6 }),
+    lineArt: context => mergeDiagrams(
+        lens(context.aspect * 0.42, AXIS, 0.3, true, context.aspect),
+        ...[0.3, 0.4, 0.5].map((y, i) => rayArt(context.aspect, [[0.02, y], [0.42, y], [0.7, AXIS], [0.92, AXIS + (AXIS - y) * 0.8]], 0.2 + i * 0.08)),
+        focusMark(context.aspect * 0.7, AXIS, { delay: 0.5 }),
+        sparks(context),
+    ),
+    typography: 'horizontal',
+    decay: { strength: 1, delay: 1 },
+});
+
+/** 发散（q）：凹透镜把平行光打散，虚焦点在透镜前面（虚线）。 */
+export const opticsConcave = optics({
+    kind: 'optics-concave',
+    label: '发散',
+    mood: 'quiet',
+    light: ({ aspect }) => opticsRig([0.32, 0.4, 0.48].flatMap(y => [
+        ray(aspect, [-0.02, y], [0.42, y], { intensity: 0.7 }),
+        ray(aspect, [0.42, y], [0.42 + (0.42 - 0.26), y + (y - AXIS) * 1.6], { intensity: 0.7, spread: 0.01 }, true),
+    ])),
+    lineArt: context => mergeDiagrams(
+        lens(context.aspect * 0.42, AXIS, 0.28, false, context.aspect),
+        ...[0.32, 0.48].map((y, i) => mergeDiagrams(
+            rayArt(context.aspect, [[0.02, y], [0.42, y], [0.62, y + (y - AXIS) * 2.2]], 0.2 + i * 0.1),
+            { paths: [segment([context.aspect * 0.42, y], [context.aspect * 0.26, AXIS], { width: 0.0009, alpha: 0.35, delay: 0.5, dash: [0.005, 0.006] })], nodes: [] },
+        )),
+        focusMark(context.aspect * 0.26, AXIS, { delay: 0.6 }),
+        sparks(context),
+    ),
+    region: { cx: 0.72, cy: 0.56, w: 0.4, h: 0.72 },
+    typography: 'vertical',
+    decay: { strength: 0.7, delay: 1.4 },
+});
+
+/** 反射（q）：光线打在平面镜上，入射角等于反射角，法线与角标。 */
+export const opticsMirror = optics({
+    kind: 'optics-mirror',
+    label: '反射',
+    mood: 'quiet',
+    light: ({ aspect }) => opticsRig([
+        ray(aspect, [0.12, 0.08], [0.5, 0.6], { width: 0.02, intensity: 1 }),

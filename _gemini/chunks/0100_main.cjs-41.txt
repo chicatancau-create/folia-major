@@ -1,0 +1,136 @@
+      'Cache-Control': requestedPath.endsWith('index.html') ? 'no-store' : 'public, max-age=31536000, immutable',
+    });
+    fs.createReadStream(requestedPath).pipe(res);
+  } catch {
+    sendObsText(res, 404, 'Not found');
+  }
+}
+
+async function handleObsBrowserSourceHttpRequest(req, res) {
+  const requestUrl = new URL(req.url || '/', `http://127.0.0.1:${getConfiguredObsBrowserSourcePort()}`);
+  const pathname = requestUrl.pathname;
+
+  if (pathname === '/obs/health' && req.method === 'GET') {
+    sendObsJson(res, 200, buildObsBrowserSourceStatus());
+    return;
+  }
+
+  if (!isObsBrowserSourceEnabled()) {
+    sendObsJson(res, 503, { error: 'OBS browser source is disabled.' });
+    return;
+  }
+
+  if (pathname === '/obs/events' && req.method === 'GET') {
+    if (!matchesObsBrowserSourceToken(requestUrl)) {
+      sendObsJson(res, 401, { error: 'Unauthorized.' });
+      return;
+    }
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+      'Access-Control-Allow-Origin': '*',
+    });
+    res.write(': connected\n\n');
+    obsBrowserSourceClients.add(res);
+    sendObsBrowserSourceBootstrapEvents(res);
+    broadcastObsBrowserSourceStatus();
+
+    req.on('close', () => {
+      obsBrowserSourceClients.delete(res);
+      broadcastObsBrowserSourceStatus();
+    });
+    return;
+  }
+
+  if (pathname === '/obs' && req.method === 'GET') {
+    if (!matchesObsBrowserSourceToken(requestUrl)) {
+      sendObsJson(res, 401, { error: 'Unauthorized.' });
+      return;
+    }
+
+    if (isElectronDevRuntime()) {
+      const devUrl = new URL('http://localhost:3000');
+      devUrl.searchParams.set('obs', '1');
+      devUrl.searchParams.set('token', requestUrl.searchParams.get('token') || '');
+      devUrl.searchParams.set('obsPort', String(getConfiguredObsBrowserSourcePort()));
+      res.writeHead(302, { Location: devUrl.toString() });
+      res.end();
+      return;
+    }
+  }
+
+  await serveObsStaticFile(req, res, pathname);
+}
+
+async function startObsBrowserSourceServerIfNeeded() {
+  if (!isObsBrowserSourceEnabled()) {
+    return;
+  }
+
+  getObsBrowserSourceToken({ generateIfMissing: true });
+  if (obsBrowserSourceServer) {
+    return;
+  }
+
+  obsBrowserSourceServer = http.createServer((req, res) => {
+    Promise.resolve(handleObsBrowserSourceHttpRequest(req, res)).catch((error) => {
+      console.error('[OBS] Unhandled browser source request failure.', error);
+      sendObsJson(res, 500, { error: 'Internal OBS browser source error.' });
+    });
+  });
+
+  await new Promise((resolve, reject) => {
+    obsBrowserSourceServer.once('error', reject);
+    obsBrowserSourceServer.listen(getConfiguredObsBrowserSourcePort(), '127.0.0.1', () => {
+      obsBrowserSourceServer.off('error', reject);
+      resolve();
+    });
+  });
+
+  console.log(`[OBS] Browser source listening on ${buildObsBrowserSourceUrl()}.`);
+  broadcastObsBrowserSourceStatus();
+}
+
+async function stopObsBrowserSourceServer() {
+  for (const client of Array.from(obsBrowserSourceClients)) {
+    client.end();
+  }
+  obsBrowserSourceClients.clear();
+
+  if (!obsBrowserSourceServer) {
+    broadcastObsBrowserSourceStatus();
+    return;
+  }
+
+  const server = obsBrowserSourceServer;
+  obsBrowserSourceServer = null;
+  await new Promise((resolve) => {
+    server.close(() => resolve());
+  });
+  broadcastObsBrowserSourceStatus();
+}
+
+async function syncObsBrowserSourceServerState() {
+  if (isObsBrowserSourceEnabled()) {
+    await startObsBrowserSourceServerIfNeeded();
+  } else {
+    await stopObsBrowserSourceServer();
+  }
+  return buildObsBrowserSourceStatus();
+}
+
+function isTransparentPlayerBackgroundEnabled() {
+  return Boolean(store.get(TRANSPARENT_PLAYER_BACKGROUND_SETTING_KEY));
+}
+
+function rememberWindowPlaybackHandoff(handoff) {
+  if (!handoff) {
+    return false;
+  }
+
+  return windowPlaybackHandoffStore.save(handoff);
+}
+

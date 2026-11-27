@@ -1,0 +1,65 @@
+        expect(await actions.importFolder()).toEqual({ ok: false, reason: 'failed' });
+        expect(notices).toEqual([{ kind: 'alert', message: { key: 'localMusic.importNotSupported' } }]);
+        expect(actions.getSnapshot().importingFolder).toBe(false);
+        error.mockRestore();
+    });
+
+    it('import and refresh share one busy flag; the flag shows in the snapshot', async () => {
+        const pending = deferred<number>();
+        const { port } = createPort({ importFolder: vi.fn(() => pending.promise) });
+        const actions = createLibraryHomeActions(port);
+        const importing = actions.importFolder();
+        expect(actions.getSnapshot().importingFolder).toBe(true);
+        expect(await actions.refreshFolders()).toEqual({ ok: false, reason: 'busy' });
+        expect(await actions.importFolder()).toEqual({ ok: false, reason: 'busy' });
+        pending.resolve(0);
+        await importing;
+        expect(actions.getSnapshot().importingFolder).toBe(false);
+        expect(await actions.refreshFolders()).toEqual({ ok: true });
+        expect(port.resyncAllFolders).toHaveBeenCalledTimes(1);
+    });
+
+    it('a failed refresh is only logged', async () => {
+        const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const { port, notices } = createPort({ resyncAllFolders: vi.fn(async () => { throw new Error('gone'); }) });
+        const actions = createLibraryHomeActions(port);
+        expect(await actions.refreshFolders()).toEqual({ ok: false, reason: 'failed' });
+        expect(notices).toEqual([]);
+        expect(port.refreshLocalSongs).not.toHaveBeenCalled();
+        error.mockRestore();
+    });
+
+    it('an active scan blocks folder import and refresh, but not a playlist file import', async () => {
+        const { port, emitScan } = createPort();
+        const actions = createLibraryHomeActions(port);
+        const unsubscribe = actions.subscribe(() => {});
+        emitScan({ active: true, folderName: 'Music', totalSongs: 10, completedSongs: 2 });
+        expect(actions.getSnapshot().scan).toMatchObject({ folderName: 'Music' });
+        expect(await actions.importFolder()).toEqual({ ok: false, reason: 'busy' });
+        expect(await actions.refreshFolders()).toEqual({ ok: false, reason: 'busy' });
+        expect(await actions.importPlaylistFile(file)).toEqual({ ok: true });
+        emitScan({ active: false, folderName: 'Music', totalSongs: 10, completedSongs: 10 });
+        expect(actions.getSnapshot().scan).toBeNull();
+        unsubscribe();
+    });
+});
+
+describe('createLibraryHomeActions — playlist file import', () => {
+    it('reports success after refreshing the library', async () => {
+        const { port, notices } = createPort();
+        const actions = createLibraryHomeActions(port);
+        expect(await actions.importPlaylistFile(file)).toEqual({ ok: true });
+        expect(port.importPlaylistFile).toHaveBeenCalledWith(file);
+        expect(port.refreshLocalSongs).toHaveBeenCalledTimes(1);
+        expect(notices).toEqual([{ kind: 'status', type: 'success', message: { key: 'localMusic.playlistImportSuccess', values: { name: 'List', count: 3 } } }]);
+    });
+
+    it('reports a partial import with the skipped count', async () => {
+        const { port, notices } = createPort({ importPlaylistFile: vi.fn(async () => ({ playlistName: 'List', matchedCount: 2, skippedCount: 4 })) });
+        await createLibraryHomeActions(port).importPlaylistFile(file);
+        expect(notices).toEqual([{ kind: 'status', type: 'info', message: { key: 'localMusic.playlistImportPartial', values: { name: 'List', count: 2, skipped: 4 } } }]);
+    });
+
+    it('no matches: an error and no refresh', async () => {
+        const { port, notices } = createPort({ importPlaylistFile: vi.fn(async () => ({ playlistName: null, matchedCount: 0, skippedCount: 3 })) });
+        expect(await createLibraryHomeActions(port).importPlaylistFile(file)).toEqual({ ok: false, reason: 'failed' });

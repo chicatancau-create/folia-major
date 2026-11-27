@@ -1,0 +1,71 @@
+    await expect(seam(page).locator('[data-bravais-seam-title]')).toHaveText('Owned Playlist');
+};
+
+test.describe('[bravais-only] seam motion', () => {
+    test('switching home tabs flips the whole seam once, keeping the tab nodes; opening a collection flips it too', async ({ mount, page }) => {
+        await mountBravais(mount, page);
+        await recordFlips(page, {
+            content: '.bravais-seam-content',
+            middle: '[data-bravais-home-body]',
+            tab: '[data-bravais-tab="albums"]',
+        });
+        // 换页签：整条缝翻一次，里面不再各自翻；页签列是同一批节点（不重建）。
+        await page.evaluate(() => {
+            (document.querySelector('[data-bravais-tab="playlist"]') as HTMLElement & { __kept?: boolean }).__kept = true;
+        });
+        await seam(page).locator('[data-bravais-tab="albums"]').click();
+        await expect(stage(page)).toHaveAttribute('data-bravais-layer', 'home:albums');
+        await seamStill(page);
+        let log = await flipLog(page);
+        expect(log.content).toEqual(['still', 'flip-out', 'flip-in', 'still']);
+        expect(log.middle).toEqual(['still']);
+        expect(log.tab).toEqual(['still']);
+        expect(await page.evaluate(() => (document.querySelector('[data-bravais-tab="playlist"]') as HTMLElement & { __kept?: boolean }).__kept)).toBe(true);
+        await expect(seam(page).locator('[data-bravais-tab="albums"]')).toHaveAttribute('aria-selected', 'true');
+        await settled(page);
+
+        // 换回歌单页签再打开一张歌单：整条缝翻一次，翻完是集合层的完整信息条，内容回正。
+        await seam(page).locator('[data-bravais-tab="playlist"]').click();
+        await expect(stage(page)).toHaveAttribute('data-bravais-layer', 'home:playlist');
+        await settled(page);
+        await seamStill(page);
+        await recordFlips(page, { content: '.bravais-seam-content' });
+        await openOwnedPlaylist(page);
+        await seamStill(page);
+        log = await flipLog(page);
+        expect(log.content).toEqual(['still', 'flip-out', 'flip-in', 'still']);
+        expect(await seam(page).locator('.bravais-seam-content').evaluate(node => getComputedStyle(node).transform)).toBe('none');
+    });
+
+    test('the more menu pops out of the tools, waits for its exit, and hands focus back', async ({ mount, page }) => {
+        await mountBravais(mount, page);
+        const more = seam(page).locator('.bravais-seam-tools [data-bravais-seam-action="more"]');
+        await watchMenu(page);
+        await more.click();
+        const menu = seam(page).locator('[data-bravais-seam-menu]');
+        await expect(menu).toBeVisible();
+        // 放完：不透明、没有残留的缩放。
+        await expect.poll(() => menu.evaluate(node => Number(getComputedStyle(node).opacity))).toBe(1);
+        const frames = await menuFrames(page);
+        expect(frames[0].opacity).toBeLessThan(1);
+        expect(frames[0].transform).not.toBe('none');
+        // 收起：先放收起动画（还在 DOM 里、不接指针），放完才卸载；焦点交回「⋯」。
+        await menu.locator('[data-bravais-seam-action]').first().focus();
+        await page.keyboard.press('Escape');
+        await expect(more).toBeFocused();
+        await expect(menu).toHaveCount(0);
+        await expect(more).toHaveAttribute('aria-expanded', 'false');
+    });
+
+    test('with reduced motion the seam fades instead of flipping, and the menu only fades', async ({ mount, page }) => {
+        await page.addInitScript(() => localStorage.setItem('reduce_motion_lattice', 'true'));
+        await mountBravais(mount, page);
+        await recordFlips(page, { content: '.bravais-seam-content', middle: '[data-bravais-home-body]' });
+        await seam(page).locator('[data-bravais-tab="albums"]').click();
+        await expect(stage(page)).toHaveAttribute('data-bravais-layer', 'home:albums');
+        await seamStill(page);
+        let log = await flipLog(page);
+        expect(log.content).toEqual(['still', 'fade-out', 'fade-in', 'still']);
+        expect(log.middle).toEqual(['still']);
+        await settled(page);
+        await seam(page).locator('[data-bravais-tab="playlist"]').click();

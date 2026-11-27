@@ -1,0 +1,87 @@
+        incoming[1][index] = tiltMid * settling;
+        incoming[2][index] = tiltHigh * settling;
+    }
+
+    return { out, in: incoming };
+};
+
+/**
+ * How far apart two tracks' tone sits, as the bend that would close the gap.
+ *
+ * Shares are used rather than absolute levels because the two tracks are already being matched for
+ * loudness elsewhere; what is left is the SHAPE, and a share is what a shape is. The answer is the
+ * mid and top corrections for the incoming deck, in dB, so that a bright track arriving after a
+ * dull one is briefly dulled to match.
+ */
+export const toneTilt = (
+    outgoing: readonly number[] | null | undefined,
+    incoming: readonly number[] | null | undefined,
+): [number, number] => {
+    if (!outgoing || !incoming || outgoing.length < 3 || incoming.length < 3) return [0, 0];
+    const bend = (band: number) => {
+        const a = outgoing[band];
+        const b = incoming[band];
+        if (!(a > 0) || !(b > 0)) return 0;
+        return clamp(10 * Math.log10(a / b), -MAX_TILT_DB, MAX_TILT_DB);
+    };
+    return [bend(1), bend(2)];
+};
+
+// ---------------------------------------------------------------------------------------------
+// Loudness, in the unit broadcasting settled on
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * The offset that turns mean K-weighted power into LUFS, from ITU-R BS.1770.
+ *
+ * Exposed rather than folded in because the same weighting is applied twice - once in software over
+ * a decoded file, once as two biquads in front of the live tap - and the two have to land in the
+ * same unit or every level comparison between an offline profile and a playing deck is nonsense.
+ */
+export const LUFS_OFFSET_DB = -0.691;
+
+/**
+ * K-weighting, as two biquad sections. The filter every loudness number in broadcasting goes
+ * through.
+ *
+ * RMS answers "how much energy is there", which is not the question. Two tracks at the same RMS differ
+ * by several decibels of perceived loudness if one is bass-heavy, because the ear is far less sensitive
+ * down there - so an RMS-matched blend leaves the denser master sounding louder, exactly the "old song
+ * sitting on top of the new one" the balance correction exists to remove. K-weighting is a shelf
+ * lifting everything above ~1.7kHz by 4dB and a high-pass at ~38Hz that discards rumble; what comes out
+ * correlates with loudness well enough that the entire streaming industry normalises to it.
+ *
+ * Coefficients derived from the analog prototype at the caller's sample rate rather than copied from the
+ * 48kHz table in the standard: the analysis runs at 22.05kHz, where the tabulated numbers are a
+ * different filter.
+ */
+export const kWeight = (samples: Float32Array, sampleRate: number): Float32Array => {
+    const out = new Float32Array(samples.length);
+    if (!(sampleRate > 0) || !samples.length) return out;
+
+    // Stage 1: the head/torso shelf.
+    const shelfHz = 1681.974450955533;
+    const shelfGainDb = 3.999843853973347;
+    const shelfQ = 0.7071752369554196;
+    const k1 = Math.tan((Math.PI * shelfHz) / sampleRate);
+    const vh = 10 ** (shelfGainDb / 20);
+    const vb = vh ** 0.4996667741545416;
+    const d0 = 1 + k1 / shelfQ + k1 * k1;
+    const b = [
+        (vh + (vb * k1) / shelfQ + k1 * k1) / d0,
+        (2 * (k1 * k1 - vh)) / d0,
+        (vh - (vb * k1) / shelfQ + k1 * k1) / d0,
+    ];
+    const a = [(2 * (k1 * k1 - 1)) / d0, (1 - k1 / shelfQ + k1 * k1) / d0];
+
+    // Stage 2: the RLB high-pass.
+    const hpHz = 38.13547087602444;
+    const hpQ = 0.5003270373238773;
+    const k2 = Math.tan((Math.PI * hpHz) / sampleRate);
+    const d1 = 1 + k2 / hpQ + k2 * k2;
+    const c = [(2 * (k2 * k2 - 1)) / d1, (1 - k2 / hpQ + k2 * k2) / d1];
+
+    let x1 = 0; let x2 = 0; let y1 = 0; let y2 = 0;
+    let p1 = 0; let p2 = 0; let q1 = 0; let q2 = 0;
+    for (let index = 0; index < samples.length; index += 1) {
+        const x = samples[index];

@@ -1,0 +1,107 @@
+        });
+        expect(ref).toEqual({ providerId: 'kugou', kind: 'album', id: 10729818 });
+    });
+
+    it('rejects KRM metadata belonging to a different hash', async () => {
+        requestMock.mockResolvedValue({
+            data: [{
+                audio_info: { hash: 'DIFFERENT' },
+                album_info: { album_id: 10729818, album_name: 'Wrong Album' },
+                authors: [{ base: { author_id: 6539, author_name: 'Wrong Artist' } }],
+            }],
+        });
+        const song = normalizeKugouSong({
+            FileHash: 'EXPECTED', SongName: 'Song', SingerName: 'Artist', MixSongID: 999001,
+        });
+
+        const resolved = await resolveKugouSongCatalogRefs(song);
+
+        expect(resolved.album.catalogRef).toBeUndefined();
+        expect(resolved.artists[0].catalogRef).toBeUndefined();
+        expect(resolved.album.name).toBe('');
+    });
+
+    it('keeps playlist catalog and mutation ids separate', async () => {
+        requestMock.mockResolvedValue({
+            data: {
+                lists: [{
+                    global_collection_id: 'collection_3_1863870844_4_0',
+                    listid: 12345,
+                    name: 'Playlist',
+                    pic: '20251014001841327327.jpg',
+                    list_ver: 7,
+                    m_count: 4,
+                }],
+                total: 1,
+            },
+        });
+
+        const page = await kugouProvider.library?.getUserPlaylists?.('user', 50, 0);
+
+        expect(page?.items[0]).toMatchObject({
+            id: 'collection_3_1863870844_4_0',
+            isOwned: true,
+            trackCount: 4,
+            tracksUpdatedAt: expect.any(Number),
+            coverUrl: 'https://c1.kgimg.com/stdmusic/1024/20251014/20251014001841327327.jpg',
+            providerData: { listId: 12345, globalCollectionId: 'collection_3_1863870844_4_0' },
+        });
+    });
+
+    it('uses the newest liked song cover when KuGou leaves the liked playlist cover empty', async () => {
+        requestMock
+            .mockResolvedValueOnce({
+                data: {
+                    info: [{
+                        type: 0,
+                        source: 1,
+                        listid: 2,
+                        name: '我喜欢',
+                        pic: '',
+                        global_collection_id: 'collection_3_user_2_0',
+                    }],
+                },
+            })
+            .mockResolvedValueOnce({
+                data: {
+                    songs: [{
+                        hash: 'ABC123',
+                        name: 'Newest liked song',
+                        cover: 'http://imge.kugou.com/stdmusic/{size}/20260720/newest.jpg',
+                    }],
+                },
+            });
+
+        const page = await kugouProvider.library?.getUserPlaylists?.('user', 50, 0);
+
+        expect(page?.items[0]).toMatchObject({
+            id: 'collection_3_user_2_0',
+            name: '我喜欢',
+            coverUrl: 'https://imge.kugou.com/stdmusic/1024/20260720/newest.jpg',
+        });
+        expect(requestMock).toHaveBeenNthCalledWith(2, 'playlist_track_all', {
+            id: 'collection_3_user_2_0', page: 1, pagesize: 1,
+        });
+    });
+
+    it('separates mixed user playlists from favorite albums', async () => {
+        const response = {
+            data: {
+                info: [
+                    {
+                        type: 0,
+                        source: 1,
+                        global_collection_id: 'collection_3_user_1_0',
+                        listid: 1,
+                        name: 'Created playlist',
+                        count: 2,
+                        pic: 'created.jpg',
+                    },
+                    {
+                        type: 1,
+                        source: 1,
+                        global_collection_id: 'collection_3_user_2_0',
+                        listid: 11,
+                        name: 'Favorite playlist',
+                        count: 3,
+                        pic: 'favorite.jpg',

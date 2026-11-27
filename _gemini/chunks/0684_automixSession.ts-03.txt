@@ -1,0 +1,87 @@
+    /** Playback key of the track the outgoing deck is playing. */
+    fromKey: string;
+}
+
+export const createAutomixSession = (ports: AutomixSessionPorts) => {
+    const clocks: Record<AutomixDeckId, DeckClock> = { A: createDeckClock(), B: createDeckClock() };
+    let activeDeck: AutomixDeckId = 'A';
+    let phase: AutomixPhase = 'idle';
+    let plan: TransitionPlan | null = null;
+    let plannedNextKey: string | null = null;
+    let plannedFromKey: string | null = null;
+    /** Both offline profiles, kept from planning until the blend is actually scheduled. */
+    let plannedFrom: TrackProfile | null = null;
+    let plannedTo: TrackProfile | null = null;
+    let cleanupTimer: ReturnType<typeof setTimeout> | null = null;
+    let balanceTimer: ReturnType<typeof setInterval> | null = null;
+    let releaseTimer: ReturnType<typeof setTimeout> | null = null;
+    let holdingAutoplay = false;
+    let appliedTrimDb = 0;
+
+    const clearTimers = () => {
+        if (cleanupTimer !== null) {
+            clearTimeout(cleanupTimer);
+            cleanupTimer = null;
+        }
+        if (balanceTimer !== null) {
+            clearInterval(balanceTimer);
+            balanceTimer = null;
+        }
+        if (releaseTimer !== null) {
+            clearTimeout(releaseTimer);
+            releaseTimer = null;
+        }
+    };
+
+    /** The only writer of the hold, so "held" and "the app is not playing" cannot come apart. */
+    const setAutoplayHold = (held: boolean) => {
+        if (holdingAutoplay === held) return;
+        holdingAutoplay = held;
+        ports.onAutoplayHoldChange(held);
+    };
+
+    /**
+     * One reading of each deck's position against the audio clock.
+     *
+     * Called from the same timer that feeds the level analysers, so it costs a property read. What
+     * it buys is the entire difference between "the incoming deck started at some point in a
+     * hundred millisecond window" and "the outgoing track is at 187.4213 seconds right now" - see
+     * deckClock. A paused or stalled deck is skipped rather than fitted, because a flat line
+     * through a stopped clock is a rate of zero and would be believed.
+     */
+    const sampleDecks = (contextTime: number) => {
+        (['A', 'B'] as const).forEach(deck => {
+            const element = ports.getElement(deck);
+            if (!element || element.paused || !Number.isFinite(element.currentTime)) return;
+            clocks[deck].sample(element.currentTime, contextTime);
+        });
+    };
+
+    /**
+     * Seconds of WALL time from a media position to the next line of that track's own grid.
+     *
+     * Both halves of the conversion in one place: the grid is in the track's own seconds, the
+     * answer is in the audio clock's, and a deck bent onto another tempo is running at neither one.
+     */
+    const waitToGrid = (grid: Grid | null, fromMedia: number, rate: number): number | null => {
+        if (!grid || !(grid.period > 0) || !(rate > 0)) return null;
+        const next = grid.offset + Math.ceil((fromMedia - grid.offset) / grid.period) * grid.period;
+        return (next - fromMedia) / rate;
+    };
+
+    /**
+     * Puts the incoming deck's playhead where the plan wants it to enter.
+     *
+     * Two reasons it is not zero, and they compose: the file's leading silence is not music, and
+     * once past it the entry can be walked to whichever of the track's bar lines lands on one of
+     * the outgoing track's. Applied twice - once on arming, once again just before the hold is
+     * lifted - because everything else in the app that touches a fresh element also touches
+     * currentTime, and the last write before play() is the one that counts.
+     */
+    const seekTo = (element: HTMLAudioElement, position: number) => {
+        if (!(position > 0.05)) return;
+        const apply = () => {
+            if (Math.abs(element.currentTime - position) < 0.02) return;
+            try {
+                element.currentTime = position;
+            } catch {

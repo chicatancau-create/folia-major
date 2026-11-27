@@ -1,0 +1,104 @@
+        const socket = {
+            binaryType: 'blob',
+            send: vi.fn(),
+            close: vi.fn(),
+            addEventListener: vi.fn((type: string, listener: (event?: unknown) => void) => {
+                const entries = listeners.get(type) ?? new Set();
+                entries.add(listener);
+                listeners.set(type, entries);
+            }),
+            removeEventListener: vi.fn((type: string, listener: (event?: unknown) => void) => {
+                listeners.get(type)?.delete(listener);
+            }),
+        };
+        const webSocket = vi.fn(function WebSocket() {
+            return socket;
+        });
+        vi.stubGlobal('WebSocket', webSocket);
+
+        let settled = false;
+        const connecting = cloudflareMqttConnect('wss://mu.y.qq.com/ws/handshake', 'mqtt', {
+            message: vi.fn(),
+            close: vi.fn(),
+            error: vi.fn(),
+        });
+        void connecting.then(() => {
+            settled = true;
+        });
+
+        await Promise.resolve();
+        expect(settled).toBe(false);
+        expect(webSocket).toHaveBeenCalledWith('wss://mu.y.qq.com/ws/handshake', 'mqtt');
+
+        for (const listener of listeners.get('open') ?? []) listener();
+        await connecting;
+
+        expect(socket.binaryType).toBe('arraybuffer');
+    });
+});
+
+describe('QqQrChannel', () => {
+    describe('open', () => {
+        it('only resolves once the subscription is live', async () => {
+            // 🔴 这条通道全部的正确性都压在这个顺序上：CONNECT 请求的是 clean session、订阅是
+            // unicast，订阅之前发生的扫码事件上游不会补送。先把二维码显示出去就等于发了一个可能
+            // 永远看不到结果的码。
+            const broker = createBroker();
+            const channel = new QqQrChannel(createState(), {}, broker.connect);
+
+            const response = await open(channel);
+
+            expect(response.status).toBe(200);
+            expect(broker.sockets).toHaveLength(1);
+            // 订阅完成后监听器立刻记下 waiting，这就是「已就位」的可观测证据。
+            const body = (await (await call(channel, '/poll', { budgetMs: 0 })).json()) as { events: unknown[] };
+            expect(body.events).toEqual([{ type: 'waiting', payload: null }]);
+        });
+
+        it('never opens a second socket for the same code', async () => {
+            // 一个二维码两条连接就是同一次登录被计两份 wall-clock —— 出向 WebSocket 不支持
+            // hibernation，二维码活着的时候是按墙上时间收费的。
+            const broker = createBroker();
+            const channel = new QqQrChannel(createState(), {}, broker.connect);
+
+            await open(channel);
+            await open(channel);
+
+            expect(broker.sockets).toHaveLength(1);
+        });
+
+        it('does not open a second socket when two opens race', async () => {
+            const broker = createBroker();
+            const channel = new QqQrChannel(createState(), {}, broker.connect);
+
+            await Promise.all([open(channel), open(channel)]);
+
+            expect(broker.sockets).toHaveLength(1);
+        });
+
+        it('arms an alarm as the backstop for releasing the connection', async () => {
+            const state = createState();
+            const channel = new QqQrChannel(state, {}, createBroker().connect);
+
+            await open(channel, 60_000);
+
+            expect(state.storage.setAlarm).toHaveBeenCalledTimes(1);
+        });
+
+        it('caps the lifetime at the upstream QR TTL', async () => {
+            // 计费面不能靠调用方自觉：即使有人送来一个荒唐的 ttl，连接也不该活过二维码本身。
+            const state = createState();
+            const channel = new QqQrChannel(state, {}, createBroker().connect);
+
+            await open(channel, 86_400_000);
+
+            expect(state.storage.setAlarm.mock.calls[0][0] - Date.now()).toBeLessThanOrEqual(180_000);
+        });
+
+        it('reports a failure instead of leaving a half-open channel', async () => {
+            const failing: MqttConnect = async () => {
+                throw new Error('upgrade refused');
+            };
+            const state = createState();
+            const channel = new QqQrChannel(state, {}, failing);
+

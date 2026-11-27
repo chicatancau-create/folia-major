@@ -1,0 +1,92 @@
+    /** 提示状态由页面持有（页面级的按键在提示开着时让路）。 */
+    prompt: LibraryTuiPromptRequest | null;
+    onPromptChange: (prompt: LibraryTuiPromptRequest | null) => void;
+};
+
+const toEntry = (card: LibraryHomeCard): LibraryTuiDirectoryEntry => ({ ...homeCardToDirectoryItem(card), card });
+
+const LibraryTuiDirectory: React.FC<LibraryTuiDirectoryProps> = ({
+    directoryKey,
+    hiddenScope,
+    items,
+    isLoading,
+    emptyMessage,
+    batchConfig,
+    directoryTrees,
+    declaredActions,
+    isInteractive,
+    accentColor,
+    isDaylight,
+    onOpen,
+    prompt,
+    onPromptChange,
+}) => {
+    const { t } = useTranslation();
+    const listRegionRef = useRef<HTMLDivElement>(null);
+    const listRef = useListRef(null);
+
+    // 显示的就是打开着的目录：挂载、切 section 时打开它（已经打开着——例如刚从网格的 GridMap 切过来——就接着用）。
+    useEffect(() => {
+        useLibraryDirectorySessionStore.getState().openDirectory(directoryKey);
+    }, [directoryKey]);
+
+    const { query, setQuery, port: queryPort } = useLibraryDirectoryQuery(directoryKey);
+    // 筛选框贴在列表区域上；会话里已有筛选时首次可交互就把它带出来（例如从 GridMap 切过来）。
+    const isFiltering = useGridCommandFilter({
+        isInteractive,
+        port: queryPort,
+        anchorRef: listRegionRef,
+        reopenIfFiltered: true,
+    });
+    const committedQuery = useCommittedQuery(query);
+    const { selectedIds, setSelected, toggleSelected, replaceSelection } = useLibraryDirectorySelection(directoryKey);
+    const { visibilityMode, setVisibilityMode, toggleManageHidden } = useLibraryDirectoryVisibility(directoryKey);
+    const { hiddenIds, toggleHidden } = useHiddenCollections(hiddenScope);
+
+    const entries = useMemo(() => items.map(toEntry), [items]);
+    const hasHideableItems = useMemo(() => entries.some(isHideableDirectoryItem), [entries]);
+    const { displayItems, context } = useLibraryDirectoryScope({
+        items: entries,
+        hiddenIds,
+        visibilityMode,
+        query: committedQuery,
+        selectedIds,
+    });
+    const { capabilities, run } = useLibraryDirectoryActions(batchConfig, context);
+
+    const [collapsedIds, setCollapsedIds] = useState<ReadonlySet<string>>(() => new Set());
+    const rows = useMemo(() => resolveDirectoryRows({
+        displayItems,
+        trees: batchConfig?.selectionType === 'folders' ? directoryTrees : undefined,
+        query: committedQuery,
+        collapsedIds,
+    }), [batchConfig?.selectionType, collapsedIds, committedQuery, directoryTrees, displayItems]);
+
+    // 焦点按行 key 记（条目是 `item:${id}`，树节点是 `node:${id}`）；找不到时落在第一行。
+    const [focusedKey, setFocusedKey] = useState<string | null>(() => focusMemory.get(directoryKey) ?? null);
+    const [focusKeyOwner, setFocusKeyOwner] = useState(directoryKey);
+    if (focusKeyOwner !== directoryKey) {
+        setFocusKeyOwner(directoryKey);
+        setFocusedKey(focusMemory.get(directoryKey) ?? null);
+    }
+    const foundRow = focusedKey ? rows.findIndex(row => row.key === focusedKey) : -1;
+    const focusedRow = rows.length === 0 ? -1 : Math.max(foundRow, 0);
+    const focused: LibraryDirectoryRow<LibraryTuiDirectoryEntry> | undefined = rows[focusedRow];
+    useEffect(() => {
+        if (focused) focusMemory.set(directoryKey, focused.key);
+    }, [directoryKey, focused]);
+
+    const moveFocus = useCallback((resolve: (current: number) => number) => {
+        if (rows.length === 0) return;
+        const next = Math.max(0, Math.min(resolve(Math.max(focusedRow, 0)), rows.length - 1));
+        setFocusedKey(rows[next]?.key ?? null);
+    }, [focusedRow, rows]);
+    const focusRow = useCallback((row: number) => moveFocus(() => row), [moveFocus]);
+
+    const setExpanded = (row: LibraryDirectoryRow<LibraryTuiDirectoryEntry>, expanded: boolean) => {
+        const nodeId = row.node?.id;
+        if (!nodeId || !row.expandable) return;
+        setCollapsedIds(current => {
+            if (current.has(nodeId) === !expanded) return current;
+            const next = new Set(current);
+            if (expanded) next.delete(nodeId); else next.add(nodeId);

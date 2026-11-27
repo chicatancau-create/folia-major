@@ -1,0 +1,78 @@
+        runMenu: (slotKey, actionId) => {
+            const item = itemAt(slotKey);
+            const layer = displayRef.current?.layer;
+            if (!item || !layer?.entries?.onMenuAction) return;
+            if (actionId === 'remove-entry') {
+                useBravaisUiStore.setState({ removalOrigin: { layerKey: layer.key, slotKey } });
+                collapse();
+            }
+            layer.entries.onMenuAction(item.key, actionId);
+        },
+        // 悬停磁贴：列表面板开着时高亮并滚到对应的行（列表 ↔ 墙联动）。
+        hover: slotKey => {
+            const layer = displayRef.current?.layer;
+            if (!layer || useBravaisUiStore.getState().panelFor !== layer.key) return;
+            setBravaisWallHoverKey(slotKey ? itemAt(slotKey)?.key ?? null : null);
+        },
+    }), [collapse, displayRef, expand, expandedRef, focusSlot, hasEnter, itemAt, openFrom, playbackRef, togglesCurrent]);
+
+    const hasContent = useCallback((slot: WallSlot) => resolveSlotItem(displayRef.current, slot) !== null, [displayRef]);
+
+    /** 第一次按方向键：落在屏内离缝最近的有内容磁贴。 */
+    const seedSlot = useCallback(() => {
+        const { view, center, anchorX } = frameRef.current;
+        if (!view) return null;
+        const visible = getViewWorldBounds(center, view);
+        const onScreen = slotsRef.current.filter(slot => overlaps(
+            { left: slot.x, right: slot.x + slot.width, top: slot.y, bottom: slot.y + slot.height },
+            visible,
+        ));
+        return findNearestSlot(onScreen, { x: anchorX ?? center.x, y: center.y }, hasContent);
+    }, [frameRef, hasContent, slotsRef]);
+
+    const focusWall = useCallback(() => fieldRef.current?.focus({ preventScroll: true }), [fieldRef]);
+
+    /** 上次离开缝时焦点停在的控件（Tab 回缝时还给它）。 */
+    const lastSeamFocusRef = useRef<Element | null>(null);
+    const isInSeam = useCallback((target: EventTarget | null) => (
+        target instanceof Node && (Boolean(seamRef.current?.contains(target)) || target === seamTabRef.current)
+    ), [seamRef, seamTabRef]);
+
+    /** 回墙：上次的焦点磁贴；没有就是有限拼贴的 rank 0，无限墙上离缝最近的一张（不为它挪远相机）。 */
+    const returnToWall = useCallback(() => {
+        focusWall();
+        const display = displayRef.current;
+        const current = bravaisSlotFromKey(focusedRef.current);
+        if (current && hasContent(current)) {
+            focusSlot(current, { reveal: true });
+            return;
+        }
+        const first = display?.finite && display.layer.items.length > 0 ? display.finite.order[0] ?? null : null;
+        const target = first ?? seedSlot();
+        if (target) focusSlot(target, { reveal: true });
+    }, [displayRef, focusSlot, focusWall, focusedRef, hasContent, seedSlot]);
+
+    // 两站切换。焦点在 stage 之外的别处（标题栏、右下角工具按钮、播放条……）时不接管，那里的 Tab 归浏览器。
+    const handleTab = useCallback((target: EventTarget | null) => {
+        const root = rootRef.current;
+        const inStage = target instanceof Node && Boolean(root?.contains(target));
+        const unfocused = target === null || target === document.body || target === document.documentElement;
+        if (!inStage && !unfocused) return false;
+        // 焦点还挂在缝里一个已经藏起来的元素上（边缘标签点完就藏、翻走的半圈）：当作没有焦点，进缝。
+        if (isInSeam(target) && canTakeSeamFocus(target as Element)) {
+            if (target instanceof Element && seamRef.current?.contains(target)) lastSeamFocusRef.current = target;
+            returnToWall();
+            return true;
+        }
+        const entry = resolveSeamEntry(seamRef.current, lastSeamFocusRef.current);
+        const seamTab = seamTabRef.current;
+        if (entry) entry.focus({ preventScroll: true });
+        // 缝折叠 / 出屏收起：落在边缘标签上（Enter 恢复缝）。
+        else if (seamTab && canTakeSeamFocus(seamTab)) seamTab.focus({ preventScroll: true });
+        // 缝合着（交接、翻转途中）：留在墙上，不让浏览器把焦点交给墙上的按钮或页面别处。
+        else if (!inStage) focusWall();
+        return true;
+    }, [focusWall, isInSeam, returnToWall, rootRef, seamRef, seamTabRef]);
+
+    /**
+     * 键盘在缝的边缘标签上按 Enter 恢复缝之后：等缝张开（开口补间放完、内容不透明、没有在翻）再把焦点交进缝里，落点与

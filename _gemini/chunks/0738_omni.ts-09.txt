@@ -1,0 +1,65 @@
+        const source = getPlaybackSourceRef(song);
+        if (source.kind !== 'online') return unsupported(provider.id, 'likes');
+
+        const songKey = String(source.mediaId);
+        const account = useOnlineProviderAccountStore.getState().accounts[source.providerId];
+        const cachedFileId = account?.likedSongFileIds?.[songKey];
+
+        try {
+            if (cachedFileId === undefined) {
+                await provider.mutations.likeSong(song, liked);
+            } else {
+                await provider.mutations.likeSong(song, liked, { likedFileId: cachedFileId });
+            }
+        } catch (error) {
+            // 失败时只丢掉可能已经失效的 fileId，点赞状态保持原样——调用方会把错误往上抛。
+            dropProviderLikedFileId(source.providerId, songKey);
+            throw error;
+        }
+
+        // 成功之后 likedSongIds 和 likedSongFileIds 一次提交：直接调 likeSong 的入口（例如"我喜欢"
+        // 网格里删歌）也必须让账号缓存跟着走，否则和 toggleSongLike 两个入口语义不同。
+        // 加收藏拿不到新的 fileId，取消收藏让旧的失效，两种情况都得把这一行删掉，下次取消时重新解析。
+        //
+        // @note 网易云是例外：它的点赞集合由 useNeteaseLibrary 的本地 state 当家，再单向镜像到这个
+        // store（见 useNeteaseLibrary 里的 updateProviderAccount effect），而 isSongLiked 对网易云
+        // 优先读调用方传进来的那一份。所以从 GridView 直接调用这里，网易云的播放器心形不会跟着变，
+        // 要等下一次账号刷新。真要统一得把那份 state 挪进 store，不在这次改动范围内。
+        const latest = useOnlineProviderAccountStore.getState().accounts[source.providerId];
+        const likedSongIds = (latest?.likedSongIds || []).filter(id => String(id) !== songKey);
+        const likedSongFileIds = { ...(latest?.likedSongFileIds || {}) };
+        delete likedSongFileIds[songKey];
+        useOnlineProviderAccountStore.getState().updateAccount(source.providerId, {
+            likedSongIds: liked ? [...likedSongIds, source.mediaId] : likedSongIds,
+            likedSongFileIds,
+        });
+        await persistProviderLikedSongIds(source.providerId);
+    },
+
+    async dislikeSong(song: SongResult): Promise<{ replacement?: UnifiedSong; limitReached?: boolean }> {
+        const provider = providerForSong(song);
+        if (!this.canDislikeSong(song) || !provider.recommendations?.dislikeSong) {
+            return unsupported(provider.id, 'recommendation-dislike');
+        }
+        return provider.recommendations.dislikeSong(song.id);
+    },
+
+    canResolveCatalogRef(song: UnifiedSong, _kind: ProviderCatalogEntityKind): boolean {
+        const source = getPlaybackSourceRef(song);
+        if (source.kind !== 'online') return false;
+        const catalog = getOnlineMusicProvider(source.providerId)?.catalog;
+        return Boolean(catalog?.resolveSongCatalogRefs || catalog?.canResolveSongCatalogRefs?.(song));
+    },
+
+    async resolveCatalogRefs(song: UnifiedSong): Promise<UnifiedSong> {
+        const source = getPlaybackSourceRef(song);
+        if (source.kind !== 'online') return song;
+        return getOnlineMusicProvider(source.providerId)?.catalog?.resolveSongCatalogRefs?.(song) ?? song;
+    },
+
+    getSongPageUrl(song: SongResult): string | null {
+        return providerForSong(song).getSongPageUrl?.(song) ?? null;
+    },
+};
+
+export type OmniService = typeof omni;

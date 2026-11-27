@@ -1,0 +1,52 @@
+    stageCommits: number;
+    peakAnimated: number;
+    firstTileMs: number;
+    mountLongTaskMs: number;
+    heapMB: number | null;
+    visualizer: string;
+};
+
+export const aggregateResults = (results: readonly PerfResult[]): PerfRow[] => {
+    const groups = new Map<string, PerfResult[]>();
+    for (const result of results) {
+        const key = perfGroupKey(result.job);
+        groups.set(key, [...(groups.get(key) ?? []), result]);
+    }
+    return [...groups.entries()].map(([key, runs]) => {
+        const first = runs[0]!.job;
+        const pick = (read: (result: PerfResult) => number) => median(runs.map(read));
+        const heaps = runs.map(result => result.memory?.usedMB).filter((value): value is number => value !== undefined);
+        const mounted = runs.filter(result => result.visualizerMounted).length;
+        return {
+            key,
+            items: first.items,
+            scenario: first.scenario,
+            look: describeLook(first),
+            runs: runs.length,
+            fps: pick(result => result.motion.fps),
+            p95: pick(result => result.motion.p95),
+            p99: pick(result => result.motion.p99),
+            over33: pick(result => result.motion.over33),
+            loaf: pick(result => result.motion.loafCount),
+            plateRedraws: pick(result => result.counts.plateRedraws),
+            platesAdded: pick(result => result.counts.platesAdded),
+            tileRenders: pick(result => result.counts.tileRenders),
+            stageCommits: pick(result => result.counts.stageCommits),
+            peakAnimated: pick(result => result.animation.peakAnimated),
+            firstTileMs: pick(result => result.mount.firstTileMs),
+            mountLongTaskMs: pick(result => Math.max(result.mount.longTaskMaxMs, result.mount.loafMaxMs)),
+            heapMB: heaps.length ? median(heaps) : null,
+            visualizer: first.visualizer === 'none' ? 'none' : `${mounted}/${runs.length}`,
+        };
+    });
+};
+
+const fixed = (value: number, digits = 1) => value.toFixed(digits);
+
+/** 结果表 → Markdown（复制进交接记录 / 报告）。 */
+export const formatPerfTable = (rows: readonly PerfRow[]) => {
+    const header = '| 条目 | 场景 | 档位 | 次数 | fps | p95 | p99 | >33ms | LoAF | 底板重画 | 新挂底板 | 磁贴渲染 | stage 提交 | 动画磁贴峰值 | 首块 ms | 首屏长任务 ms | JS 堆 MB | visualizer |';
+    const divider = `|${' --- |'.repeat(18)}`;
+    const lines = rows.map(row => `| ${row.items} | ${row.scenario} | ${row.look} | ${row.runs} | ${fixed(row.fps)} | ${fixed(row.p95)} | ${fixed(row.p99)} | ${fixed(row.over33, 0)} | ${fixed(row.loaf, 0)} | ${fixed(row.plateRedraws, 0)} | ${fixed(row.platesAdded, 0)} | ${fixed(row.tileRenders, 0)} | ${fixed(row.stageCommits, 0)} | ${fixed(row.peakAnimated, 0)} | ${fixed(row.firstTileMs, 0)} | ${fixed(row.mountLongTaskMs, 0)} | ${row.heapMB === null ? '—' : fixed(row.heapMB, 0)} | ${row.visualizer} |`);
+    return [header, divider, ...lines].join('\n');
+};

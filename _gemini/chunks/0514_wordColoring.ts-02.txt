@@ -1,0 +1,124 @@
+                if (startOffset < 0) {
+                    break;
+                }
+
+                ranges.push({
+                    startOffset,
+                    endOffset: startOffset + target.length,
+                    color: matcher.color,
+                    priority: matcher.priority,
+                });
+                cursor = startOffset + Math.max(target.length, 1);
+            }
+        });
+
+        matcher.englishWords.forEach(word => {
+            const current = englishColorByWord.get(word);
+            if (!current || matcher.priority > current.priority) {
+                englishColorByWord.set(word, { color: matcher.color, priority: matcher.priority });
+            }
+        });
+    });
+
+    if (englishColorByWord.size > 0) {
+        const wordRegex = /\w+/g;
+        let match: RegExpExecArray | null;
+        while ((match = wordRegex.exec(lineText)) !== null) {
+            const wordColor = englishColorByWord.get(normalizeWordColorToken(match[0]));
+            if (wordColor) {
+                ranges.push({
+                    startOffset: match.index,
+                    endOffset: match.index + match[0].length,
+                    color: wordColor.color,
+                    priority: wordColor.priority,
+                });
+            }
+        }
+    }
+
+    return selectNonOverlappingRanges(ranges);
+};
+
+export const buildWordColorRanges = (
+    lineText: string,
+    wordColors: Theme['wordColors'],
+    keywordColoringEnabled = true,
+): WordColorRange[] => (
+    buildWordColorRangesFromMatchers(
+        lineText,
+        prepareWordColorMatchers(wordColors, keywordColoringEnabled),
+    )
+);
+
+export const resolveWordColor = (
+    wordText: string,
+    wordColors: Theme['wordColors'],
+    fallbackColor: string,
+    {
+        keywordColoringEnabled = true,
+        cjkMatchMode = 'target-contains-token',
+    }: {
+        keywordColoringEnabled?: boolean;
+        cjkMatchMode?: WordColorCjkMatchMode;
+    } = {},
+): string => {
+    if (!keywordColoringEnabled || !wordColors || wordColors.length === 0) {
+        return fallbackColor;
+    }
+
+    const cleanCurrent = wordText.trim();
+    if (!cleanCurrent) {
+        return fallbackColor;
+    }
+
+    const matched = wordColors.find(entry => {
+        const target = resolveWordColorEntryText(entry);
+        if (!target) {
+            return false;
+        }
+
+        if (isCJK(cleanCurrent)) {
+            if (cjkMatchMode === 'exact') {
+                return target === cleanCurrent;
+            }
+            if (cjkMatchMode === 'bidirectional-contains') {
+                return target.includes(cleanCurrent) || cleanCurrent.includes(target);
+            }
+            return target.includes(cleanCurrent);
+        }
+
+        const targetWords = target
+            .split(/\s+/)
+            .map(normalizeWordColorToken)
+            .filter(Boolean);
+        const normalizedCurrent = normalizeWordColorToken(cleanCurrent);
+        return Boolean(normalizedCurrent) && targetWords.includes(normalizedCurrent);
+    });
+
+    return resolveWordColorEntryColor(matched) || fallbackColor;
+};
+
+export const resolveTokenColorMap = (
+    tokens: WordColorToken[],
+    ranges: WordColorRange[],
+): Map<string, string> => {
+    const colors = new Map<string, string>();
+    let rangeIndex = 0;
+
+    tokens.forEach(token => {
+        if (!token.timed) {
+            return;
+        }
+
+        while (rangeIndex < ranges.length && ranges[rangeIndex].endOffset <= token.startOffset) {
+            rangeIndex += 1;
+        }
+
+        const range = ranges[rangeIndex];
+        if (range && rangesOverlap(range, token)) {
+            colors.set(token.key, range.color);
+        }
+    });
+
+    return colors;
+};

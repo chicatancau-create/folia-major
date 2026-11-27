@@ -1,0 +1,135 @@
+        return Err("SetWinEventHook(EVENT_OBJECT_DESTROY) failed".to_string());
+    }
+    let reorder_hook = SetWinEventHook(
+        EVENT_OBJECT_REORDER,
+        EVENT_OBJECT_REORDER,
+        None,
+        Some(win_event_proc),
+        0,
+        0,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+    );
+    if reorder_hook.is_invalid() {
+        return Err("SetWinEventHook(EVENT_OBJECT_REORDER) failed".to_string());
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if id_object != OBJID_WINDOW.0 {
+        return;
+    }
+    // Snapshot the interesting fields, then run the (possibly sleeping) handlers without
+    // holding the state lock.
+    let snapshot = with_state(|state| {
+        (
+            hwnd.0 as isize == state.worker_w,
+            hwnd.0 as isize == state.folia_hwnd,
+            state.zguard,
+            state.folia_hwnd,
+        )
+    });
+    let Some((is_workerw, is_folia, zguard, folia)) = snapshot else {
+        return;
+    };
+
+    match event {
+        EVENT_OBJECT_DESTROY if is_workerw || is_folia => {
+            on_workerw_lost(folia);
+        }
+        EVENT_OBJECT_REORDER if zguard => {
+            maybe_reassert_z_order();
+        }
+        _ => {}
+    }
+}
+
+// --- z-order guard -----------------------------------------------------------
+
+unsafe fn maybe_reassert_z_order() {
+    let Some((folia, worker_w)) = with_state(|state| (state.folia_hwnd, state.worker_w)) else {
+        return;
+    };
+    let folia = HWND(folia as _);
+    let worker_w = HWND(worker_w as _);
+    if !IsWindow(Some(folia)).as_bool() {
+        return;
+    }
+    if !crate::attach::is_parented_into(folia, worker_w) {
+        return;
+    }
+    if crate::attach::is_topmost_child_of_worker_w(folia, worker_w) {
+        return;
+    }
+    // Rate-limit actual re-assertions; the checks above are cheap, SetWindowPos is not.
+    let recent = with_state(|state| {
+        state
+            .last_zassert
+            .map(|at| at.elapsed() < ZORDER_REASSERT_MIN_INTERVAL)
+            .unwrap_or(false)
+    });
+    if recent.unwrap_or(false) {
+        return;
+    }
+    if crate::attach::reassert_z_order_top(folia) {
+        with_state(|state| state.last_zassert = Some(Instant::now()));
+        emit(&Event::Reasserted {
+            hwnd: folia.0 as isize,
+        });
+    }
+}
+
+// --- heartbeat / timer -------------------------------------------------------
+
+/// Called on WM_TIMER from the message window: emits the heartbeat and periodically re-runs
+/// the z-order guard.
+pub unsafe fn on_timer() {
+    emit(&Event::Heartbeat);
+    if with_state(|state| state.zguard).unwrap_or(false) {
+        maybe_reassert_z_order();
+    }
+}
+
+// --- explorer restart / workerw loss ----------------------------------------
+
+pub unsafe fn current_explorer_pid() -> u32 {
+    let mut pid: u32 = 0;
+    if let Ok(tray) = FindWindowA(s!("Shell_TrayWnd"), None) {
+        GetWindowThreadProcessId(tray, Some(&mut pid));
+    }
+    pid
+}
+
+/// Called when the TaskbarCreated broadcast message arrives on the message window.
+pub unsafe fn on_taskbar_created() {
+    let new_pid = current_explorer_pid();
+    let old_pid = match with_state(|state| {
+        let old = state.explorer_pid;
+        state.explorer_pid = new_pid;
+        old
+    }) {
+        Some(old) => old,
+        None => return,
+    };
+    if new_pid == old_pid {
+        return; // DPI change also broadcasts TaskbarCreated; only a PID change is a restart.
+    }
+    emit(&Event::ExplorerRestarted);
+    spawn_reattach();
+}
+
+fn on_workerw_lost(folia_hwnd: isize) {
+    emit(&Event::WorkerwDestroyed { hwnd: folia_hwnd });
+    spawn_reattach();
+}
+
+/// Re-attach runs on its own thread: the retry loop sleeps, which must never block the
+/// message loop (WinEvent callbacks and WM_TIMER share it). The REATTACHING flag dedupes the

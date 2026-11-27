@@ -1,0 +1,87 @@
+    useEffect(() => {
+        if (stage !== 'fading' || !targets || targets.coverReady) {
+            return;
+        }
+        const timer = setTimeout(() => setCoverHoldExpired(true), COVER_HOLD_MAX_MS);
+        return () => clearTimeout(timer);
+    }, [stage, targets]);
+
+    // Records which card the user clicked. Attached from an effect (and disposed
+    // with it) rather than as a module side effect, so HMR cannot stack a second
+    // document listener behind the first.
+    useEffect(() => {
+        if (!enabled) {
+            return;
+        }
+        return attachMorphCapture(reportMorphCapture);
+    }, [enabled]);
+
+    // The setting can be flipped while a flight is in the air: finish it on the
+    // store so the grid can never be left with its hero hidden.
+    useEffect(() => {
+        if (enabled || stage === 'idle') {
+            return;
+        }
+        finishLifecycle();
+    }, [enabled, stage, finishLifecycle]);
+
+    // Is this candidate the same card, in the same place, as the previous tick?
+    // Only then is it safe to fly to: the incoming grid pans to its restored
+    // focus a few frames after mounting, and retargeting onto a card mid-pan is
+    // what makes the flight change direction in the air.
+    const startPolling = useCallback(() => {
+        stopPolling();
+        heroCandidateRef.current = null;
+        const deadline = Date.now() + HERO_POLL_WARMUP_MS + HERO_POLL_MAX_MS;
+        pollTimerRef.current = setInterval(() => {
+            if (Date.now() - (flightStartedAtRef.current || Date.now()) < HERO_POLL_WARMUP_MS) {
+                return;
+            }
+            const found = ((): CollectionMorphHeroMeasured | null => {
+                // Artist destinations morph onto the page's intro cluster
+                // (circular avatar + bio title) instead of a song card —
+                // the generic probe would latch onto whatever song/album
+                // card happens to sit nearest to centre.
+                const stack = useCollectionNavigationStore.getState().snapshot?.stack;
+                const activeType = stack?.[stack.length - 1]?.type;
+                return activeType === 'artist'
+                    ? probeArtistIntroTargets()
+                    : probeHeroTargets();
+            })();
+            // 目标只要求几何稳定 —— **不等封面**。封面是否解码完只影响「封面层什么时候淡出」，
+            // 不该决定飞行和封锁层的长度：那会让整段转场的时长由一张缩略图的网络请求决定。
+            if (found) {
+                const settled = isMorphTargetSettled(heroCandidateRef.current, found, HERO_STABLE_TOLERANCE_PX);
+                heroCandidateRef.current = found;
+                if (settled) {
+                    setTargets(found);
+                    setHero(found);
+                    stopPolling();
+                    return;
+                }
+            }
+            if (Date.now() > deadline) {
+                // Never park the composite: handing over to the fade is
+                // unconditional, even when the plan already expired. Otherwise
+                // the flight would freeze over an already-revealed grid until
+                // the watchdog fired.
+                stopPolling();
+                armSettle();
+            }
+        }, HERO_POLL_INTERVAL_MS);
+    }, [armSettle, setHero, stopPolling]);
+
+    const launchFlight = useCallback((payload: CollectionMorphPending) => {
+        setFlown(payload);
+        setTargets(null);
+        setExitPayload(null);
+        clearSettleTimer();
+        clearFastForwardTimer();
+        acceleratedRef.current = false;
+        setFastForwarding(false);
+        setFfStart(null);
+        flightStartedAtRef.current = Date.now();
+        // Remember the top-level source card: the reverse morph flies back onto
+        // exactly this home card when the user backs out later. Nested opens
+        // (song card → album/artist) must NOT overwrite it — the eventual
+        // top-level back still targets the original home card, not the song

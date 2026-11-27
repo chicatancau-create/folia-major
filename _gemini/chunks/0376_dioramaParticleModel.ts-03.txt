@@ -1,0 +1,75 @@
+            // since aPhase alone is constant across a whole cluster.
+            data.waves[target * 2] = clusterPhase + (px + pz * 0.6) * 2.2;
+            data.waves[target * 2 + 1] = clusterPhase * 0.7 + py * 2.6;
+            writeStyle(data, target, family, cluster.colorSlot, isFar);
+        }
+    });
+    return data;
+};
+
+const normalizeVec = (x: number, y: number, z: number): DioramaVec => {
+    const length = Math.hypot(x, y, z) || 1;
+    return { x: x / length, y: y / length, z: z / length };
+};
+
+// Ring segment count grows with the per-span budget so the tunnel wall stays evenly tessellated at
+// every density without ever exceeding it.
+const resolveRingSegments = (pointsPerSpan: number): number => (
+    Math.max(12, Math.min(256, Math.round(Math.sqrt(pointsPerSpan * 2.4))))
+);
+
+/**
+ * Sweeps a regular ring grid straight along the mounted path spans (the 'corridor' mode). Ring centres
+ * ride the exact path centres and the radius is constant, so the tunnel is a true cylinder that can
+ * never drift, tilt off the path or morph. Deterministic: identical spans yield identical buffers.
+ */
+export const buildDioramaCorridorGeometryData = (
+    spans: DioramaParticleCorridorSpan[],
+    density: number,
+    radius = DIORAMA_PARTICLE_CORRIDOR_RADIUS,
+): DioramaParticleGeometryData => {
+    const activeSpans = spans.filter((span) => span.enabled);
+    const spanCount = activeSpans.length;
+    const pointsPerSpan = normalizeDensity(Math.min(density, DIORAMA_MAX_CORRIDOR_POINTS_PER_SPAN));
+    const ringSegments = resolveRingSegments(pointsPerSpan);
+    const rings = Math.max(1, Math.floor(pointsPerSpan / ringSegments));
+    const perSpan = ringSegments * rings;
+    const pointCount = spanCount * perSpan;
+    // One span spans DIORAMA_STEP_DISTANCE of path; expressed in radius units (the field's space) that is
+    // spanUnits, cut into `rings`. Around, the gap is the ring arc. The coarser of the two is the ceiling.
+    const spanUnits = DIORAMA_STEP_DISTANCE / radius;
+    const spacing = Math.max(spanUnits / Math.max(1, rings), (Math.PI * 2) / ringSegments);
+    const data = allocate(pointCount, perSpan, spacing);
+
+    let target = 0;
+    activeSpans.forEach((span) => {
+        for (let ring = 0; ring < rings; ring += 1) {
+            // Depth along this span; a whole ring shares one centre and basis so it stays circular.
+            const t = rings > 1 ? ring / (rings - 1) : 0.5;
+            const cx = span.start.x + (span.end.x - span.start.x) * t;
+            const cy = span.start.y + (span.end.y - span.start.y) * t;
+            const cz = span.start.z + (span.end.z - span.start.z) * t;
+            const right = normalizeVec(
+                span.startRight.x + (span.endRight.x - span.startRight.x) * t,
+                span.startRight.y + (span.endRight.y - span.startRight.y) * t,
+                span.startRight.z + (span.endRight.z - span.startRight.z) * t,
+            );
+            const up = normalizeVec(
+                span.startUp.x + (span.endUp.x - span.startUp.x) * t,
+                span.startUp.y + (span.endUp.y - span.startUp.y) * t,
+                span.startUp.z + (span.endUp.z - span.startUp.z) * t,
+            );
+            // ABSOLUTE longitudinal (global path coordinate), so the wave phase at a given world section is
+            // identical no matter where the mounted window starts - the tunnel never rolls when it slides.
+            const longitudinal = span.pathStart + t;
+            for (let segment = 0; segment < ringSegments; segment += 1) {
+                const angle = (segment / ringSegments) * Math.PI * 2;
+                const cos = Math.cos(angle);
+                const sin = Math.sin(angle);
+                const radial = normalizeVec(
+                    right.x * cos + up.x * sin,
+                    right.y * cos + up.y * sin,
+                    right.z * cos + up.z * sin,
+                );
+                const v = target * 3;
+                const s = target * 3;

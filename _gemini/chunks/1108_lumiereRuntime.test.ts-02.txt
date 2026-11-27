@@ -1,0 +1,82 @@
+        expect(requiresLumiereSceneRebuild(base, { ...base, themeColorMix: 0.2 })).toBe(true);
+        expect(requiresLumiereSceneRebuild(base, { ...base, overlayFrame: false })).toBe(false);
+    });
+});
+
+describe('绘光画质档的分辨率', () => {
+    it('渲染分辨率跟随 devicePixelRatio，钳在 1..2', () => {
+        expect(resolveLumiereRenderResolution(undefined)).toBe(1);
+        expect(resolveLumiereRenderResolution(0.5)).toBe(1);
+        expect(resolveLumiereRenderResolution(1.25)).toBe(1.25);
+        expect(resolveLumiereRenderResolution(3)).toBe(2);
+    });
+
+    it('满画质图形组与屏幕同分辨率；降档后更低，且不超过倍率', () => {
+        expect(resolveLumiereGraphicsResolution(1600, 900, 1.5, 'full')).toBe(1.5);
+        const balanced = resolveLumiereGraphicsResolution(1600, 900, 1.5, 'balanced');
+        const low = resolveLumiereGraphicsResolution(1600, 900, 1.5, 'low');
+        expect(balanced).toBeLessThanOrEqual(1.5 * 0.7);
+        expect(balanced).toBeGreaterThanOrEqual(1.5 * 0.7 * 0.75);
+        expect(low).toBeLessThanOrEqual(1.5 * 0.5);
+        expect(low).toBeLessThan(balanced);
+    });
+
+    it('按对数就近减 bloom 级数：0.8 倍不减，0.7 与 0.5 倍减一级', () => {
+        expect(resolveLumiereBloomLevelDrop(2, 2)).toBe(0);
+        expect(resolveLumiereBloomLevelDrop(2, 1.6)).toBe(0);
+        expect(resolveLumiereBloomLevelDrop(2, 1.4)).toBe(1);
+        expect(resolveLumiereBloomLevelDrop(2, 1)).toBe(1);
+        expect(resolveLumiereBloomLevelDrop(2, 0.5)).toBe(2);
+    });
+});
+
+describe('绘光段落转场帧', () => {
+    const program = compileLumiereProgram(syntheticSong(7), 'runtime-frames');
+    const withTransition = program.paragraphs.findIndex((paragraph, index) => (
+        paragraph.transitionOut !== null && index + 1 < program.paragraphs.length
+    ));
+
+    it('段落内部只画当前段，满透明度', () => {
+        const paragraph = program.paragraphs[1]!;
+        const time = paragraph.startTime + 1.5;
+        const frames = resolveLumiereSceneFrames(program, time, true);
+        expect(frames.activeIndex).toBe(1);
+        if (!paragraph.transitionOut || time < paragraph.transitionOut.startTime) {
+            expect(frames.layers).toEqual([{ index: 1, alpha: 1, scale: 1, blur: 0 }]);
+        }
+    });
+
+    it('出场窗口里套 exit 帧；熄灯不压透明度（由场景自己收光）', () => {
+        const paragraph = program.paragraphs[withTransition]!;
+        const out = paragraph.transitionOut!;
+        const time = (out.startTime + out.endTime) / 2;
+        const frames = resolveLumiereSceneFrames(program, time, true);
+        const layer = frames.layers.at(-1)!;
+        expect(layer.index).toBe(withTransition);
+        const expected = LUMIERE_TRANSITIONS[out.kind].resolveFrame('exit', 0.5);
+        expect(layer.scale).toBeCloseTo(expected.scale);
+        expect(layer.blur).toBeCloseTo(expected.blur);
+        expect(layer.alpha).toBeCloseTo(out.kind === 'lights-out' ? 1 : expected.alpha);
+    });
+
+    it('边界之后与上一段交叉渐变，两侧连续', () => {
+        const next = program.paragraphs[withTransition + 1]!;
+        const justAfter = resolveLumiereSceneFrames(program, next.startTime + 0.001, true);
+        expect(justAfter.activeIndex).toBe(withTransition + 1);
+        expect(justAfter.layers.map(layer => layer.index)).toEqual([withTransition, withTransition + 1]);
+        const [outgoing, incoming] = justAfter.layers;
+        const beforeBoundary = resolveLumiereSceneFrames(program, next.startTime - 0.001, true).layers.at(-1)!;
+        expect(outgoing!.alpha).toBeCloseTo(beforeBoundary.alpha, 2);
+        expect(incoming!.alpha).toBeLessThan(0.01);
+        // 进入窗口结束后只剩新段。
+        const later = resolveLumiereSceneFrames(program, next.startTime + 1.2, true);
+        expect(later.layers.map(layer => layer.index)).toEqual([withTransition + 1]);
+    });
+
+    it('静态模式硬切', () => {
+        const next = program.paragraphs[withTransition + 1]!;
+        const frames = resolveLumiereSceneFrames(program, next.startTime + 0.1, false);
+        expect(frames.layers).toEqual([{ index: withTransition + 1, alpha: 1, scale: 1, blur: 0 }]);
+    });
+});
+

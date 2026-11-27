@@ -1,0 +1,92 @@
+            uninstallShim = installNavidromeShim();
+            void seedLocalLibrary().then(({ songs, playlists: seededPlaylists }) => {
+                if (cancelled) return;
+                setLocalSongs(songs);
+                setLocalPlaylists(seededPlaylists);
+                setReady(true);
+            });
+        } else {
+            setReady(true);
+        }
+
+        return () => {
+            cancelled = true;
+            unsubscribeToasts();
+            uninstallShim?.();
+            if (sandbox) {
+                if (previousNavidromeConfig === null) localStorage.removeItem(NAVIDROME_CONFIG_KEY);
+                else localStorage.setItem(NAVIDROME_CONFIG_KEY, previousNavidromeConfig);
+            }
+            useCollectionNavigationStore.getState().clear();
+            useOnlineProviderAccountStore.setState({ activeProviderId: previousProviderId });
+            unregisterOnlineMusicProvider(PROBE_PROVIDER_A);
+            unregisterOnlineMusicProvider(PROBE_PROVIDER_B);
+        };
+    }, [sandbox]);
+
+    const refreshLocal = useCallback(async () => {
+        recordProbeCall({ kind: 'refreshLocalSongs', ids: [] });
+        await probeRefreshGate('refreshLocalSongs').wait();
+        if (!sandbox) return;
+        const { songs, playlists: storedPlaylists } = await readLocalLibrary();
+        setLocalSongs(songs);
+        setLocalPlaylists(storedPlaylists);
+    }, [sandbox]);
+
+    const surfaceProps = useMemo<HomeSurfaceProps>(() => ({
+        ...PROBE_SURFACE_CALLBACKS,
+        onRefreshUser: async () => {
+            recordProbeCall({ kind: 'refreshUser', ids: [] });
+            await probeRefreshGate('refreshUser').wait();
+            setPlaylists(buildPlaylistList());
+        },
+        onRefreshLocalSongs: refreshLocal,
+        user: { id: 'probe-user', nickname: 'Probe User' },
+        playlists,
+        localSongs,
+        localLibraryCatalog,
+        localPlaylists,
+        localMusicState: {
+            activeRow: 0,
+            selectedGroup: null,
+            detailStack: [],
+            detailOriginView: null,
+            focusedFolderIndex: 0,
+            focusedAlbumIndex: 0,
+            focusedArtistIndex: 0,
+            focusedPlaylistIndex: 0,
+        },
+        setLocalMusicState: () => {},
+        onSearchCommitted: () => {},
+        theme: DEFAULT_THEME,
+    }), [localLibraryCatalog, localPlaylists, localSongs, playlists, refreshLocal]);
+
+    const onOpenCollection = useCallback((collection: GridViewCollectionDescriptor) => {
+        useCollectionNavigationStore.getState().openRoot(collection, 'home');
+    }, []);
+    const onPushCollection = useCallback((collection: GridViewCollectionDescriptor) => {
+        pushNavigation(collection);
+    }, []);
+
+    // 把 fixture id 换成首页同款的集合描述：在线走 createOnlineGridViewCollection，本地走 Grid3D 的分组。
+    const resolveFixture = useCallback((fixtureId: ProbeFixtureId): GridViewCollectionDescriptor | null => {
+        if (fixtureId in ONLINE_FIXTURES) {
+            const id = fixtureId as OnlineFixtureId;
+            return createOnlineGridViewCollection(describeOnlineFixture(id), ONLINE_FIXTURES[id].providerId);
+        }
+        if (fixtureId === 'navi-album') {
+            return createNavidromeGridViewCollection({ id: NAVIDROME_ALBUM_ID, name: 'Navi Album', trackCount: NAVIDROME_ALBUM_SONGS.length }, 'album');
+        }
+        if (fixtureId === 'navi-playlist') {
+            return createNavidromeGridViewCollection({
+                id: NAVIDROME_PLAYLIST_ID,
+                name: 'Navi Playlist',
+                trackCount: NAVIDROME_PLAYLIST_SONGS.length,
+                editable: true,
+            } as Parameters<typeof createNavidromeGridViewCollection>[0], 'playlist');
+        }
+        if (fixtureId === 'navi-playlist-dupes') {
+            return createNavidromeGridViewCollection({
+                id: NAVIDROME_DUPES_PLAYLIST_ID,
+                name: 'Navi Duplicates',
+                trackCount: NAVIDROME_DUPES_PLAYLIST_SONGS.length,

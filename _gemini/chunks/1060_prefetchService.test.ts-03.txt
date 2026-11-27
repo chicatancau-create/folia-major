@@ -1,0 +1,49 @@
+        await expect(resolvePrefetchAudioUrl(song, 'high', signal())).resolves.toBeNull();
+    });
+
+    it('does not ask the provider while it is cooling down', async () => {
+        mocks.getProviderPlaybackCooldown.mockReturnValue({ remainingMs: 12_000 });
+
+        await expect(resolvePrefetchAudioUrl(song, 'high', signal())).resolves.toBeNull();
+        expect(mocks.getProviderPlaybackCooldown).toHaveBeenCalledWith('netease', 'prefetch');
+        expect(mocks.getAudioSource).not.toHaveBeenCalled();
+    });
+
+    it('notes a rate-limited failure against the provider', async () => {
+        mocks.getAudioSource.mockRejectedValueOnce(
+            new OnlineProviderError('rate-limited', 'slow down', 'netease', undefined, 429, 30_000),
+        );
+
+        await expect(resolvePrefetchAudioUrl(song, 'high', signal())).resolves.toBeNull();
+        expect(mocks.noteProviderFailure).toHaveBeenCalledTimes(1);
+        expect(mocks.noteProviderFailure).toHaveBeenCalledWith(expect.objectContaining({
+            reason: 'rate-limited',
+            stage: 'prefetch',
+            providerId: 'netease',
+            httpStatus: 429,
+            retryAfterMs: 30_000,
+        }));
+    });
+
+    it('drops a URL that arrives after the prefetch was superseded', async () => {
+        const controller = new AbortController();
+        mocks.getAudioSource.mockImplementationOnce(async () => {
+            controller.abort();
+            return { url: 'https://audio.test/stale.flac', fetchedAt: 0, quality: 'high' };
+        });
+
+        await expect(resolvePrefetchAudioUrl(song, 'high', controller.signal)).resolves.toBeNull();
+        expect(getPrefetchedData(song)).toBeNull();
+    });
+
+    it('does not ask the provider once aborted during the media-cache check', async () => {
+        const controller = new AbortController();
+        mocks.hasCachedSongAudio.mockImplementationOnce(async () => {
+            controller.abort();
+            return false;
+        });
+
+        await expect(resolvePrefetchAudioUrl(song, 'high', controller.signal)).resolves.toBeNull();
+        expect(mocks.getAudioSource).not.toHaveBeenCalled();
+    });
+});

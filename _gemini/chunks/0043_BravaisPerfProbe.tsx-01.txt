@@ -1,0 +1,79 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BRAVAIS_LAYOUT_STORAGE_PREFIX } from '../../../src/library/suites/bravais/entry';
+import { useBravaisUiStore } from '../../../src/library/suites/bravais/bravaisUiStore';
+import { useLibraryWallLookStore } from '../../../src/stores/useLibraryWallLookStore';
+import { restoreGlobalVisualizerFrameRateLimiter, setGlobalVisualizerFrameRate } from '../../../src/utils/frameRateLimiter';
+import type { VisualizerMode } from '../../../src/types';
+import { buildPerfJobs, describeLook, readPerfDefaults, type PerfJob, type PerfLook, type PerfRequest, type PerfScenario, PERF_LOOKS, PERF_SCENARIOS } from './perfConfig';
+import { loadPerfCovers } from './perfLayers';
+import { runPerfJob } from './perfRun';
+import { aggregateResults, formatPerfTable, type PerfResult } from './perfStats';
+import PerfStageHost, { type PerfDriver, type PerfStageCounters } from './PerfStageHost';
+import PerfVisualizer from './PerfVisualizer';
+import './probeApi';
+import './probe.css';
+
+// dev/probes/bravais-perf/BravaisPerfProbe.tsx
+// bravais 性能探针的主体（?probe=bravaisPerf）：底下可选一个真实 visualizer，上面挂真实的 BravaisStage，按任务矩阵
+// （条目数 × 场景 × 透光档 × 每块窗数 × 缝 blur × 重复）一轮一轮地跑：每轮重新挂 stage（首屏）→ 预热 → 运动 → 停稳。
+// 空闲时显示一份可拖动、可点的预览。用法、URL 参数与换机实测步骤见同目录 README.md。
+//
+// 自动化入口 window.__bravaisPerfProbe（类型在 probeApi.ts）：ready()，run(request?) → Promise<PerfResult[]>，results()，rows()，table()，
+// busy()，status()。
+
+type ActiveJob = { job: PerfJob; index: number };
+
+const DEFAULTS = readPerfDefaults(window.location.search);
+const AUTORUN = new URLSearchParams(window.location.search).get('autorun') === '1';
+/** 两轮之间留白：上一轮的 stage 卸载、实色档卸掉的 visualizer 重新挂上，都不算进下一轮的首屏。 */
+const GAP_MS = 400;
+
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+/** 每轮从同一个起点开始：清掉布局记忆（相机、缝锚点、起点）与面板。 */
+const resetBravaisSession = () => {
+    try {
+        for (let index = sessionStorage.length - 1; index >= 0; index -= 1) {
+            const key = sessionStorage.key(index);
+            if (key?.startsWith(BRAVAIS_LAYOUT_STORAGE_PREFIX)) sessionStorage.removeItem(key);
+        }
+    } catch {
+        // sessionStorage 不可用：本来也没有记忆。
+    }
+    useBravaisUiStore.setState({ panelFor: null });
+};
+
+/** 透光偏好直接写 store 的内存值（不经 setLook，不写 localStorage，不影响同源的真实应用）。 */
+const applyWallLook = (job: Pick<PerfJob, 'look' | 'windows'>) => {
+    const look = job.look === 'solid-keep' ? 'solid' : job.look;
+    useLibraryWallLookStore.setState(current => ({ look, windowsPerBlock: job.windows > 0 ? job.windows : current.windowsPerBlock }));
+};
+
+const makePreviewJob = (items: number, look: PerfLook, windows: number, scenario: PerfScenario): PerfJob => ({
+    ...buildPerfJobs({ ...DEFAULTS, items: [items], looks: [look], windows: [windows], scenarios: [scenario], seamBlur: [false], repeats: 1 })[0]!,
+});
+
+const download = (results: readonly PerfResult[]) => {
+    const payload = {
+        meta: { userAgent: navigator.userAgent, viewport: `${innerWidth}×${innerHeight}@${devicePixelRatio}`, date: new Date().toISOString(), defaults: DEFAULTS },
+        rows: aggregateResults(results),
+        results,
+    };
+    const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `bravais-perf-${Date.now()}.json`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+
+const fmt = (value: number, digits = 1) => value.toFixed(digits);
+
+const BravaisPerfProbe: React.FC = () => {
+    const [covers, setCovers] = useState<string[] | null>(null);
+    const [active, setActive] = useState<ActiveJob | null>(null);
+    const [busy, setBusy] = useState(false);
+    const busyRef = useRef(false);
+    const [status, setStatus] = useState({ done: 0, total: 0, label: 'idle' });
+    const statusRef = useRef(status);
+    statusRef.current = status;

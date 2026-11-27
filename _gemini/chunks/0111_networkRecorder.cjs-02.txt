@@ -1,0 +1,109 @@
+      entry.attempts.push({ address, family: familyOf(family), outcome: 'pending', error: null });
+    }));
+    const settleAttempt = (address, outcome, error = null) => {
+      const attempt = [...entry.attempts].reverse().find(item => item.address === address && item.outcome === 'pending');
+      if (attempt) Object.assign(attempt, { outcome, error });
+    };
+    socket.on('connectionAttemptFailed', guarded((address, _port, _family, error) => {
+      settleAttempt(address, 'failed', describeSocketError(error));
+    }));
+    socket.on('connectionAttemptTimeout', guarded((address) => {
+      settleAttempt(address, 'timeout');
+    }));
+    socket.once('connect', guarded(() => {
+      entry.connectMs = now() - startedAt;
+      entry.remote = { address: socket.remoteAddress || null, family: familyOf(socket.remoteFamily) };
+      if (entry.remote.address) settleAttempt(entry.remote.address, 'connected');
+    }));
+    socket.once('secureConnect', guarded(() => {
+      entry.tlsMs = now() - startedAt;
+    }));
+  };
+
+  const onCreated = guarded(({ request }) => {
+    const host = request?.host;
+    const providerId = classify(host);
+    if (!providerId) return;
+    const startedAt = now();
+    const rawPath = typeof request.path === 'string' ? request.path : '';
+    const entry = {
+      id: ++seq,
+      at: startedAt,
+      providerId,
+      tag: tags.getStore() ?? null,
+      method: request.method || 'GET',
+      host: String(host).toLowerCase(),
+      // query 只会让一行变得很长（QQ 的 ptlogin 链接带一长串参数），路径足够认出是哪个接口。
+      path: rawPath.split('?')[0] || '/',
+      secure: request.protocol === 'https:' || request.agent?.protocol === 'https:',
+      dns: [],
+      dnsError: null,
+      attempts: [],
+      remote: null,
+      reusedSocket: false,
+      connectMs: null,
+      tlsMs: null,
+      responseMs: null,
+      totalMs: null,
+      status: null,
+      error: null,
+      settled: 'pending',
+      request,
+    };
+    byRequest.set(request, entry);
+    record(entry);
+    request.once('socket', guarded(socket => watchSocket(entry, socket, startedAt)));
+    request.once('close', guarded(() => {
+      entry.totalMs = now() - startedAt;
+      if (entry.settled === 'pending') entry.settled = entry.status !== null ? 'response' : 'closed';
+      // 结算后不再持有 request，记录只剩可序列化的字段。
+      entry.request = null;
+    }));
+  });
+
+  const onError = guarded(({ request, error }) => {
+    const entry = byRequest.get(request);
+    if (!entry || entry.error) return;
+    entry.error = { ...describeSocketError(error), phase: errorPhaseOf(entry) };
+    entry.settled = 'error';
+  });
+
+  const onResponse = guarded(({ request, response }) => {
+    const entry = byRequest.get(request);
+    if (!entry) return;
+    entry.status = Number(response?.statusCode) || null;
+    entry.responseMs = now() - entry.at;
+    entry.settled = 'response';
+  });
+
+  const start = () => {
+    if (subscriptions) return;
+    subscriptions = [
+      ['http.client.request.created', onCreated],
+      ['http.client.request.error', onError],
+      ['http.client.response.finish', onResponse],
+    ];
+    for (const [name, handler] of subscriptions) channels.subscribe(name, handler);
+  };
+
+  const stop = () => {
+    if (!subscriptions) return;
+    for (const [name, handler] of subscriptions) channels.unsubscribe(name, handler);
+    subscriptions = null;
+  };
+
+  const toPlain = ({ request: _request, ...entry }) => ({
+    ...entry,
+    dns: entry.dns.map(item => ({ ...item })),
+    attempts: entry.attempts.map(item => ({ ...item })),
+    remote: entry.remote ? { ...entry.remote } : null,
+    error: entry.error ? { ...entry.error } : null,
+    dnsError: entry.dnsError ? { ...entry.dnsError } : null,
+  });
+
+  return {
+    start,
+    stop,
+    /** 在标签下运行 fn：fn 里（含其后的异步续体）发出的请求都带这个标签。 */
+    run: (tag, fn) => tags.run(tag, fn),
+    entriesForTag: (tag) => allEntries().filter(entry => entry.tag === tag).sort((a, b) => a.id - b.id).map(toPlain),

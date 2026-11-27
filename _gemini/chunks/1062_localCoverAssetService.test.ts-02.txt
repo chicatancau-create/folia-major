@@ -1,0 +1,85 @@
+        const assetId = `sha256:${'4'.repeat(64)}`;
+        const folderFile = new File(['folder-cover'], 'cover.jpg');
+        vi.mocked(hashLocalCoverBlobAsync).mockImplementation(async cover => ({ cover, coverAssetId: assetId }));
+
+        const result = await prepareLocalCoverBlob(folderFile);
+
+        expect(result).toMatchObject({ assetId });
+        expect(result?.blob.type).toBe('image/jpeg');
+    });
+
+    it('releases a staged Blob after confirming that its binary already exists', async () => {
+        const assetId = `sha256:${'2'.repeat(64)}`;
+        const cover = new Blob(['existing-cover'], { type: 'image/png' });
+        vi.mocked(hashLocalCoverBlobAsync).mockResolvedValue({ cover, coverAssetId: assetId });
+        vi.mocked(hasLocalCoverBinary).mockResolvedValue(true);
+        await appDatabase.local_cover_assets.put({
+            id: assetId,
+            backend: 'opfs',
+            mimeType: cover.type,
+            size: cover.size,
+            createdAt: 1,
+        });
+        await prepareLocalCoverBlob(cover);
+
+        await assignImportedSongs([buildSong('existing-cover-song', assetId)]);
+        await appDatabase.local_cover_assets.delete(assetId);
+        vi.mocked(hasLocalCoverBinary).mockResolvedValue(false);
+        await assignImportedSongs([buildSong('existing-cover-song', assetId)]);
+
+        expect(writeLocalCoverBinary).not.toHaveBeenCalled();
+        expect(await appDatabase.local_music.get('existing-cover-song')).toMatchObject({
+            localCoverNeedsAssetMigration: true,
+        });
+    });
+
+    it('limits concurrent binary writes', async () => {
+        let hashIndex = 0;
+        let activeWrites = 0;
+        let maximumActiveWrites = 0;
+        vi.mocked(hashLocalCoverBlobAsync).mockImplementation(async cover => ({
+            cover,
+            coverAssetId: `sha256:${(hashIndex++).toString(16).padStart(64, '0')}`,
+        }));
+        vi.mocked(writeLocalCoverBinary).mockImplementation(async (_assetId, blob) => {
+            activeWrites += 1;
+            maximumActiveWrites = Math.max(maximumActiveWrites, activeWrites);
+            await new Promise(resolve => setTimeout(resolve, 5));
+            activeWrites -= 1;
+            return { backend: 'opfs', mimeType: (blob as Blob).type, size: (blob as Blob).size };
+        });
+        const prepared = await Promise.all(Array.from({ length: 8 }, (_, index) => (
+            prepareLocalCoverBlob(new Blob([`cover-${index}`], { type: 'image/png' }))
+        )));
+
+        await assignImportedSongs(prepared.map((coverResult, index) => (
+            buildSong(`bounded-write-${index}`, coverResult?.assetId)
+        )));
+
+        expect(maximumActiveWrites).toBeGreaterThan(1);
+        expect(maximumActiveWrites).toBeLessThanOrEqual(3);
+    });
+
+    it('cleans an unreferenced external asset if the owning song transaction fails', async () => {
+        const assetId = `sha256:${'5'.repeat(64)}`;
+        const cover = new Blob(['transaction-cover'], { type: 'image/png' });
+        vi.mocked(hashLocalCoverBlobAsync).mockResolvedValue({ cover, coverAssetId: assetId });
+        await prepareLocalCoverBlob(cover);
+        vi.spyOn(appDatabase.local_music, 'bulkPut').mockRejectedValueOnce(new Error('forced song failure'));
+
+        await expect(assignImportedSongs([buildSong('rollback-cover', assetId)])).rejects.toThrow('forced song failure');
+
+        expect(await appDatabase.local_cover_assets.get(assetId)).toBeUndefined();
+        expect(await appDatabase.local_music.get('rollback-cover')).toBeUndefined();
+    });
+
+    it('keeps a legacy IndexedDB Blob untouched when external migration fails', async () => {
+        const assetId = `sha256:${'8'.repeat(64)}`;
+        const cover = new Blob(['legacy-cover'], { type: 'image/png' });
+        await appDatabase.local_cover_assets.put({
+            id: assetId,
+            blob: cover,
+            mimeType: cover.type,
+            size: cover.size,
+            createdAt: 1,
+        });

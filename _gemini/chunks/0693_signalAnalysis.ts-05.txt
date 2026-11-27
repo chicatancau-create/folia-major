@@ -1,0 +1,87 @@
+ * dB to pull the outgoing deck down by so the incoming track is not buried under it.
+ *
+ * Only ever an attenuation, and only ever of the track that is leaving. Lifting the incoming one
+ * instead would risk clipping, and would have to be undone afterwards - an audible swell on every
+ * song change.
+ */
+export const trimForBalance = (outgoingDb: number, incomingDb: number): number =>
+    clamp(outgoingDb - incomingDb, 0, MAX_TRIM_DB);
+
+export interface BlendShapeInput {
+    /** Blend length the planner asked for, already clamped to what the track has left. */
+    overlap: number;
+    /** Recent level of the outgoing deck in dBFS, or null when it was never measured. */
+    outgoingDb: number | null;
+    /** Seconds from the start of the blend to the outgoing track's next beat, or null. */
+    nextBeatIn: number | null;
+    /** Beat period of the outgoing track in seconds, or null. */
+    periodSec: number | null;
+    minOverlap: number;
+    /** Everything the outgoing track actually has left. */
+    maxOverlap: number;
+}
+
+export interface BlendShape {
+    overlap: number;
+    crossover: number;
+    /** True when the beat grid moved the length. Reported, so a claim can be checked. */
+    snappedToBeat: boolean;
+}
+
+/**
+ * Turns the planner's length plus whatever was measured into the blend that gets scheduled.
+ *
+ * The beat snap moves the crossover, not the start: the start is fixed by when the incoming deck
+ * managed to load, and the crossover - the one moment in a blend where both tracks are equally present
+ * - is what a listener hears as the transition happening. Landing it on a beat of the outgoing track is
+ * the whole of the alignment honestly available without stretching time, which no browser can do
+ * without shifting pitch with it.
+ */
+export const planBlendShape = (input: BlendShapeInput): BlendShape => {
+    const crossover = crossoverFor(input.outgoingDb);
+    const shape: BlendShape = { overlap: input.overlap, crossover, snappedToBeat: false };
+
+    const { nextBeatIn, periodSec } = input;
+    if (nextBeatIn === null || periodSec === null || !(periodSec > 0)) return shape;
+
+    const low = Math.max(input.minOverlap, input.overlap * (1 - BEAT_SNAP_TOLERANCE));
+    const high = Math.min(input.maxOverlap, input.overlap * (1 + BEAT_SNAP_TOLERANCE));
+    if (low > high) return shape;
+
+    // Beats fall at nextBeatIn + k periods; take whichever sits closest to the unsnapped crossover.
+    const target = input.overlap * crossover;
+    const beat = nextBeatIn + Math.round((target - nextBeatIn) / periodSec) * periodSec;
+    if (!(beat > 0)) return shape;
+
+    const overlap = beat / crossover;
+    if (overlap < low || overlap > high) return shape;
+
+    return { overlap, crossover, snappedToBeat: true };
+};
+
+/**
+ * Headroom the summed blend is given while both masters are stacked.
+ *
+ * Equal power guarantees constant POWER, not constant PEAK: two modern masters both a decibel under
+ * full scale can and do sum past it, and what that sounds like is a few hundred milliseconds of
+ * distortion in the middle of every song change. A decibel and a half is the standard inter-sample
+ * allowance and is inaudible as a level change.
+ */
+export const BLEND_HEADROOM_DB = 1.5;
+
+/**
+ * How much of the headroom applies at a given point through the blend.
+ *
+ * Zero at both ends and one in the middle, so the curves still start and finish at exactly unity.
+ * That is what makes this free: a flat 1.5dB dip would have to be handed back at the end of every
+ * transition, which is a 1.5dB swell on the incoming track the moment it is alone.
+ */
+const headroomBell = (progress: number) => Math.sin(clamp(progress, 0, 1) * Math.PI);
+
+/**
+ * The pair of gain curves for one blend.
+ *
+ * Both sides read the same warped progress, so cos^2 + sin^2 keeps the summed power at exactly one
+ * wherever the crossover is put: moving the handover changes the two tracks' relative speeds
+ * without ever letting the blend sag or swell in the middle.
+ *

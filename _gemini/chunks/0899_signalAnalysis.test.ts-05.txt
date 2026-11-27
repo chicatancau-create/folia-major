@@ -1,0 +1,68 @@
+            const level = bar < loudBars ? 1 : 1 - 0.9 * ((bar - loudBars + 1) / outroBars);
+            const from = Math.round(bar * 4 * PERIOD / HOP);
+            for (let index = from; index < from + Math.round(4 * PERIOD / HOP) && index < frames; index += 1) {
+                envelope[index] = 0.5 * level;
+            }
+            const at = (beat: number) => Math.round((bar * 4 + beat) * PERIOD / HOP);
+            envelope[at(0)] = level;
+            envelope[at(2)] = 0.7 * level;
+        }
+        return envelope;
+    };
+
+    it('reads the bar off a fade-out without holding it up against the choruses', () => {
+        // The vote is taken over the LAST two dozen bars, because a beat grid extrapolated from the
+        // end of a track is only straight near the end. So the floor it is checked against has to
+        // come from those same bars. Measured over the whole file instead, the number being cleared
+        // is an average of music this stretch is not - on anything that fades out, a louder one -
+        // and the kick that is plainly there gets rejected for not being as loud as the chorus.
+        expect(answered(estimateDownbeat(decaysOut(36, 24), HOP, PERIOD, 0))).toBeCloseTo(0, 2);
+    });
+
+    it('declines when the four candidates are indistinguishable', () => {
+        // Music with no drums has no bar line to read this way, and saying so is more useful than
+        // naming one - a wrong downbeat is worse than an unknown one.
+        const flat = new Array<number>(400).fill(0.3);
+        expect(estimateDownbeat(flat, HOP, PERIOD, 0)).toBeNull();
+        expect(estimateDownbeat(pattern(8), HOP, 0, 0)).toBeNull();
+        expect(estimateDownbeat([], HOP, PERIOD, 0)).toBeNull();
+    });
+});
+
+describe('the beat grid, end to end', () => {
+    // The profiler's real numbers: a 2048-point FFT hopped 512 samples at 44.1kHz. Which makes one
+    // analysis frame 11.6ms, and that number is the whole point of this block.
+    const HOP = 512 / 44100;
+
+    /** Four minutes of a kick on the one and a weaker one on the three, at an arbitrary tempo. */
+    const realTrack = (bpm: number, seconds = 240) => {
+        const periodSec = 60 / bpm;
+        const frames = Math.floor(seconds / HOP);
+        const flux = new Array<number>(frames).fill(0.02);
+        const low = new Array<number>(frames).fill(0.02);
+        for (let beat = 0; beat * periodSec < seconds; beat += 1) {
+            const at = Math.round((beat * periodSec) / HOP);
+            if (at >= frames) break;
+            flux[at] = 1;
+            if (beat % 2 === 0) low[at] = beat % 4 === 0 ? 1 : 0.55;
+        }
+        return { flux, low, periodSec };
+    };
+
+    /**
+     * The failure this block exists for, and it was invisible from either function alone.
+     *
+     * A lag is a whole number of frames because that is how the correlation was sampled, and at
+     * 11.6ms per frame the available tempos near 130 BPM are 123.05, 129.20, 136.00 - five to seven
+     * apart. Every reading in a real log landed on one of those rungs, which looked like a library
+     * of suspiciously similar tracks and was actually a ruler with three marks on it.
+     *
+     * Half a frame of period is about one percent, and one percent is nothing until it is
+     * multiplied by five hundred beats: a grid laid across four minutes arrives five beats away
+     * from the music. Every consumer of a tempo extrapolates - the bar-line snap, the entry
+     * alignment, the phrase grid - so `estimateDownbeat` medians over bars that are no longer on
+     * any drum, all four phases score the same nothing, and it correctly reports that it cannot
+     * see a bar. Twenty-odd tracks in a row logged "no bar line found"; the one synthetic tempo
+     * that happened to be exactly 34 frames long was the only one that ever worked.
+     *
+     * So this asserts the seam, not either end of it: measure a tempo that is deliberately not a

@@ -1,0 +1,99 @@
+import type { Page } from '@playwright/test';
+import { expect, test } from './fixtures';
+
+// test/component/playerBottomBar.spec.ts
+// 底部基线的定位模式。这里覆盖的都是只有真实浏览器才暴露的东西：拖动写 MotionValue 后
+// bottom 是否真的生效、定位模式下 pointer-events 有没有真的挡住 seek、
+// 以及可自定义槽位点下去到底调了谁。见 dev/probes/playerBottomBar.probe.tsx。
+
+const ROOT = '[data-probe-positioning]';
+const CAPSULE = '.rounded-full.cursor-pointer, .rounded-full.cursor-grab';
+
+const offsetOf = (page: Page) => page.locator(ROOT).getAttribute('data-probe-offset');
+
+async function enterPositioning(page: Page): Promise<void> {
+    await page.locator('[data-probe-action="start"]').click();
+    await expect(page.locator(ROOT)).toHaveAttribute('data-probe-positioning', 'on');
+}
+
+/** 等胶囊的 layout spring 停下来，否则量到的是动画中间帧 */
+async function settleCapsule(page: Page): Promise<void> {
+    const capsule = page.locator(CAPSULE).first();
+    let previous = -1;
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+        const box = (await capsule.boundingBox())!;
+        if (Math.abs(box.y - previous) < 0.5) {
+            return;
+        }
+        previous = box.y;
+        await page.waitForTimeout(50);
+    }
+}
+
+/** 从胶囊中心往上拖 delta 像素 */
+async function dragCapsuleUp(page: Page, delta: number): Promise<void> {
+    const box = (await page.locator(CAPSULE).first().boundingBox())!;
+    const x = box.x + box.width / 2;
+    const y = box.y + box.height / 2;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    // 分几步移动，framer-motion 的 drag 需要真实的中间 pointermove 才会启动
+    for (let step = 1; step <= 5; step += 1) {
+        await page.mouse.move(x, y - (delta * step) / 5);
+    }
+    await page.mouse.up();
+}
+
+test.beforeEach(async ({ mount }) => {
+    await mount('playerBottomBar');
+});
+
+test.describe('player bottom bar positioning', () => {
+    test('starts at the original bottom-8 baseline', async ({ page }) => {
+        expect(await offsetOf(page)).toBe('32');
+    });
+
+    test('dragging up raises the shared offset by exactly the drag distance', async ({ page }) => {
+        await enterPositioning(page);
+        await dragCapsuleUp(page, 120);
+        expect(Number(await offsetOf(page))).toBe(32 + 120);
+    });
+
+    test('the capsule moves once, not twice, for a given drag', async ({ page }) => {
+        // 回归：胶囊自身的 transform 和外层 lift 如果都在表达同一段位移，屏幕上会走两倍距离。
+        await enterPositioning(page);
+        await settleCapsule(page);
+        const before = (await page.locator(CAPSULE).first().boundingBox())!;
+        await dragCapsuleUp(page, 120);
+        await settleCapsule(page);
+        const after = (await page.locator(CAPSULE).first().boundingBox())!;
+        expect(before.y - after.y).toBeGreaterThan(110);
+        expect(before.y - after.y).toBeLessThan(130);
+    });
+
+    test('lifting never introduces a transform on the capsule ancestry', async ({ page }) => {
+        // 回归：一开始位移是用 style.y 做的，非零 transform 会新建 stacking context 并提升
+        // 合成层，backdrop-blur 的采样根和字幕辉光的混合方式随之改变 —— 表现为「拖完之后
+        // 透明度变了」。位置改由 bottom 表达后，拖动不应该让祖先链上多出任何 transform。
+        const transformedAncestors = async () => page.evaluate((selector) => {
+            let node = document.querySelector(selector)?.parentElement ?? null;
+            let count = 0;
+            while (node && node !== document.documentElement) {
+                if (getComputedStyle(node).transform !== 'none') {
+                    count += 1;
+                }
+                node = node.parentElement;
+            }
+            return count;
+        }, CAPSULE);
+        const before = await transformedAncestors();
+        await enterPositioning(page);
+        await dragCapsuleUp(page, 120);
+        await settleCapsule(page);
+        expect(await transformedAncestors()).toBe(before);
+    });
+
+    test('the capsule stays horizontally centred after lifting', async ({ page }) => {
+        // 回归：定位层和动画层一度被合并成一个节点，framer-motion 的 animate 会写 transform，
+        // 整个盖掉同一节点上 Tailwind 的 -translate-x-1/2，胶囊就丢了居中向右偏出去。
+        const centreOffset = async () => {

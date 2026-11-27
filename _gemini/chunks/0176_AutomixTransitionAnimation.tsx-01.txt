@@ -1,0 +1,81 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { animate, createTimeline, svg, type JSAnimation, type Timeline } from 'animejs';
+import type { Theme } from '../../../types';
+import {
+    getActiveTransitionCue,
+    shouldDrawCue,
+    subscribeToTransitionCue,
+    type TransitionCue,
+} from '../../../services/automix/transitionCue';
+import { useAutomixSettingsStore } from '../../../stores/useAutomixSettingsStore';
+import { readReducedMotion } from '../../../stores/useMotionSettingsStore';
+
+// src/components/app/overlays/AutomixTransitionAnimation.tsx
+// What a mix looks like while it is happening: one ring, shared by two tracks.
+//
+// The whole picture is a single circle divided at one moving point. Behind that point is the outgoing
+// track, ahead of it the incoming one, and the point sweeps once around over exactly the length of the
+// blend - so the drawing is not a decoration that happens to run for a while, it IS the transition, at
+// 1:1. The two things automix knows and a spinner cannot show are marked: the tick outside the ring is
+// the moment the two tracks change places, and the ring breathes at the outgoing track's tempo.
+//
+// It draws over whatever the listener was already looking at, hence the two rules it obeys without being
+// asked twice: it never takes a click (`pointer-events: none` all the way down), and any key or click at
+// all makes it go away.
+
+/** Full circle from twelve o'clock, clockwise, as two arcs - a lone arc that long is degenerate. */
+const RING_PATH = 'M100 34A66 66 0 0 1 100 166A66 66 0 0 1 100 34';
+const RING_RADIUS = 66;
+
+const ENTER_MS = 760;
+const EXIT_MS = 700;
+/** How long the fade takes when something ends the animation before its time. */
+const DISMISS_MS = 520;
+/**
+ * How close to its own end an animation has to be for the session's "transition over" to be read
+ * as that ending rather than as an interruption.
+ *
+ * The session settles 150ms after the blend, which lands in the middle of the exit above. Without
+ * this the ordinary end of every transition would cut its own fade short, and only a skipped track
+ * would ever look right.
+ */
+const NORMAL_END_SLACK_MS = 400;
+
+type AutomixTransitionAnimationProps = {
+    theme?: Theme;
+    isDaylight: boolean;
+};
+
+/** The blend being drawn, and how far into it this ring picked it up. */
+type DrawnRun = {
+    cue: TransitionCue;
+    /** Milliseconds already elapsed when drawing started. Zero for a blend caught at its start. */
+    startAtMs: number;
+};
+
+/**
+ * The blend already running that this ring should be drawing, if any.
+ *
+ * Asked at mount, and that is not an optimisation - it is the only way this component ever sees the
+ * preview its own switch plays. This file is mounted by that switch (see App.tsx), and the settings
+ * page flips the switch and announces the preview from two consecutive lines of one click handler.
+ * React commits nothing between them, and the lazy chunk has not even been fetched, so the
+ * announcement is guaranteed to arrive before there is anything here to hear it. What is running is
+ * recorded in the module, so arriving late costs nothing but the milliseconds already elapsed.
+ */
+const readRunningCue = (): DrawnRun | null => {
+    const running = getActiveTransitionCue();
+    if (!running) return null;
+  const settingsAutomixSettings = useAutomixSettingsStore.getState();
+    return shouldDrawCue(running.cue, settingsAutomixSettings.transitionAnimation && settingsAutomixSettings.transitionMode === 'automix', 'ring')
+        ? { cue: running.cue, startAtMs: running.elapsedMs }
+        : null;
+};
+
+const AutomixTransitionAnimation: React.FC<AutomixTransitionAnimationProps> = ({ theme, isDaylight }) => {
+    const [run, setRun] = useState<DrawnRun | null>(readRunningCue);
+    const cue = run?.cue ?? null;
+
+    const rootRef = useRef<HTMLDivElement | null>(null);
+    const bloomRef = useRef<HTMLDivElement | null>(null);
+    const pulseRef = useRef<HTMLDivElement | null>(null);

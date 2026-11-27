@@ -1,0 +1,96 @@
+            if (replacement?.song && !isSongUnavailable(replacement.song)) {
+                restoreFmModeIfNotLanded();
+                setStatusMsg(null);
+                setPendingUnavailableReplacement({
+                    originalSong: song,
+                    replacementSong: replacement.song,
+                    replacementSongId: replacement.song.id,
+                    typeDesc: replacement.label,
+                    queue: queueContext,
+                    isFmCall,
+                    options: deferredPlayOptions,
+                });
+                return;
+            }
+            presentOnlineFailure(lookupFailure && isTransientPlaybackFailure(lookupFailure) ? lookupFailure : failure);
+        };
+
+        if (!isLocal && !isNavidrome && isSongUnavailable(song)) {
+            await presentTakenDown({ reason: 'taken-down', stage: 'static', providerId });
+            return;
+        }
+
+        if (isLocal) {
+            // 从库里按 id 取这一首的最新记录，而不是只信 localSongs 状态：邻近预热、匹配写回都先落库，
+            // 状态里的对象可能还是旧快照，拿旧快照会在出声前重新提取封面、出声后重新联网匹配。读不到时退回状态里的记录。
+            const localData = (await getLocalSong(song.localRef.songId))
+                ?? localSongs.find(ls => ls.id === song.localRef.songId)
+                ?? null;
+            if (!isLatestPlaybackRequest()) return;
+
+            if (!localData) {
+                restoreFmModeIfNotLanded();
+                setStatusMsg({ type: 'error', text: t('status.localFilePlaybackError') });
+                return;
+            }
+            const resolvedLocalData = localData;
+
+            const localQueue = queueContext
+                .map(queuedSong => {
+                    const songId = (queuedSong as UnifiedSong).localRef?.songId;
+                    return songId ? localSongs.find(localSong => localSong.id === songId) : undefined;
+                })
+                .filter((queuedSong): queuedSong is LocalSong => Boolean(queuedSong));
+            fmModeBeforePendingPlayRef.current = null;
+            await onPlayLocalSong(resolvedLocalData, localQueue, {
+                shouldNavigateToPlayer,
+                unifiedQueue: newQueue,
+            });
+            return;
+        }
+
+        if (isNavidrome) {
+            const navidromeSong = resolveNavidromePlaybackCarrier(song);
+            if (!navidromeSong) {
+                restoreFmModeIfNotLanded();
+                setStatusMsg({ type: 'error', text: t('status.playbackError') });
+                return;
+            }
+
+            const navidromeQueue = queueContext
+                .map(queuedSong => resolveNavidromePlaybackCarrier(queuedSong))
+                .filter((queuedSong): queuedSong is NavidromeSong => Boolean(queuedSong));
+            fmModeBeforePendingPlayRef.current = null;
+            await onPlayNavidromeSong(navidromeSong, navidromeQueue, {
+                shouldNavigateToPlayer,
+                unifiedQueue: newQueue,
+            });
+            return;
+        }
+
+        prefetched = getPrefetchedData(song, audioQuality);
+
+        const hasImmediatePrefetchedAudio = Boolean(
+            prefetched?.audioUrl &&
+            prefetched.audioUrl !== 'CACHED_IN_DB'
+        );
+        const hasCachedAudioBlob = hasImmediatePrefetchedAudio
+            ? null
+            : await hasCachedSongAudio(song);
+
+        if (!isLatestPlaybackRequest()) return;
+
+        if (!hasImmediatePrefetchedAudio && !hasCachedAudioBlob) {
+            setStatusMsg({ type: 'info', text: t('status.loadingSong') });
+        }
+
+        try {
+            preloadedOnlineAudioResult = await loadOnlineSongAudioSource(song, audioQuality, prefetched, {
+                retry: {
+                    isCurrent: isLatestPlaybackRequest,
+                    onRetrying: () => {
+                        if (isLatestPlaybackRequest()) setStatusMsg({ type: 'info', text: t(PLAYBACK_RETRYING_MESSAGE_KEY) });
+                    },
+                },
+            });
+            if (!isLatestPlaybackRequest()) {

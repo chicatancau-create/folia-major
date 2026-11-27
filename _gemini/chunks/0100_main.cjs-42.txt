@@ -1,0 +1,124 @@
+function resolvePendingWindowPlaybackHandoffRequest(requestId, handoff) {
+  const pendingRequest = pendingWindowPlaybackHandoffRequests.get(requestId);
+  rememberWindowPlaybackHandoff(handoff);
+
+  if (!pendingRequest) {
+    return false;
+  }
+
+  clearTimeout(pendingRequest.timeoutId);
+  pendingWindowPlaybackHandoffRequests.delete(requestId);
+  pendingRequest.resolve(handoff || null);
+  return true;
+}
+
+function requestWindowPlaybackHandoff(timeoutMs = WINDOW_PLAYBACK_HANDOFF_REQUEST_TIMEOUT_MS) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return Promise.resolve(null);
+  }
+
+  const requestId = typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : crypto.randomBytes(16).toString('hex');
+
+  return new Promise((resolve) => {
+    const timeoutId = setTimeout(() => {
+      pendingWindowPlaybackHandoffRequests.delete(requestId);
+      resolve(null);
+    }, timeoutMs);
+
+    pendingWindowPlaybackHandoffRequests.set(requestId, {
+      resolve,
+      timeoutId,
+    });
+
+    try {
+      mainWindow.webContents.send('window-playback-handoff-requested', { requestId });
+    } catch (error) {
+      clearTimeout(timeoutId);
+      pendingWindowPlaybackHandoffRequests.delete(requestId);
+      console.warn('[Electron] Failed to request window playback handoff', error);
+      resolve(null);
+    }
+  });
+}
+
+function clearPendingWindowPlaybackHandoffRequests() {
+  for (const [requestId, pendingRequest] of pendingWindowPlaybackHandoffRequests.entries()) {
+    clearTimeout(pendingRequest.timeoutId);
+    pendingRequest.resolve(null);
+    pendingWindowPlaybackHandoffRequests.delete(requestId);
+  }
+}
+
+function patchRemoteControlSnapshot(patch) {
+  if (!latestRemoteControlSnapshot) {
+    return;
+  }
+
+  latestRemoteControlSnapshot = {
+    ...latestRemoteControlSnapshot,
+    ...patch,
+    updatedAt: Date.now(),
+  };
+  sendRemoteControlSnapshot(latestRemoteControlSnapshot);
+}
+
+function publishMainWindowClickThroughState() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return false;
+  }
+
+  mainWindow.webContents.send('main-window-click-through-changed', {
+    enabled: mainWindowClickThroughEnabled,
+    unlockHoverActive: mainWindowClickThroughUnlockHover,
+  });
+  refreshTrayMenu();
+  return true;
+}
+
+function isCursorInsideMainWindowClickThroughUnlockHotspot() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return false;
+  }
+
+  const bounds = mainWindow.getBounds();
+  const cursor = screen.getCursorScreenPoint();
+  const hotspotRight = bounds.x + bounds.width - MAIN_WINDOW_CLICK_THROUGH_UNLOCK_HOTSPOT.rightInset;
+  const hotspotLeft = hotspotRight - MAIN_WINDOW_CLICK_THROUGH_UNLOCK_HOTSPOT.width;
+  const hotspotTop = bounds.y + MAIN_WINDOW_CLICK_THROUGH_UNLOCK_HOTSPOT.topInset;
+  const hotspotBottom = hotspotTop + MAIN_WINDOW_CLICK_THROUGH_UNLOCK_HOTSPOT.height;
+
+  return cursor.x >= hotspotLeft
+    && cursor.x <= hotspotRight
+    && cursor.y >= hotspotTop
+    && cursor.y <= hotspotBottom;
+}
+
+function syncMainWindowClickThroughUnlockHoverFromCursor() {
+  if (!mainWindowClickThroughEnabled) {
+    return false;
+  }
+
+  return setMainWindowClickThroughUnlockHover(isCursorInsideMainWindowClickThroughUnlockHotspot());
+}
+
+function startMainWindowClickThroughUnlockHoverMonitor() {
+  if (mainWindowClickThroughUnlockHoverTimer) {
+    return;
+  }
+  // Wayland exposes neither window position nor a global cursor: getBounds() sits at (0,0) and
+  // getCursorScreenPoint() stays (0,0), so this poll would read "outside" every tick and fight the
+  // renderer's mousemove hit test (the unlock button blinks every interval and can't be clicked).
+  // The renderer keeps receiving mouse-move while ignoring there, so it drives the hotspot alone.
+  if (process.platform === 'linux' && onWayland) {
+    return;
+  }
+
+  syncMainWindowClickThroughUnlockHoverFromCursor();
+  mainWindowClickThroughUnlockHoverTimer = setInterval(
+    syncMainWindowClickThroughUnlockHoverFromCursor,
+    MAIN_WINDOW_CLICK_THROUGH_UNLOCK_HOVER_INTERVAL_MS
+  );
+}
+

@@ -1,0 +1,81 @@
+    fs.writeFileSync(path.join(dir, 'lib', 'crlf.txt'), 'crlf\r\nline\r\n');
+    fs.writeFileSync(path.join(dir, 'lib', 'café.mjs'), 'nfd\n');
+    fs.writeFileSync(path.join(dir, '.DS_Store'), 'junk');
+    fs.writeFileSync(path.join(dir, 'lib', 'Thumbs.db'), 'junk');
+    fs.writeFileSync(path.join(dir, SIGNATURE_FILE), '{}');
+    return dir;
+};
+
+const writeSignature = (dir: string, fields: typeof VECTOR_FIELDS) => {
+    const privateKey = crypto.createPrivateKey({ key: TEST_KEY.privateKey, format: 'jwk' });
+    const signature = crypto.sign(null, buildSignedMessage(fields), privateKey).toString('base64');
+    fs.writeFileSync(path.join(dir, SIGNATURE_FILE), JSON.stringify({ format: 'folium-signature', version: 1, ...fields, signature }));
+};
+
+const signedVectorTree = () => {
+    const dir = writeVectorTree();
+    writeSignature(dir, VECTOR_FIELDS);
+    return dir;
+};
+
+afterEach(() => {
+    tempDirs.splice(0).forEach((dir) => fs.rmSync(dir, { recursive: true, force: true }));
+});
+
+describe('signed digest and message (shared vector)', () => {
+    it('matches the vector digest and covers exactly the expected files', () => {
+        const { digest, lines } = computeSignedDigestDetailed(writeVectorTree());
+        expect(digest).toBe(VECTOR_DIGEST);
+        expect(lines.map((line: string) => line.slice(65, -1))).toEqual(['B.txt', 'a.txt', 'client.mjs', 'lib/café.mjs', 'lib/crlf.txt', 'mod.json']);
+    });
+
+    it('builds the vector message and reproduces the vector signature', () => {
+        expect(buildSignedMessage(VECTOR_FIELDS).toString('utf8')).toBe([
+            'folium-signature/1',
+            'modId=vector',
+            'modVersion=1.0.0',
+            `digest=${VECTOR_DIGEST}`,
+            'keyId=folium-test-vector',
+            'signedAt=2026-01-01T00:00:00.000Z',
+            '',
+        ].join('\n'));
+        const privateKey = crypto.createPrivateKey({ key: TEST_KEY.privateKey, format: 'jwk' });
+        expect(crypto.sign(null, buildSignedMessage(VECTOR_FIELDS), privateKey).toString('base64')).toBe(VECTOR_SIGNATURE);
+    });
+
+    it('refuses trees that cannot hash the same on every machine', () => {
+        const dir = writeVectorTree();
+        fs.symlinkSync('client.mjs', path.join(dir, 'link.mjs'));
+        expect(computeSignedDigest(dir)).toBeNull();
+    });
+});
+
+describe('verifyModSignature', () => {
+    it('verifies a signed tree, and ignores OS clutter added afterwards', () => {
+        const dir = signedVectorTree();
+        expect(verifyModSignature(dir, VECTOR_MANIFEST, { keys: TEST_KEYS })).toEqual({
+            status: 'verified', keyId: TEST_KEY.keyId, keyLabel: 'Test', signedAt: VECTOR_FIELDS.signedAt,
+        });
+        fs.writeFileSync(path.join(dir, 'lib', '.DS_Store'), 'more junk');
+        expect(verifyModSignature(dir, VECTOR_MANIFEST, { keys: TEST_KEYS }).status).toBe('verified');
+    });
+
+    it('reports an unsigned mod as unsigned', () => {
+        const dir = writeVectorTree();
+        fs.rmSync(path.join(dir, SIGNATURE_FILE));
+        expect(verifyModSignature(dir, VECTOR_MANIFEST, { keys: TEST_KEYS })).toEqual({ status: 'unsigned' });
+    });
+
+    it('marks every kind of broken signature invalid, with the reason', () => {
+        const reasonFor = (dir: string, options: Record<string, unknown> = {}, manifest = VECTOR_MANIFEST) => (
+            verifyModSignature(dir, manifest, { keys: TEST_KEYS, ...options }).reason
+        );
+
+        const edited = signedVectorTree();
+        fs.appendFileSync(path.join(edited, 'client.mjs'), '// changed\n');
+        expect(reasonFor(edited)).toBe('digest-mismatch');
+
+        const signed = signedVectorTree();
+        expect(reasonFor(signed, {}, { id: 'vector', version: '1.0.1' })).toBe('mod-mismatch');
+        expect(reasonFor(signed, {}, { id: 'other', version: '1.0.0' })).toBe('mod-mismatch');
+        expect(reasonFor(signed, { keys: [] })).toBe('unknown-key');

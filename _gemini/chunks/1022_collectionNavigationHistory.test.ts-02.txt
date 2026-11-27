@@ -1,0 +1,86 @@
+        const go = vi.spyOn(window.history, 'go');
+
+        run(() => navigation.pushCollection(skyline));
+        // 与应用内返回同一条路：history.back()，store 不先动，等 popstate。
+        expect(back).toHaveBeenCalledTimes(1);
+        expect(go).not.toHaveBeenCalled();
+        expect(stackIds()).toEqual(['root', 'skyline', 'polaris']);
+        await settle();
+
+        expect(stackIds()).toEqual(['root', 'skyline']);
+        expect(historyState().appHistoryIndex).toBe(startIndex - 1);
+        // 一次弹栈通知（宿主据此只跑一次 beforeBack）。
+        expect(pops).toHaveBeenCalledTimes(1);
+        expect(ids(pops.mock.calls[0][0])).toEqual(['root', 'skyline', 'polaris']);
+        expect(ids(pops.mock.calls[0][1])).toEqual(['root', 'skyline']);
+    });
+
+    it('keeps the depth at 2–3 when bouncing between album and artist, and back lands on the previous different collection', async () => {
+        openThreeLayers();
+        const deepestIndex = historyState().appHistoryIndex;
+        const deepestLength = window.history.length;
+        for (let round = 0; round < 4; round += 1) {
+            run(() => navigation.pushCollection(skyline));
+            await settle();
+            expect(stackIds()).toEqual(['root', 'skyline']);
+            run(() => navigation.pushCollection(polaris));
+            await settle();
+            expect(stackIds()).toEqual(['root', 'skyline', 'polaris']);
+            expect(historyState().appHistoryIndex).toBe(deepestIndex);
+            expect(window.history.length).toBe(deepestLength);
+        }
+        expect(pops).toHaveBeenCalledTimes(4);
+
+        // 应用内返回一次落到上一个不同的集合，历史记录与 store 一致。
+        run(() => navigation.backCollection());
+        await settle();
+        expect(stackIds()).toEqual(['root', 'skyline']);
+        expect(ids(historyState().collection)).toEqual(['root', 'skyline']);
+        expect(pops).toHaveBeenCalledTimes(5);
+
+        // 浏览器后退与应用内返回落在同一层：前进回到 Polaris，再用浏览器后退。
+        window.history.forward();
+        await settle();
+        expect(stackIds()).toEqual(['root', 'skyline', 'polaris']);
+        window.history.back();
+        await settle();
+        expect(stackIds()).toEqual(['root', 'skyline']);
+        expect(pops).toHaveBeenCalledTimes(6);
+    });
+
+    it('still pushes a collection deeper in the stack, and back returns along the full path', async () => {
+        // A B C D E 再点 B → A B C D E B；返回回到 E。
+        run(() => navigation.navigateToCollection(root, 'home'));
+        for (const collection of [skyline, polaris, delta, echo]) run(() => navigation.pushCollection(collection));
+        const index = historyState().appHistoryIndex;
+        const back = vi.spyOn(window.history, 'back');
+
+        run(() => navigation.pushCollection(skyline));
+        expect(back).not.toHaveBeenCalled();
+        expect(stackIds()).toEqual(['root', 'skyline', 'polaris', 'delta', 'echo', 'skyline']);
+        expect(historyState().appHistoryIndex).toBe(index + 1);
+
+        run(() => navigation.backCollection());
+        await settle();
+        expect(stackIds()).toEqual(['root', 'skyline', 'polaris', 'delta', 'echo']);
+        run(() => navigation.backCollection());
+        await settle();
+        expect(stackIds()).toEqual(['root', 'skyline', 'polaris', 'delta']);
+        expect(pops).toHaveBeenCalledTimes(2);
+    });
+
+    it('ignores a second click while the history back is in flight', async () => {
+        openThreeLayers();
+        const back = vi.spyOn(window.history, 'back');
+        const go = vi.spyOn(window.history, 'go');
+        run(() => navigation.pushCollection(skyline));
+        // 按旧栈再算一遍还是 back：不能再退一层。新的压栈、跳层也等它落地。
+        run(() => navigation.pushCollection(skyline));
+        run(() => navigation.pushCollection(online('album', 'other')));
+        run(() => navigation.popCollectionTo(1));
+        expect(back).toHaveBeenCalledTimes(1);
+        expect(go).not.toHaveBeenCalled();
+        await settle();
+        expect(stackIds()).toEqual(['root', 'skyline']);
+        expect(pops).toHaveBeenCalledTimes(1);
+

@@ -1,0 +1,69 @@
+     * advances asynchronously at the arm — reading the successor of the displayed song is correct
+     * from the first frame and stays correct until settle. No queue-head fallback here: mid-blend a
+     * song missing from the queue means the queue moved under the blend, and guessing would announce
+     * a track that is not arriving.
+     */
+    const blendNextUpTrack = useMemo(() => (isShowingTail ? resolveNextUpTrack({
+        playQueue,
+        song: displaySong,
+        loopMode: effectiveLoopMode,
+        isFmMode,
+        isStageActive: isNowPlayingStageActive,
+    }) : null), [isShowingTail, displaySong, playQueue, effectiveLoopMode, isFmMode, isNowPlayingStageActive]);
+
+    /** True while the card previews the next track (plain track-end countdown, not the blend). */
+    const [countdownActive, setCountdownActive] = useState(false);
+    useMotionValueEvent(currentTime, 'change', (time) => {
+        const shouldPreview = stageTrackPillOnScreen
+            && nextUpTrack !== null
+            && Number.isFinite(displayDuration)
+            && displayDuration > 0
+            && displayDuration - time > 0
+            && displayDuration - time <= NEXT_UP_LEAD_SEC;
+        setCountdownActive(prev => (prev === shouldPreview ? prev : shouldPreview));
+    });
+
+    /**
+     * The track the card shows while announcing a switch.
+     * During a blend the arriving track comes from the queue successor of the displayed
+     * (outgoing) song — never from currentSong, which lags the arm by a few async frames and
+     * briefly made the card announce the OUTGOING song as "next".
+     */
+    const stageNextUpTrack = isShowingTail ? blendNextUpTrack : nextUpTrack;
+    const stageNextUp = useMemo(() => {
+        if (stageTrackPillMode === 'never' || !stageNextUpTrack) return null;
+        return {
+            title: stageNextUpTrack.name || '',
+            artist: getSongArtistLabel(stageNextUpTrack) || null,
+            // Same sanitising every other cover in the app goes through (see createCoverUrlResolver):
+            // upgrades the http: covers netease/kugou still hand out - blocked as mixed content in the
+            // packaged window - and keeps only the first of a comma-joined multi-value.
+            coverUrl: toSafeRemoteUrl(getSongCoverUrl(stageNextUpTrack)) ?? null,
+        };
+    }, [stageTrackPillMode, stageNextUpTrack]);
+    const stageIsNextUp = stageNextUp !== null && (isShowingTail || countdownActive);
+
+
+    // The duration normally arrives on `loadedmetadata`, which fires when an element is given a
+    // source. A warmed deck breaks that: it is handed the next track seconds early, fires the event
+    // while it is still idle - where every handler here ignores it - and then never fires again,
+    // because the whole point of warming is that its src string does not change when it takes over.
+    // Meanwhile playSong has reset the duration to 0 for the new track.
+    //
+    // So a source the element already knows about needs reading directly. Keyed on `audioSrc`
+    // rather than on the deck role, because the role swaps a moment BEFORE playSong zeroes the
+    // duration and reading first would simply be overwritten.
+    //
+    // Left at zero this is not only a wrong progress bar: checkTransitionPoint needs a duration to
+    // schedule against, so the track after a blend would get no transition at all.
+    useEffect(() => {
+        const element = audioRef.current;
+        // currentSrc, not the src attribute: it only names a resource the element has actually
+        // selected, so a deck one tick into loading something new cannot answer with the old
+        // track's duration.
+        if (!audioSrc || element?.currentSrc !== audioSrc) return;
+        if (Number.isFinite(element.duration) && element.duration > 0) {
+            setDuration(element.duration);
+        }
+    }, [audioSrc, audioRef, setDuration]);
+

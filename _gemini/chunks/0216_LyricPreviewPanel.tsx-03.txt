@@ -1,0 +1,106 @@
+            const end = parseFloat(node.getAttribute('data-end') || '0');
+            const progress = end > start
+                ? clampProgress(((latest - start) / (end - start)) * 100)
+                : (latest >= start ? 100 : 0);
+            node.style.backgroundImage = buildGradient(activeColor, mutedColor, progress);
+        }
+    }, [activeColor, mutedColor]);
+
+    /**
+     * 根据高亮文字中点自动滚动容器，确保当前播放的字处于可视区居中位置
+     */
+    const updateScroll = useCallback((latest: number) => {
+        const container = containerRef.current;
+        if (!container) return;
+
+        const { containerWidth, maxScroll } = scrollMetricsRef.current;
+        if (maxScroll <= 0) {
+            container.scrollLeft = 0;
+            return;
+        }
+
+        const line = displayRef.current.currentLine;
+        if (!line) return;
+
+        let targetScroll = maxScroll;
+        if (line.words?.length) {
+            const activeIndex = line.words.findIndex(word => latest >= word.startTime && latest <= word.endTime);
+            if (activeIndex !== -1) {
+                const center = wordCentersRef.current[activeIndex];
+                if (center !== undefined) {
+                    targetScroll = center - containerWidth / 2;
+                } else {
+                    targetScroll = 0;
+                }
+            } else if (latest < line.words[0].startTime) {
+                targetScroll = 0;
+            }
+        } else if (latest >= line.startTime && latest <= line.endTime && line.endTime > line.startTime) {
+            targetScroll = ((latest - line.startTime) / (line.endTime - line.startTime)) * maxScroll;
+        } else if (latest < line.startTime) {
+            targetScroll = 0;
+        }
+
+        container.scrollLeft = Math.max(0, Math.min(maxScroll, targetScroll));
+    }, []);
+
+    // 订阅全局时间，触发极高性能的 DOM 直接高亮更新与滚动
+    useEffect(() => {
+        const timeValue = (window as any).__folia_current_time;
+        if (!timeValue || !lyricData || !lyricData.lines || lyricData.lines.length === 0) {
+            return;
+        }
+
+        const unsubscribe = timeValue.on("change", (latest: number) => {
+            const nextDisplay = resolveDisplay(lyricData, latest);
+            if (
+                displayRef.current.currentLine !== nextDisplay.currentLine ||
+                displayRef.current.nextLine !== nextDisplay.nextLine
+            ) {
+                displayRef.current = nextDisplay;
+                setDisplay(nextDisplay);
+            }
+
+            updateLineProgress(latest);
+            updateScroll(latest);
+        });
+
+        // 初始化
+        const initialVal = timeValue.get();
+        const initialDisplay = resolveDisplay(lyricData, initialVal);
+        displayRef.current = initialDisplay;
+        setDisplay(initialDisplay);
+
+        return () => {
+            unsubscribe();
+        };
+    }, [lyricData, updateLineProgress, updateScroll]);
+
+    // 窗口大小变更自适应重新测量
+    useEffect(() => {
+        window.addEventListener('resize', measureScrollTargets);
+        return () => window.removeEventListener('resize', measureScrollTargets);
+    }, [measureScrollTargets]);
+
+    const currentLine = display.currentLine;
+    const nextLine = display.nextLine;
+    const hasLyrics = Boolean(lyricData?.lines.length);
+    const lineKey = getLineKey(currentLine);
+
+    const words = useMemo(() => currentLine?.words ?? [], [currentLine]);
+
+    // 重置并测量新行
+    const setContainerRef = useCallback((node: HTMLDivElement | null) => {
+        containerRef.current = node;
+        if (node) {
+            if (wordRefs.current.length > words.length) {
+                wordRefs.current.length = words.length;
+            }
+            requestAnimationFrame(() => {
+                measureScrollTargets();
+                const timeValue = (window as any).__folia_current_time;
+                const latest = timeValue ? timeValue.get() : 0;
+                updateLineProgress(latest);
+                updateScroll(latest);
+            });
+        }

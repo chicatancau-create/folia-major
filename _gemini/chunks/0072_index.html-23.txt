@@ -1,0 +1,99 @@
+    const layer = cur();
+    if (layer.kind !== 'queue') state.queue = layerItems(layer).filter(it => it.kind === 'track');
+    state.nowKey = track.key;
+    for (const rec of tiles.values()) refreshTile(rec);
+    updateChrome();
+}
+async function openQueue() {
+    if (busy || !state.queue.length || cur().kind === 'queue') return;
+    cur().savedCam = { ...state.cam };
+    busy = true;
+    tweenSeam(0, 260);
+    state.stack.push(queueLayer());
+    flipWall(seamPoint());
+    renderSeam();
+    updateChrome();
+    await sleep(300);
+    busy = false;
+}
+
+/* ───────────── 过滤 / 搜索（翻牌重排） ───────────── */
+
+let inputTimer = 0;
+// 输入法组词期间不触发查询（组词中的重渲染会打断 IME），组词结束后再补一次
+let composing = false;
+const scheduleQuery = () => { clearTimeout(inputTimer); inputTimer = setTimeout(onQuery, 90); };
+seamInput.addEventListener('compositionstart', () => { composing = true; clearTimeout(inputTimer); });
+seamInput.addEventListener('compositionend', () => { composing = false; scheduleQuery(); });
+seamInput.addEventListener('input', e => {
+    if (composing || e.isComposing) return;
+    scheduleQuery();
+});
+async function onQuery() {
+    const q = seamInput.value.trim();
+    const layer = cur();
+    // 缝在别处重新裂开过：围绕新缝重排
+    if (layer.mode === 'finite' && layer.orderStale) {
+        layer.order = computeOrder(layer.anchor, layer.items.length, layer.seamTarget, layer);
+        layer.positions = null;
+        layer.orderStale = false;
+    }
+    if (layer.kind === 'home' && panelKind(layer) === 'tree' && layer.panelOpen) {
+        layer.query = q;
+        syncLocalMode();
+        return;
+    }
+    if (layer.kind === 'home') {
+        if (q) await push(searchLayer(q));
+        return;
+    }
+    if (layer.kind === 'search') {
+        if (!q) { await back(); return; }
+        layer.query = q;
+        layer.items = searchItems(q);
+        if (layer.items.length > layer.order.length) layer.order = computeOrder(layer.anchor, layer.items.length, layer.seamTarget, layer);
+    } else if (layer.dual && q && layer.mode === 'infinite') {
+        // 数量敏感操作：退化为以当前缝为中心的有限拼贴（不再以起点磁贴为中心）
+        layer.query = q;
+        layer.mode = 'finite';
+        layer.rankFrom = null;
+        layer.startKey = null;
+        layer.anchor = { x: seamWorldX(), y: state.cam.y };
+        layer.order = computeOrder(layer.anchor, layer.items.length, layer.seamTarget, layer);
+        layer.positions = null;
+    } else if (layer.dual && !q && layer.mode === 'finite') {
+        // 清空过滤：翻回无限拼贴（起点偏移保留）
+        layer.query = '';
+        layer.mode = 'infinite';
+        flipWall({ x: seamWorldX(), y: state.cam.y });
+        if (layer.seamTarget === SPINE_W) renderSeam(); else { renderSeamMeta(); renderPanelBody(); }
+        updateChrome();
+        return;
+    } else if (layer.mode === 'finite') {
+        layer.query = q;
+    } else return;
+    assignFinite(layer);
+    flipWall(layer.anchor);
+    if (layer.seamTarget === SPINE_W) renderSeam(); else { renderSeamMeta(); renderPanelBody(); }
+    settleCamera();
+    updateChrome();
+}
+
+/* ───────────── 裂缝内容 ───────────── */
+
+// 重渲染缝之前记下的输入框焦点与选区；非空时说明用户正在输入，不能改写输入框的值
+let seamInputFocus = null;
+function attachInput(placeholder, value) {
+    const slot = seamInner.querySelector('.input-slot');
+    if (!slot) return;
+    seamInput.placeholder = placeholder;
+    if (!seamInputFocus && value !== undefined && seamInput.value.trim() !== value) seamInput.value = value;
+    slot.appendChild(seamInput);
+}
+const vtitleSize = (text, base) => Math.max(26, Math.min(base, (state.vh * .4) / Math.max(1, [...text].length)));
+function crumbsHTML(inPanel = false) {
+    const names = state.stack.map(l => l.crumb);
+    // 打开的面板是导航栈里的一层：面包屑多一级，返回先关它
+    if (cur().panelOpen && panelKind(cur())) names.push(panelKind(cur()) === 'tree' ? '目录' : '列表');
+    // 搜索态需要输入框，不能收成书脊，只能折叠
+    const needsInput = !!(cur().forceFull || (cur().kind === 'home' && cur().searchOpen));

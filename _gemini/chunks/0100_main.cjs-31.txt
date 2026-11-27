@@ -1,0 +1,136 @@
+function getCurrentReleaseChannel() {
+  return resolveReleaseChannel(
+    app.getVersion(),
+    store.get(UPDATE_CHANNEL_SETTING_KEY) || getPackagedReleaseChannel(),
+  );
+}
+
+function normalizeUpdateChannelSelection(value) {
+  const channel = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  return channel === 'realeco' || channel === 'limo' || channel === 'cielo' ? channel : null;
+}
+
+function getUpdateCheckSupportReason() {
+  return getCurrentReleaseChannel().updateEnabled ? null : 'channel';
+}
+
+function isUpdateCheckSupported() {
+  return getUpdateCheckSupportReason() === null;
+}
+
+function isDevUpdatePreviewEnabled() {
+  return process.env.ELECTRON_DEV === 'true' && process.env.FOLIA_DEV_UPDATE_PREVIEW === 'true';
+}
+
+// Builds a believable next patch version so the preview stays aligned with package metadata.
+function getDevUpdatePreviewVersion() {
+  const currentVersion = normalizeVersion(app.getVersion());
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(currentVersion);
+
+  if (!match) {
+    return '999.0.0';
+  }
+
+  return `${match[1]}.${match[2]}.${Number(match[3]) + 1}`;
+}
+
+function isAutoUpdaterSupported() {
+  return (
+    process.platform === 'win32' &&
+    isUpdateCheckSupported() &&
+    app.isPackaged &&
+    process.env.ELECTRON_DEV !== 'true' &&
+    process.env.NODE_ENV !== 'development'
+  );
+}
+
+function getAutoUpdateSupportReason() {
+  if (!getCurrentReleaseChannel().updateEnabled) {
+    return 'channel';
+  }
+  return process.platform === 'win32' ? null : 'system';
+}
+
+function isPackagedUpdateRuntime() {
+  return app.isPackaged && process.env.ELECTRON_DEV !== 'true' && process.env.NODE_ENV !== 'development';
+}
+
+const updateState = {
+  status: 'idle',
+  currentVersion: normalizeVersion(app.getVersion()),
+  availableVersion: null,
+  updateUrl: FOLIA_RELEASES_URL,
+  error: null,
+  lastCheckedAt: null,
+  downloadProgress: null,
+};
+
+function getUpdateStatus() {
+  const availableVersion = updateState.availableVersion;
+  const isDevPreview = isDevUpdatePreviewEnabled();
+
+  return {
+    ...updateState,
+    supported: isDevPreview || isAutoUpdaterSupported(),
+    updateCheckSupported: isDevPreview || isUpdateCheckSupported(),
+    updateCheckSupportReason: isDevPreview ? null : getUpdateCheckSupportReason(),
+    platform: process.platform,
+    updateCheckEnabled: getUpdateCheckEnabled(),
+    autoUpdateEnabled: getAutoUpdateEnabled(),
+    autoUpdateSupported: isDevPreview || isAutoUpdaterSupported(),
+    autoUpdateSupportReason: isDevPreview ? null : getAutoUpdateSupportReason(),
+    lastSeenVersion: store.get(LAST_SEEN_UPDATE_VERSION_SETTING_KEY) || null,
+    updateSeen: Boolean(
+      availableVersion &&
+      store.get(LAST_SEEN_UPDATE_VERSION_SETTING_KEY) === availableVersion
+    ),
+  };
+}
+
+function publishUpdateStatus() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+
+  mainWindow.webContents.send('update-status-changed', getUpdateStatus());
+}
+
+function setUpdateState(patch) {
+  Object.assign(updateState, patch);
+  publishUpdateStatus();
+}
+
+// Load electron-updater lazily so updater failures don't block the main window.
+function ensureAutoUpdater() {
+  if (autoUpdater !== null) {
+    return autoUpdater;
+  }
+
+  try {
+    ({ autoUpdater } = require('electron-updater'));
+  } catch (error) {
+    console.error('[Updater] Failed to load electron-updater', error);
+    autoUpdater = false;
+  }
+
+  return autoUpdater || null;
+}
+
+function setupAutoUpdater() {
+  const updater = ensureAutoUpdater();
+  if (!updater) {
+    setUpdateState({
+      status: isAutoUpdaterSupported() ? 'error' : 'idle',
+      error: isAutoUpdaterSupported() ? 'Failed to initialize auto updater.' : null,
+      downloadProgress: null,
+    });
+    return;
+  }
+
+  updater.autoDownload = false;
+  if (getCurrentReleaseChannel().updateEnabled) {
+    configureAutoUpdaterChannel(updater);
+  }
+  updater.autoInstallOnAppQuit = false;
+
+  updater.on('checking-for-update', () => {

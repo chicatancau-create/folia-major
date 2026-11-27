@@ -1,0 +1,113 @@
+            }
+        }
+    });
+};
+
+/**
+ * zh-CN 的 commandPalette.commands 区块。整份 locale 有两千多行中文，全收会让字典膨胀十几倍
+ * 却对命令检索毫无用处，所以精确走到这一个节点再收。
+ */
+const collectLocaleCommandPhrases = (sink) => {
+    const sourceFile = parse(ZH_LOCALE_PATH);
+    const root = findExportedObject(sourceFile);
+    const commands = findProperty(findProperty(root, 'commandPalette'), 'commands');
+    if (!commands) {
+        throw new Error(
+            '[folia-command-pinyin] 在 src/i18n/locales/zh-CN.ts 里找不到 commandPalette.commands。'
+            + '文案结构变了就得同步改这里，否则命令的中文和拼音会静默搜不到。',
+        );
+    }
+    collectCjkStrings(commands, sink);
+};
+
+/**
+ * 命令定义文件里的 CJK 字面量，也就是手写的中文同义词。
+ * 不区分它属于哪条命令——字典按短语查，多收几个无害。
+ */
+const collectCommandSynonymPhrases = (sink) => {
+    const files = fs.readdirSync(COMMANDS_DIR)
+        .filter(name => name.endsWith('.ts'))
+        .map(name => path.join(COMMANDS_DIR, name));
+    files.push(COMMAND_FACTORIES_PATH);
+    files.forEach(filePath => collectCjkStrings(parse(filePath), sink));
+};
+
+/**
+ * library suite 的外观动作（B2）：命令由命令面板在启动时按各 suite manifest 的 chromeActions 生成，
+ * 手写的中文关键词就在 `src/library/suites/<id>/entry.ts` 或同目录的 `chromeActions.ts` 里。
+ * 只扫这两种文件（不扫整个 suite：组件里的中文字面量与命令检索无关）。
+ */
+const listSuiteChromeFiles = () => {
+    if (!fs.existsSync(LIBRARY_SUITES_DIR)) {
+        return [];
+    }
+    return fs.readdirSync(LIBRARY_SUITES_DIR, { withFileTypes: true })
+        .filter(entry => entry.isDirectory())
+        .flatMap(entry => SUITE_CHROME_FILE_NAMES.map(name => path.join(LIBRARY_SUITES_DIR, entry.name, name)))
+        .filter(filePath => fs.existsSync(filePath));
+};
+
+const collectSuiteChromePhrases = (sink) => {
+    listSuiteChromeFiles().forEach(filePath => collectCjkStrings(parse(filePath), sink));
+};
+
+export const collectPhrases = () => {
+    const phrases = new Set();
+    collectLocaleCommandPhrases(phrases);
+    collectCommandSynonymPhrases(phrases);
+    collectSuiteChromePhrases(phrases);
+    return phrases;
+};
+
+/**
+ * 确定性输出：key 排序、固定缩进。产物虽然不进 git，但确定性让 dev 下的 HMR 失效不会因为
+ * 顺序抖动而产生假变更，也让「同一份源码生成同一份字典」可被测试断言。
+ */
+export const renderDictionary = () => {
+    const phrases = [...collectPhrases()].sort();
+    const lines = phrases.map((phrase) => {
+        const full = toFullPinyin(phrase);
+        const initials = toInitials(phrase);
+        return `    ${JSON.stringify(phrase)}: { full: ${JSON.stringify(full)}, initials: ${JSON.stringify(initials)} },`;
+    });
+
+    return [
+        '// 由 dev/pinyin/commandPinyinPlugin.mjs 在构建期生成，不签入仓库，不要手改。',
+        '// 来源：src/i18n/locales/zh-CN.ts 的 commandPalette.commands，以及',
+        '//       src/components/command-palette/commands/*.ts 里手写的中文同义词，',
+        '//       src/library/suites/*/{entry,chromeActions}.ts 里外观动作的中文关键词。',
+        '',
+        '/** @type {Record<string, { full: string; initials: string }>} */',
+        'export const PINYIN_BY_PHRASE = {',
+        ...lines,
+        '};',
+        '',
+        `export const PINYIN_PHRASE_COUNT = ${phrases.length};`,
+        '',
+    ].join('\n');
+};
+
+/** 源文件变了就让虚拟模块失效——否则 dev 下改了中文文案，拼音还是旧的。 */
+const WATCHED_PATHS = [ZH_LOCALE_PATH, COMMANDS_DIR, COMMAND_FACTORIES_PATH];
+
+/** `src/library/suites/<id>/entry.ts` 或 `chromeActions.ts`（新增的 suite 也算，所以按形状判断而不是按清单）。 */
+const isSuiteChromePath = (changedPath) => (
+    path.dirname(path.dirname(changedPath)) === LIBRARY_SUITES_DIR
+    && SUITE_CHROME_FILE_NAMES.includes(path.basename(changedPath))
+);
+
+const isWatchedPath = (changedPath) => isSuiteChromePath(changedPath) || WATCHED_PATHS.some(watched => (
+    changedPath === watched || changedPath.startsWith(`${watched}${path.sep}`)
+));
+
+export const commandPinyinPlugin = () => ({
+    name: 'folia-command-pinyin',
+    enforce: 'pre',
+    resolveId(id) {
+        return id === VIRTUAL_MODULE_ID ? RESOLVED_VIRTUAL_MODULE_ID : null;
+    },
+    load(id) {
+        return id === RESOLVED_VIRTUAL_MODULE_ID ? renderDictionary() : null;
+    },
+    configureServer(server) {
+        WATCHED_PATHS.forEach(watched => server.watcher.add(watched));

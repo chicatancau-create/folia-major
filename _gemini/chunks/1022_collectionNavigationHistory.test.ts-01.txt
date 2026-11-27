@@ -1,0 +1,106 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.hoisted(() => {
+    // jsdom 环境下 node 自带的 localStorage 占位没有 getItem，i18n 初始化会直接抛。
+    const entries = new Map<string, string>();
+    Object.defineProperty(globalThis, 'localStorage', {
+        value: {
+            getItem: (key: string) => (entries.has(key) ? entries.get(key)! : null),
+            setItem: (key: string, value: string) => { entries.set(key, String(value)); },
+            removeItem: (key: string) => { entries.delete(key); },
+            clear: () => { entries.clear(); },
+            key: (index: number) => Array.from(entries.keys())[index] ?? null,
+            get length() { return entries.size; },
+        },
+        configurable: true,
+        writable: true,
+    });
+});
+
+import React, { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { useAppNavigation, type NavigationHistoryState } from '@/hooks/useAppNavigation';
+import {
+    subscribeCollectionPop,
+    useCollectionNavigationStore,
+} from '@/stores/useCollectionNavigationStore';
+import { useAppViewStore } from '@/stores/useAppViewStore';
+import type { GridViewCollectionDescriptor } from '@/library/core/contracts/collection';
+
+// test/unit/navigation/collectionNavigationHistory.test.ts
+// N1 在导航层的落地（真实的 useAppNavigation + jsdom 的 history）：要进入的正好是上一层时折成一次应用内返回
+// （有历史就 history.back()，之后与浏览器后退同路：popstate → 弹栈通知一次 → 恢复；没有历史时手动弹一层）；
+// 更早的层照常压栈、返回路径完整；popCollectionTo 跳层走历史日志 + history.go(-k)，找不到对应记录时兜底
+// （先通知，再压一条截短的记录）。弹栈通知的次数就是宿主让 suite 跑 beforeBack 的次数。
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+type Navigation = ReturnType<typeof useAppNavigation>;
+
+const online = (type: 'album' | 'artist' | 'playlist', id: string) => ({
+    source: 'online',
+    providerId: 'netease',
+    id,
+    name: `${type} ${id}`,
+    type,
+} as unknown as GridViewCollectionDescriptor);
+
+const root = online('playlist', 'root');
+const skyline = online('album', 'skyline');
+const polaris = online('artist', 'polaris');
+const delta = online('album', 'delta');
+const echo = online('artist', 'echo');
+
+let navigation: Navigation;
+const Harness = () => {
+    navigation = useAppNavigation();
+    return null;
+};
+
+let container: HTMLDivElement;
+let reactRoot: Root;
+let unsubscribe: () => void;
+const pops = vi.fn();
+
+const ids = (snapshot: { stack: GridViewCollectionDescriptor[] } | null | undefined) => (
+    snapshot?.stack.map(collection => String(collection.id)) ?? []
+);
+const stackIds = () => ids(useCollectionNavigationStore.getState().snapshot);
+const historyState = () => window.history.state as NavigationHistoryState;
+/** history.back / go 的 popstate 是异步的：等它落地。 */
+const settle = () => act(async () => {
+    for (let i = 0; i < 5; i += 1) await new Promise(resolve => setTimeout(resolve, 0));
+});
+const run = (fn: () => void) => act(() => { fn(); });
+
+beforeEach(() => {
+    localStorage.clear();
+    useCollectionNavigationStore.setState({ snapshot: null });
+    useAppViewStore.setState({ view: 'home' });
+    pops.mockReset();
+    unsubscribe = subscribeCollectionPop(pops);
+    container = document.createElement('div');
+    reactRoot = createRoot(container);
+    act(() => reactRoot.render(React.createElement(Harness)));
+});
+
+afterEach(async () => {
+    vi.restoreAllMocks();
+    unsubscribe();
+    act(() => reactRoot.unmount());
+    await settle();
+});
+
+/** 首页 → 根歌单 → Skyline → Polaris。 */
+const openThreeLayers = () => {
+    run(() => navigation.navigateToCollection(root, 'home'));
+    run(() => navigation.pushCollection(skyline));
+    run(() => navigation.pushCollection(polaris));
+};
+
+describe('folding an immediate round trip into a back', () => {
+    it('goes back through browser history when the collection is the layer right below the top', async () => {
+        openThreeLayers();
+        const startIndex = historyState().appHistoryIndex;
+        const back = vi.spyOn(window.history, 'back');

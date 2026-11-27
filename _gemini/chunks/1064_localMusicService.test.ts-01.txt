@@ -1,0 +1,129 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { parseBlob } from 'music-metadata';
+import {
+    deleteFolderSongs,
+    clearFolderIgnore,
+    EMBEDDED_METADATA_VERSION,
+    deleteSongsByIds,
+    deleteLocalSong as deleteLocalMusicSong,
+    extractMetadataFromFilename,
+    getAudioFromFile,
+    getAudioFromLocalSong,
+    importFolder,
+    resyncAllFolders,
+    resyncFolder,
+    removeImportedRoot,
+} from '@/services/localMusicService';
+import {
+    deleteDirHandle,
+    deleteLocalLibrarySnapshot,
+    deleteLocalSong,
+    deleteLocalSongs,
+    getDirHandles,
+    getFromCache,
+    getLocalLibrarySnapshot,
+    getLocalSongs,
+    saveDirHandles,
+    saveLocalLibrarySnapshot,
+    saveLocalSong,
+    saveLocalSongs,
+    saveToCache,
+} from '@/services/db';
+import { removeCachedCover } from '@/services/coverCache';
+import { useLyricSettingsStore } from '@/stores/useLyricSettingsStore';
+import { DEFAULT_LOCAL_LYRIC_FORMAT_ORDER } from '@/utils/lyrics/localLyricFormatOrder';
+import { applyUploadedLocalLyrics } from '@/utils/lyrics/localLyricsUpload';
+import { setLocalFolderIgnored } from '@/services/localLibraryFolderIgnore';
+import type { LocalLibrarySnapshot, LocalSong } from '@/types';
+import { audio, block, flac, jpeg, picture } from '../utils/flacMetadataFixtures';
+
+// test/unit/services/localMusicService.test.ts
+// Covers local folder import root reuse and subfolder resync routing.
+
+vi.mock('@/services/db', () => ({
+    deleteDirHandle: vi.fn(),
+    deleteLocalLibrarySnapshot: vi.fn(),
+    deleteLocalSong: vi.fn(),
+    deleteLocalSongs: vi.fn(),
+    getDirHandles: vi.fn(),
+    getFromCache: vi.fn(),
+    getLocalLibrarySnapshot: vi.fn(),
+    getLocalSongs: vi.fn(),
+    saveDirHandles: vi.fn(),
+    saveLocalLibrarySnapshot: vi.fn(),
+    saveLocalSong: vi.fn(),
+    saveLocalSongs: vi.fn(),
+    saveToCache: vi.fn(),
+}));
+vi.mock('@/services/coverCache', () => ({
+    removeCachedCover: vi.fn(),
+}));
+
+class FakeFileHandle {
+    kind = 'file' as const;
+    name: string;
+    private readonly file: File;
+
+    constructor(name: string, options: { content?: BlobPart; lastModified?: number; type?: string; } = {}) {
+        this.name = name;
+        this.file = new File([options.content ?? 'audio'], name, {
+            type: options.type ?? 'audio/mpeg',
+            lastModified: options.lastModified ?? 1000,
+        });
+    }
+
+    async getFile() {
+        return this.file;
+    }
+}
+
+class FakeDirectoryHandle {
+    kind = 'directory' as const;
+    private readonly entries: Array<FakeDirectoryHandle | FakeFileHandle>;
+
+    constructor(
+        public name: string,
+        entries: Array<FakeDirectoryHandle | FakeFileHandle> = [],
+        private readonly sameEntryToken = name
+    ) {
+        this.entries = entries;
+    }
+
+    async *values() {
+        for (const entry of this.entries) {
+            yield entry;
+        }
+    }
+
+    async getDirectoryHandle(name: string) {
+        const entry = this.entries.find(item => item.kind === 'directory' && item.name === name);
+        if (!entry || entry.kind !== 'directory') {
+            throw new Error(`Missing directory ${name}`);
+        }
+        return entry;
+    }
+
+    async getFileHandle(name: string) {
+        const entry = this.entries.find(item => item.kind === 'file' && item.name === name);
+        if (!entry || entry.kind !== 'file') {
+            throw new Error(`Missing file ${name}`);
+        }
+        return entry;
+    }
+
+    async queryPermission() {
+        return 'granted' as PermissionState;
+    }
+
+    async requestPermission() {
+        return 'granted' as PermissionState;
+    }
+
+    async isSameEntry(other: FileSystemHandle): Promise<boolean> {
+        return other instanceof FakeDirectoryHandle && other.sameEntryToken === this.sameEntryToken;
+    }
+}
+
+const createLibraryHandle = (token = 'library-root') => new FakeDirectoryHandle('Music', [
+    new FakeDirectoryHandle('Disc 1', [
+        new FakeFileHandle('Track 01.mp3'),

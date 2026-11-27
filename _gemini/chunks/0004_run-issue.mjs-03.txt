@@ -1,0 +1,65 @@
+                facts: { version: facts.version, deployment: facts.deployment, hasErrorLog: facts.hasErrorLog, effectivelyEmpty: facts.effectivelyEmpty },
+                needs_tldr: needsTldr,
+                candidates,
+            };
+            try {
+                const raw = await llmClient.completeJson([
+                    { role: 'system', content: prompts.classify },
+                    { role: 'user', content: JSON.stringify(payload) },
+                ]);
+                const verdict = validateClassification(raw, config);
+                llm = verdict.ok ? { status: 'ok', value: verdict.value } : { status: 'invalid', errors: verdict.errors };
+                const value = verdict.value;
+                if (verdict.ok && CLOSE_TRIGGERS.has(trigger) && value.duplicateOf && candidateNumbers.includes(value.duplicateOf)
+                    && value.duplicateConfidence >= config.thresholds.duplicateConfirmConfidence) {
+                    duplicate = await confirmDuplicate({ gh, llmClient, prompts, config, issue, targetNumber: value.duplicateOf });
+                }
+            } catch (error) {
+                if (error instanceof LlmInsufficientBalance) balanceExhausted = true;
+                llm = { status: 'error', errors: [error.message] };
+            }
+        }
+    }
+
+    // ---- 扫码登录诊断 ----
+    // 规则匹配每次都跑；LLM 只在报告是新的（或维护者手动重跑）时调用，报告没变就沿用上一次的结论。
+    // 会被并入汇总 issue 的旧版本报告信息太少，不值得一次调用。
+    let diagnosis = null;
+    let diagnosisLlm = null;
+    const report = facts.qr && !issue.labels.includes('announcement') && !isMaintainer ? extractQrReport([issue.body, ...authorComments]) : null;
+    if (report) {
+        const playbook = config.loginPlaybook;
+        const provider = facts.qr.provider;
+        const reportHash = createHash('sha256').update(report).digest('hex').slice(0, 16);
+        const previousDiagnosis = previous?.diagnosis ?? null;
+        const fresh = previousDiagnosis?.reportHash !== reportHash || previousDiagnosis.source !== 'llm' || trigger === 'manual';
+        if (fresh && !qrAggregateFor(facts, config, issue.number) && llmClient && !balanceExhausted) {
+            if ((await ensureBreaker())?.tripped) {
+                diagnosisLlm = { status: 'breaker' };
+            } else {
+                const description = stripQrReports([issue.body, ...authorComments].join('\n'));
+                try {
+                    diagnosisLlm = await diagnoseLogin({ llmClient, prompts, playbook, provider, report, description });
+                } catch (error) {
+                    if (!(error instanceof LlmInsufficientBalance)) throw error;
+                    balanceExhausted = true;
+                    diagnosisLlm = { status: 'error', errors: [error.message] };
+                }
+            }
+        }
+        diagnosis = mergeDiagnosis({ reportHash, ruleCauses: matchPlaybook(report, provider, playbook), llm: diagnosisLlm, previous: previousDiagnosis, playbook });
+    }
+
+    let aggregateTarget = null;
+    const aggregate = facts.qr && config.aggregates.find(item => item.provider === facts.qr.provider);
+    if (aggregate) {
+        aggregateTarget = overrides.aggregateTargets?.[aggregate.issue]
+            ?? await gh.getIssue(aggregate.issue).then(raw => ({ number: raw.number, open: raw.state === 'open' })).catch(() => null);
+    }
+
+    const plan = decideIssue({
+        issue, facts, config, mode, trigger, now, llm, breaker, duplicate, candidateNumbers, previous, history,
+        aggregateTarget, bodyHash, manualRuns, closesSoFar: overrides.closesSoFar ?? 0, diagnosis, diagnosisLlm,
+    });
+    return { plan, breaker, balanceExhausted, llmUsage: llmClient?.usage ?? null, facts, llm, diagnosis, diagnosisLlm };
+}

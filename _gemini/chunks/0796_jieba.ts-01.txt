@@ -1,0 +1,89 @@
+// src/utils/lyrics/icuFolia/jieba.ts
+// jieba's Chinese segmentation, reimplemented for icu-folia: the word graph over a dictionary, the
+// maximum-probability route through it, and the HMM (Viterbi over B/M/E/S) for runs of characters
+// the dictionary does not cover. It replaces jieba-wasm, which held the dictionary in hash maps
+// (~90 MB resident) and built them in one ~130 ms call on the main thread.
+//
+// Here the dictionary is one sorted string searched by binary search (see
+// dev/icuFolia/icuFoliaDataPlugin.mjs for the format), a few MB in total, decoded in one pass.
+//
+// The algorithm follows jieba (and jieba-rs, which jieba-wasm wraps) step for step, including how
+// ties are broken, so with `maxHmmWordLength: Infinity` it produces jieba's split. icu-folia caps HMM
+// words at two characters: in lyrics, a three-character "word" the HMM invents from leftovers is
+// usually wrong (天钓临 out of 杏花天钓临芳草地), while two-character ones are usually right.
+
+export interface JiebaData {
+    /** Every dictionary word, sorted by code unit, joined with '\n'. */
+    words: string;
+    /** Each word's frequency, in the same order, as base64 of unsigned LEB128 varints. */
+    freqs: string;
+    /** The sum of all frequencies in the dictionary file. */
+    total: number;
+    hmm: {
+        start: Record<HmmState, number>;
+        trans: Record<HmmState, Partial<Record<HmmState, number>>>;
+        /** Per state: the characters, and their log probabilities as base64 float64. */
+        emit: Record<HmmState, [string, string]>;
+    };
+}
+
+export interface JiebaOptions {
+    /** HMM words longer than this (in characters) fall back to single characters. Infinity = jieba. */
+    maxHmmWordLength?: number;
+}
+
+export interface Jieba {
+    /** Words for `text`, joining back to it exactly. `hmm: false` skips the HMM, as jieba's cut(..., HMM=False). */
+    cut(text: string, hmm?: boolean): string[];
+    /** jieba's add_word: adds or re-weights a word; without a frequency, one is suggested as jieba does. */
+    addWord(word: string, freq?: number): number;
+}
+
+type HmmState = 'B' | 'E' | 'M' | 'S';
+
+// Index order is alphabetical, which is also how jieba breaks ties between states.
+const STATES: HmmState[] = ['B', 'E', 'M', 'S'];
+const B = 0;
+const E = 1;
+const M = 2;
+const S = 3;
+const PREV_STATES: number[][] = [[E, S], [B, M], [M, B], [S, E]];
+const MIN_FLOAT = -3.14e100;
+
+// jieba-rs's "han" pattern for the top-level split, and jieba's narrower one inside the HMM.
+const RE_HAN_DEFAULT = /([㐀-䶿一-鿿豈-﫿\u{20000}-\u{2A6DF}\u{2A700}-\u{2B73F}\u{2B740}-\u{2B81F}\u{2B820}-\u{2CEAF}\u{2CEB0}-\u{2EBEF}\u{2F800}-\u{2FA1F}a-zA-Z0-9+#&._%-]+)/u;
+const RE_SKIP_DEFAULT = /(\r\n|\s)/u;
+const RE_HAN_HMM = /([一-鿕]+)/u;
+const RE_SKIP_HMM = /([a-zA-Z0-9]+(?:\.\d+)?%?)/u;
+const LATIN_CHAR = /^[a-zA-Z0-9]$/;
+
+const decodeBase64 = (base64: string): Uint8Array => {
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+    return bytes;
+};
+
+const decodeVarints = (base64: string, count: number): Uint32Array => {
+    const bytes = decodeBase64(base64);
+    // jieba's largest frequency is under a million, far inside 32 bits.
+    const values = new Uint32Array(count);
+    let cursor = 0;
+    for (let index = 0; index < count; index += 1) {
+        let value = 0;
+        let scale = 1;
+        for (;;) {
+            const byte = bytes[cursor++];
+            value += (byte & 0x7f) * scale;
+            if (byte < 0x80) break;
+            scale *= 0x80;
+        }
+        values[index] = value;
+    }
+    return values;
+};
+
+/** String.split with a capturing pattern, as Python's re.split: matched pieces flagged, empties dropped. */
+const splitKeep = (text: string, pattern: RegExp): Array<{ text: string; matched: boolean }> => (
+    text.split(pattern)
+        .map((piece, index) => ({ text: piece, matched: index % 2 === 1 }))

@@ -1,0 +1,83 @@
+        expect(resolveGradientEnergy(2.0001, degenerate)).toBe(1); // no span to ease across: straight to peak
+        expect(resolveGradientEnergy(10, degenerate)).toBe(0);    // and still settles back to base
+    });
+});
+
+describe('Diorama 关键字着色', () => {
+    // The diorama renders every CJK character as its OWN unit, so units carry single-char offsets.
+    const unitsOf = (line: string) => [...line].map((_, i) => ({ charStart: i, charEnd: i + 1 }));
+    const PRIMARY = new THREE.Color('#e8e4dc');
+    const ACCENT = new THREE.Color('#c8783c');
+    const BG = new THREE.Color('#0d0f14');
+    const resolve = (
+        line: string,
+        wordColors: { word: string; color: string }[],
+        enabled = true,
+        primary = PRIMARY,
+        accent = ACCENT,
+        background = BG,
+    ) => resolveDioramaKeywordUnitColors(
+        line,
+        unitsOf(line),
+        prepareDioramaKeywordMatchers(wordColors, enabled),
+        primary,
+        accent,
+        background,
+    );
+
+    it('colours only the characters that are really part of a keyword', () => {
+        // The reason this resolves by RANGE and not by token text like Fume does. Fume matches a token's
+        // text with `bidirectional-contains`, which is safe for its whole-word tokens; on the diorama's
+        // single-character units it also matches the 火 of 火车 (a train), colouring a character that
+        // belongs to no keyword. Measured against the shared matcher: text matching hits indices 0, 4, 5.
+        const line = '火车经过花火大会';
+        const resolved = resolve(line, [{ word: '花火', color: '#ff5566' }]);
+        expect([...resolved.keys()].sort((a, b) => a - b)).toEqual([4, 5]);
+    });
+
+    it('keys by UNIT index while matching by CHARACTER offset', () => {
+        // The two are not the same number and must not be conflated. The scene's unit builder drops
+        // whitespace, so on a latin line unit 2 ("fire") starts at character 9. The map is consumed as
+        // keywordUnitColors.get(i) inside activeLineUnits.forEach, so it has to be keyed by unit index
+        // even though the matcher works in character space.
+        const line = 'burn the fire tonight';
+        const units = [
+            { charStart: 0, charEnd: 4 },   // burn
+            { charStart: 5, charEnd: 8 },   // the
+            { charStart: 9, charEnd: 13 },  // fire
+            { charStart: 14, charEnd: 21 }, // tonight
+        ];
+        const resolved = resolveDioramaKeywordUnitColors(
+            line,
+            units,
+            prepareDioramaKeywordMatchers([{ word: 'fire', color: '#ff5566' }], true),
+            PRIMARY,
+            ACCENT,
+            BG,
+        );
+        expect([...resolved.keys()]).toEqual([2]);
+    });
+
+    it('falls back to the scene\'s own colouring when off or when the theme names no keywords', () => {
+        const line = '火车经过花火大会';
+        expect(resolve(line, [{ word: '花火', color: '#ff5566' }], false).size).toBe(0);
+        expect(resolve(line, []).size).toBe(0);
+        expect(resolve('', [{ word: '花火', color: '#ff5566' }]).size).toBe(0);
+    });
+
+    it('resolves a repeated keyword to one shared colour rather than re-searching per character', () => {
+        const resolved = resolve('花火与花火', [{ word: '花火', color: '#ff5566' }]);
+        expect([...resolved.keys()].sort((a, b) => a - b)).toEqual([0, 1, 3, 4]);
+        // Same object: the adaptation search runs once per distinct hex, not once per unit.
+        expect(resolved.get(0)).toBe(resolved.get(4));
+    });
+
+    it.each([
+        ['dark', '#0d0f14', '#e8e4dc', '#c8783c'],
+        ['light', '#f4f1ea', '#2b2118', '#b4542a'],
+        ['lowSaturation', '#3a3d42', '#c9ccd1', '#9aa3ad'],
+        ['nearColour', '#2b3a2f', '#31402f', '#35452f'],
+    ])('keeps a keyword legible on a %s theme', (_name, bg, primary, accent) => {
+        const background = new THREE.Color(bg);
+        // A keyword colour deliberately chosen close to the background - the hard case.
+        const resolved = resolve(

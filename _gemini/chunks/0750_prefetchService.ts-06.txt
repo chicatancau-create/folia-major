@@ -1,0 +1,103 @@
+    }
+
+    prefetchCache.delete(songKey);
+
+    // Evict least recently used entries if cache exceeds limit
+    while (prefetchCache.size >= MAX_PREFETCH_CACHE_SIZE) {
+        const oldestKey = prefetchCache.keys().next().value;
+        if (oldestKey !== undefined) {
+            prefetchCache.delete(oldestKey);
+        } else {
+            break;
+        }
+    }
+
+    prefetchCache.set(songKey, data);
+
+    // Measured here because this is where the bytes are cheapest: the track is about to be cached
+    // anyway, so with song caching on it is one download feeding both the cache and the analysis,
+    // and with it off nothing is fetched at all.
+    analyseForAutomix(song, data.audioUrl);
+};
+
+export const updatePrefetchedAudioUrl = (
+    song: SongResult,
+    audioUrl: string,
+    audioQuality: string,
+    replayGain?: ReplayGainInfo,
+): void => {
+    const songKey = getPrefetchSongKey(song);
+    const existing = prefetchCache.get(songKey);
+
+    const nextData: PrefetchedSongData = {
+        songKey,
+        songId: song.id,
+        audioUrl,
+        audioUrlFetchedAt: Date.now(),
+        audioUrlQuality: audioQuality,
+        replayGain: replayGain
+            ? { ...song.replayGain, ...existing?.replayGain, ...replayGain }
+            : existing?.replayGain ?? song.replayGain,
+        lyrics: existing?.lyrics || null,
+        lyricRaw: existing?.lyricRaw || null,
+        lyricPreferenceSource: existing?.lyricPreferenceSource || null,
+        coverUrl: existing?.coverUrl || null,
+    };
+
+    touchPrefetchCacheEntry(songKey, nextData);
+};
+
+/**
+ * Prefetch nearby songs based on current song and queue
+ */
+export const prefetchNearbySongs = async (
+    currentSong: SongResult,
+    queue: SongResult[],
+    audioQuality: AudioQualityPreference,
+    userId?: MediaId | null
+): Promise<void> => {
+    // Cancel any ongoing prefetch
+    if (currentPrefetchAbortController) {
+        currentPrefetchAbortController.abort();
+    }
+    currentPrefetchAbortController = new AbortController();
+    const signal = currentPrefetchAbortController.signal;
+
+    // Find current song index in queue
+    const currentSongKey = getPrefetchSongKey(currentSong);
+    const currentIndex = queue.findIndex(song => getPrefetchSongKey(song) === currentSongKey);
+
+    // Told before anything is asked for, so the analyser can drop work it has queued for tracks that
+    // are no longer either half of the next transition. This function is called on every track change
+    // and every queue change, which is exactly when that set moves - and analysis is serial, so a
+    // stale entry does not merely waste itself, it delays the track the listener just chose.
+    const nextSong = currentIndex >= 0 ? queue[currentIndex + 1] : undefined;
+    setAnalysisScope(nextSong ? [currentSong, nextSong] : [currentSong]);
+
+    if (currentIndex === -1) {
+        console.log('[Prefetch] Current song not in queue, skipping prefetch');
+        return;
+    }
+
+    // Determine songs to prefetch.
+    //
+    // Forwards first, and the immediate next track before anything else. These run strictly one
+    // after another, so whatever is first in this list is the only one guaranteed to be finished
+    // soon - and the next track is the one every transition is planned against, while the previous
+    // track only matters if the listener presses back. Fetching backwards first put a whole song's
+    // URL resolve, lyric fetch and auto-match in front of the analysis a blend was waiting on, and
+    // a track skipped through inside ten seconds reached its transition still unmeasured.
+    const songsToPrefetch: SongResult[] = [];
+
+    // Next songs
+    for (let i = 1; i <= PREFETCH_COUNT_NEXT; i++) {
+        const idx = currentIndex + i;
+        if (idx < queue.length) {
+            songsToPrefetch.push(queue[idx]);
+        }
+    }
+
+    // Previous songs
+    for (let i = 1; i <= PREFETCH_COUNT_PREV; i++) {
+        const idx = currentIndex - i;
+        if (idx >= 0) {

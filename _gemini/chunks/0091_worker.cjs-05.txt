@@ -1,0 +1,75 @@
+ * Every guard below used to answer a bare null. Loading failures are logged by `load`, and a finished run
+ * logs its duration, so the ONLY outcome that printed nothing was "the payload was not something I can
+ * run" - exactly the outcome a caller cannot see either, because both renderer modules read null as "this
+ * build has no models" and stop asking. Not hypothetical: the stem gesture ran zero times between
+ * shipping and being noticed, invisible for the whole of it.
+ */
+const decline = (kind, why) => {
+    console.warn(`[${kind}] declined: ${why}`);
+    return null;
+};
+
+const runBeatThis = async (chunks) => {
+    const session = await load('beat_this');
+    if (!session) return null;
+    if (!Array.isArray(chunks) || !chunks.length) return decline('beat-this', 'no spectrogram chunks in the request');
+
+    const ort = require('onnxruntime-node');
+    const beat = [];
+    const downbeat = [];
+    for (const chunk of chunks) {
+        const frames = Number(chunk?.frames);
+        const data = chunk?.data;
+        // The renderer is trusted, but a shape mismatch here is a native crash rather than an
+        // exception - so the one thing that would cause it is checked rather than assumed.
+        if (!Number.isInteger(frames) || frames <= 0 || frames > MAX_CHUNK_FRAMES) {
+            return decline('beat-this', `chunk of ${frames} frames, outside 1..${MAX_CHUNK_FRAMES}`);
+        }
+        if (!data || data.length !== frames * MEL_BANDS) {
+            return decline('beat-this', `chunk data is ${data?.length ?? 'missing'}, expected ${frames * MEL_BANDS}`);
+        }
+
+        const input = new ort.Tensor('float32', Float32Array.from(data), [1, frames, MEL_BANDS]);
+        const output = await session.run({ input_spectrogram: input });
+        // Copied out of the tensors: their buffers belong to the runtime and are not ours to send.
+        beat.push(new Float32Array(output.beat.data));
+        downbeat.push(new Float32Array(output.downbeat.data));
+    }
+    return { beat, downbeat };
+};
+
+// ---------------------------------------------------------------------------- htdemucs
+//
+// Raw stereo float at 44.1kHz in, three raw stereo stems out. Unlike beat_this, none of the work is
+// here: the whole separation - segmenting, the overlap-add window, the stem order, and the ONNX run
+// itself - lives in htdemucs_runner.py, spawned in the downloaded Python runtime. The reason is one
+// flag (enable_mem_reuse) that halves this graph's memory and is reachable only from Python; the full
+// story is at the top of htdemucs_runner.py and sidecar.cjs. This function is only the gate and the
+// spawn: check the runtime and the weights are on disk, hand the mix to the sidecar, pass the stems up.
+
+const MODEL_RATE = 44100;
+/**
+ * Longest window we will separate in one request.
+ *
+ * Forty seconds covers the longest overlap the planner can ask for (25s) plus the room either side
+ * a placement search needs. It is also the memory bound: the reply carries three stereo stems, so
+ * the renderer receives about 42MB per track, and two tracks are in flight during a transition.
+ */
+const MAX_SAMPLES = 40 * MODEL_RATE;
+
+/**
+ * What the sidecar needs, or the reason it cannot run. Both are optional downloads, and either one
+ * missing means the renderer reads the same null it reads for a build with no models - a crossfade
+ * cue - so this is a decline, logged, rather than an error.
+ */
+const htdemucsPaths = () => {
+    const pythonExe = resolveRuntime(MODEL_DIRS);
+    if (!pythonExe) return decline('htdemucs', `no Python runtime in ${MODEL_DIRS.join(', ') || '(no directories)'}`);
+    const modelPath = resolveModelFile(MODEL_DIRS, 'htdemucs');
+    if (!modelPath) return decline('htdemucs', `no weights in ${MODEL_DIRS.join(', ') || '(no directories)'}`);
+    return { pythonExe, script: sidecar.RUNNER_SCRIPT, modelPath };
+};
+
+const runHtdemucs = async (request) => {
+    const left = request?.left;
+    const right = request?.right;

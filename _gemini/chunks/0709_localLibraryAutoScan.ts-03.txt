@@ -1,0 +1,109 @@
+ * Recursive observation is not available on every platform and filesystem, and a root-level watch
+ * still catches files dropped straight into the folder.
+ */
+const attachWatch = async (
+    rootFolderName: string,
+    handle: FileSystemDirectoryHandle,
+): Promise<LocalLibraryAutoScanRootState> => {
+    const FileSystemObserverCtor = getFileSystemObserverConstructor();
+    if (!FileSystemObserverCtor) {
+        return { rootFolderName, watching: false, recursive: false, skipReason: 'unsupported', error: null };
+    }
+
+    const observer = new FileSystemObserverCtor(records => handleRecords(rootFolderName, records));
+    const register = async (recursive: boolean) => {
+        await observer.observe(handle, { recursive });
+        watches.set(rootFolderName, {
+            rootFolderName,
+            handle,
+            observer,
+            recursive,
+            pendingCount: 0,
+            quietTimer: null,
+            maxTimer: null,
+        });
+    };
+
+    try {
+        await register(true);
+        return { rootFolderName, watching: true, recursive: true, skipReason: null, error: null };
+    } catch (recursiveError) {
+        try {
+            await register(false);
+            console.warn(
+                `[LocalLibraryWatch] Recursive observation unavailable for "${rootFolderName}", watching the root only:`,
+                recursiveError,
+            );
+            return { rootFolderName, watching: true, recursive: false, skipReason: null, error: null };
+        } catch (error) {
+            try {
+                observer.disconnect();
+            } catch {
+                // An observer that never attached has nothing to release.
+            }
+            return {
+                rootFolderName,
+                watching: false,
+                recursive: false,
+                skipReason: 'error',
+                error: (error as Error)?.message || 'observe-failed',
+            };
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Root refresh
+// ---------------------------------------------------------------------------
+
+let refreshInFlight: Promise<void> | null = null;
+let refreshQueued = false;
+let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+/** Mount count for the runtime; see startLocalLibraryAutoScan. Zero means nothing should be observed. */
+let startCount = 0;
+
+const runRefresh = async (): Promise<void> => {
+    // A refresh already in flight when the runtime was torn down must not re-attach observers.
+    if (startCount === 0) {
+        detachAllWatches();
+        return;
+    }
+
+    if (!isLocalLibraryAutoScanSupported()) {
+        detachAllWatches();
+        patchState({ supported: false, roots: [], attaching: false });
+        return;
+    }
+
+    if (!state.enabled) {
+        detachAllWatches();
+        patchState({ supported: true, roots: [], attaching: false });
+        return;
+    }
+
+    patchState({ supported: true, attaching: true });
+
+    try {
+        const dirHandles = await getDirHandles();
+        const rootFolderNames = Object.keys(dirHandles).sort((a, b) => a.localeCompare(b));
+
+        for (const rootFolderName of [...watches.keys()]) {
+            if (!(rootFolderName in dirHandles)) detachWatch(rootFolderName);
+        }
+
+        const roots: LocalLibraryAutoScanRootState[] = [];
+        for (const rootFolderName of rootFolderNames) {
+            // Attaching is awaited per root, so the runtime can be torn down mid-loop.
+            if (startCount === 0) {
+                detachAllWatches();
+                patchState({ roots: [], attaching: false });
+                return;
+            }
+
+            const handle = dirHandles[rootFolderName];
+            const existing = watches.get(rootFolderName);
+            if (existing && existing.handle === handle) {
+                roots.push({
+                    rootFolderName,
+                    watching: true,
+                    recursive: existing.recursive,

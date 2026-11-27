@@ -1,0 +1,81 @@
+    for (const n of nodes) { if (n.id === id) return n; const c = findNode(id, n.children); if (c) return c; }
+    return null;
+}
+function toggleSelection(keys, on) {
+    keys.forEach(k => on ? state.selected.add(k) : state.selected.delete(k));
+    syncLocalMode();
+}
+// 首页「本地」：有选择或有过滤时是有限拼贴（以当前缝为中心），否则无限
+function syncLocalMode() {
+    const layer = cur();
+    if (layer.kind !== 'home' || layer.tab !== 'local') return;
+    const wantFinite = isBatchMode(layer) || !!layer.query;
+    if (wantFinite && layer.mode !== 'finite') {
+        layer.mode = 'finite';
+        layer.rankFrom = null; layer.startKey = null;
+        layer.anchor = { x: seamWorldX(), y: state.cam.y };
+        layer.order = computeOrder(layer.anchor, layer.items.length, layer.seamTarget, layer);
+        layer.positions = null;
+        assignFinite(layer);
+        flipWall(layer.anchor);
+        settleCamera();
+    } else if (wantFinite) {
+        assignFinite(layer);
+        flipWall(layer.anchor);
+        settleCamera();
+    } else if (layer.mode === 'finite') {
+        layer.mode = 'infinite';
+        flipWall({ x: seamWorldX(), y: state.cam.y });
+    }
+    refreshMarks();
+    renderPanelBody();
+    renderSeamMeta();
+}
+// 选中文件夹展开成曲目（去重：「全部歌曲」和具体文件夹可能同时选中）
+function selectedTracks() {
+    const seen = new Set(), out = [];
+    for (const f of localFolders) if (state.selected.has(f.key)) for (const t of f.tracks) if (!seen.has(t.key)) { seen.add(t.key); out.push(t); }
+    return out;
+}
+function selectionAction(a) {
+    const keys = selectedTracks().map(t => t.key);
+    const toast = msg => { const el = $('pnlToast'); if (el) el.textContent = msg; };
+    if (a === 'sel-clear') { state.selected.clear(); syncLocalMode(); return; }
+    if (a === 'sel-play') { const first = localTracks.find(t => t.key === keys[0]); state.queue = selectedTracks(); if (first) { state.nowKey = first.key; refreshMarks(); updateChrome(); } toast(`已播放 ${keys.length} 首`); return; }
+    if (a === 'sel-enqueue') { state.queue = [...state.queue, ...selectedTracks()]; toast(`已加入队列 ${keys.length} 首`); return; }
+    if (a === 'sel-playlist') { toast(`（原型）已用 ${keys.length} 首新建歌单`); return; }
+    if (a === 'sel-remove') { toast(`（原型）已从曲库移除 ${keys.length} 首`); return; }
+}
+// 列表与墙的联动标记：is-linked = 列表悬停的条目，is-selected = 多选中的本地曲目，is-playing = 正在播放
+let linkedKey = null;
+function refreshMarks() {
+    stage.classList.toggle('batch-mode', isBatchMode());
+    for (const rec of tiles.values()) {
+        const k = rec.item && rec.item.key;
+        for (const el of [rec.elL, rec.elR]) {
+            el.classList.toggle('is-linked', !!k && k === linkedKey);
+            el.classList.toggle('is-selected', !!k && state.selected.has(k));
+            el.classList.toggle('is-playing', !!k && k === state.nowKey);
+            el.classList.toggle('is-kbfocus', rec.slot.key === kbKey);
+        }
+    }
+}
+// 列表行 → 墙：相机飞到「离缝最近」的那一份（无限态有很多份）；同时尽量让缝留在屏内，避免面板被挤出屏收起
+function locateItem(key) {
+    const layer = cur(), s = state.scale, line = seamLineX();
+    const a = layer.anchor || { x: state.cam.x, y: state.cam.y };
+    let best = null;
+    const abx = Math.floor(a.x / BW), aby = Math.floor(state.cam.y / BH);
+    for (let bx = abx - 4; bx <= abx + 4; bx++) for (let by = aby - 4; by <= aby + 4; by++) {
+        for (const slot of getBlock(bx, by)) {
+            const it = contentFor(slot);
+            if (!it || it.key !== key) continue;
+            const d = Math.abs(slot.cx - a.x) + Math.abs(slot.cy - state.cam.y) * .6;
+            if (!best || d < best.d) best = { slot, d };
+        }
+    }
+    if (!best) return;
+    const slot = best.slot, w = seamGeom().w || layer.seamTarget, need = w / 2 + SEAM_EDGE, pad = 40;
+    const [offL, offR] = halfOffsets(), off = slot.cx < a.x ? offL : offR;
+    // 相机 x 的两个可行区间：缝完整在屏内 / 磁贴中心在屏内（避开安全边距），取交集里离当前最近的值
+    const seamLo = a.x - (state.vw - need - line) / s, seamHi = a.x + (line - need) / s;

@@ -1,0 +1,84 @@
+    const report = deps.reportError ?? ((message: string, error: unknown) => console.error(message, error));
+
+    const commit = (patch: Partial<Omit<LibraryArtistSnapshot, 'key' | 'hint'>>, hint: LibraryArtistUpdateHint = 'urgent') => {
+        snapshot = { ...snapshot, ...patch, hint };
+        listeners.forEach(listener => listener());
+    };
+
+    /** 领一张新票；之前的票全部作废。 */
+    const take = () => ++generation;
+    const isCurrent = (ticket: number) => !disposed && ticket === generation;
+
+    // 在线专辑从 startOffset 往后翻页；每页之后验票，失败记下失败的 offset。
+    const syncAlbums = async (ticket: number, startOffset: number) => {
+        commit({ albumSync: { state: 'syncing', offset: startOffset } });
+        for (let offset = startOffset; offset < ARTIST_ALBUM_OFFSET_CAP; offset += ARTIST_ALBUM_PAGE_SIZE) {
+            let page: ProviderPage<ProviderCollection>;
+            try {
+                page = await deps.getArtistAlbums(descriptor, { limit: ARTIST_ALBUM_PAGE_SIZE, offset });
+            } catch (error) {
+                if (!isCurrent(ticket)) return;
+                report('[ArtistResource] Failed to progressively load albums', error);
+                commit({ albumSync: { state: 'interrupted', offset, reason: 'failed' } });
+                return;
+            }
+            if (!isCurrent(ticket)) return;
+            const items = page?.items || [];
+            const nextOffset = offset + ARTIST_ALBUM_PAGE_SIZE;
+            const done = !page?.hasMore || items.length === 0 || nextOffset >= ARTIST_ALBUM_OFFSET_CAP;
+            const albumSync: LibraryArtistAlbumSync = done ? { state: 'none' } : { state: 'syncing', offset: nextOffset };
+            commit({ albums: appendArtistAlbums(snapshot.albums, items.map(toOnlineArtistAlbum)), albumSync }, 'background');
+            if (done) return;
+            await deps.wait(ARTIST_ALBUM_PAGE_GAP_MS);
+            if (!isCurrent(ticket)) return;
+        }
+    };
+
+    const loadOnline = async (ticket: number) => {
+        let detail: ProviderCollection | null;
+        let songsPage: ProviderPage<SongResult>;
+        try {
+            [detail, songsPage] = await Promise.all([
+                deps.getArtistDetail(descriptor),
+                deps.getArtistSongs(descriptor, { limit: ARTIST_TOP_SONG_LIMIT, offset: 0 }),
+            ]);
+        } catch (error) {
+            if (!isCurrent(ticket)) return;
+            report('[ArtistResource] Failed to load artist', error);
+            commit({ status: 'error', error: 'load-failed' });
+            return;
+        }
+        if (!isCurrent(ticket)) return;
+        commit({
+            status: 'ready',
+            detail: detail ? mapOnlineArtistDetail(detail) : null,
+            topSongs: (songsPage?.items || []).slice(0, ARTIST_TOP_SONG_LIMIT),
+        });
+        await syncAlbums(ticket, 0);
+    };
+
+    const loadNavidrome = async (ticket: number) => {
+        const navidrome = deps.connectNavidrome();
+        if (!navidrome) {
+            commit({ status: 'error', error: 'source-unavailable' });
+            return;
+        }
+        try {
+            const artist = await navidrome.getArtist(String(descriptor.id));
+            if (!isCurrent(ticket)) return;
+            if (!artist) {
+                commit({ status: 'error', error: 'load-failed' });
+                return;
+            }
+            const mapped = mapNavidromeArtist(artist, {
+                fallbackName: descriptor.name,
+                coverArtUrl: navidrome.coverArtUrl,
+                t: deps.t,
+            });
+            const albumDetails = await Promise.all(mapped.topSongAlbumIds.map(albumId => navidrome.getAlbum(albumId)));
+            if (!isCurrent(ticket)) return;
+            const topSongs = albumDetails
+                .flatMap(album => album?.song || [])
+                .map(song => navidrome.toSong(song))
+                .slice(0, ARTIST_TOP_SONG_LIMIT);
+            commit({ status: 'ready', detail: mapped.detail, albums: mapped.albums, topSongs });

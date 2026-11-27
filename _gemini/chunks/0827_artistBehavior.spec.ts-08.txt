@@ -1,0 +1,70 @@
+            expect(await page.evaluate(id => window.__libraryProbe!.openArtistAlbum(id), beta.id)).toBe(true);
+            await expect.poll(() => stack(page)).toEqual([LOCAL_ARTIST_NAME, 'Beta Album']);
+            expect(await topDescriptor(page)).toMatchObject({ source: 'local', type: 'album', id: beta.id, entityId: beta.id });
+            await expect.poll(() => scopeCount(page)).toBe(4);
+
+            await back(page);
+            await waitForArtist(page, LOCAL_ALBUM_NAMES.length);
+        });
+    });
+
+    // P4.2：歌手页的筛选词与「看到哪一项」在浏览会话里（键是宿主那一层的 collectionKey），动作经 artist surface 发布到
+    // 命令面板（core 能力 ∩ suite 声明）。
+    test.describe(`[${suite}] artist session and command surface`, () => {
+        test('the filter lives in the browse session: an album opened and closed comes back filtered', async ({ mount, page }) => {
+            await mountProbe(mount, page, suite);
+            await openArtist(page, 'artist-main');
+            await waitForArtist(page, main.albumCount);
+            expect(await setQuery(page, 'cedar')).toBe(true);
+            const filtered = artistAlbumIdsMatching(main, 'cedar');
+            await expect.poll(async () => (await artist(page))?.albumIds).toEqual(filtered);
+
+            expect(await page.evaluate(id => window.__libraryProbe!.openArtistAlbum(id), filtered[0])).toBe(true);
+            await expect.poll(() => stack(page)).toHaveLength(2);
+            await back(page);
+            await expect.poll(() => stack(page)).toEqual([main.name]);
+            await expect.poll(async () => (await artist(page))?.albumIds).toEqual(filtered);
+            expect((await artist(page))!.query).toBe('cedar');
+            await expect.poll(() => getQuery(page)).toBe('cedar');
+        });
+
+        test('browser back keeps the session', async ({ mount, page }) => {
+            await mountProbe(mount, page, suite);
+            await openArtist(page, 'artist-main');
+            await waitForArtist(page, main.albumCount);
+            expect(await setQuery(page, 'cedar')).toBe(true);
+            await expect.poll(async () => (await artist(page))?.query).toBe('cedar');
+
+            await back(page);
+            await expect(artistLayer(page)).toHaveCount(0);
+            await openArtist(page, 'artist-main');
+            await expect.poll(async () => (await artist(page))?.query).toBe('cedar');
+            await expect.poll(async () => (await artist(page))?.albumIds).toEqual(artistAlbumIdsMatching(main, 'cedar'));
+        });
+
+        // P4.5：返回按钮 = 完成，由宿主执行（清会话、每套 suite 忘掉布局记录），两套 suite 同一个含义。
+        test('the back button clears the session', async ({ mount, page }) => {
+            await mountProbe(mount, page, suite);
+            await openArtist(page, 'artist-main');
+            await waitForArtist(page, main.albumCount);
+            expect(await setQuery(page, 'cedar')).toBe(true);
+            await expect.poll(async () => (await artist(page))?.query).toBe('cedar');
+            if (suite === 'tui') await pressOnPage(page, 'ArrowDown');
+
+            // 返回按钮（网格：页头最左边那个；TUI：状态栏的 [← Back]）表示看完了：筛选与焦点随会话一起清掉。
+            await pressArtistBackButton(page, suite);
+            await expect(artistLayer(page)).toHaveCount(0);
+            expect(await page.evaluate(key => window.__libraryProbe!.browseSession(key), mainSessionKey)).toBeNull();
+            await openArtist(page, 'artist-main');
+            await waitForArtist(page, main.albumCount);
+            expect((await artist(page))!.query).toBe('');
+            expect((await artist(page))!.albumIds).toEqual(artistAlbumIds(main));
+        });
+
+        // Escape 阶梯的最后一步是「离开但保留」：会话里的焦点还在，回来时回到那一项（筛选在阶梯里先被撤掉）。
+        test('Escape keeps the session', async ({ mount, page }) => {
+            await mountProbe(mount, page, suite);
+            await openArtist(page, 'artist-main');
+            await waitForArtist(page, main.albumCount);
+            await playFocusedTopSong(page, suite);
+            await expect.poll(() => calls(page, 'playSong')).toHaveLength(1);

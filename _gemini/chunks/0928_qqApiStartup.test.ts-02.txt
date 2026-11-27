@@ -1,0 +1,110 @@
+        // The package has already been required at this point; without an explicit wait the caller
+        // would have reported "running" here, before the port was bound.
+        await Promise.resolve();
+        expect(settled).toBe(false);
+        expect(server.listening).toBe(false);
+
+        server.bind();
+        await expect(pending).resolves.toMatchObject({ port: 45123 });
+        expect(settled).toBe(true);
+    });
+
+    it('accepts a package that is already listening by the time it returns', async () => {
+        const server = new FakeServer();
+        server.listening = true;
+
+        await expect(startQqApi({
+            port: 45123,
+            loadModule: () => ({ server }),
+            env: {},
+        })).resolves.toMatchObject({ port: 45123 });
+    });
+
+    it('rejects when the port turns out to be taken after the package loads', async () => {
+        const server = new FakeServer();
+
+        const pending = startQqApi({
+            port: 45123,
+            loadModule: () => ({ server }),
+            env: {},
+        });
+
+        server.failToBind(new Error('listen EADDRINUSE: address already in use :::45123'));
+
+        await expect(pending).rejects.toThrow('EADDRINUSE');
+    });
+
+    it('keeps post-bind socket errors from becoming unhandled', async () => {
+        const server = new FakeServer();
+        const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+        await startQqApi({
+            port: 45123,
+            loadModule: moduleThatBinds(server),
+            env: {},
+        });
+
+        // An EventEmitter with no 'error' listener rethrows; this must not take the main process down.
+        expect(() => server.emit('error', new Error('socket hang up'))).not.toThrow();
+        expect(consoleError).toHaveBeenCalled();
+        consoleError.mockRestore();
+    });
+
+    it('closes the server through the returned handle', async () => {
+        const server = new FakeServer();
+
+        const handle = await startQqApi({
+            port: 45123,
+            loadModule: moduleThatBinds(server),
+            env: {},
+        });
+
+        await handle.close();
+        expect(server.closeCalls).toBe(1);
+        expect(server.listening).toBe(false);
+
+        // Closing twice is a no-op rather than an error: quit paths may run more than once.
+        await handle.close();
+        expect(server.closeCalls).toBe(1);
+    });
+
+    it('rejects when the package exposes no server handle', async () => {
+        await expect(startQqApi({
+            port: 45123,
+            loadModule: () => ({}),
+            env: {},
+        })).rejects.toThrow(/did not expose an HTTP server/);
+    });
+
+    it('restores the main process environment afterwards', async () => {
+        const env: Record<string, string | undefined> = { PORT: '3000', NODE_ENV: 'production' };
+        const server = new FakeServer();
+
+        await startQqApi({
+            port: 45123,
+            stateFilePath: '/tmp/qq/qq-device.json',
+            loadModule: moduleThatBinds(server),
+            env,
+        });
+
+        expect(env.PORT).toBe('3000');
+        expect(env.NODE_ENV).toBe('production');
+        expect(env.QQ_AUTH_STATE_PATH).toBeUndefined();
+        expect(env.QQ_DISABLE_UPDATE_CHECK).toBeUndefined();
+    });
+
+    it('restores the environment even when the package throws', async () => {
+        const env: Record<string, string | undefined> = { PORT: '3000' };
+
+        await expect(startQqApi({
+            port: 45123,
+            loadModule: () => { throw new Error('listen EADDRINUSE'); },
+            env,
+        })).rejects.toThrow('listen EADDRINUSE');
+
+        expect(env.PORT).toBe('3000');
+        expect(env.AUTO_OPEN_EXPLORER).toBeUndefined();
+    });
+
+    // A build shipped without the dependency can never recover, so the caller reports it as
+    // 'unavailable'; a runtime failure must not be flattened into that same message.

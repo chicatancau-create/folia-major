@@ -1,0 +1,102 @@
+import { OnlineProviderError } from '../../types/onlineMusic';
+import { readProviderSessionValue, removeProviderSessionValue, writeProviderSessionValue } from './providerStorage';
+
+// src/services/onlineMusic/qqTransport.ts
+
+export const QQ_OPERATIONS = [
+    'login_qr_key', 'login_qr_create', 'login_qr_check', 'login_qr_cancel', 'login_status', 'logout',
+    'login_channels',
+    'user_detail', 'user_playlist', 'user_albums', 'user_liked_songs', 'user_playlist_detail',
+    'music_play', 'song_list_detail', 'song_info',
+    'album_info', 'artist_albums', 'artist_songs',
+] as const;
+
+export type QqOperation = typeof QQ_OPERATIONS[number];
+export type QqParams = Record<string, string | number | boolean | undefined>;
+
+const ENDPOINTS: Record<QqOperation, string> = {
+    login_qr_key: '/login/qr/key',
+    login_qr_create: '/login/qr/create',
+    login_qr_check: '/login/qr/check',
+    login_qr_cancel: '/login/qr/cancel',
+    login_status: '/login/status',
+    logout: '/logout',
+    // 只有 3.0.0 之后的后端有这条路由，旧后端回 404，调用方要把它当成「没有声明」而不是错误。
+    login_channels: '/login/channels',
+    user_detail: '/user/detail',
+    user_playlist: '/user/playlist',
+    user_albums: '/user/albums',
+    user_liked_songs: '/user/liked-songs',
+    // 带凭据地读登录用户自己的歌单。匿名的 `song_list_detail` 读不了不公开的歌单，这条可以。
+    // 与 `login_channels` 同样的处境：旧后端没有这条路由，回 404，调用方要当成「没有声明」。
+    user_playlist_detail: '/user/playlist-detail',
+    music_play: '/getMusicPlay',
+    song_list_detail: '/getSongListDetail',
+    song_info: '/getSongInfo',
+    // 曲库端点用领域语汇命名，与 provider 的 getAlbum* / getArtist* 一一对应，不沿用上游的 singer_* 路径名。
+    // 上游这三条路由虽然声明了路径参数，但 controller 只读 ctx.query，所以一律走 query string。
+    album_info: '/getAlbumInfo',
+    artist_albums: '/getSingerAlbum',
+    artist_songs: '/getSingerHotsong',
+};
+
+// qq-music-api translates the native QR states into the Netease codes; 803 is the only one carrying a session.
+const QR_CONFIRMED_CODE = 803;
+
+const getWebApiBase = (): string => {
+    const viteValue = typeof import.meta !== 'undefined' && import.meta.env?.MODE !== 'test'
+        ? String((import.meta as ImportMeta & { env?: Record<string, string> }).env?.VITE_QQ_API_BASE || '')
+        : '';
+    const processValue = typeof process !== 'undefined'
+        ? String(process.env?.VITE_QQ_API_BASE || '')
+        : '';
+    const value = viteValue || processValue;
+    return value.trim().replace(/\/$/, '');
+};
+
+// Electron embeds qq-music-api and starts it on a free port, so the base is only known at runtime.
+const getElectronQqPortReader = (): (() => Promise<number | null>) | null => {
+    if (typeof window === 'undefined') return null;
+    const reader = window.electron?.getQqPort;
+    return typeof reader === 'function' ? () => reader() : null;
+};
+
+let electronApiBase: string | null = null;
+
+export const resetQqTransportRuntimeCache = (): void => {
+    electronApiBase = null;
+};
+
+// 内嵌后端没在监听时，把主进程报的状态与故障原因带进错误：时间线里直接能看到它为什么没起来。
+const describeEmbeddedStatus = async (): Promise<string> => {
+    try {
+        const status = await window.electron?.getQqApiStatus?.();
+        return status ? ` (status ${status.status}${status.error ? `: ${status.error}` : ''})` : '';
+    } catch {
+        return '';
+    }
+};
+
+const resolveApiBase = async (): Promise<string> => {
+    const readPort = getElectronQqPortReader();
+    if (readPort) {
+        if (electronApiBase) return electronApiBase;
+        const port = await readPort();
+        if (!port) {
+            // 内嵌后端可能还在启动或刚崩溃重启，持久与否证实不了，所以不写 transient。
+            throw new OnlineProviderError(
+                'unavailable',
+                `Embedded QQMusicApi is not running${await describeEmbeddedStatus()}`,
+                'qq',
+                undefined,
+                undefined,
+                undefined,
+                { stage: 'backend' },
+            );
+        }
+        electronApiBase = `http://127.0.0.1:${port}`;
+        return electronApiBase;
+    }
+
+    const base = getWebApiBase();
+    if (!base) {

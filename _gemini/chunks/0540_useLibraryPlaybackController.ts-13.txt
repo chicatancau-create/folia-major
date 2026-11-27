@@ -1,0 +1,82 @@
+        const updatedLocalSong = { ...localData, lyricsSource: source };
+        try {
+            const { saveLocalSong } = await import('../services/db');
+            await saveLocalSong(updatedLocalSong);
+
+            const resolvedLyrics = await resolveLocalSongLyrics(
+                updatedLocalSong,
+                useLyricSettingsStore.getState().localLyricsPriority,
+            );
+
+            setLyrics(resolvedLyrics.lyrics);
+            setActiveLocalLyricsSource(resolvedLyrics.source);
+            setCurrentLineIndex(-1);
+            setCurrentSong(prev => {
+                if (!prev || !isSamePlaybackSong(prev, currentSong)) return prev;
+                // 显式来源下 isPureMusic 只在选 online 时取在线判定（与 buildUnifiedLocalSong 一致），
+                // 否则之后一次无关的 onRefreshLocalSongs 会把它当成纯音乐标记的切换。
+                return { ...prev, isPureMusic: source === 'online' ? Boolean(updatedLocalSong.matchedIsPureMusic) : false };
+            });
+            await loadLocalSongs();
+            setStatusMsg({ type: 'success', text: t('status.lyricsSourceSwitched')});
+        } catch (error) {
+            console.error('Failed to save lyrics source', error);
+            setStatusMsg({ type: 'error', text: 'Failed to save lyrics source' });
+        }
+    }, [currentSong, loadLocalSongs, resolveLatestLocalSongRecord, setCurrentLineIndex, setCurrentSong, setLyrics, setStatusMsg]);
+
+    const handleManualMatchOnline = useCallback(() => {
+        setIsPanelOpen(false);
+        if (currentSong && (currentSong as SongResult & { isNavidrome?: boolean; }).isNavidrome) {
+            setShowNaviLyricMatchModal(true);
+            return;
+        }
+        if (isLocalPlaybackSong(currentSong)) {
+            setShowLyricMatchModal(true);
+        }
+    }, [currentSong, setIsPanelOpen]);
+
+    const handleMatchOnlineLyrics = useCallback(() => {
+        if (!currentSong || isStagePlaybackSong(currentSong) || isLocalPlaybackSong(currentSong) || isNavidromePlaybackSong(currentSong)) {
+            return;
+        }
+
+        setIsPanelOpen(false);
+        setShowOnlineLyricMatchModal(true);
+    }, [currentSong, setIsPanelOpen]);
+
+    const handleLyricMatchComplete = useCallback(async () => {
+        setShowLyricMatchModal(false);
+        if (!isLocalPlaybackSong(currentSong)) return;
+
+        await loadLocalSongs();
+        const updatedList = await getLocalSongs();
+        const found = updatedList.find(song => song.id === currentSong.localRef.songId);
+        if (found) {
+            await onPlayLocalSong(found, localSongs, { unifiedQueue: playQueue });
+            setStatusMsg({ type: 'success', text: t('status.matchSuccessful') || 'Match successful' });
+        }
+    }, [currentSong, loadLocalSongs, localSongs, onPlayLocalSong, playQueue, setStatusMsg]);
+
+    // 播放页的匹配窗口里切换了纯音乐标记：关窗、刷新记录与当前歌词（onRefreshLocalSongs 就地换），不重新播放。
+    const handleLyricMatchPureMusicMarkChanged = useCallback(async (marked: boolean) => {
+        setShowLyricMatchModal(false);
+        await onRefreshLocalSongs();
+        setStatusMsg({ type: 'success', text: t(marked ? 'status.markedPureMusic' : 'status.unmarkedPureMusic') });
+    }, [onRefreshLocalSongs, setStatusMsg]);
+
+    // 命令面板：切换当前本地歌曲的纯音乐标记。
+    const handleToggleCurrentSongPureMusicMark = useCallback(async (): Promise<boolean> => {
+        if (!isLocalPlaybackSong(currentSong)) return false;
+        const localData = await resolveLatestLocalSongRecord(currentSong);
+        if (!localData) return false;
+        const marked = !localData.markedPureMusic;
+        try {
+            await setLocalSongPureMusicMark(localData.id, marked);
+            await onRefreshLocalSongs();
+            setStatusMsg({ type: 'success', text: t(marked ? 'status.markedPureMusic' : 'status.unmarkedPureMusic') });
+            return true;
+        } catch (error) {
+            console.error('Failed to toggle the instrumental mark', error);
+            setStatusMsg({ type: 'error', text: t('localMusic.pureMusicMarkFailed') });
+            return false;

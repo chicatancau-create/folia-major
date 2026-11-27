@@ -1,0 +1,63 @@
+import { expect, test, type Page } from '@playwright/test';
+import { installBaseState, localImportFixture, mockNeteaseApi, openApp } from './helpers/appFixtures';
+import { waitForAppMounted } from '../helpers/appState';
+
+// test/ui/libraryNavigation.spec.ts
+// 真实应用里集合的入口与返回（P4.0 基线）：搜索结果、播放器面板的封面页、集合里嵌套打开，以及浏览器后退与刷新。
+// 行为探针只挂宿主，覆盖不到这一层——真实的 useAppNavigation（history state、hash）、搜索 / 播放器来源的返回落点。
+//
+// 数据是导入的本地曲库（一首「Test Artist - Midnight Train」，专辑「Fixture Album」）：不出网，歌手 / 专辑都有本地实体。
+// P4.5 起「完成」语义由宿主统一：返回按钮 = 完成（清会话），浏览器后退 = 离开但保留（文件末尾两套 suite 各一条）；
+// 浏览器后退也跑 suite 的 beforeBack（网格的反向移形换影，单独一条打开转场来看）。
+// B11 起 bravais 也在这里：它的换层由 stage 观察导航深度驱动，根节点的 data-bravais-shift(-seq) 记下每次换层的种类，
+// 用它数「每次返回只翻一次」（应用内返回、浏览器后退、N1 折回、面包屑跳层），以及从搜索页 / 播放页打开集合时的
+// 整墙入场（enter）与回到来源时的整墙出场（exit）。
+
+const collectionLayer = (page: Page) => page.locator('[data-library-renderer]');
+const grid = (page: Page) => page.locator('[data-library-renderer="grid"]');
+const tui = (page: Page) => page.locator('[data-library-renderer="tui"]');
+const gridBack = (page: Page) => grid(page).locator('button').filter({ has: page.locator('svg.lucide-chevron-left') }).first();
+const bravais = (page: Page) => page.locator('[data-library-renderer="bravais"]');
+const bravaisStage = (page: Page) => page.locator('[data-library-stage="bravais"]');
+/** 缝里的 ‹（完成：onDone）。 */
+const bravaisBack = (page: Page) => bravaisStage(page).locator('[data-bravais-seam-action="back"]').first();
+const crumb = (page: Page, kind: string) => bravaisStage(page).locator(`[data-bravais-crumb="${kind}"]`);
+/** 等墙上的翻牌放完。 */
+const waitForWall = (page: Page) => expect(page.locator('[data-library-stage="bravais"][data-bravais-settling]')).toHaveCount(0);
+/**
+ * 从现在起记下 bravais stage 每一次换层的种类（push / back / replace / enter / exit / first）。stage 可能卸载再挂载
+ * （去播放页再回来），所以盯整个文档，按「哪个根节点 + 序号」认新的一次。
+ */
+const watchShifts = (page: Page) => page.evaluate(() => {
+    const record: string[] = [];
+    const flag = window as unknown as { __bravaisShifts?: string[] };
+    flag.__bravaisShifts = record;
+    let lastRoot: Element | null = document.querySelector('[data-library-stage="bravais"]');
+    let lastSeq = lastRoot?.getAttribute('data-bravais-shift-seq') ?? null;
+    new MutationObserver(() => {
+        const root = document.querySelector('[data-library-stage="bravais"]');
+        const seq = root?.getAttribute('data-bravais-shift-seq') ?? null;
+        if (!root || seq === null || (root === lastRoot && seq === lastSeq)) return;
+        lastRoot = root;
+        lastSeq = seq;
+        record.push(root.getAttribute('data-bravais-shift') ?? '');
+    }).observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-bravais-shift-seq'] });
+});
+const shifts = (page: Page) => page.evaluate(() => (window as unknown as { __bravaisShifts?: string[] }).__bravaisShifts ?? []);
+const historyState = (page: Page) => page.evaluate(() => ({
+    hash: window.location.hash,
+    view: (window.history.state as { view?: string } | null)?.view ?? null,
+    stack: ((window.history.state as { collection?: { stack: Array<{ name: string }> } | null } | null)?.collection?.stack ?? [])
+        .map(entry => entry.name),
+    origin: (window.history.state as { collection?: { origin?: string } | null } | null)?.collection?.origin ?? null,
+}));
+const searchResult = (page: Page) => page.getByRole('button', { name: 'Play track' });
+/** 命令面板筛选框背后的同一个端口（当前可交互的集合层注册的那个）：读 / 写浏览会话里的筛选词。 */
+const readQuery = (page: Page) => page.evaluate(async () => {
+    const modulePath = '/src/stores/useAppViewStore.ts';
+    const { useAppViewStore } = await import(/* @vite-ignore */ modulePath);
+    return (useAppViewStore.getState().commandFilter?.getQuery() ?? null) as string | null;
+});
+const setQuery = (page: Page, query: string) => page.evaluate(async value => {
+    const modulePath = '/src/stores/useAppViewStore.ts';
+    const { useAppViewStore } = await import(/* @vite-ignore */ modulePath);

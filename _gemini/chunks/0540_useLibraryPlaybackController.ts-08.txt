@@ -1,0 +1,87 @@
+                const touchedSongIds: string[] = [];
+                for (const nearbySong of nearbySongs) {
+                    if (await prewarmLocalSongMetadata(nearbySong)) touchedSongIds.push(nearbySong.id);
+                }
+                // 预热结果必须回到 localSongs：队列与预热都从这里取记录，拿到旧快照就会重新提取封面、重新联网匹配。
+                // 等三首都做完才回写，此时才从库里读：每首做完就读的话，等后面几首联网匹配的这几秒里，
+                // 用户的改动或切到这首后的匹配写回会被这份更早的读覆盖回去。攒齐一次性回写，曲库视图只重算一次。
+                const records = await Promise.all(touchedSongIds.map(songId => getLocalSong(songId)));
+                patchLocalSongsInState(records.filter((record): record is LocalSong => Boolean(record)));
+            })();
+        }, 1000);
+    }, [patchLocalSongsInState, prewarmLocalSongMetadata]);
+
+    const onPlayLocalSong = useCallback(async (localSong: LocalSong, queue: LocalSong[] = [], options: PlaybackNavigationOptions = {}) => {
+        interruptStagePlaybackForMainTransition();
+
+        const blobUrl = await getAudioFromLocalSong(localSong);
+        if (!blobUrl) {
+            setStatusMsg({ type: 'error', text: t('status.localFileAccessError') || '' });
+            return;
+        }
+
+        const preparedLocalSong = await ensureLocalSongCoverAsset(localSong);
+        const initialMeta = await resolveLocalMetadataUI(preparedLocalSong, null);
+        const initialSongKey = getPlaybackSongKey(initialMeta.unifiedSong);
+        const recoveredRepresentation = getPlaybackRepresentationForRevision(
+            initialSongKey,
+            buildLocalSourceRevision(preparedLocalSong),
+        );
+        const playbackUrl = recoveredRepresentation?.url ?? blobUrl;
+
+        // Handed over, not revoked here: a blend is still playing the song this replaces on the
+        // other deck, and a revoked URL is a deck that can no longer be seeked. See `retireBlobUrl`.
+        retireBlobUrl(blobUrlRef.current);
+        blobUrlRef.current = recoveredRepresentation ? null : blobUrl;
+        if (recoveredRepresentation) {
+            retireBlobUrl(blobUrl);
+            retireBlobUrl(null);
+        }
+
+        shouldAutoPlayRef.current = true;
+        currentSongRef.current = initialSongKey;
+        setLyrics(initialMeta.lyrics);
+        setActiveLocalLyricsSource(initialMeta.lyricsSource);
+        setCurrentLineIndex(-1);
+        currentTime.set(0);
+        setCurrentSong(initialMeta.unifiedSong);
+        setAudioSrc(playbackUrl);
+
+        if (initialMeta.coverUrl) {
+            loadCachedOrFetchCover(`cover_local_${preparedLocalSong.id}`, initialMeta.coverUrl).then((resolvedCoverUrl) => {
+                if (currentSongRef.current === initialSongKey) {
+                    setManagedCachedCoverUrl(resolvedCoverUrl);
+                }
+            });
+        } else {
+            setManagedCachedCoverUrl(null);
+        }
+
+        setIsLyricsLoading(true);
+
+        const finalQueue = options.unifiedQueue
+            ? replacePlaybackSongInQueue(options.unifiedQueue, initialMeta.unifiedSong)
+            : queue.length > 0
+                ? buildLocalQueue(queue, initialMeta.unifiedSong, initialMeta.catalog)
+                : [initialMeta.unifiedSong];
+        setPlayQueue(finalQueue);
+        void persistLastPlaybackCache(initialMeta.unifiedSong, finalQueue);
+
+        if (options.shouldNavigateToPlayer ?? true) {
+            navigateToPlaybackView();
+        }
+        setPlayerState(PlayerState.IDLE);
+        if (shouldReportShiftedLyricFile(preparedLocalSong, initialMeta.lyricsSource)) {
+            setStatusMsg({
+                type: 'info',
+                text: t('status.lyricFileIssueShifted', { title: initialMeta.unifiedSong.name }),
+                durationMs: 8000,
+            });
+        } else {
+            setStatusMsg({ type: 'success', text: t('status.localMusicLoaded')});
+        }
+        void restoreCachedThemeForSong(initialMeta.unifiedSong).catch((error) => {
+            console.warn('Theme load error', error);
+        });
+
+        void (async () => {

@@ -1,0 +1,64 @@
+            .mockResolvedValueOnce({});
+        await kugouProvider.mutations?.likeSong?.(song, false, { likedFileId: 321 });
+
+        expect(requestMock).toHaveBeenNthCalledWith(1, 'user_playlist', {
+            userid: 'second-session-user', page: 1, pagesize: 100,
+        });
+        expect(requestMock).toHaveBeenNthCalledWith(2, 'playlist_tracks_del', { listid: '7', fileids: '321' });
+    });
+
+    it('fails the liked-songs read instead of reporting an empty library', async () => {
+        requestMock.mockResolvedValueOnce({
+            data: { info: [{ type: 0, source: 1, listid: 2, name: '我的歌单' }] },
+        });
+
+        await expect(kugouProvider.library?.getLikedSongs?.('user')).rejects.toMatchObject({
+            code: 'invalid-response',
+        });
+    });
+
+    it('does not cache a liked playlist reference that has no global collection id', async () => {
+        const song = normalizeKugouSong({ hash: 'abc123', name: 'Song 1', album_id: 12, mixsongid: 34 });
+        requestMock
+            .mockResolvedValueOnce({
+                data: { info: [{ type: 0, source: 1, listid: 2, name: '我喜欢' }] },
+            })
+            .mockResolvedValueOnce({});
+        await kugouProvider.mutations?.likeSong?.(song, true);
+
+        // 残缺引用要是被缓存下来，下一次取消收藏就会跳过 user_playlist 直接失败，一直粘到登出。
+        requestMock.mockReset();
+        requestMock
+            .mockResolvedValueOnce({
+                data: { info: [{ type: 0, source: 1, listid: 2, name: '我喜欢', global_collection_id: 'collection_3_recovered' }] },
+            })
+            .mockResolvedValueOnce({});
+        await kugouProvider.mutations?.likeSong?.(song, false, { likedFileId: 987 });
+
+        expect(requestMock).toHaveBeenNthCalledWith(1, 'user_playlist', expect.anything());
+        expect(requestMock).toHaveBeenNthCalledWith(2, 'playlist_tracks_del', { listid: '2', fileids: '987' });
+    });
+
+    it('reports an auth error instead of a silent success when the session has no user id', async () => {
+        sessionState.userId = '';
+        const song = normalizeKugouSong({ hash: 'abc123', name: 'Song 1', album_id: 12, mixsongid: 34 });
+
+        // 静默 return 会被 omni 当成 mutation 成功，心形照样翻转。
+        await expect(kugouProvider.mutations?.likeSong?.(song, true)).rejects.toMatchObject({
+            code: 'auth-required',
+        });
+        expect(requestMock).not.toHaveBeenCalled();
+    });
+
+    it('reports an invalid response instead of a silent success when the liked playlist has no listid', async () => {
+        const song = normalizeKugouSong({ hash: 'abc123', name: 'Song 1', album_id: 12, mixsongid: 34 });
+        requestMock.mockResolvedValueOnce({
+            data: { info: [{ type: 0, source: 1, name: '我的歌单' }] },
+        });
+
+        await expect(kugouProvider.mutations?.likeSong?.(song, true)).rejects.toMatchObject({
+            code: 'invalid-response',
+        });
+        expect(requestMock).not.toHaveBeenCalledWith('playlist_tracks_add', expect.anything());
+    });
+});

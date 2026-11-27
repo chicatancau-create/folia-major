@@ -1,0 +1,76 @@
+    // Files deleted in the draft. The record is only dropped from IndexedDB on commit, so a
+    // removal is undone by simply not committing it.
+    const [removedIds, setRemovedIds] = useState<string[]>([]);
+    const [busy, setBusy] = useState<TemperaPoolBusyAction>('idle');
+    const activeWriteAbortRef = useRef<AbortController | null>(null);
+
+    const previewImages = isDialogOpen ? draft.layerImages : images;
+    const thumbnails = useTemperaLayerImageThumbnails(previewImages);
+
+    const open = useCallback(() => {
+        setDraft({ layerImages: images, layerImageDepth: depth, layerImageFrequency: frequency });
+        setRemovedIds([]);
+        setDialogOpen(true);
+    }, [depth, frequency, images]);
+
+    const commit = useCallback(() => {
+        // The dialog blocks its own close paths, but an outer unmount goes through none of them.
+        // Its cleanup aborts the write and leaves the live tuning untouched.
+        if (isTemperaPoolWriteLocked(busy)) return;
+        setDialogOpen(false);
+        void Promise.all(removedIds.map(id => clearTemperaLayerImage(id).catch(() => undefined)));
+        setRemovedIds([]);
+        const changed = draft.layerImageDepth !== depth
+            || draft.layerImageFrequency !== frequency
+            || !sameImages(draft.layerImages, images);
+        if (changed) onCommit(draft);
+    }, [busy, depth, draft, frequency, images, onCommit, removedIds]);
+
+    // Closing the whole playground while the dialog is open must not strand an upload the user
+    // already made in IndexedDB with nothing in the tuning pointing at it. Unmount only - keying
+    // this on `isDialogOpen` would fire the same commit a second time on every ordinary close.
+    const commitRef = useRef(commit);
+    commitRef.current = commit;
+    const isOpenRef = useRef(isDialogOpen);
+    isOpenRef.current = isDialogOpen;
+    // An outer settings close can unmount this component without going through ThemedDialog. Abort
+    // first so an in-flight write rolls back its newly stored blobs; the locked commit then leaves
+    // the unchanged live tuning alone.
+    const isMountedRef = useRef(true);
+    useEffect(() => {
+        // StrictMode replays setup after its development-only cleanup, so restore the live marker.
+        isMountedRef.current = true;
+        return () => {
+            isMountedRef.current = false;
+            activeWriteAbortRef.current?.abort();
+            if (isOpenRef.current) commitRef.current();
+        };
+    }, []);
+
+    // Files the pool cannot take are invisible otherwise: the strip looks exactly as it did, so
+    // "three of your five files went in" has to be said rather than inferred. The toast carries
+    // only the two counts - a mixed drop can be part unsupported, part over the cap, part
+    // unreadable, and a one-line reason that is wrong misdirects - so the breakdown goes to the
+    // console. `verb` only picks the wording: "imported" for a drop misdescribes what happened.
+    const reportPoolResult = useCallback((
+        verb: PoolResultVerb,
+        added: number,
+        notAdded: number,
+        detail: Record<string, unknown>,
+    ) => {
+        // A run cancelled by unmount has been rolled back, so it has no result to report.
+        if (!isMountedRef.current) return;
+        const words = POOL_RESULT_WORDS[verb];
+        const notes: string[] = [];
+        // A batch where nothing landed has no plus side to state, and a leading "0 张" only
+        // buries the one count that does matter.
+        if (added > 0) {
+            notes.push(t(words.addedKey, { defaultValue: words.addedDefault, count: added }));
+        }
+        if (notAdded > 0) {
+            notes.push(t(words.notAddedKey, { defaultValue: words.notAddedDefault, count: notAdded }));
+            console.info('[Tempera] canvas image pool left files out', detail);
+        }
+        setStatusMessage({ type: added === 0 ? 'error' : 'success', text: notes.join(' · ') });
+    }, [t]);
+

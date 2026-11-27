@@ -1,0 +1,88 @@
+            const box = (await page.locator(CAPSULE).first().boundingBox())!;
+            const viewport = page.viewportSize()!;
+            return Math.abs((box.x + box.width / 2) - viewport.width / 2);
+        };
+
+        expect(await centreOffset()).toBeLessThan(2);
+        await enterPositioning(page);
+        await dragCapsuleUp(page, 120);
+        await settleCapsule(page);
+        expect(await centreOffset()).toBeLessThan(2);
+    });
+
+    test('the song card and panel button ride the same baseline', async ({ page }) => {
+        await enterPositioning(page);
+        await dragCapsuleUp(page, 120);
+        // 这些组件共用同一个 MotionValue，偏移量即为共享结果。
+        expect(Number(await offsetOf(page))).toBe(152);
+    });
+
+    test('other-page bottom actions use the same lift', async ({ page }) => {
+        const action = page.getByTestId('grid-list-search-button');
+        const providerSwitcher = page.getByTestId('online-provider-switcher');
+        await expect(action).toBeVisible();
+        await expect(providerSwitcher).toBeVisible();
+        await page.waitForTimeout(300);
+        const before = (await action.boundingBox())!;
+        const providerBefore = (await providerSwitcher.boundingBox())!;
+        await enterPositioning(page);
+        await dragCapsuleUp(page, 120);
+        const after = (await action.boundingBox())!;
+        const providerAfter = (await providerSwitcher.boundingBox())!;
+
+        expect(before.y - after.y).toBeCloseTo(120, 0);
+        expect(providerBefore.y - providerAfter.y).toBeCloseTo(120, 0);
+    });
+
+    test('the offset never drops below the baseline when dragged down', async ({ page }) => {
+        await enterPositioning(page);
+        const box = (await page.locator(CAPSULE).first().boundingBox())!;
+        const x = box.x + box.width / 2;
+        const y = box.y + box.height / 2;
+        await page.mouse.move(x, y);
+        await page.mouse.down();
+        for (let step = 1; step <= 5; step += 1) {
+            await page.mouse.move(x, y + 40 * step);
+        }
+        await page.mouse.up();
+        expect(Number(await offsetOf(page))).toBe(32);
+    });
+
+    test('seeking is dead while positioning', async ({ page }) => {
+        await enterPositioning(page);
+        // 定位模式下整块内容 pointer-events:none，点在进度条上不应该产生 seek
+        await page.locator(CAPSULE).first().click({ position: { x: 200, y: 60 }, force: true });
+        expect(await page.locator(ROOT).getAttribute('data-probe-seeks')).toBe('0');
+    });
+
+    test('committing writes the dragged offset back', async ({ page }) => {
+        await enterPositioning(page);
+        await dragCapsuleUp(page, 120);
+        const dragged = Number(await offsetOf(page));
+        await page.getByRole('button', { name: /save|保存/i }).click();
+        await expect(page.locator(ROOT)).toHaveAttribute('data-probe-positioning', 'off');
+        expect(Number(await page.locator(ROOT).getAttribute('data-probe-committed'))).toBe(dragged);
+    });
+
+    test('escape cancels and rolls the offset back', async ({ page }) => {
+        await enterPositioning(page);
+        await dragCapsuleUp(page, 120);
+        await page.keyboard.press('Escape');
+        await expect(page.locator(ROOT)).toHaveAttribute('data-probe-positioning', 'off');
+        expect(await offsetOf(page)).toBe('32');
+    });
+});
+
+test.describe('capsule navigation', () => {
+    test('clicking the seek control does not activate capsule navigation', async ({ page }) => {
+        await page.locator(CAPSULE).first().hover();
+        await page.locator('input[type="range"]').click({ position: { x: 120, y: 3 } });
+
+        expect(Number(await page.locator(ROOT).getAttribute('data-probe-seeks'))).toBeGreaterThan(0);
+        await expect(page.locator(ROOT)).toHaveAttribute('data-probe-player-navigations', '0');
+    });
+
+    test('clicking the capsule hot area activates its configured destination', async ({ page }) => {
+        const capsule = page.locator(CAPSULE).first();
+        await expect(capsule).toBeVisible();
+

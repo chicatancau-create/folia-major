@@ -1,0 +1,72 @@
+    const [isComposing, setIsComposing] = useState(false);
+    const [activeIndex, setActiveIndex] = useState(0);
+    const [activeCommand, setActiveCommand] = useState<CommandPaletteCommand | null>(null);
+    const [isExecuting, setIsExecuting] = useState(false);
+    const [recentCommandIds, setRecentCommandIds] = useState<string[]>(() => readRecentCommandIds());
+    // 使用频次，独立于上面那份 MRU 列表。只在命令执行成功后写一次，读取只发生在挂载时。
+    const [frequencyState, setFrequencyState] = useState<CommandFrequencyState>(() => readCommandFrequencyState());
+    const close = useCallback(() => {
+        setIsOpen(false);
+        setQuery('');
+        setMatchQuery('');
+        setIsComposing(false);
+        setActiveIndex(0);
+        setActiveCommand(null);
+        setIsExecuting(false);
+    }, []);
+    const pinnedCommandIds = useSettingsModalStore(state => state.pinnedCommandIds);
+    /**
+     * The available set, with a stable identity.
+     *
+     * The filter itself is re-run on every context change and on every open — the latter because
+     * some `isAvailable` predicates are getters whose answer moves without anything re-rendering
+     * (a finished model download, say), and the registry's contract is that opening the palette
+     * asks them again. But the *result* is usually identical across those runs, and returning a
+     * fresh array each time was enough to re-rank all 125 commands on every playback tick.
+     *
+     * So: recompute eagerly, hand back the previous array when nothing actually changed. That is
+     * what lets `defaultMatches` below leave `context` out of its dependencies.
+     *
+     * The stable set keeps hidden commands, because `canInvokeCommandById` gates on it and has
+     * always let a UI surface reach a hidden command; the palette's own list drops them.
+     */
+    const enabledCommandsRef = useRef<CommandPaletteCommand[]>([]);
+    const enabledCommands = useMemo(() => {
+        const next = COMMAND_PALETTE_COMMANDS.filter(command => isCommandPaletteCommandEnabled(command, context));
+        const previous = enabledCommandsRef.current;
+        if (next.length === previous.length && next.every((command, index) => command === previous[index])) {
+            return previous;
+        }
+        enabledCommandsRef.current = next;
+        return next;
+    }, [context, isOpen]);
+    const availableCommands = useMemo(
+        () => enabledCommands.filter(command => !command.hidden),
+        [enabledCommands],
+    );
+    // Event handlers read the live context from here, so their identities do not follow every
+    // context tick. `invokeCommandById` and `canInvokeCommandById` reach App's overlay model, and
+    // a volume write re-rendering every overlay is what renderCounts.probe.ts guards against.
+    const contextRef = useRef(context);
+    contextRef.current = context;
+    const pinnedCommands = useMemo(
+        () => resolvePinnedCommandSlots(pinnedCommandIds, availableCommands),
+        [availableCommands, pinnedCommandIds],
+    );
+    const surface = activeCommand?.surface ?? null;
+    // Surfaces drive the input themselves, so they may need the raw value and a way to write
+    // both the visible query and the match query at once.
+    const commitQuery = useCallback((next: string) => {
+        setQuery(next);
+        setMatchQuery(next);
+        setActiveIndex(0);
+    }, []);
+
+    // The three ways a match list gets produced, split apart so that only the one that genuinely
+    // needs the live context depends on it.
+    //
+    // They used to be one memo with `context` in its dependency array, which meant a volume tick
+    // or a track change re-ranked all 125 commands even though the query had not moved. Two of
+    // the three branches never read `context` at all; the third (a surface building its own list)
+    // does, and keeps it. `availableCommands` is identity-stable across ticks that do not change
+    // availability, which is what makes dropping `context` here sound rather than stale.

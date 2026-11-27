@@ -1,0 +1,88 @@
+// 300–500 enter/leave pairs per second). See electron/windowsWallpaperMouse.cjs.
+const windowsWallpaperMouse = createWindowsWallpaperMouseInjector({
+  screen,
+  getMainWindow: () => mainWindow,
+});
+
+// Injects one helper mouse event into the main window's renderer.
+function forwardWallpaperMouseInput(event) {
+  windowsWallpaperMouse.forward(event);
+}
+
+// Helper process lifecycle + heartbeat watchdog + crash-loop breaker. The recovery callbacks
+// rebuild the main window when the helper cannot keep it (window destroyed with its WorkerW,
+// renderer crash, repeated failures) — degrade clears wallpaper_mode and comes back as a
+// normal window without an app relaunch.
+const windowsWallpaper = windowsWallpaperModule.createWindowsWallpaperController({
+  store,
+  helperPath: () => resolveWallpaperHelperPath(),
+  getHwnd: getMainWindowNativeHwnd,
+  onDegrade: () => {
+    refreshWindowsDesktopWallpaper();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('wallpaper-mode-changed', getPublicSettings());
+    }
+    recreateMainWindowWithTransparencyMode(isTransparentPlayerBackgroundEnabled(), null);
+  },
+  onReattachNeeded: () => {
+    rebuildWindowsWallpaperSession();
+  },
+  onAttachMode: (mode) => {
+    if (mode !== 'raised' && mode !== 'classic') {
+      return;
+    }
+    if (mode === wallpaperWindowsAttachMode) {
+      return;
+    }
+    wallpaperWindowsAttachMode = mode;
+    store.set(WALLPAPER_WINDOWS_ATTACH_MODE_KEY, mode);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('wallpaper-mode-changed', getPublicSettings());
+    }
+    reconcileWindowsWallpaperWindowTransparency();
+  },
+  onMouseInput: forwardWallpaperMouseInput,
+});
+
+// Renderer crash / WorkerW teardown broke the wallpaper session: attach the helper to a live
+// window, or rebuild one first when the Folia window was destroyed together with the WorkerW.
+function rebuildWindowsWallpaperSession() {
+  if (process.platform !== 'win32' || !isWindowsWallpaperMode()) {
+    return;
+  }
+  windowsWallpaper.killHelper();
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    mainWindow = null;
+    createWindow();
+  }
+  windowsWallpaper.attach();
+}
+
+// Runtime change (save-settings IPC): relaunch the whole process so the new mode takes effect.
+// The store value is already written by the save-settings handler before this runs.
+async function relaunchForWallpaperModeChange(nextEnabled, expectedGeneration = null) {
+  // macOS: in-place toggle — the live window is sunk/raised with no relaunch and no window
+  // rebuild, so the renderer (and its audio / visualizer state) survives untouched.
+  if (process.platform === 'darwin') {
+    if (expectedGeneration !== null && expectedGeneration !== wallpaperModeRelaunchGeneration) {
+      return;
+    }
+    if (nextEnabled) {
+      // A window whose level was ever touched through Electron's setAlwaysOnTop cannot
+      // present simple full screen correctly anymore (measured: content 33pt low, empty
+      // menu-bar strip above the wallpaper — sticky for the life of the window). Rebuild
+      // it so the entry runs on a fresh window, like the always-correct startup path.
+      if (mainWindow && !mainWindow.isDestroyed() && mainWindow.__macAlwaysOnTopElectronTouched === true) {
+        await rebuildMainWindowForMacWallpaper();
+      }
+      enterMacWallpaperMode();
+    } else {
+      exitMacWallpaperMode();
+    }
+    return;
+  }
+  // Windows: the window must be RECREATED with the wallpaper option set, not just re-parented.
+  // A normal window is built with thickFrame:true; once the helper parents it into the WorkerW,
+  // Chromium keeps the client-frame compensation it computed at creation, and the rendered
+  // content sits inside a ~10px gap (measured at 150% scaling). Startup with the setting on
+  // creates the window borderless (thickFrame:false) and has no gap — so the runtime toggle

@@ -1,0 +1,73 @@
+test('[bravais] a see-through wall keeps the visualizer until its windows close, and has it back before they open', async ({ page }) => {
+    await boot(page, { suite: 'bravais', look: 'partial', motion: 'full' });
+    await seedQueue(page);
+    await bravaisSettled(page);
+    await expect.poll(() => page.getByTestId('player-visual-surface').evaluate(node => node.childElementCount > 0)).toBe(true);
+
+    await startSampling(page);
+    await setView(page, 'lattice');
+    await expect(stage(page)).toHaveCount(0, { timeout: 10_000 });
+    await page.waitForTimeout(100);
+    let samples = await stopSampling(page);
+    const closing = samples.filter(sample => sample.homePhase === 'closing');
+    expect(closing.length).toBeGreaterThan(0);
+    expect(closing.every(sample => sample.visualizer)).toBe(true);
+    // 开翻之后（窗已经关上）卸载，翻完更不挂。
+    expect(samples.filter(sample => sample.homePhase === 'flipping').some(sample => !sample.visualizer)).toBe(true);
+    expect(samples[samples.length - 1].visualizer).toBe(false);
+
+    await startSampling(page);
+    await setView(page, 'home');
+    await expect(stage(page)).not.toHaveAttribute('data-wall-handoff', /.*/, { timeout: 10_000 });
+    samples = await stopSampling(page);
+    const opening = samples.filter(sample => sample.homePhase === 'opening');
+    expect(opening.length).toBeGreaterThan(0);
+    expect(opening.every(sample => sample.visualizer)).toBe(true);
+    expect(samples.filter(sample => sample.homePhase === 'flipping').every(sample => sample.visualizer)).toBe(true);
+    expect(samples[samples.length - 1].visualizer).toBe(true);
+});
+
+test('[bravais] a solid wall never brings the visualizer up during a handoff', async ({ page }) => {
+    await boot(page, { suite: 'bravais', look: 'solid', motion: 'full' });
+    await seedQueue(page);
+    await bravaisSettled(page);
+    await expect.poll(() => page.getByTestId('player-visual-surface').evaluate(node => node.childElementCount > 0)).toBe(false);
+
+    await startSampling(page);
+    await setView(page, 'lattice');
+    await expect(stage(page)).toHaveCount(0, { timeout: 10_000 });
+    await setView(page, 'home');
+    await expect(latticeRoot(page)).toHaveCount(0, { timeout: 10_000 });
+    await expect(stage(page)).not.toHaveAttribute('data-wall-handoff', /.*/, { timeout: 10_000 });
+    await page.waitForTimeout(400);
+    const samples = await stopSampling(page);
+    expect(samples.some(sample => sample.homeRole !== null)).toBe(true);
+    expect(samples.every(sample => !sample.visualizer)).toBe(true);
+});
+
+test('[grid] entering and leaving Lattice keeps the old fade and never starts a handoff', async ({ page }) => {
+    await boot(page, { suite: 'grid', motion: 'full' });
+    await seedQueue(page);
+    await expect(page.getByRole('button', { name: 'Playlists', exact: true })).toBeVisible();
+    await expect(stage(page)).toHaveCount(0);
+
+    await startSampling(page);
+    await setView(page, 'lattice');
+    await expect(latticeRoot(page)).toHaveCount(1);
+    await expect(page.locator('.lattice-poster').first()).toBeVisible();
+    await page.waitForTimeout(400);
+    await setView(page, 'home');
+    // Lattice 照旧整层淡出 0.62s：切回首页 0.2s 后它还在，透明度在往下走。
+    await page.waitForTimeout(200);
+    const fading = await page.locator('[data-wall-handoff-layer="lattice"]').evaluate(node => Number(getComputedStyle(node).opacity));
+    expect(fading).toBeGreaterThan(0);
+    expect(fading).toBeLessThan(0.98);
+    await expect(latticeRoot(page)).toHaveCount(0, { timeout: 5_000 });
+    const samples = await stopSampling(page);
+    expect(samples.every(sample => sample.homeRole === null && sample.latticeRole === null)).toBe(true);
+    expect(await page.locator('[data-wall-handoff]').count()).toBe(0);
+});
+
+test('[bravais] entering Lattice from the playing focus card lands Lattice\'s open poster on that card', async ({ page }) => {
+    await installBaseState(page, { neteaseMode: 'guest', localImportFixture });
+    await page.addInitScript(() => {

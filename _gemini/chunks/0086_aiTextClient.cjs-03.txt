@@ -1,0 +1,111 @@
+      .filter((part) => part.type === 'text' && typeof part.text === 'string')
+      .map((part) => part.text)
+      .join('');
+    return text || null;
+  }
+
+  return null;
+}
+
+/**
+ * Chat-completions body for any OpenAI-compatible endpoint. `schema` and `schemaName` are only
+ * used on providers that support structured outputs; everywhere else they are ignored and the
+ * request falls back to plain JSON mode.
+ */
+function buildOpenAICompatibleRequestBody(model, provider, systemPrompt, sourcePrompt, temperature, schema, schemaName, maxTokens, extraParams, stream) {
+  const messages = [
+    { role: 'system', content: systemPrompt },
+    { role: 'user', content: sourcePrompt },
+  ];
+
+  // Bounds the worst case. In plain JSON mode some providers (DeepSeek notably) can emit a long
+  // run of whitespace before any content and keep going until the cap; with no cap set that is an
+  // unbounded body read, which presents as a request that never finishes. A caller that knows how
+  // big its answer should be passes a ceiling; truncation then fails as a JSON parse error with
+  // the raw response logged, which is diagnosable, unlike a hang.
+  const limit = maxTokens
+    ? { [provider === 'openai' ? 'max_completion_tokens' : 'max_tokens']: maxTokens }
+    : {};
+  const reasoning = extraParams || {};
+  // Only the bare flag; no stream_options, to keep the surface other providers must accept minimal.
+  const streaming = stream === true ? { stream: true } : {};
+
+  if (schema && schemaName && providerSupportsStructuredOutputs(provider)) {
+    return {
+      model,
+      messages,
+      temperature,
+      ...limit,
+      ...reasoning,
+      ...streaming,
+      response_format: {
+        type: 'json_schema',
+        json_schema: { name: schemaName, strict: true, schema },
+      },
+    };
+  }
+
+  return {
+    model,
+    messages,
+    temperature,
+    ...limit,
+    ...reasoning,
+    ...streaming,
+    response_format: { type: 'json_object' },
+  };
+}
+
+/**
+ * Incremental reader for an OpenAI-style SSE chat-completions stream (pure, no I/O).
+ *
+ * The result must still be structured JSON, so nothing is surfaced until the stream ends: this only
+ * stitches `choices[0].delta.content` back into the same `{ choice, content }` shape a non-streamed
+ * response produces, and the caller feeds that through the identical validation path. `push` takes
+ * decoded text chunks of any size (lines may be split across chunks, line endings may be \n, \r\n or
+ * \r); `finish` flushes the tail and returns the outcome. A mid-stream `{"error":...}` event throws.
+ * `reasoning_content` is deliberately not appended to the answer, only remembered so an
+ * "all budget spent on reasoning" completion is diagnosed the same way as in the non-streamed case.
+ */
+function createOpenAIStreamAccumulator() {
+  let buffer = '';
+  let content = '';
+  let refusal = '';
+  let reasoning = '';
+  let finishReason = null;
+  let usage;
+  let model;
+  let sawData = false;
+  let done = false;
+  // Lines that are not SSE fields at all. Some proxies ignore `stream: true` and answer with one
+  // plain JSON body; this keeps that body so it can still be understood at the end.
+  let foreign = '';
+
+  const handleData = (payloadText) => {
+    sawData = true;
+    // Nothing after [DONE] belongs to the answer (some relays append usage or junk frames).
+    if (done) {
+      return;
+    }
+    if (payloadText === '[DONE]') {
+      done = true;
+      return;
+    }
+    let payload;
+    try {
+      payload = JSON.parse(payloadText);
+    } catch {
+      return;
+    }
+    if (!payload || typeof payload !== 'object') {
+      return;
+    }
+    if (payload.error) {
+      throw new Error(`OpenAI compatible API error (stream): ${extractProviderErrorMessage(payload) || JSON.stringify(payload.error)}`);
+    }
+    if (payload.usage && typeof payload.usage === 'object') {
+      usage = payload.usage;
+    }
+    if (typeof payload.model === 'string' && payload.model) {
+      model = payload.model;
+    }

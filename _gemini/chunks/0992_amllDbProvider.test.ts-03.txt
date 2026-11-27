@@ -1,0 +1,81 @@
+        expect(result).toBe(parsedLyrics);
+        expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+            'https://api.amll.dev/v1/lyrics/get?qqMusicId=000zi9gH0OEMMu',
+            'https://api.amll.dev/v1/lyrics/get?qqMusicId=105094238',
+        ]);
+    });
+
+    it('skips empty and duplicate ids', async () => {
+        fetchMock.mockResolvedValue(notFound());
+
+        await expect(fetchAmllDbLyrics('qq', [undefined, '', 42, '42'])).resolves.toBeNull();
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('only uses the song id for NetEase', () => {
+        expect(getAmllDbMusicIds('ncm', { id: 101, qqMid: 'ignored' })).toEqual(['101']);
+    });
+
+    it('drops a missing QQ mid instead of returning an empty id', () => {
+        expect(getAmllDbMusicIds('qq', { id: 202 })).toEqual(['202']);
+        expect(getAmllDbMusicIds('qq', { id: 'mid', qqMid: 'mid' })).toEqual(['mid']);
+    });
+
+    it('returns null for non-TTML lyrics', async () => {
+        fetchMock.mockResolvedValue(lyricsHit('not found'));
+
+        await expect(fetchAmllDbLyrics('qq', 456)).resolves.toBeNull();
+        expect(parseLyricsByFormatMock).not.toHaveBeenCalled();
+    });
+
+    it('returns null when parsing fails', async () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        fetchMock.mockResolvedValue(lyricsHit('<tt></tt>'));
+        parseLyricsByFormatMock.mockImplementation(() => {
+            throw new Error('bad ttml');
+        });
+
+        await expect(fetchAmllDbLyrics('ncm', 789)).resolves.toBeNull();
+    });
+
+    describe('searchAmllDbSongs', () => {
+        it('searches with q and pageSize and returns items', async () => {
+            const items = [songItem(), songItem({ id: 2343999253428740, createdAt: 1689089845000 })];
+            fetchMock.mockResolvedValue(jsonResponse(200, {
+                status: 200,
+                data: { items, pagination: { page: 1, pageSize: 50, total: 2, totalPages: 1, hasMore: false } },
+            }));
+
+            await expect(searchAmllDbSongs({ q: 'Idol YOASOBI' }, 50)).resolves.toEqual(items);
+            expect(fetchMock).toHaveBeenCalledWith(
+                'https://api.amll.dev/v1/lyrics/search?q=Idol+YOASOBI&pageSize=50',
+                expect.any(Object)
+            );
+        });
+
+        it('sends structured musicName / artistName and omits empty ones', async () => {
+            fetchMock.mockResolvedValue(jsonResponse(200, {
+                status: 200,
+                data: { items: [], pagination: { page: 1, pageSize: 50, total: 0, totalPages: 0, hasMore: false } },
+            }));
+
+            await expect(searchAmllDbSongs({ musicName: '夜に駆ける', artistName: 'YOASOBI' }, 50)).resolves.toEqual([]);
+            await searchAmllDbSongs({ musicName: 'Idol', artistName: '' }, 50);
+
+            expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+                `https://api.amll.dev/v1/lyrics/search?${new URLSearchParams({ musicName: '夜に駆ける', artistName: 'YOASOBI', pageSize: '50' })}`,
+                'https://api.amll.dev/v1/lyrics/search?musicName=Idol&pageSize=50',
+            ]);
+        });
+
+        it('returns null instead of an empty list when the request fails or is rate limited', async () => {
+            vi.spyOn(console, 'warn').mockImplementation(() => {});
+            fetchMock
+                .mockRejectedValueOnce(new TypeError('fetch failed'))
+                .mockResolvedValueOnce(jsonResponse(429, { status: 429, error: 'Too Many Requests', message: '' }));
+
+            await expect(searchAmllDbSongs({ q: 'Idol' }, 50)).resolves.toBeNull();
+            await expect(searchAmllDbSongs({ q: 'Idol' }, 50)).resolves.toBeNull();
+        });
+    });
+});

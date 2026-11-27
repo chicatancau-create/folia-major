@@ -1,0 +1,92 @@
+    const setLyrics = vi.fn();
+    const result = restorePlaybackSourceForSong(song, {
+        audioQuality: 'high',
+        blobUrlRef,
+        currentOnlineAudioUrlFetchedAtRef: fetchedAtRef,
+        setLyrics,
+        queue: [song],
+    });
+    return { result, blobUrlRef, fetchedAtRef, setLyrics };
+};
+
+describe('restorePlaybackSourceForSong (online)', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        loadAudioSourceMock.mockReset();
+        canPlaySongMock.mockReturnValue(true);
+        playbackState.currentSong = song;
+        toastState.current = null;
+    });
+
+    afterEach(() => {
+        vi.restoreAllMocks();
+    });
+
+    it('names a region restriction and reports a failed restore', async () => {
+        loadAudioSourceMock.mockResolvedValue({
+            kind: 'failed',
+            failure: { reason: 'region-restricted', stage: 'restore', providerId: 'bodian' },
+        });
+
+        const { result, setLyrics } = restore();
+        await expect(result).resolves.toBe('failed');
+        expect(setStatusMsgMock).toHaveBeenCalledWith({ type: 'error', text: 'status.songRegionRestricted' });
+        expect(setAudioSrcMock).not.toHaveBeenCalled();
+        expect(setLyrics).not.toHaveBeenCalled();
+    });
+
+    it('asks the loader for a restore that only retries while this song is still current', async () => {
+        loadAudioSourceMock.mockResolvedValue({ kind: 'ok', audioSrc: 'https://cdn.example/song.mp3' });
+
+        const { result } = restore();
+        await expect(result).resolves.toBe('restored');
+        expect(loadAudioSourceMock).toHaveBeenCalledWith(song, 'high', null, {
+            stage: 'restore',
+            retry: { isCurrent: expect.any(Function) },
+        });
+        const { isCurrent } = loadAudioSourceMock.mock.calls[0][3].retry;
+        expect(isCurrent()).toBe(true);
+        playbackState.currentSong = otherSong;
+        expect(isCurrent()).toBe(false);
+        expect(setAudioSrcMock).toHaveBeenCalledWith('https://cdn.example/song.mp3');
+    });
+
+    it('fails after one attempt and stays quiet when the caller has its own source to fall back on', async () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        loadAudioSourceMock.mockResolvedValue({
+            kind: 'failed',
+            failure: { reason: 'network', stage: 'restore', providerId: 'bodian' },
+        });
+
+        const result = restorePlaybackSourceForSong(song, {
+            audioQuality: 'high',
+            blobUrlRef: { current: null },
+            currentOnlineAudioUrlFetchedAtRef: { current: null },
+            setLyrics: vi.fn(),
+            queue: [song],
+            hasFallbackSource: true,
+        });
+        await expect(result).resolves.toBe('failed');
+        expect(loadAudioSourceMock).toHaveBeenCalledWith(song, 'high', null, { stage: 'restore' });
+        expect(setStatusMsgMock).not.toHaveBeenCalled();
+        expect(setAudioSrcMock).not.toHaveBeenCalled();
+    });
+
+    it('passes message params through for a rate limit with a known wait', async () => {
+        loadAudioSourceMock.mockResolvedValue({
+            kind: 'failed',
+            failure: { reason: 'rate-limited', stage: 'cooldown', providerId: 'bodian', retryAfterMs: 24_200 },
+        });
+
+        await expect(restore().result).resolves.toBe('failed');
+        expect(translateMock).toHaveBeenCalledWith('status.songRateLimited', { seconds: 25 });
+        expect(setStatusMsgMock).toHaveBeenCalledWith({ type: 'error', text: 'status.songRateLimited' });
+    });
+
+    it('drops a source that lands after the listener switched songs', async () => {
+        const revokeSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+        loadAudioSourceMock.mockImplementation(async () => {
+            playbackState.currentSong = otherSong;
+            return { kind: 'ok', audioSrc: 'blob:folia/restored', blobUrl: 'blob:folia/restored' };
+        });
+

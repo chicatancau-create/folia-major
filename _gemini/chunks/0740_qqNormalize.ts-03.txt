@@ -1,0 +1,79 @@
+        id: (id ?? '') as MediaId,
+        nickname,
+        ...(avatarUrl ? { avatarUrl } : {}),
+    };
+};
+
+const timestamp = (value: unknown): number | undefined => {
+    // 正规化后的缓存回填的是毫秒数，上游给的是 `1993-05-01` 这类日期串。
+    if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? value : undefined;
+    const parsed = Date.parse(text(value));
+    return Number.isFinite(parsed) ? parsed : undefined;
+};
+
+// 收藏专辑那条 CGI 的 pubtime 是秒级 epoch，与其他专辑端点给的日期串、以及缓存回填的毫秒数
+// 都不是同一种东西 —— 交给 timestamp() 会被当成毫秒，一律落到 1970 年。
+const epochSeconds = (value: unknown): number | undefined => {
+    const seconds = Number(value);
+    return Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : undefined;
+};
+
+// 专辑条目的歌手可能是数组，也可能只在顶层给一组 singerMID / singerName。
+const normalizeCollectionArtists = (raw: any): Artist[] => {
+    const singers = pick(raw, 'singer', 'singers', 'artists');
+    const list = Array.isArray(singers)
+        ? singers
+        : [{
+            mid: pick(raw, 'singerMID', 'singermid', 'singerMid'),
+            name: pick(raw, 'singerName', 'singername', 'singer_name'),
+        }];
+    return list
+        .map((singer: any, index: number) => {
+            // 识别键一律用 mid，与歌曲的处理一致；数字 id 只是上游别处的请求参数，不是集合身份。
+            const singerMid = text(pick(singer, 'mid', 'singerMID', 'singermid', 'singerMid'))
+                || catalogRefMid(singer, 'artist');
+            const ref = qqCatalogRef('artist', singerMid);
+            return {
+                id: (singerMid || index) as MediaId,
+                name: text(pick(singer, 'name', 'singerName', 'singername', 'title')),
+                ...(ref ? { catalogRef: ref } : {}),
+            };
+        })
+        .filter(artist => artist.name);
+};
+
+// 读取 `/getAlbumInfo` 的 data、`/getSingerAlbum` 的 albumList 条目，或一份已正规化的专辑缓存。
+const normalizeQqAlbum = (item: any, existing: any): ProviderCollection => {
+    const albumMid = text(pick(item, 'albumMID', 'albummid', 'albumMid', 'mid') ?? pick(existing, 'albumMid'));
+    const name = text(pick(item, 'albumName', 'albumname', 'name', 'title'));
+    // `pic` 是收藏专辑那条 CGI 给的完整 URL；拿得到就不必再按 mid 拼一个。
+    const coverUrl = normalizeQqCoverUrl(pick(item, 'coverUrl', 'picUrl', 'albumPic', 'pic')) || getQqAlbumCoverUrl(albumMid);
+    const description = text(pick(item, 'desc', 'description'));
+    const publisher = text(pick(item, 'company', 'publisher'));
+    // `ordertime` 是收藏时间不是发行时间，刻意不列入候选。
+    const publishedAt = timestamp(pick(item, 'publishDate', 'publictime', 'publish_time', 'aDate', 'publishedAt'))
+        ?? epochSeconds(pick(item, 'pubtime'));
+    const trackCount = Number(pick(item, 'total_song_num', 'totalSongNum', 'song_num', 'songNum', 'songnum', 'cur_song_num', 'total', 'trackCount'));
+    const artists = normalizeCollectionArtists(item);
+
+    return {
+        providerId: 'qq',
+        id: (albumMid || '') as MediaId,
+        name,
+        type: 'album',
+        ...(coverUrl ? { coverUrl } : {}),
+        ...(description ? { description } : {}),
+        ...(Number.isFinite(trackCount) && trackCount >= 0 ? { trackCount } : {}),
+        ...(artists.length > 0 ? { artists } : {}),
+        ...(publishedAt === undefined ? {} : { publishedAt }),
+        ...(publisher ? { publisher } : {}),
+        providerData: jsonData([['albumMid', albumMid]]),
+    };
+};
+
+// 读取 `/getSingerHotsong` 摊平后的 singer_info + singer_brief，或一份已正规化的歌手缓存。
+const normalizeQqArtist = (item: any, existing: any): ProviderCollection => {
+    const singerMid = text(pick(item, 'singerMID', 'singermid', 'singerMid', 'mid') ?? pick(existing, 'singerMid'));
+    const name = text(pick(item, 'singerName', 'singername', 'singer_name', 'name', 'title'));
+    const coverUrl = normalizeQqCoverUrl(pick(item, 'coverUrl', 'singerPic', 'singerpic', 'picUrl')) || getQqSingerAvatarUrl(singerMid);
+    const description = text(pick(item, 'singer_brief', 'singerBrief', 'desc', 'description'));

@@ -1,0 +1,89 @@
+            replayGain: { trackGain: -12.1, trackPeak: 0.95 },
+        });
+
+        const result = await loadOnlineSongAudioSource(song, 'high', null);
+
+        expect(result).toMatchObject({
+            kind: 'ok',
+            audioSrc: 'https://audio.test/song.flac',
+            replayGain: { trackGain: -12.1, trackPeak: 0.95 },
+        });
+        expect(updatePrefetchedAudioUrlMock).toHaveBeenCalledWith(
+            song,
+            'https://audio.test/song.flac',
+            'high',
+            { trackGain: -12.1, trackPeak: 0.95 },
+        );
+    });
+
+    it('reuses prefetched metadata without asking the provider again', async () => {
+        const prefetched = {
+            audioUrl: 'https://audio.test/prefetched.flac',
+            audioUrlFetchedAt: Date.now(),
+            replayGain: { trackGain: -3.2 },
+        } as any;
+
+        const result = await loadOnlineSongAudioSource(song, 'high', prefetched);
+
+        expect(result).toMatchObject({
+            kind: 'ok',
+            audioSrc: 'https://audio.test/prefetched.flac',
+            replayGain: { trackGain: -3.2 },
+        });
+        expect(sourceMock).not.toHaveBeenCalled();
+    });
+
+    it('leaves ReplayGain absent when the provider has no metadata', async () => {
+        sourceMock.mockResolvedValue({
+            url: 'https://audio.test/song.mp3',
+            fetchedAt: 1,
+            quality: 'high',
+        });
+
+        const result = await loadOnlineSongAudioSource(song, 'high', null);
+
+        expect(result).toMatchObject({ kind: 'ok', audioSrc: 'https://audio.test/song.mp3' });
+        expect(result.kind).toBe('ok');
+        if (result.kind === 'ok') {
+            expect(result.replayGain).toBeUndefined();
+        }
+        expect(updatePrefetchedAudioUrlMock).toHaveBeenCalledWith(song, 'https://audio.test/song.mp3', 'high', undefined);
+    });
+});
+
+describe('online audio source failures', () => {
+    const okSource = { url: 'https://audio.test/song.mp3', fetchedAt: 1, quality: 'high' as const };
+
+    beforeEach(() => {
+        vi.clearAllMocks();
+        sourceMock.mockReset();
+        cachedAudioMock.mockReset();
+        cachedAudioMock.mockResolvedValue(null);
+        isUrlValidMock.mockReturnValue(true);
+        resetProviderPlaybackCooldowns();
+        clearCachedSongAudioDistrust(song);
+        useOnlineProviderAccountStore.setState({ accounts: {} });
+    });
+
+    it('reads auth-required as an expired session when the account was signed in before the request', async () => {
+        useOnlineProviderAccountStore.getState().updateAccount('kugou', { status: 'authenticated' });
+        sourceMock.mockImplementationOnce(async () => {
+            // transport 在鉴权失败时会清理会话；分类必须看请求之前的快照。
+            useOnlineProviderAccountStore.getState().clearAccount('kugou');
+            throw new OnlineProviderError('auth-required', 'Session rejected', 'kugou');
+        });
+
+        await expect(loadOnlineSongAudioSource(song, 'high', null)).resolves.toMatchObject({
+            kind: 'failed',
+            failure: { reason: 'session-expired', stage: 'resolve-url', providerId: 'kugou' },
+        });
+    });
+
+    it.each([
+        ['no source', () => sourceMock.mockResolvedValueOnce(null), 'unknown'],
+        ['an empty URL', () => sourceMock.mockResolvedValueOnce({ ...okSource, url: '' }), 'unknown'],
+        ['a script URL', () => sourceMock.mockResolvedValueOnce({ ...okSource, url: 'javascript:x' }), 'invalid-response'],
+        ['a plain Error', () => sourceMock.mockRejectedValueOnce(new Error('boom')), 'unknown'],
+        ['HTTP 429 with a wait', () => sourceMock.mockRejectedValueOnce(new OnlineProviderError('network', 'Too many', 'kugou', undefined, 429, 25_000)), 'rate-limited'],
+        ['HTTP 503', () => sourceMock.mockRejectedValueOnce(new OnlineProviderError('network', 'Down', 'kugou', undefined, 503)), 'service-unavailable'],
+    ] as const)('reports %s as a structured failure and never touches the prefetch entry', async (_label, arrange, reason) => {

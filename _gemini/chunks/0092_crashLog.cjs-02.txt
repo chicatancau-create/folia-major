@@ -1,0 +1,108 @@
+    `Electron   ${process.versions.electron}`,
+    `Chrome     ${process.versions.chrome}`,
+    `Node       ${process.versions.node}`,
+    `Platform   ${process.platform} ${process.arch} (${os.release()})`,
+    `Packaged   ${app.isPackaged}`,
+    `Uptime     ${Math.round(process.uptime())}s`,
+].join('\n');
+
+const describeError = (error) => {
+    if (error instanceof Error) {
+        return error.stack || `${error.name}: ${error.message}`;
+    }
+    if (error && typeof error === 'object') {
+        try { return JSON.stringify(error, null, 2); } catch { return String(error); }
+    }
+    return String(error);
+};
+
+const createCrashLog = ({ app, dialog, shell, getLocale, onLine }) => {
+    // Resolved once, at install time: a crash handler that has to work out where to write while
+    // the process is already coming down should have as little left to do as possible.
+    const dir = resolveCrashLogDir(app);
+
+    const note = (text) => {
+        try { onLine?.('Crash', text); } catch { /* the logger is not worth crashing over */ }
+    };
+
+    if (!dir) {
+        console.warn('[Crash] No writable log directory; crash reports will not be saved');
+    } else {
+        note(`crash logs -> ${dir}`);
+    }
+
+    /**
+     * A path nothing is already using.
+     *
+     * The timestamp alone is not enough: a crash loop produces several reports inside one
+     * millisecond, and they would all be the same file, each overwriting the last.
+     */
+    const uniquePath = (base) => {
+        let file = path.join(dir, `${base}.log`);
+        for (let suffix = 2; fs.existsSync(file); suffix += 1) {
+            file = path.join(dir, `${base}-${suffix}.log`);
+        }
+        return file;
+    };
+
+    /** Writes one report and returns its path, or null when there was nowhere to put it. */
+    const write = (kind, detail) => {
+        if (!dir) return null;
+        const file = uniquePath(`crash-${stamp()}`);
+        const body = [
+            `# Folia crash report`,
+            `Time       ${new Date().toISOString()}`,
+            `Kind       ${kind}`,
+            describeEnvironment(app),
+            '',
+            detail,
+            '',
+        ].join('\n');
+        try {
+            fs.writeFileSync(file, body, 'utf8');
+        } catch (error) {
+            console.error('[Crash] Failed to write the crash report', error);
+            return null;
+        }
+        prune(dir);
+        return file;
+    };
+
+    /**
+     * Tells the user, and offers to open the folder.
+     *
+     * @param blocking a synchronous dialog, for the one caller that is about to exit the process.
+     *        Everywhere else it must be async: `showMessageBoxSync` stops the main process, and the
+     *        app-level `render-process-gone` listener runs BEFORE the per-window ones (verified on
+     *        Electron 43), so a sync dialog there would hold the wallpaper recovery behind a modal
+     *        until someone clicked it.
+     */
+    const announce = (file, blocking) => {
+        const locale = getLocale();
+        if (!app.isReady()) {
+            // Before `ready` there is no window and no message box; showErrorBox is the one dialog
+            // Electron will put up this early.
+            try { dialog.showErrorBox(locale.crashTitle, `${locale.crashMessage}\n\n${file}`); } catch { /* headless */ }
+            return;
+        }
+        const options = {
+            type: 'error',
+            title: locale.crashTitle,
+            message: locale.crashMessage,
+            detail: file,
+            buttons: [locale.crashOpenFolder, locale.crashClose],
+            defaultId: 0,
+            cancelId: 1,
+            noLink: true,
+        };
+        const openIfAsked = (choice) => {
+            if (choice === 0) {
+                shell.showItemInFolder(file);
+            }
+        };
+        try {
+            if (blocking) {
+                openIfAsked(dialog.showMessageBoxSync(options));
+                return;
+            }
+            dialog.showMessageBox(options)

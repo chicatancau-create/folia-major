@@ -1,0 +1,86 @@
+            description: '香港摇滚乐队。',
+            trackCount: 810,
+            albumCount: 31,
+            providerData: { singerMid: '0025NhlN2yWrP4' },
+        });
+    });
+
+    // 歌手专辑页的条目不带歌手 mid，只有名字；这里把该端点的真实产出钉住，
+    // 免得后来的人以为专辑卡片上的 artists[].id 是个可以拿去查询的 mid。
+    it('normalizes a real getSingerAlbum entry even though it carries no singer mid', () => {
+        expect(normalizeQqCollection(SINGER_ALBUM_ITEM_UPSTREAM, 'album')).toEqual({
+            providerId: 'qq',
+            id: '0016l2F430zMux',
+            name: '乐与怒',
+            type: 'album',
+            coverUrl: 'https://y.gtimg.cn/music/photo_new/T002M0000016l2F430zMux.jpg?max_age=2592000',
+            // `totalNum` 恒为 0，不在 trackCount 的取值清单里；宁可缺字段也不要写入一个假的 0，
+            // 打开专辑页时 getAlbumDetail 会用 total_song_num 补齐。
+            artists: [{ id: 0, name: 'Beyond' }],
+            publishedAt: Date.parse('1993-05-01'),
+            providerData: { albumMid: '0016l2F430zMux' },
+        });
+
+        // 缺了歌手 mid 也必须幂等，否则专辑卡片水合一次就掉名字。
+        const album = normalizeQqCollection(SINGER_ALBUM_ITEM_UPSTREAM, 'album');
+        expect(normalizeQqCollection(album, album.type)).toEqual(album);
+    });
+
+    // `omni.normalizeCachedCollection` 会把已正规化的缓存再喂回来，第二遍若有损耗，
+    // 曲库水合出来的就是被洗空的专辑而不是缓存里的那份。
+    it('keeps album and artist collections stable when the cached copy is normalized again', () => {
+        const album = normalizeQqCollection(SINGER_ALBUM_ITEM, 'album');
+        const artist = normalizeQqCollection(SINGER_INFO_ITEM, 'artist');
+
+        expect(normalizeQqCollection(album, 'album')).toEqual(album);
+        expect(normalizeQqCollection(artist, 'artist')).toEqual(artist);
+        // useQqLibrary 用 `collection.type` 再正规化一次，走的是同一个分支。
+        expect(normalizeQqCollection(album, album.type)).toEqual(album);
+        expect(normalizeQqCollection(artist, artist.type)).toEqual(artist);
+        // 缓存条目也要能扛住默认的 `playlist` 类型参数。
+        expect(normalizeQqCollection(album)).toEqual(album);
+        expect(normalizeQqCollection(artist)).toEqual(artist);
+    });
+
+    it('merges the album detail response over the collection the caller already had', async () => {
+        requestMock.mockResolvedValue(ALBUM_INFO_RESPONSE);
+
+        await expect(qqProvider.catalog!.getAlbumDetail!('0016l2F430zMux', {
+            providerId: 'qq',
+            id: '0016l2F430zMux',
+            name: '缓存专辑名',
+            type: 'album',
+            description: '缓存简介',
+            trackCount: 99,
+        })).resolves.toMatchObject({
+            id: '0016l2F430zMux',
+            name: '乐与怒',
+            type: 'album',
+            coverUrl: 'https://y.gtimg.cn/music/photo_new/T002M0000016l2F430zMux.jpg?max_age=2592000',
+            description: '专辑简介',
+            trackCount: 3,
+            publisher: '华纳音乐',
+            publishedAt: Date.parse('1993-05-01'),
+            artists: [{ id: '0025NhlN2yWrP4', name: 'Beyond' }],
+            providerData: { albumMid: '0016l2F430zMux' },
+        });
+        expect(requestMock).toHaveBeenCalledWith('album_info', { albummid: '0016l2F430zMux' });
+
+        // 上游给空响应时不能把调用方已经显示的内容洗掉。
+        requestMock.mockResolvedValue({ response: { code: 0 } });
+        await expect(qqProvider.catalog!.getAlbumDetail!('0016l2F430zMux', {
+            providerId: 'qq',
+            id: '0016l2F430zMux',
+            name: '缓存专辑名',
+            type: 'album',
+        })).resolves.toMatchObject({ name: '缓存专辑名' });
+        await expect(qqProvider.catalog!.getAlbumDetail!('0016l2F430zMux')).resolves.toBeNull();
+    });
+
+    it('pages the album track list locally because the upstream returns every track at once', async () => {
+        requestMock.mockResolvedValue(ALBUM_INFO_RESPONSE);
+
+        const firstPage = await qqProvider.catalog!.getAlbumTracks!('0016l2F430zMux', 2, 0);
+        expect(firstPage.items.map(song => song.name)).toEqual(['海阔天空', '爸爸妈妈']);
+        expect(firstPage).toMatchObject({ total: 3, hasMore: true, nextOffset: 2 });
+

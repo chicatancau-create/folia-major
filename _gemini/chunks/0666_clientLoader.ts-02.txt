@@ -1,0 +1,48 @@
+ * Brings the active clients in line with `mods`: tears down clients whose mod
+ * vanished, got disabled or changed code (new URL), then activates the rest in
+ * mod-id order. Per-mod failures only affect that mod.
+ */
+export const reconcileFoliumClients = (mods: ModRuntimeInfo[], context: FoliumContextKind): Promise<void> => {
+    const run = async () => {
+        const desired = new Map(
+            mods
+                .filter((mod) => mod.status === 'loaded' && typeof mod.clientUrl === 'string' && mod.clientUrl)
+                .map((mod) => [mod.id, mod] as const),
+        );
+        for (const [modId, active] of Array.from(activeClients.entries())) {
+            if (desired.get(modId)?.clientUrl !== active.url) {
+                await teardown(modId);
+            }
+        }
+        // Dependencies first: the list arrives sorted by id, the load plan is topological.
+        const pending = Array.from(desired.values())
+            .filter((mod) => !activeClients.has(mod.id))
+            .sort((left, right) => (
+                (left.loadOrder ?? Number.MAX_SAFE_INTEGER) - (right.loadOrder ?? Number.MAX_SAFE_INTEGER)
+                || left.id.localeCompare(right.id)
+            ));
+        for (const mod of pending) {
+            await activate(mod, mod.clientUrl as string, context);
+        }
+    };
+    queue = queue.then(run, run);
+    return queue;
+};
+
+/*
+ * Main-window bootstrap: reads the mod list over the bridge and activates the
+ * clients. No-op without the Electron bridge (web build, OBS pages). Awaited
+ * before the app renders, so a saved mod visualizer mode can be restored.
+ */
+export const initFoliumClients = async (): Promise<void> => {
+    if (!isModsBridgeAvailable()) return;
+    try {
+        const { mods } = await listMods();
+        await reconcileFoliumClients(mods, 'main');
+    } catch (error) {
+        console.warn('[Folium] client bootstrap failed', error);
+    }
+};
+
+/** Mod ids whose client is currently active (for the mods panel). */
+export const isFoliumClientActive = (modId: string) => activeClients.has(modId);

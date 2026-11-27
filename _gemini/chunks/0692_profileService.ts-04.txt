@@ -1,0 +1,71 @@
+    if (cached) return { bytes: await cached.arrayBuffer(), partial: false };
+
+    if (!audioUrl) return { skipped: 'not cached yet and no URL to read it from' };
+    // A blob: or file: URL is already on this machine, so reading it is free whatever the setting
+    // says. Anything else is a real download and needs a reason.
+    const isLocal = audioUrl.startsWith('blob:') || audioUrl.startsWith('file:')
+        || getPlaybackSourceRef(song).kind !== 'online';
+
+    try {
+        if (!isLocal && !enableMediaCache) {
+            // Song caching is off, so the full file would be bandwidth nobody agreed to. Take the
+            // front of it instead: less than the transition is worth, and it still answers the
+            // questions about how this track STARTS - which is what the chooser needs from the
+            // track it is blending into.
+            if (hasStoredPartial) return { skipped: '' };
+            return await readPrefix(audioUrl);
+        }
+
+        const response = await fetch(audioUrl);
+        const blob = await response.blob();
+        // An error page, a JSON refusal or a truncated body is not audio: cached, it would stand in
+        // for the real track on every later play, and decoded, it would be remembered as a permanent
+        // "unsupported" verdict for a track that merely failed to download this once.
+        if (!isCacheableAudioResponse(response, blob)) {
+            console.warn('[Automix] the download for analysis does not look like audio', {
+                status: response.status,
+                contentType: response.headers?.get('content-type') ?? blob.type,
+                size: blob.size,
+            });
+            return { skipped: 'the download was not audio' };
+        }
+        if (!isLocal) {
+            // The same write the audio bridge would have done after playback. Fetching once and
+            // feeding both is the whole reason a full read is allowed here at all.
+            await saveAudioBlob(getSongResourceCacheKey('audio', song), blob);
+        }
+        return { bytes: await blob.arrayBuffer(), partial: false };
+    } catch (error) {
+        console.warn('[Automix] could not read a track for analysis', error);
+        return { skipped: 'the download failed' };
+    }
+};
+
+/**
+ * Measures a track if it has not been measured yet. Safe to call repeatedly.
+ *
+ * Every outcome is remembered, failures included: a track that cannot be analysed - no bytes, an
+ * unsupported codec - must not be retried on every pass of the prefetcher.
+ */
+export const ensureTrackProfile = async (request: ProfileRequest): Promise<void> => {
+    const songKey = getPlaybackAnalysisKey(request.song);
+    if (inFlight.has(songKey)) return;
+    if (profiles.has(songKey) && !needsGrid(request, profiles.get(songKey))) return;
+    inFlight.add(songKey);
+
+    queue = queue.then(async () => {
+        try {
+            // Asked here, at the front of the queue, not when this was enqueued - see `wanted`. The
+            // listener may have skipped past this track while it was waiting its turn, and the whole
+            // point is to not spend a decode and a model pass on where they no longer are.
+            if (!wanted.has(songKey)) return;
+
+            const stored = await getFromCache<TrackProfile>(storageKey(songKey));
+            const usable = stored?.version === TRACK_PROFILE_VERSION ? stored : null;
+            // A complete profile is the end of it. A head-only one is worth revisiting: the track
+            // may have finished playing since and be sitting in the media cache now, in which case
+            // the tail - the half that decides most transitions - is finally readable.
+            if (usable && !usable.partial && !needsGrid(request, usable)) {
+                remember(songKey, usable);
+                // Said out loud, because the alternative is silence - and a track measured on an
+                // earlier run then reads exactly like a track nothing ever measured. That is not a

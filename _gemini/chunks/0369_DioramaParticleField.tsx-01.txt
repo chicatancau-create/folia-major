@@ -1,0 +1,94 @@
+import React, { useEffect, useMemo, useRef } from 'react';
+import { useFrame } from '@react-three/fiber';
+import { type MotionValue } from 'framer-motion';
+import * as THREE from 'three';
+import { type AudioBands, type DioramaGeometryMode } from '../../../types';
+import { DIORAMA_STEP_DISTANCE, hashSeed, seededUnit } from './cameraPath';
+import { type DioramaParticleClusterAnchor } from './dioramaGeometry';
+import {
+    DIORAMA_PARTICLE_CORRIDOR_RADIUS,
+    type DioramaParticleCorridorSpan,
+} from './dioramaParticleCorridor';
+import {
+    buildDioramaCloudGeometryData,
+    buildDioramaCorridorGeometryData,
+    createDioramaBufferGeometry,
+    createDioramaBandTracker,
+    createDioramaParticleElasticState,
+    DIORAMA_RIPPLE_COUNT,
+    resolveDioramaParticleAudioResponse,
+    resolveDioramaPulseTarget,
+    resolveWaveNumberMax,
+    RIPPLE_BANDS,
+    RIPPLE_SLOTS_PER_BAND,
+    stepDioramaBandTracker,
+    stepDioramaEnvelope,
+    stepDioramaParticleElasticResponse,
+    type DioramaBandSignal,
+} from './dioramaParticleModel';
+import {
+    createDioramaParticleGlowMaterial,
+    createDioramaParticleMaterial,
+    lerpDioramaParticleMaterialColors,
+    resolveDioramaParticleContrastColors,
+} from './dioramaParticleMaterials';
+
+// src/components/visualizer/diorama/DioramaParticleField.tsx
+// Renders the active geometry mode as one deterministic, self-lit Points draw call plus an optional
+// additive glow pass over the same buffer. Audio comes straight from the app's shared bands (the same
+// source every other visualizer reads), smoothed with the project's standard fast-attack/slow-release
+// envelope - no custom compressor or beat analysis. All reads land on shader uniforms; React state never
+// participates frame-by-frame, and the camera is never read into the audio path.
+interface DioramaParticleFieldProps {
+    mode: DioramaGeometryMode;
+    clusters: DioramaParticleClusterAnchor[];
+    corridorSpans: DioramaParticleCorridorSpan[];
+    density: number;
+    particleGlowEnabled: boolean;
+    particleGlowIntensity: number;
+    currentTime: MotionValue<number>;
+    audioPower: MotionValue<number>;
+    audioBands: AudioBands;
+    audioLevel: number;
+    primaryColor: string;
+    accentColor: string;
+    secondaryColor: string;
+    backgroundColor: string;
+    /** True while a real 3D song-change/loop flight is in progress (the camera has NOT locked on yet). */
+    transitionActive: boolean;
+    /**
+     * The read-head's global line index. The corridor is tens of world units long, so a ripple spawned at
+     * an arbitrary point down it would simply never be seen; its sources are placed just ahead of here.
+     * Changes once per lyric line, never per frame.
+     */
+    readHeadLine: number;
+    /** Changes on song/round switch so the smoothed audio state restarts cleanly. */
+    resetKey: string;
+}
+
+/**
+ * The pool of live ripple sources. This IS the audio->geometry boundary: a band onset writes one entry
+ * here and then never touches the surface again - the shader propagates and settles it on its own clock.
+ * That is what makes the motion elastic rather than a per-frame redraw of the current band values.
+ */
+interface RipplePool {
+    /**
+     * vec4 per source, w = birth time on the flow clock. xyz is read in the active mode's space:
+     * clouds = a point on the shape's unit sphere; corridor = (along, angle) on the tunnel wall.
+     */
+    sources: Float32Array;
+    /** vec4 per source: strength, speed, packet width, wavenumber. */
+    shapes: Float32Array;
+    /** Per-band round-robin cursor within that band's slot range. */
+    cursor: number[];
+    /** Monotonic counter that seeds each spawn deterministically. */
+    spawned: number;
+}
+
+const createRipplePool = (): RipplePool => ({
+    sources: new Float32Array(DIORAMA_RIPPLE_COUNT * 4),
+    shapes: new Float32Array(DIORAMA_RIPPLE_COUNT * 4),
+    cursor: RIPPLE_BANDS.map(() => 0),
+    spawned: 0,
+});
+

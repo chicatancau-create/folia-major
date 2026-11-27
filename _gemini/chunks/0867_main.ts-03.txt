@@ -1,0 +1,105 @@
+                };
+                return;
+            }
+
+            summary[key] = value;
+        });
+        return formatJson(summary);
+    }
+
+    return String(body);
+};
+
+const renderRequestPreview = (target: HTMLElement, request: StageRequestBuildResult) => {
+    const formattedHeaders = formatJson(request.init.headers || {});
+    const bodyStr = summarizeBody(request.init.body as BodyInit | null | undefined);
+    target.innerHTML = [
+        `<span class="req-method">${request.init.method || 'GET'}</span> <span class="req-url">${request.endpoint}</span>`,
+        '',
+        `<span class="req-label">Transport:</span> ${request.transport}`,
+        '',
+        `<span class="req-label">Headers:</span>\n${syntaxHighlightJson(formattedHeaders)}`,
+        '',
+        `<span class="req-label">Body:</span>\n${
+            bodyStr.startsWith('{') || bodyStr.startsWith('[') ? syntaxHighlightJson(bodyStr) : bodyStr.replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        }`,
+    ].join('\n');
+};
+
+const renderExampleError = (target: HTMLElement, error: unknown) => {
+    target.textContent = error instanceof Error ? `# Invalid input\n${error.message}` : String(error);
+};
+
+const toCurl = (request: StageRequestBuildResult) => {
+    const parts = [`curl -X ${request.init.method || 'GET'}`, `"${request.endpoint}"`];
+    const headers = request.init.headers;
+
+    if (headers && typeof headers === 'object') {
+        for (const [key, value] of Object.entries(headers)) {
+            parts.push(`-H "${key}: ${String(value)}"`);
+        }
+    }
+
+    if (typeof request.init.body === 'string') {
+        parts.push(`-d '${request.init.body}'`);
+    } else if (request.init.body instanceof FormData) {
+        request.init.body.forEach((value, key) => {
+            if (value instanceof File) {
+                parts.push(`-F "${key}=@${value.name}"`);
+            } else {
+                parts.push(`-F "${key}=${String(value)}"`);
+            }
+        });
+    }
+
+    return parts.join(' \\\n  ');
+};
+
+const renderExample = (target: HTMLElement, builder: () => StageRequestBuildResult) => {
+    try {
+        const curlStr = toCurl(builder());
+        const highlighted = curlStr
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/^(curl\b.*)/, '<span class="curl-command">$1</span>')
+            .replace(/(-X\s+\w+|-H|-d|-F)/g, '<span class="curl-flag">$1</span>')
+            .replace(/('.*?'|".*?")/g, '<span class="curl-string">$1</span>');
+        target.innerHTML = highlighted;
+    } catch (error) {
+        renderExampleError(target, error);
+    }
+};
+
+const updateRequestResult = async (
+    statusTarget: HTMLElement,
+    responseTarget: HTMLElement,
+    request: StageRequestBuildResult,
+) => {
+    statusTarget.innerHTML = '<span class="status-sending">Sending...</span>';
+    try {
+        const response = await fetch(request.endpoint, request.init);
+        const text = await response.text();
+        const statusClass = response.ok ? 'status-ok' : 'status-error';
+        statusTarget.innerHTML = `<span class="${statusClass}">${response.status} ${response.statusText}</span>`;
+
+        try {
+            responseTarget.innerHTML = syntaxHighlightJson(formatJson(JSON.parse(text)));
+        } catch {
+            responseTarget.textContent = text || '(empty response)';
+        }
+    } catch (error) {
+        statusTarget.innerHTML = '<span class="status-error">Request failed.</span>';
+        responseTarget.textContent = error instanceof Error ? error.message : String(error);
+    }
+};
+
+const renderSearchResults = (songs: StageSearchResult[]) => {
+    if (songs.length === 0) {
+        searchResults.innerHTML = '<div class="empty-state">No songs found.</div>';
+        return;
+    }
+
+    searchResults.innerHTML = songs.map((song) => `
+        <article class="stage-result-card" data-song-id="${song.songId}">
+            <div class="doc-head">
+                <div>
+                    <strong>${song.title}</strong>

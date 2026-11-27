@@ -1,0 +1,74 @@
+    await expect(page.locator('.group\\/title')).toBeHidden();
+    await expandBar(page);
+    expect(await sampleTranslateX(page)).toEqual([0]);
+});
+
+test('点箭头切歌时不闪回旧曲名', async ({ page }) => {
+    const titleArea = await expandBar(page);
+    await hoverNextZone(titleArea);
+    await expect(page.locator(PREVIEW_LAYER)).toHaveText('Charlie Song');
+    // 必须等交叉淡入走完再点，否则采样到的是 hover 淡出途中的旧标题，与点击行为无关
+    await expect
+        .poll(() => page.locator(CURRENT_LAYER).evaluate(el => Number(getComputedStyle(el).opacity)))
+        .toBeLessThan(0.05);
+
+    // playSong 是异步的，title prop 会晚几帧才更新。曾经的回归：点击后当前标题层立刻亮起，
+    // 亮出来的却还是旧曲名，直到真实 props 到达才滑成新的。
+    const visibleTexts = await page.evaluate(async (selectors) => {
+        const seen: string[] = [];
+        const start = performance.now();
+        (document.querySelector('button[aria-label="Next track"]') as HTMLButtonElement).click();
+        while (performance.now() - start < 900) {
+            for (const selector of selectors) {
+                const el = document.querySelector(selector);
+                if (!el) continue;
+                const text = (el as HTMLElement).innerText.trim();
+                if (text && Number(getComputedStyle(el).opacity) >= 0.15 && seen[seen.length - 1] !== text) {
+                    seen.push(text);
+                }
+            }
+            await new Promise(resolve => requestAnimationFrame(resolve));
+        }
+        return [...new Set(seen)];
+    }, [CURRENT_LAYER, PREVIEW_LAYER]);
+
+    expect(visibleTexts).toEqual(['Charlie Song']);
+});
+
+test('切歌确认窗口：先亮新曲名，指针未动则窗口结束后恢复预览', async ({ page }) => {
+    const titleArea = await expandBar(page);
+    await hoverNextZone(titleArea);
+
+    const preview = page.locator(PREVIEW_LAYER);
+    await page.getByRole('button', { name: 'Next track' }).click();
+
+    // 窗口内：预览必须压住，否则用户会以为预览的那首就是正在播放的
+    await expect(page.locator('[data-probe-track]')).toHaveAttribute('data-probe-track', 'Charlie Song');
+    expect(await preview.evaluate(el => Number(getComputedStyle(el).opacity))).toBeLessThan(0.05);
+
+    // 窗口结束后指针仍在感应区，预览恢复并指向新的下一首
+    await expect(preview).toHaveText('Delta Song', { timeout: 3000 });
+    await expect
+        .poll(() => preview.evaluate(el => Number(getComputedStyle(el).opacity)), { timeout: 3000 })
+        .toBeGreaterThan(0.3);
+});
+
+test('实验室开关开启时箭头常驻，不再依赖悬浮', async ({ mount, page }) => {
+    // 这条 addInitScript 必须排在 fixtures 那条种子脚本之后：种子会 localStorage.clear()。
+    // 重挂用 mount() 而不是 page.reload()：gallery 的 URL 不带 ?probe=，reload 之后回到的是索引页。
+    await page.addInitScript(() => {
+        localStorage.setItem('always_show_track_switch_buttons', 'true');
+    });
+    await mount('trackTitleNavigator');
+
+    // 悬浮播放按钮把胶囊展开，但指针始终不进标题区：
+    // 常驻模式下箭头不能再靠 group-hover/title 才浮出
+    const titleArea = await expandBar(page);
+    await page.locator('button.h-12.w-12').first().hover();
+    await expect(titleArea).toBeVisible();
+
+    const nextArrow = page.getByRole('button', { name: 'Next track' });
+    await expect
+        .poll(() => nextArrow.evaluate(el => Number(getComputedStyle(el).opacity)))
+        .toBeGreaterThan(0.3);
+});

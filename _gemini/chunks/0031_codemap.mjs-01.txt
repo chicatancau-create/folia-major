@@ -1,0 +1,111 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { areaOf } from './format.mjs';
+import { buildModuleGraph, edgeKey } from './graph/modules.mjs';
+// dev/mcp/ts-code-map/codemap.mjs
+
+/**
+ * 从编译器推导出的代码地图生成器。
+ *
+ * 存在的理由：手维护的路径表必然过期（这个仓库的 skill 里曾同时存在 7 处死引用，
+ * visualizer 模式清单也少了两个）。地图改成生成的之后，过期在结构上就不可能发生——
+ * `codemap-sync` workflow 在 main 上重新生成，有 diff 就提交。
+ *
+ * 输出必须是确定性的：所有集合都排序，否则每次 push 都会产生一个假的同步提交。
+ *
+ * 光排序还不够——**精确计数本身就是噪声源**。近 60 个 main 提交里有 10 个是同步提交，
+ * 因为任何一个新文件都会动「区域分布」的数字，任何一条 import 都会动「枢纽模块」的数字，
+ * 而 15 名附近的计数密集到 28/28/28/27/26/26/26，随便一改就换位。这些提交没有一条
+ * 传达了「结构变了」，它们只是把计数器往前拨了一格。
+ *
+ * 所以这份文件里所有的量都**向下取整到 2 的幂**（`magnitude`），排序也按量级而不是精确值，
+ * 名次因此不会因为相邻两个数字互换而抖动。要精确数字的场合本来就不该读这份快照，
+ * 该问 `cli.mjs`——它是按需查询的，没有被提交的问题。
+ */
+
+/**
+ * 不超过 n 的最大 2 的幂。数量级是这份地图唯一需要表达的精度：知道 `types.ts` 在 512 这一档、
+ * 而次高的枢纽在 64 这一档，才是"改它波及面最大"的意思；534 和 533 的区别不是。
+ */
+const magnitude = n => (n < 1 ? 0 : 2 ** Math.floor(Math.log2(n)));
+
+/**
+ * 文本排序，按 UTF-16 码元。**不能用 `localeCompare`**：它的结果取决于运行环境的 ICU
+ * collation，中文区域名和英文区域名的相对顺序在开发机（zh_CN）和 CI（ubuntu 默认）上是
+ * 反的——`其他` / `types` 同档时一台机器排前一台排后，于是每次 push 都被 CI 改回去，
+ * 正好是这次要消掉的那种假同步提交。码元序难看但在哪儿都一样，这里要的就是这个。
+ *
+ * 精确计数时代这个坑碰不到：两个名字只要计数不同就轮不到比字符串。改成按量级分档之后
+ * 平局变成常态，它才浮出来。
+ */
+const byText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+/** 枢纽的门槛也取 2 的幂，和展示的档位同一套刻度；当前落在这条线以上的有 11 个模块。 */
+const HUB_MIN_DEPS = 32;
+
+/**
+ * 分层边界。左边不该在运行时依赖右边。
+ * 只看值导入——`import type` 在运行时不存在，把它算成违规会产生大量假警报
+ * （比如 stores 只是 `import type { PanelTab }` 就会被误判成依赖了组件）。
+ */
+const BOUNDARY_RULES = [
+    { from: /^src\/stores\//, to: /^src\/(components|library\/(suites|app))\//, why: 'store 不应依赖组件' },
+    {
+        from: /^src\/utils\//,
+        to: /^src\/(components|hooks|stores|library\/(suites|app|core\/(state|bindings)))\//,
+        why: '纯变换不应依赖 UI 或状态',
+    },
+    {
+        from: /^src\/types/,
+        to: /^src\/(components|hooks|stores|services|library\/(suites|app|core\/(services|state|bindings)))\//,
+        why: '契约层不应依赖实现',
+    },
+    { from: /^src\/services\//, to: /^src\/(components|library\/(suites|app))\//, why: 'service 不应依赖组件' },
+    // 共享 wall 引擎与内容无关：Lattice 与资料库 suite 都用它（test/unit/wall/wallBoundaries.test.ts 同一条）。
+    {
+        from: /^src\/components\/wall\//,
+        to: /^src\/(components\/app|library)\//,
+        why: 'wall 引擎不应依赖 Lattice（components/app）或资料库',
+    },
+    {
+        from: /^src\/(components|hooks|stores|library\/(core\/(state|bindings)|suites|app))\//,
+        to: /^src\/services\/onlineMusic\/.*(Provider|Transport)\.ts$/,
+        why: '普通调用应经过 omni，不应直连 provider adapter/transport',
+    },
+    // src/library：headless core 与 UI suites 分开。core 的子层与老目录一一对应——
+    // contracts≈types、model≈utils、services≈services、state≈stores、bindings≈hooks；
+    // suites/*、app 与 registry 是 UI，地位等同 components（见 UI_DIRS）。
+    {
+        from: /^src\/library\/core\//,
+        to: /^src\/(components\/|library\/(suites\/|app\/|registry\.))/,
+        why: 'library core 不应依赖 UI（suites、app、registry、components）',
+    },
+    {
+        from: /^src\/library\/core\/contracts\//,
+        to: /^src\/(?!types|library\/core\/contracts\/)/,
+        why: 'core/contracts 只引用别的契约与 src/types 的数据类型',
+    },
+    {
+        from: /^src\/library\/core\/model\//,
+        to: /^src\/(components|hooks|stores|services|library\/core\/(services|state|bindings))\//,
+        why: 'core/model 是叶子：不读状态、不调 service、不碰绑定',
+    },
+    {
+        from: /^src\/library\/core\/(services|state)\//,
+        to: /^src\/(hooks|library\/core\/bindings)\//,
+        why: 'core/services 与 core/state 不应依赖 React 绑定',
+    },
+    {
+        from: /^src\/library\/suites\//,
+        to: /^src\/library\/suites\//,
+        when: (from, to) => suiteOf(from) !== suiteOf(to),
+        why: 'suite 之间互不依赖',
+    },
+    {
+        from: /^src\/library\/suites\//,
+        to: /^src\/library\/core\/services\//,
+        why: 'suite 不直接用 core/services：资源与控制器由宿主（app）创建后传入',
+    },
+    {

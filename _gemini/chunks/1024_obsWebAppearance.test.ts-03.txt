@@ -1,0 +1,77 @@
+        const cfg = JSON.stringify({ visualizerMode: 'monet', visualizerBackgroundMode: 'url', urlBackgroundList: 'x' });
+        const a = buildObsAppearanceFromShortcode(cfg, { isDaylight: false, transparent: false });
+        expect(a.background.url).toBeUndefined();
+    });
+});
+
+describe('parseObsWebParams', () => {
+    it('reads host/cfg/daylight/transparent/visualizer with OBS defaults', () => {
+        const p = parseObsWebParams('?host=localhost%3A9863&cfg=folia-theme%3A%2F%2Fabc&daylight=1&visualizer=cadenza');
+        expect(p.host).toBe('localhost:9863');
+        expect(p.cfg).toBe('folia-theme://abc');
+        expect(p.isDaylight).toBe(true);
+        expect(p.transparent).toBe(false); // 缺省=显示背景
+        expect(p.visualizer).toBe('cadenza');
+    });
+
+    it('defaults to dark + background (opaque), and transparent only when transparent=1', () => {
+        expect(parseObsWebParams('').isDaylight).toBe(false);
+        expect(parseObsWebParams('').transparent).toBe(false); // 缺省当 transparent=0
+        expect(parseObsWebParams('?transparent=0').transparent).toBe(false);
+        expect(parseObsWebParams('?transparent=1').transparent).toBe(true);
+    });
+
+    it('sanitizes host, stripping characters that would break the ws URL', () => {
+        expect(parseObsWebParams('?host=localhost%3A9863%23').host).toBe('localhost:9863'); // trailing '#'
+        expect(parseObsWebParams('?host=local%20host%3A9863').host).toBe('localhost:9863'); // internal space
+    });
+
+    it('reads the obsTheme mode, treating absent and unknown values alike', () => {
+        expect(parseObsWebParams('?obsTheme=static').themeMode).toBe('static');
+        expect(parseObsWebParams('?obsTheme=builtin').themeMode).toBe('builtin');
+        expect(parseObsWebParams('?obsTheme=ai').themeMode).toBe('ai');
+        expect(parseObsWebParams('').themeMode).toBeNull();
+        expect(parseObsWebParams('?obsTheme=nonsense').themeMode).toBeNull();
+    });
+});
+
+describe('parseObsAiParams', () => {
+    it('returns the connection only under obsTheme=ai', () => {
+        expect(parseObsAiParams('?obsTheme=ai')).toEqual({ provider: 'gemini' });
+        expect(parseObsAiParams('?obsTheme=builtin')).toBeNull();
+        expect(parseObsAiParams('?obsTheme=static')).toBeNull();
+        expect(parseObsAiParams('')).toBeNull();
+    });
+
+    // The overlay is keyless: the provider is fixed at build time (VITE_AI_PROVIDER) and no AI secret
+    // is read from the URL, so stray ai* params (including the old aiFollow gate) are ignored.
+    it('ignores ai* params carried in the URL', () => {
+        expect(parseObsAiParams('?obsTheme=ai&aiKey=k&aiProvider=openai&aiUrl=https%3A%2F%2Fx.test&aiModel=m'))
+            .toEqual({ provider: 'gemini' });
+        expect(parseObsAiParams('?aiFollow=1&aiKey=k')).toBeNull();
+    });
+});
+
+describe('extractCfgFromInput', () => {
+    it('pulls cfg out of a full OBS URL', () => {
+        const url = 'https://example.test/?obs=1&obsSource=now-playing&host=localhost%3A9863&cfg=folia-theme%3A%2F%2Fabc123';
+        expect(extractCfgFromInput(url)).toBe('folia-theme://abc123');
+    });
+
+    it('passes through a bare shortcode or raw JSON', () => {
+        expect(extractCfgFromInput('folia-theme://abc')).toBe('folia-theme://abc');
+        expect(extractCfgFromInput('  {"visualizerMode":"monet"}  ')).toBe('{"visualizerMode":"monet"}');
+    });
+});
+
+describe('buildObsSourceUrl', () => {
+    it('bakes source + host + cfg into the query', () => {
+        const url = buildObsSourceUrl('now-playing', 'folia-theme://abc', 'localhost:9863');
+        expect(url).toContain('obs=1');
+        expect(url).toContain('obsSource=now-playing');
+        expect(url).toContain('host=localhost%3A9863');
+        expect(url).toContain('cfg=folia-theme');
+        // round-trip：从组装的 URL 再剥回 cfg。
+        expect(extractCfgFromInput(url.startsWith('http') ? url : `https://x.test${url}`)).toBe('folia-theme://abc');
+    });
+

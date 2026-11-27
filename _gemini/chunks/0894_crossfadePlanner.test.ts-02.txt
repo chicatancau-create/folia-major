@@ -1,0 +1,80 @@
+        // Three seconds of the outgoing track left, so a ten second request cannot be met and the
+        // plan says how much it actually got rather than what was asked for.
+        const plan = planCrossfade(bare(200), bare(200), 10, 197);
+        expect(plan.kind).toBe('fade');
+        expect(plan.overlap).toBe(3);
+        expect(plan.reason).toContain('capped');
+    });
+
+    it('skips digital silence at both ends, because a fade into it is a fade into nothing', () => {
+        const from: TransitionTrack = {
+            duration: 200, lines: null, profile: makeProfile({ leadOut: 6 }),
+        };
+        const to: TransitionTrack = {
+            duration: 200, lines: null, profile: makeProfile({ leadIn: 4 }),
+        };
+        const plan = planCrossfade(from, to, 10);
+        // Ends where the music does, not where the file does.
+        expect(plan.outStart).toBe(184);
+        expect(plan.overlap).toBe(10);
+        // A tenth of a second of the incoming silence is kept, so the first transient is not
+        // clipped off by landing exactly on it.
+        expect(plan.inStart).toBe(3.9);
+    });
+
+    it('cuts rather than scheduling a fade there is no room for', () => {
+        // A two second interlude: the quarter-length ceiling leaves half a second, which is under
+        // the floor a crossfade needs to be one.
+        const plan = planCrossfade(bare(2), bare(200), 10);
+        expect(plan.kind).toBe('hardCut');
+        expect(plan.overlap).toBe(0);
+    });
+
+    it('will not fade for longer than the incoming track exists', () => {
+        const plan = planCrossfade(bare(200), bare(3), 10);
+        expect(plan.overlap).toBe(3);
+    });
+});
+
+describe('planForMode', () => {
+    const settings = { mode: 'crossfade' as const, crossfadeMaxSec: 9, performance: false };
+
+    it('uses the listener\'s length in crossfade mode', () => {
+        const plan = planForMode(settings, bare(200), bare(200), 120, 0);
+        expect(plan.overlap).toBe(9);
+        expect(plan.style).toBe('plainBlend');
+    });
+
+    it('ignores the crossfade length in automix mode', () => {
+        // A pair automix has something to say about: the outgoing track fades out on its own, so
+        // it picks bassSwap and a length of its own choosing.
+        const from: TransitionTrack = {
+            duration: 200, lines: null, profile: makeProfile({ outroSlope: -3 }),
+        };
+        const plan = planForMode(
+            { mode: 'automix', crossfadeMaxSec: 9, performance: false }, from, bare(200), 120, 0,
+        );
+        expect(plan.style).toBe('bassSwap');
+        expect(plan.overlap).not.toBe(9);
+    });
+
+    it('degrades to a crossfade, and says so, when automix has nothing measured', () => {
+        // The honest failure. With no profile, no tempo and no lyrics, automix cannot reach any of
+        // the decisions it exists to make, so the song change is handed to the planner that does
+        // not need them - rather than reaching a beat cut or a tempo bend out of an empty profile.
+        const plan = planForMode({ mode: 'automix', crossfadeMaxSec: 9, performance: false }, bare(200), bare(200));
+        expect(plan.style).toBe('plainBlend');
+        expect(plan.stretch).toBe(1);
+        expect(plan.echoThrow).toBe(false);
+        expect(plan.overlap).toBe(CROSSFADE_DEFAULT_SEC);
+        expect(plan.reason).toContain('automix has no evidence here');
+    });
+
+    it('does not call a live tempo "nothing measured"', () => {
+        // A track with no offline profile is still measurable: the sounding deck's own tap gives a
+        // tempo, and that tempo is the difference between a blend eight bars long and one five
+        // seconds long. Guarding on the profile alone threw that away.
+        const plan = planForMode(
+            { mode: 'automix', crossfadeMaxSec: 9, performance: false }, bare(200), bare(200), 90, 150,
+        );
+        expect(plan.reason).not.toContain('automix has no evidence');

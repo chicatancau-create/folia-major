@@ -1,0 +1,91 @@
+import { createRequire } from 'node:module';
+import { describe, expect, it } from 'vitest';
+
+// test/unit/lyrics/aiTextClientStream.test.ts
+// Some OpenAI-compatible relays only accept `stream: true`. The answer is still structured JSON, so
+// the client reads the SSE stream to the end and hands the assembled text to the same path as a
+// non-streamed reply. These tests pin the SSE stitching and the request-level behaviour.
+
+const client = createRequire(import.meta.url)('../../../electron/aiTextClient.cjs');
+
+const delta = (content: string, extra: Record<string, unknown> = {}) =>
+    `data: ${JSON.stringify({ choices: [{ delta: { content, ...extra } }] })}\n\n`;
+const finish = (reason: string) =>
+    `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: reason }] })}\n\n`;
+
+/** Feeds chunks to a fresh accumulator and returns what it produced. */
+const accumulate = (chunks: string[]) => {
+    const acc = client.createOpenAIStreamAccumulator();
+    chunks.forEach((chunk) => acc.push(chunk));
+    return acc.finish();
+};
+
+describe('createOpenAIStreamAccumulator', () => {
+    it('joins content across several events and stops at [DONE]', () => {
+        const result = accumulate([delta('{"a":'), delta('1}'), finish('stop'), 'data: [DONE]\n\n']);
+        expect(result.content).toBe('{"a":1}');
+        expect(result.choice.finish_reason).toBe('stop');
+        expect(result.done).toBe(true);
+    });
+
+    it('ignores data frames that arrive after [DONE]', () => {
+        const result = accumulate([delta('{"a":1}'), 'data: [DONE]\n\n', delta('junk'), 'data: {"error":"late"}\n\n']);
+        expect(result.content).toBe('{"a":1}');
+        expect(result.done).toBe(true);
+    });
+
+    it('survives a line split across chunks at any byte', () => {
+        const whole = delta('{"k":"v"}') + finish('stop') + 'data: [DONE]\n\n';
+        for (let cut = 1; cut < whole.length; cut += 7) {
+            const result = accumulate([whole.slice(0, cut), whole.slice(cut)]);
+            expect(result.content).toBe('{"k":"v"}');
+            expect(result.done).toBe(true);
+        }
+    });
+
+    it('accepts CRLF, bare CR, blank lines and a missing space after the colon', () => {
+        const raw = [
+            `data:${JSON.stringify({ choices: [{ delta: { content: 'a' } }] })}`,
+            '',
+            `data: ${JSON.stringify({ choices: [{ delta: { content: 'b' } }] })}`,
+            `data: ${JSON.stringify({ choices: [{ delta: { content: 'c' }, finish_reason: 'stop' }] })}`,
+            'data: [DONE]',
+            '',
+        ];
+        expect(accumulate([raw.join('\r\n')]).content).toBe('abc');
+        expect(accumulate([raw.join('\r')]).content).toBe('abc');
+        // CRLF split between the \r and the \n must not lose or duplicate anything.
+        const crlf = raw.join('\r\n');
+        const cut = crlf.indexOf('\r\n') + 1;
+        expect(accumulate([crlf.slice(0, cut), crlf.slice(cut)]).content).toBe('abc');
+    });
+
+    it('ignores keep-alive comments and other SSE fields', () => {
+        const result = accumulate([
+            ': keep-alive\n\n',
+            'event: message\nid: 7\nretry: 100\n',
+            delta('{}'),
+            ':ping\n',
+            finish('stop'),
+        ]);
+        expect(result.content).toBe('{}');
+    });
+
+    it('processes a final line that has no trailing newline', () => {
+        const result = accumulate([`data: ${JSON.stringify({ choices: [{ delta: { content: 'x' } }] })}`]);
+        expect(result.content).toBe('x');
+        expect(result.done).toBe(false);
+    });
+
+    it('ignores empty choices arrays and malformed data lines', () => {
+        const result = accumulate([
+            'data: {"choices":[]}\n\n',
+            'data: {not json\n\n',
+            delta('ok'),
+        ]);
+        expect(result.content).toBe('ok');
+    });
+
+    it('throws on an error event in the middle of the stream', () => {
+        const acc = client.createOpenAIStreamAccumulator();
+        acc.push(delta('partial'));

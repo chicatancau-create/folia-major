@@ -1,0 +1,79 @@
+        }, IDLE_MS);
+        if (idleTimer.unref) idleTimer.unref();
+    };
+
+    const spawn = () => {
+        if (child) return child;
+        // Required here rather than at the top: this module is loaded during main's own startup,
+        // and utilityProcess is only meaningful once the app is running.
+        const { utilityProcess } = require('electron');
+        const started = utilityProcess.fork(path.join(__dirname, 'worker.cjs'), modelsDirs(), {
+            // Piped and forwarded by hand. `inherit` is the documented default and on Windows it
+            // silently drops the child's output, which for a subsystem whose only failure mode is
+            // answering null means it fails invisibly - measured, not assumed: with `inherit` not
+            // one of the worker's lines reached the terminal.
+            stdio: 'pipe',
+            // So the worker is unmistakable in app.getAppMetrics() - it lands as Utility/folia-analysis
+            // instead of an anonymous Utility PID. Ignored by Electron if unsupported.
+            serviceName: 'folia-analysis',
+            // env defaults to a copy of process.env only when omitted; once we pass it we must carry
+            // the parent's own across. The flag is what makes a GPU demotion outlive the kill.
+            env: forceCpu ? { ...process.env, FOLIA_ANALYSIS_FORCE_CPU: '1' } : { ...process.env },
+        });
+        child = started;
+
+        const forward = (stream) => stream?.on('data', (chunk) => {
+            const text = String(chunk);
+            process.stdout.write(`[analysis] ${text}`);
+            runtimeLine('analysis', text); // the worker's own rss/timing lines, into the runtime log
+        });
+        forward(started.stdout);
+        forward(started.stderr);
+
+        started.on('message', ({ id, result }) => {
+            // `settle` owns the delete and the timer clear, so hand it the reply and let it do both.
+            const settle = pending.get(id);
+            if (settle) settle(result ?? null);
+        });
+        started.on('exit', (code) => {
+            // `stop` clears `child` first, so reaching here with this one still installed means it
+            // died on its own. The app going away underneath it is not news.
+            if (child !== started || quitting) return;
+            console.warn(`[analysis] worker exited on its own (${code})`);
+            stop();
+        });
+        return started;
+    };
+
+    const send = (kind, payload) => new Promise((resolve) => {
+        const id = nextId += 1;
+        const budget = deadlines[kind];
+        // Wrapped so both exits - a real reply and a deadline kill - clear the timer and resolve once.
+        let timer = null;
+        const settle = (value) => {
+            if (!pending.has(id)) return; // already settled by the other path
+            pending.delete(id);
+            if (timer) clearTimeout(timer);
+            resolve(value);
+        };
+        pending.set(id, settle);
+        if (budget) {
+            timer = setTimeout(() => {
+                if (!pending.has(id)) return;
+                console.warn(`[analysis] ${kind} exceeded ${budget / 1000}s with no reply - killing the worker`);
+                // The GPU provider is the only thing that hangs a beat_this run this way; pin off it so
+                // the re-fork the retry triggers does not choose it and wedge again.
+                forceCpu = true;
+                stop(); // resolves every pending (this one included) with CRASHED, then kills the child
+            }, budget);
+            timer.unref?.();
+        }
+        touch();
+        spawn().postMessage({ id, kind, payload });
+    });
+
+    /**
+     * One retry, and it is load-bearing rather than optimism.
+     *
+     * The host restarts the worker whenever the model directory changes or a download lands (see
+     * `reload`), which resolves any in-flight request with CRASHED. The retry re-forks the worker - now

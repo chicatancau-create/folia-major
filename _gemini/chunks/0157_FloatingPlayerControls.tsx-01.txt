@@ -1,0 +1,111 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { AnimatePresence, motion } from 'framer-motion';
+import { Play, Pause } from 'lucide-react';
+import { MotionValue } from 'framer-motion';
+import ProgressBar from './ProgressBar';
+import { PlayerState, LyricData, Theme } from '../types';
+import LyricsTimelineModal from './modal/LyricsTimelineModal';
+import TrackTitleNavigator from './floating-player/TrackTitleNavigator';
+import PlayerControlSlotButton from './floating-player/PlayerControlSlotButton';
+import PlayerBottomBarPositioner from './floating-player/PlayerBottomBarPositioner';
+import { usePlayerBottomBarBottomPx } from '../hooks/usePlayerBottomBarBottomPx';
+import { playerBottomBarLiveOffset } from '../stores/motionSignals';
+import { usePlayerBottomBarLayoutStore } from '../stores/usePlayerBottomBarLayoutStore';
+import { usePlayerChromeSettingsStore } from '../stores/usePlayerChromeSettingsStore';
+import { PLAYER_BOTTOM_BAR_BASE_OFFSET_PX, clampPlayerBottomBarOffset, resolvePlayerBottomBarMaxOffset } from '../utils/playerBottomBarLayout';
+import type { PlayerControlSlotActionId, PlayerControlSlotContext } from './floating-player/playerControlSlotActions';
+
+export interface TrackNavigation {
+    /** 当前曲目的稳定身份，用于识别「确实换歌了」；相邻两首同名时标题字符串不变，不能拿标题判断 */
+    currentTrackKey: string;
+    onPrev: () => void;
+    onNext: () => void;
+    canPrev: boolean;
+    canNext: boolean;
+    prevTitle: string | null;
+    nextTitle: string | null;
+    prevLabel: string;
+    nextLabel: string;
+}
+
+const CONTROL_LAYOUT_SPRING = {
+    type: 'spring' as const,
+    stiffness: 280,
+    damping: 24,
+};
+
+const HOVER_EXPAND_DELAY_MS = 20;
+const HOVER_COLLAPSE_DELAY_MS = 100;
+const HOVER_HITBOX_BOTTOM_BUFFER_PX = 32;
+/*
+ * 模组可以通过公开变量 --folium-player-bar-extra 加宽胶囊，补回进度条两侧按钮占掉的长度。
+ * 外层 max-width 已经加了一份 extra；收起的胶囊是外层的 80% / 60%，所以只再补 (1 - 比例) 份，
+ * 外层顶到 max-width 时收起胶囊正好宽出 extra。
+ */
+const COLLAPSED_WIDTH_CLASS = 'w-[min(100%,calc(80%_+_var(--folium-player-bar-extra,0px)_*_0.2))] md:w-[min(100%,calc(60%_+_var(--folium-player-bar-extra,0px)_*_0.4))]';
+
+/**
+ * 槽位上下文里由 App 提供的部分。循环模式、歌词时间轴和上一首/下一首的可用性
+ * 胶囊自己已经有了，不让调用方重复传一遍。
+ */
+export type SlotContextFromApp = Omit<
+    PlayerControlSlotContext,
+    'loopMode' | 'onToggleLoop' | 'onToggleTimeline' | 'hasLyrics' | 'canPrev' | 'canNext' | 'onPrev' | 'onNext'
+>;
+
+interface FloatingPlayerControlsProps {
+    currentSong: { name: string; } | null;
+    playerState: PlayerState;
+    currentTime: MotionValue<number>;
+    lyricCurrentTime?: MotionValue<number>;
+    duration: number;
+    loopMode: 'off' | 'all' | 'one';
+    currentView: 'home' | 'player' | 'lattice';
+    audioSrc: string | null;
+    canTogglePlay?: boolean;
+    lyrics: LyricData | null;
+    onSeek: (time: number) => void;
+    onTogglePlay: () => void;
+    onToggleLoop: () => void;
+    onNavigateToPlayer: () => void;
+    onFocusLatticeCurrentSong?: () => void;
+    noTrackText?: string;
+    primaryColor?: string;
+    secondaryColor?: string;
+    theme?: Theme;
+    isDaylight: boolean;
+    isHidden?: boolean;
+    hideControlBar?: boolean;
+    controlsDisabled?: boolean;
+    trackNavigation?: TrackNavigation | null;
+    /** 右侧两个可自定义槽位的动作 id。 */
+    slotPrimary: PlayerControlSlotActionId;
+    slotSecondary: PlayerControlSlotActionId;
+    /** 槽位共用的播放上下文里，胶囊自己能提供的那几项在内部补齐。 */
+    slotContext: SlotContextFromApp;
+    /** 提交定位结果；由 App 写回持久化设置。 */
+    onCommitBottomBarOffset: (offsetPx: number) => void;
+}
+
+
+const FloatingPlayerControls: React.FC<FloatingPlayerControlsProps> = ({
+    currentSong,
+    playerState,
+    currentTime,
+    lyricCurrentTime,
+    duration,
+    loopMode,
+    currentView,
+    audioSrc,
+    canTogglePlay = false,
+    lyrics,
+    onSeek,
+    onTogglePlay,
+    onToggleLoop,
+    onNavigateToPlayer,
+    onFocusLatticeCurrentSong,
+    noTrackText = 'No Track',
+    primaryColor = 'var(--text-primary)',
+    secondaryColor = 'var(--text-secondary)',
+    theme,

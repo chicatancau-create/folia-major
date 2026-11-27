@@ -1,0 +1,92 @@
+const buildToneLadder = (paper: string, ink: string, tintA?: string, tintB?: string) => {
+    const step = (index: number, tint?: string) => {
+        const base = mixColors(paper, ink, TEMPERA_TONE_STOPS[index]);
+        return tint ? matchLuminance(mixColors(base, tint, 0.3), base) : base;
+    };
+    return {
+        tone1: step(0, tintA),
+        tone2: step(1, tintB),
+        tone3: step(2, tintA),
+        tone4: step(3),
+    };
+};
+
+/**
+ * Builds the four-colour gradient ramp. Cover-art colours carry the hue, but each one is
+ * pulled onto the paper -> ink brightness ladder first: an unordered ramp would break both
+ * the composition's tonal structure and the text inversion that reads it.
+ */
+const buildGradientRamp = (paper: string, ink: string, sources: string[]) => {
+    const usable = sources.map(color => color.trim()).filter(Boolean);
+    const ranked = [...usable].sort((a, b) => luminanceOf(a) - luminanceOf(b));
+    const towardInk = luminanceOf(ink) < luminanceOf(paper);
+    const ordered = towardInk ? ranked.reverse() : ranked;
+    return TEMPERA_TONE_STOPS.map((stop, index) => {
+        const rung = mixColors(paper, ink, stop);
+        const hue = ordered[index % Math.max(ordered.length, 1)];
+        return hue ? matchLuminance(mixColors(rung, hue, 0.78), rung) : rung;
+    });
+};
+
+/**
+ * Keeps a cover colour recognisable while guaranteeing it reads against the paper. Rather than
+ * pulling it onto the ink ladder (which is what greys the background ramp out), it is only
+ * pushed away from the paper's luminance until it clears the floor.
+ */
+const enforceReadable = (paper: string, color: string) => {
+    const paperLuminance = luminanceOf(paper);
+    if (Math.abs(luminanceOf(color) - paperLuminance) >= 88) return color;
+    const away = paperLuminance < 128 ? '#ffffff' : '#101010';
+    for (let step = 1; step <= 5; step += 1) {
+        const pushed = mixColors(color, away, step * 0.16);
+        if (Math.abs(luminanceOf(pushed) - paperLuminance) >= 88) return pushed;
+    }
+    return mixColors(color, away, 0.8);
+};
+
+/**
+ * How much of the theme is mixed into each extracted cover colour. The cover stays dominant -
+ * it is what the mode is sampling - but a purely cover-derived ramp drops the theme entirely,
+ * which makes the mode ignore the user's palette exactly when it is most visible.
+ */
+const THEME_HUE_MIX = 0.32;
+
+const blendCoverWithTheme = (cover: string[], themeHues: string[]) => (
+    cover.slice(0, 4).map((color, index) => mixColors(color, themeHues[index % themeHues.length], THEME_HUE_MIX))
+);
+
+const buildTextGradient = (paper: string, sources: string[]) => {
+    const usable = sources.map(color => color.trim()).filter(Boolean);
+    if (usable.length === 0) return null;
+    return Array.from({ length: 4 }, (_, index) => (
+        enforceReadable(paper, usable[index % usable.length])
+    ));
+};
+
+export const resolveTemperaPalette = (
+    theme: Theme,
+    tuning: Pick<TemperaTuning, 'colorMode'>,
+    coverColors: string[] = [],
+): TemperaPalette => {
+    if (tuning.colorMode === 'mono') {
+        const paper = toGray(theme.backgroundColor, '#111111');
+        let ink = toGray(theme.primaryColor, '#f5f5f5');
+        // Guarantee legible contrast even when the themed ink is a mid-gray.
+        if (Math.abs(grayLevel(ink) - grayLevel(paper)) < 96) {
+            ink = grayLevel(paper) < 128 ? '#f2f2f2' : '#141414';
+        }
+        return {
+            paper,
+            ink,
+            blockA: mixColors(paper, ink, 0.08),
+            blockB: mixColors(paper, ink, 0.18),
+            blockC: mixColors(paper, ink, 0.34),
+            accent: mixColors(paper, ink, 0.85),
+            line: colorWithAlpha(mixColors(paper, ink, 0.55), 0.55),
+            shadow: colorWithAlpha(mixColors(paper, ink, 0.75), 0.35),
+            ...buildToneLadder(paper, ink),
+            gradient: null,
+            textGradient: null,
+        };
+    }
+    const paper = theme.backgroundColor;

@@ -1,0 +1,81 @@
+        const neteaseLike = vi.fn(async () => undefined);
+        registerOnlineMusicProvider({
+            ...provider(providerId, { searchSongs: async () => ({ items: [], hasMore: false, nextOffset: 0 }) }),
+            capabilities: { ...capabilities, mutations: true, likes: true },
+            mutations: { likeSong: kugouLike },
+        });
+        registerOnlineMusicProvider({
+            ...provider(otherProviderId, { searchSongs: async () => ({ items: [], hasMore: false, nextOffset: 0 }) }),
+            capabilities: { ...capabilities, mutations: true, likes: true },
+            mutations: { likeSong: neteaseLike },
+        });
+        useOnlineProviderAccountStore.getState().updateAccount(providerId, { likedSongIds: ['existing'] });
+
+        const target = song(providerId, 'kugou-song');
+        await expect(omni.toggleSongLike(target)).resolves.toBe(true);
+
+        expect(kugouLike).toHaveBeenCalledWith(target, true);
+        expect(neteaseLike).not.toHaveBeenCalled();
+        expect(useOnlineProviderAccountStore.getState().accounts[providerId]?.likedSongIds).toEqual(['existing', 'kugou-song']);
+    });
+
+    it('keeps readable likes visible without exposing an unsupported like mutation', async () => {
+        registerOnlineMusicProvider({
+            ...provider(providerId, { searchSongs: async () => ({ items: [], hasMore: false, nextOffset: 0 }) }),
+            capabilities: { ...capabilities, likes: true },
+            library: {
+                getUserPlaylists: async () => ({ items: [], hasMore: false, nextOffset: 0 }),
+                getLikedSongIds: async () => ['liked-song'],
+            },
+        });
+        const target = song(providerId, 'liked-song');
+        useOnlineProviderAccountStore.getState().updateAccount(providerId, { likedSongIds: ['liked-song'] });
+
+        expect(omni.isSongLiked(target)).toBe(true);
+        expect(omni.canLikeSong(target)).toBe(false);
+        await expect(omni.toggleSongLike(target)).rejects.toMatchObject({ code: 'unsupported' });
+    });
+
+    it('routes playlist track updates through the collection owner', async () => {
+        const updateTracks = vi.fn(async () => undefined);
+        const refreshedPlaylist: ProviderCollection = {
+            providerId,
+            id: 'kugou-playlist',
+            name: 'Refreshed KuGou playlist',
+            type: 'playlist',
+        };
+        const getUserPlaylists = vi.fn(async () => ({ items: [refreshedPlaylist], hasMore: false, nextOffset: 1 }));
+        registerOnlineMusicProvider({
+            ...provider(providerId, { searchSongs: async () => ({ items: [], hasMore: false, nextOffset: 0 }) }),
+            capabilities: { ...capabilities, mutations: true, playlistTrackMutations: true },
+            mutations: { updatePlaylistTracks: updateTracks },
+            library: { getUserPlaylists },
+        });
+        const collection: ProviderCollection = {
+            providerId,
+            id: 'kugou-playlist',
+            name: 'KuGou playlist',
+            type: 'playlist',
+        };
+        const target = song(providerId, 'kugou-song');
+        useOnlineProviderAccountStore.getState().updateAccount(providerId, {
+            user: { id: 'user', nickname: 'User' },
+        });
+
+        await omni.addSongToPlaylist(target, collection);
+
+        expect(updateTracks).toHaveBeenCalledWith('add', collection, [target]);
+        expect(getUserPlaylists).toHaveBeenCalledWith('user', 50, 0);
+    });
+
+    it('rejects a playlist that its provider marks as non-mutable', async () => {
+        const updateTracks = vi.fn(async () => undefined);
+        registerOnlineMusicProvider({
+            ...provider(providerId, { searchSongs: async () => ({ items: [], hasMore: false, nextOffset: 0 }) }),
+            capabilities: { ...capabilities, mutations: true, playlistTrackMutations: true },
+            mutations: {
+                canAddToPlaylist: () => false,
+                updatePlaylistTracks: updateTracks,
+            },
+        });
+

@@ -1,0 +1,60 @@
+        // 过渡途中的颜色序列化成 oklab(…)，落定后是 color(srgb …) / rgba(…)：任何颜色函数都认。
+        const color = /^[a-z-]+\([^)]*\)/.exec(part)?.[0] ?? '';
+        const [x, y, blur, spread] = part.slice(color.length).trim().split(/\s+/).map(value => Number.parseFloat(value));
+        return { color, x, y, blur, spread };
+    });
+});
+/** 叠页边：向右下错开、不模糊的那几条（近的一层 3px、远的一层 6px，各带一道外扩 1px 的发丝线）。 */
+const stackEdgesOf = async (face: Locator) => (await shadowsOf(face)).filter(shadow => shadow.blur === 0 && (shadow.x !== 0 || shadow.y !== 0));
+/** 叠页边那四条（不论偏移是不是 0）：聚焦环三条之后、抬升投影之前。 */
+const stackSlotsOf = async (face: Locator) => (await shadowsOf(face)).slice(3, 7);
+/** color(srgb r g b / a) 或 rgb(a)() → [r, g, b, a]（0–1）。 */
+const channels = (color: string): number[] => {
+    const numbers = (color.match(/[\d.]+/g) ?? []).map(Number);
+    if (color.startsWith('color(')) return [numbers[0], numbers[1], numbers[2], numbers[3] ?? 1];
+    return [numbers[0] / 255, numbers[1] / 255, numbers[2] / 255, numbers[3] ?? 1];
+};
+const luminance = (color: string) => {
+    const [r, g, b] = channels(color);
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+};
+/** 叠页边近的那一层（第 4 条阴影）的颜色。 */
+const nearPageColor = async (face: Locator) => (await stackSlotsOf(face))[0]?.color ?? '';
+/** 等颜色过渡放完（途中是 oklab，落定后是 srgb）再读。 */
+const settledNearPageColor = async (face: Locator) => {
+    await expect.poll(() => nearPageColor(face)).toMatch(/^(color\(srgb|rgba?\()/);
+    return nearPageColor(face);
+};
+const setStore = (page: Page, path: string, name: string, patch: Record<string, unknown>) => page.evaluate(async ([modulePath, storeName, next]) => {
+    const module = await import(/* @vite-ignore */ modulePath) as Record<string, { setState: (value: Record<string, unknown>) => void }>;
+    module[storeName].setState(next);
+}, [path, name, patch] as const);
+const setLattice = (page: Page, patch: Record<string, unknown>) => setStore(page, '/src/stores/useLatticeSettingsStore.ts', 'useLatticeSettingsStore', patch);
+const setWallLook = (page: Page, patch: Record<string, unknown>) => setStore(page, '/src/stores/useLibraryWallLookStore.ts', 'useLibraryWallLookStore', patch);
+const seam = (page: Page) => page.locator('.bravais-seam');
+const pseudo = (locator: Locator, element: '::before' | '::after') => locator.evaluate((node, which) => {
+    const style = getComputedStyle(node, which);
+    return { opacity: Number(style.opacity), background: style.backgroundColor, image: style.backgroundImage };
+}, element);
+
+test.describe('[bravais-only] tile kinds', () => {
+    test('collections show stacked page edges outside the poster and the track count in the type label', async ({ mount, page }) => {
+        await mountKinds(mount, page);
+        await expect(stage(page)).toHaveClass(/\bhas-stack-edges\b/);
+        await expect(page.locator('.bravais-tile-spine')).toHaveCount(0);
+        const album = card(page, 'card:album:a0');
+        await expect(album).toHaveAttribute('data-bravais-form', 'stack');
+        const face = album.locator('.bravais-tile-face');
+        await expect(face).toHaveClass(/\bis-stack\b/);
+        // 两层页边：近的一层错开 3px、远的一层 6px，各带一道外扩 1px 的发丝线；最远到 7px，小于 8px 的磁贴间距。
+        const edges = await stackEdgesOf(face);
+        expect(edges.map(edge => [edge.x, edge.y, edge.spread])).toEqual([[3, 3, 0], [3, 3, 1], [6, 6, 0], [6, 6, 1]]);
+        expect(Math.max(...edges.map(edge => edge.x + edge.spread))).toBe(7);
+        // 不越界到邻居：右边紧挨着的那张磁贴离这张 8px（世界坐标），页边只占 7px。
+        const gapToRight = await album.evaluate((frame) => {
+            const at = (element: Element) => {
+                const inline = (element as HTMLElement).style;
+                const match = /translate3d\(([-\d.]+)px, ([-\d.]+)px/.exec(inline.transform)!;
+                return { x: Number(match[1]), y: Number(match[2]), width: Number.parseFloat(inline.width), height: Number.parseFloat(inline.height) };
+            };
+            const self = at(frame);

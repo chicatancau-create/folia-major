@@ -1,0 +1,83 @@
+    chunks = max(1, -(-total // stride))          # ceil
+
+    out = np.zeros((len(SOURCES), 2, total), dtype=np.float32)
+    weight = np.zeros(total, dtype=np.float32)
+    inp = np.zeros((1, 2, segment), dtype=np.float32)
+    mix = sess.get_inputs()[0].name
+
+    for c in range(chunks):
+        start = c * stride
+        end = min(start + segment, total)
+        if end <= start:
+            break
+        n = end - start
+        inp[:] = 0.0
+        inp[0, 0, :n] = left[start:end]
+        inp[0, 1, :n] = right[start:end]
+        stems = sess.run(None, {mix: inp})[0]     # [1, 4, 2, segment]
+        out[:, :, start:end] += stems[0, :, :, :n] * win[:n]
+        weight[start:end] += win[:n]
+
+    np.divide(out, np.maximum(weight, 1e-8), out=out)
+    return {s: (out[SOURCES.index(s), 0], out[SOURCES.index(s), 1]) for s in RETURNED}
+
+
+def prefer_fast_cores():
+    """Ask Windows to schedule this process on the machine's fast cores. Returns how many.
+
+    Nothing to do with speed in the foreground: measured there, pinning changes NOTHING - 12.7s
+    either way - because Thread Director already reads a saturating float workload as P-core work
+    without being asked. This is about the background. Windows puts a minimised app's process tree
+    into EcoQoS, and the same 30s window that takes 12.7s takes 28.1s under it. That is 2.2x, and
+    for a music player "minimised" is the normal state, not the corner case.
+
+    Three different calls cancel that penalty to within noise (12.6s, 12.4s, 12.8s): a hard
+    affinity mask, clearing the throttle flag, and this one. This one is the soft version - a
+    PREFERENCE, so a machine whose fast cores are busy with the listener's actual work can still
+    overflow onto the rest instead of queueing behind it. Separation has minutes of lead; it must
+    be invisible, not fast, and a hard mask is the one that could make it visible.
+
+    A no-op where there is nothing to choose: one efficiency class means one kind of core, which
+    is every non-hybrid machine. Every failure is silent - a scheduling hint that cannot be
+    applied is not a reason to fail a separation.
+    """
+    if sys.platform != "win32":
+        return 0
+
+    import ctypes
+    from ctypes import wintypes
+
+    class CPU_SET_INFO(ctypes.Structure):
+        _fields_ = [("Size", wintypes.DWORD), ("Type", wintypes.DWORD), ("Id", wintypes.DWORD),
+                    ("Group", wintypes.WORD), ("LogicalProcessorIndex", ctypes.c_ubyte),
+                    ("CoreIndex", ctypes.c_ubyte), ("LastLevelCacheIndex", ctypes.c_ubyte),
+                    ("NumaNodeIndex", ctypes.c_ubyte), ("EfficiencyClass", ctypes.c_ubyte),
+                    ("AllFlags", ctypes.c_ubyte), ("Reserved", ctypes.c_ubyte * 2),
+                    ("AllocationTag", ctypes.c_ulonglong)]
+
+    try:
+        k32 = ctypes.windll.kernel32
+        # Same pseudo-handle trap as peak_mb: without an explicit restype ctypes truncates it to
+        # int32 and every call below silently does nothing.
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        handle = ctypes.c_void_p(k32.GetCurrentProcess())
+
+        size = wintypes.ULONG(0)
+        # The first call is the size query and reports failure by design, so it is not checked.
+        k32.GetSystemCpuSetInformation(None, 0, ctypes.byref(size), handle, 0)
+        buf = ctypes.create_string_buffer(size.value)
+        if not k32.GetSystemCpuSetInformation(buf, size.value, ctypes.byref(size), handle, 0):
+            return 0
+
+        sets, offset = [], 0
+        while offset < size.value:
+            entry = CPU_SET_INFO.from_buffer(buf, offset)
+            sets.append((entry.Id, entry.EfficiencyClass))
+            offset += entry.Size
+
+        best = max(klass for _, klass in sets)
+        fast = [cpu_id for cpu_id, klass in sets if klass == best]
+        if len(fast) == len(sets):
+            return 0                      # every core is the same core
+
+        ids = (wintypes.ULONG * len(fast))(*fast)

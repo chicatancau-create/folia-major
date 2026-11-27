@@ -1,0 +1,88 @@
+import { OnlineProviderError } from '../../../types/onlineMusic';
+import type { OnlineProviderId, ProviderAccountSummary, QrLoginErrorReason, QrLoginFailureKind } from '../../../types/onlineMusic';
+import type {
+    LibraryLoginBackendState,
+    LibraryLoginCopy,
+    LibraryLoginPhase,
+    LibraryLoginSessionSnapshot,
+    LibraryLogoutRejectReason,
+    LibraryNeteaseBackendHealth,
+    LibraryProviderUnavailableReason,
+} from '../contracts/account';
+import type { LibraryHomeMessage } from '../contracts/homeModel';
+import { canSwitchToProviderDirectly } from './onlineProviderAccountView';
+
+// src/library/core/model/accountRules.ts
+// 在线账户的纯规则（Library v2 · A1）：选平台走哪一支、当前平台的回落、登录界面的文案 key、登录会话的派生
+// （是否在选方式、能否重试、能否给诊断、后端故障）、能否登出。从 Grid3D、useOnlineProviderQrLogin、
+// useOnlineProviderPlatform、OnlineProviderLoginModal 与 OnlineProviderSwitcher 里原样提出来，任何 suite 与
+// 账户 controller 共用；这里只返回 i18n key，翻译在绑定 / UI。
+
+// ─── 选平台 ─────────────────────────────────────────────────────────────
+
+export type LibraryProviderSelection =
+    | { kind: 'unavailable'; reason: LibraryProviderUnavailableReason }
+    | { kind: 'switch' }
+    | { kind: 'login' };
+
+/**
+ * 选一个平台时走哪一支：不在列表里 / 未配置 → unavailable；能直接切（已登录，或 mod 源这类无账户的）→ switch；
+ * 否则 → login（未登录、登录失效、账户还在解析都要扫码）。
+ */
+export const resolveProviderSelection = (provider: ProviderAccountSummary | undefined): LibraryProviderSelection => {
+    if (!provider) return { kind: 'unavailable', reason: 'unknown-provider' };
+    if (!provider.availability.configured) return { kind: 'unavailable', reason: 'not-configured' };
+    if (canSwitchToProviderDirectly(provider)) return { kind: 'switch' };
+    return { kind: 'login' };
+};
+
+/** 连接面板 / 平台列表上的动作文案：能直接切是「切换到」，否则「登录」（Grid3D 的 getActionLabel）。 */
+export const resolveProviderSelectLabel = (provider: ProviderAccountSummary): LibraryHomeMessage => ({
+    key: canSwitchToProviderDirectly(provider) ? 'home.switchToProvider' : 'home.loginToProvider',
+    values: { provider: provider.shortName || provider.displayName },
+});
+
+// ─── 当前平台 ───────────────────────────────────────────────────────────
+
+/** 存的当前平台不在 provider 列表里（例如 mod 源被关掉）时回落到网易；账户缓存不动（原 useOnlineProviderPlatform）。 */
+export const resolveActiveProviderId = (
+    providers: readonly ProviderAccountSummary[],
+    storedProviderId: OnlineProviderId,
+): OnlineProviderId => (
+    providers.some(provider => provider.providerId === storedProviderId) ? storedProviderId : 'netease'
+);
+
+/** 当前平台的摘要；回落后的 id 也找不到（列表里没有网易）时取第一个。 */
+export const resolveActiveProviderSummary = (
+    providers: readonly ProviderAccountSummary[],
+    activeProviderId: OnlineProviderId,
+): ProviderAccountSummary | undefined => (
+    providers.find(provider => provider.providerId === activeProviderId) || providers[0]
+);
+
+// ─── 切换确认 ───────────────────────────────────────────────────────────
+
+/** 切换确认框的文案（原 App.tsx 的 providerSwitchConfirmDialog）；平台名由调用方经账户端口的 getProviderLabel 取。 */
+export const resolveProviderSwitchCopy = (providerLabel: string): { title: LibraryHomeMessage; description: LibraryHomeMessage } => ({
+    title: { key: 'home.switchOnlineProvider' },
+    description: { key: 'home.confirmOnlineProviderSwitch', values: { provider: providerLabel } },
+});
+
+// ─── 登出 ───────────────────────────────────────────────────────────────
+
+export type LibraryLogoutEligibility =
+    | { allowed: true }
+    | { allowed: false; reason: LibraryLogoutRejectReason };
+
+/** 只有当前且已登录的平台可以登出（切换器只在这一行显示登出按钮）。 */
+export const resolveLogoutEligibility = (
+    provider: ProviderAccountSummary | undefined,
+    activeProviderId: OnlineProviderId,
+): LibraryLogoutEligibility => {
+    if (!provider) return { allowed: false, reason: 'unknown-provider' };
+    if (provider.providerId !== activeProviderId) return { allowed: false, reason: 'not-active' };
+    if (provider.status !== 'authenticated') return { allowed: false, reason: 'not-authenticated' };
+    return { allowed: true };
+};
+
+export const canLogoutProvider = (

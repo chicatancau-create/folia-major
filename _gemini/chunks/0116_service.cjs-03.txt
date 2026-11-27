@@ -1,0 +1,79 @@
+        await pipeline(Readable.fromWeb(response.body.pipeThrough(limiter)), fs.createWriteStream(inputPath), { signal });
+        return received;
+    };
+
+    const runJob = async (source, cacheKey, controller, limitBytes) => {
+        const logId = cacheKey.slice(0, 12);
+        const startedAt = Date.now();
+        const cached = await readValidCacheEntry(cacheDirectory, cacheKey);
+        if (cached) {
+            log('info', 'cache-hit', { cacheKey: logId, format: cached.format });
+            return cached;
+        }
+        log('info', 'cache-miss', { cacheKey: logId, sourceKind: source.kind });
+        const executable = await resolveExecutable();
+        // Recreated per job so a scratch root that initialize could not prepare still self-heals.
+        await fs.promises.mkdir(temporaryRoot, { recursive: true });
+        const jobDirectory = await fs.promises.mkdtemp(path.join(temporaryRoot, `${cacheKey.slice(0, 12)}-`));
+        const inputPath = path.join(jobDirectory, `input${safeExtension(source.fileName)}`);
+        try {
+            const inputBytes = await writeSource(source, inputPath, controller.signal);
+            log('info', 'encode-start', { cacheKey: logId, inputBytes, sourceKind: source.kind });
+            let format = 'flac';
+            let outputPath = path.join(jobDirectory, 'output.flac');
+            let outputBytes = 0;
+            try {
+                ({ size: outputBytes } = await transcodeAudioFile({ executable, inputPath, outputPath, format, signal: controller.signal, spawnProcess }));
+            } catch (error) {
+                if (!shouldUseWavFallback(error)) throw error;
+                log('warn', 'wav-fallback', { cacheKey: logId });
+                format = 'wav';
+                outputPath = path.join(jobDirectory, 'output.wav');
+                ({ size: outputBytes } = await transcodeAudioFile({ executable, inputPath, outputPath, format, signal: controller.signal, spawnProcess }));
+            }
+            const entry = await publishCacheEntry({
+                cacheDirectory,
+                cacheKey,
+                format,
+                temporaryAudioPath: outputPath,
+                metadata: {
+                    songKey: source.songKey,
+                    sourceRevision: source.sourceRevision,
+                    createdAt: Date.now(),
+                },
+            });
+            // The size comes from the encode rather than a fresh stat of the published file: a
+            // concurrent prune or cache clear would otherwise fail a job that fully succeeded.
+            await onCacheWrite?.(limitBytes, {
+                cacheKey,
+                size: outputBytes,
+                usedAt: Date.now(),
+            });
+            log('info', 'complete', {
+                cacheKey: logId,
+                elapsedMs: Date.now() - startedAt,
+                format,
+                outputBytes,
+            });
+            return entry;
+        } finally {
+            // Windows releases the FFmpeg handles a beat after kill(), and an EBUSY raised here
+            // would replace the cancellation or timeout this block is unwinding.
+            await fs.promises.rm(jobDirectory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+                .catch(error => log('warn', 'cleanup-failed', { cacheKey: logId, code: error?.code || 'UNKNOWN' }));
+        }
+    };
+
+    const request = async payload => {
+        const requestId = payload?.requestId;
+        const source = payload?.source;
+        if (
+            !REQUEST_ID_PATTERN.test(String(requestId || ''))
+            || (payload?.priority !== 'playback' && payload?.priority !== 'warm')
+            || !validateSource(source)
+        ) {
+            log('warn', 'invalid-request', {
+                requestId: REQUEST_ID_PATTERN.test(String(requestId || '')) ? requestId : 'invalid',
+            });
+            return { ok: false, errorCode: 'INVALID_REQUEST', message: 'Invalid transcode request' };
+        }

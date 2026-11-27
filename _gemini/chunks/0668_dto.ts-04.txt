@@ -1,0 +1,81 @@
+            const syllables = hostSyllables(alternate.syllables);
+            return {
+                role: alternate.role as string,
+                ...optionalString('language', alternate.language),
+                text: alternate.text,
+                ...(syllables ? { syllables } : {}),
+            };
+        });
+    return texts.length > 0 ? texts : undefined;
+};
+
+const hostBackgroundVocals = (value: unknown): LyricBackgroundVocal[] | undefined => {
+    if (!Array.isArray(value)) return undefined;
+    const vocals = value
+        .filter((vocal) => hasText(vocal) && isTimed(vocal))
+        .map((vocal): LyricBackgroundVocal => {
+            const alternateTexts = hostAlternateTexts(vocal.alternateTexts);
+            return {
+                text: vocal.text,
+                startTime: vocal.startTime,
+                endTime: vocal.endTime,
+                words: hostWords(vocal.words),
+                ...optionalString('agentId', vocal.agentId),
+                ...optionalString('translation', vocal.translation),
+                ...optionalString('romanization', vocal.romanization),
+                ...(alternateTexts ? { alternateTexts } : {}),
+            };
+        });
+    return vocals.length > 0 ? vocals : undefined;
+};
+
+const CHORUS_EFFECTS = new Set(['bars', 'circles', 'beams']);
+
+/*
+ * Maps transformed DTO lines back to host lines. A line object the handler
+ * left in place keeps its original host Line; a new or edited one is rebuilt
+ * from its DTO fields, each checked on the way in. Render hints are never
+ * taken from the mod: the host recomputes them from the rebuilt timing, and a
+ * word split that no longer joins back to the text is dropped.
+ */
+export const fromFoliumLines = (original: readonly Line[], originalDtos: readonly FoliumLine[], next: readonly FoliumLine[]): Line[] => {
+    const indexByDto = new Map(originalDtos.map((dto, index) => [dto, index] as const));
+    const lines: Line[] = [];
+    next.forEach((dto) => {
+        const index = indexByDto.get(dto);
+        if (index !== undefined) {
+            lines.push(original[index]);
+            return;
+        }
+        if (!dto || typeof dto.fullText !== 'string' || !isTimed(dto)) {
+            return;
+        }
+        const words = hostWords(dto.words);
+        const alternateTexts = hostAlternateTexts(dto.alternateTexts);
+        const backgroundVocals = hostBackgroundVocals(dto.backgroundVocals);
+        const wordSegments = Array.isArray(dto.wordSegments)
+            && dto.wordSegments.every((segment) => typeof segment === 'string')
+            && isValidWordSegmentation(dto.fullText, dto.wordSegments)
+            ? [...dto.wordSegments]
+            : undefined;
+        const line: Line = {
+            words: words.length > 0 ? words : [{ text: dto.fullText, startTime: dto.startTime, endTime: dto.endTime }],
+            startTime: dto.startTime,
+            endTime: dto.endTime,
+            fullText: dto.fullText,
+            ...optionalString('translation', dto.translation),
+            ...optionalString('romanization', dto.romanization),
+            ...(alternateTexts ? { alternateTexts } : {}),
+            ...optionalString('id', dto.id),
+            ...optionalString('agentId', dto.agentId),
+            ...optionalString('songPart', dto.songPart),
+            ...optionalNumber('blockIndex', dto.blockIndex),
+            ...optionalBoolean('isChorus', dto.isChorus),
+            ...(CHORUS_EFFECTS.has(dto.chorusEffect as string) ? { chorusEffect: dto.chorusEffect } : {}),
+            ...(backgroundVocals ? { backgroundVocals } : {}),
+            ...(wordSegments ? { wordSegments } : {}),
+        };
+        lines.push({ ...line, renderHints: buildLineRenderHints(line) });
+    });
+    return lines;
+};

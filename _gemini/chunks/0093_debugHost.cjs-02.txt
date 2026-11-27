@@ -1,0 +1,98 @@
+const readFdCounts = (metrics, { platform = process.platform, readdirSync = fs.readdirSync } = {}) => {
+    const counts = new Map();
+    if (platform !== 'linux') return counts;
+    for (const metric of metrics) {
+        try {
+            counts.set(metric.pid, readdirSync(`/proc/${metric.pid}/fd`).length);
+        } catch {
+            // Exited between getAppMetrics and here, or sandboxed out of reach.
+        }
+    }
+    return counts;
+};
+
+/**
+ * One line into the runtime log. Safe to call from anywhere in the main process, at any time.
+ * `tag` is the `[Prefix]` convention the rest of the app already logs under - see docs/client-logging.md.
+ */
+const runtimeLine = (tag, text) => {
+    host?.runtimeLine(tag, text);
+};
+
+const createDebugHost = ({ app, ipcMain, store, BrowserWindow }) => {
+    const root = logsRoot(app);
+    const monitor = createMemoryMonitor();
+
+    const readState = () => {
+        const stored = {
+            runtimeLogEnabled: store.get(STORE_KEYS.runtimeLogEnabled),
+            runtimeLogMode: store.get(STORE_KEYS.runtimeLogMode),
+            memoryMonitorEnabled: store.get(STORE_KEYS.memoryMonitorEnabled),
+            memoryLogEnabled: store.get(STORE_KEYS.memoryLogEnabled),
+            memoryLogMode: store.get(STORE_KEYS.memoryLogMode),
+            memoryIntervalMs: store.get(STORE_KEYS.memoryIntervalMs),
+        };
+        return {
+            runtimeLogEnabled: typeof stored.runtimeLogEnabled === 'boolean' ? stored.runtimeLogEnabled : DEFAULTS.runtimeLogEnabled,
+            runtimeLogMode: MODES.includes(stored.runtimeLogMode) ? stored.runtimeLogMode : DEFAULTS.runtimeLogMode,
+            memoryMonitorEnabled: stored.memoryMonitorEnabled === true,
+            memoryLogEnabled: migrateMemoryLogEnabled(store, stored),
+            memoryLogMode: MODES.includes(stored.memoryLogMode) ? stored.memoryLogMode : DEFAULTS.memoryLogMode,
+            memoryIntervalMs: clampInterval(stored.memoryIntervalMs),
+        };
+    };
+
+    let state = readState();
+    let runtimeWriter = null;
+    let memoryWriter = null;
+    let memoryTimer = null;
+
+    const describe = () => ({
+        ...state,
+        logsRoot: root,
+        runtimeFile: runtimeWriter ? runtimeWriter.file : null,
+        memoryFile: memoryWriter ? memoryWriter.file : null,
+    });
+
+    // ---- runtime log -------------------------------------------------------
+
+    const openRuntime = () => {
+        if (runtimeWriter || !state.runtimeLogEnabled) return;
+        try {
+            runtimeWriter = createDebugLogWriter({ root, folder: 'runtime', extension: '.log', mode: state.runtimeLogMode });
+        } catch {
+            // A log that cannot open is not a reason for the app not to start.
+            runtimeWriter = null;
+        }
+    };
+
+    const closeRuntime = () => {
+        runtimeWriter?.close();
+        runtimeWriter = null;
+    };
+
+    const writeRuntime = (at, level, tag, text) => {
+        if (!runtimeWriter) return;
+        const stamp = new Date(at).toISOString();
+        runtimeWriter.write(`${stamp} [${level}] ${tag ? `[${tag}] ` : ''}${String(text).replace(/\s+$/, '')}`);
+    };
+
+    // ---- memory log --------------------------------------------------------
+
+    /**
+     * What each process last said about itself, by pid. See memoryMonitor's `merge` for why this
+     * exists at all: the metrics table covers every process but is missing `privateBytes` off
+     * Windows, and a process asked directly has it everywhere.
+     *
+     * Entries expire. A renderer that has gone away would otherwise keep answering for a pid the
+     * OS is free to hand to something else, which is a wrong number rather than a missing one.
+     */
+    const reports = new Map();
+    const REPORT_TTL_MS = 30_000;
+
+    const rememberReport = (report) => {
+        if (!report || typeof report.pid !== 'number') return;
+        reports.set(report.pid, { ...report, at: Date.now() });
+    };
+
+    const liveReports = () => {

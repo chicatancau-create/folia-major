@@ -1,0 +1,102 @@
+            return next;
+        });
+    };
+
+    const openRow = (index: number) => {
+        const row = rows[index];
+        if (!row) return;
+        focusRow(index);
+        if (row.kind === 'item') onOpen(row.item.card);
+        else setExpanded(row, !row.expanded);
+    };
+
+    /** 这一行代表的条目 id（条目是它自己；树节点是子树里显示着的全部条目）。 */
+    const itemIdsOfRow = (row: LibraryDirectoryRow<LibraryTuiDirectoryEntry>): string[] => (
+        row.kind === 'item'
+            ? [String(row.item.id)]
+            : resolveDirectoryNodeSelection(row.node.path, displayItems, new Set()).itemIds
+    );
+
+    const runBatch = useCallback((action: LibraryDirectoryBatchActionId, arg?: string) => {
+        void run(action, arg);
+    }, [run]);
+
+    // Ctrl+Enter：有选中时播放 / 入队选中的范围，没有时是焦点那一行（条目或树节点的子树）的全部歌。
+    const playScope = (enqueue: boolean) => {
+        if (!batchConfig || !focused) return;
+        const action = enqueue ? 'enqueue' : 'play';
+        if (context.items.length > 0) {
+            runBatch(action);
+            return;
+        }
+        const scope = resolveDirectoryBatchContext(displayItems, new Set(itemIdsOfRow(focused)));
+        void runDirectoryBatchAction(batchConfig, action, scope);
+    };
+
+    const toggleFocusedSelection = () => {
+        if (!batchConfig || !focused) return;
+        const ids = itemIdsOfRow(focused);
+        if (focused.kind === 'item') {
+            toggleSelected(ids[0]);
+        } else if (ids.length > 0) {
+            const selection = resolveDirectoryNodeSelection(focused.node.path, displayItems, selectedIds);
+            setSelected(ids, selection.state !== 'all');
+        }
+        moveFocus(index => index + 1);
+    };
+
+    const collapseFocused = () => {
+        if (!focused) return;
+        if (focused.expandable && focused.expanded) {
+            setExpanded(focused, false);
+            return;
+        }
+        if (focused.parentKey) setFocusedKey(focused.parentKey);
+    };
+    const expandFocused = () => {
+        if (!focused?.expandable) return;
+        if (!focused.expanded) setExpanded(focused, true);
+        else moveFocus(index => index + 1);
+    };
+
+    const focusedTarget: LibraryDirectoryFocusedTarget | null = focused ? {
+        hideable: focused.kind === 'item' && isHideableDirectoryItem(focused.item),
+        rootPath: focused.node && focused.depth === 0 && !focused.node.ignored ? focused.node.rootPath : undefined,
+        ignoredPath: focused.node?.ignored ? focused.node.path : undefined,
+    } : null;
+
+    const requestRemoveSelection = () => onPromptChange({
+        kind: 'confirm',
+        id: 'remove-selection',
+        message: t('libraryTui.confirmRemoveSelection', { count: context.trackIds.length }),
+    });
+    const requestRemoveRoot = (rootPath: string) => onPromptChange({
+        kind: 'confirm',
+        id: `remove-root:${rootPath}`,
+        message: t('libraryTui.confirmRemoveRoot', { path: rootPath }),
+    });
+    const requestCreatePlaylist = () => onPromptChange({
+        kind: 'text',
+        id: 'create-playlist',
+        label: t('libraryTui.createPlaylistPrompt'),
+    });
+
+    const submitPrompt = async (value: string) => {
+        if (!prompt || prompt.kind === 'rename' || prompt.kind === 'confirm-delete') return;
+        if (prompt.kind === 'text') {
+            const name = value.trim();
+            if (!name) return;
+            // 没建成就留在提示里（与网格的对话框一样：只在成功之后关闭）。
+            const result = await run('create-playlist', name);
+            if (result.ok) onPromptChange(null);
+            return;
+        }
+        onPromptChange(null);
+        if (prompt.id === 'remove-selection') runBatch('remove');
+        else if (prompt.id.startsWith('remove-root:')) runBatch('remove-root', prompt.id.slice('remove-root:'.length));
+    };
+
+    // 命令面板的目录 surface：动作 = core 判定（与键盘、行内入口同源）∩ 这套 suite 声明的首页动作。
+    const availableActions = filterDeclaredDirectorySurfaceActions(resolveDirectorySurfaceActions({
+        capabilities,
+        context,

@@ -1,0 +1,71 @@
+                    active: section.getAttribute('aria-selected') === 'true',
+                    label: label?.textContent ?? null,
+                    writingMode: label ? getComputedStyle(label).writingMode : null,
+                    icon: section.querySelector('svg') !== null,
+                    ...box(section)!,
+                };
+            }),
+            tools: [...root.querySelectorAll<HTMLElement>('.bravais-seam-tools [data-bravais-seam-action]')].map(tool => ({
+                id: tool.dataset.bravaisSeamAction!,
+                ...box(tool)!,
+            })),
+        };
+    });
+
+    /** 菜单里的东西（按钮的 id，分隔线记作 rule）。 */
+    const menuItems = (page: Page) => seam(page).locator('[data-bravais-seam-menu] > *').evaluateAll(elements => elements.map(
+        element => (element as HTMLElement).dataset.bravaisSeamAction ?? (element.getAttribute('role') === 'separator' ? 'rule' : '?'),
+    ));
+
+    const expectTidy = async (page: Page, width = 120) => {
+        // 缝开到目标宽度（开合补间放完）再量。
+        await expect.poll(async () => Math.round((await seam(page).boundingBox())?.width ?? 0)).toBe(width);
+        const toolSize = width === 120 ? 40 : 36;
+        // 缝里的过渡（整条翻、中段翻）放完再量（设计稿 §7「缝内的过渡」：过渡中的元素挂 data-bravais-seam-flip）。
+        await expect(seam(page).locator('[data-bravais-seam-flip]')).toHaveCount(0);
+        // 内容翻转（换成书脊 / 窄缝那一套）放完：工具按钮回到原尺寸。
+        await expect.poll(async () => (await seam(page).locator('.bravais-seam-tools [data-bravais-seam-action]').first().boundingBox())?.width ?? 0)
+            .toBeGreaterThanOrEqual(toolSize - 0.5);
+        const layout = await seamLayout(page);
+        // fb4：账户入口不在中段，在工具格正上方（与工具格之间只留一小段，书脊上 6px、窄缝 8px）。
+        expect(layout.accountInMiddle).toBe(false);
+        const account = layout.account;
+        if (account) {
+            const gap = layout.dock!.top - account.bottom;
+            expect(gap).toBeGreaterThanOrEqual(4);
+            expect(gap).toBeLessThanOrEqual(10);
+            expect(overlaps(layout.nav!, account)).toBe(false);
+        }
+        const lower = account ?? layout.dock!;
+        const parts = [layout.head!, layout.middle!, ...(account ? [account] : []), layout.dock!];
+        if (!layout.overflowing) {
+            for (let i = 0; i < parts.length; i += 1) {
+                for (let j = i + 1; j < parts.length; j += 1) expect(overlaps(parts[i], parts[j])).toBe(false);
+            }
+            // 中段在页头与下面那一段（账户入口，没有时是工具格）之间竖直居中（上下留白相等），不贴着页签。
+            // fb11：直达入口贴在中段底部（离下面那一段一个段间距），中段内层在页头与入口之间居中。
+            const jumps = layout.jumps;
+            if (jumps) {
+                expect(jumps.bottom).toBeLessThanOrEqual(lower.top - 10);
+                expect(jumps.top).toBeGreaterThanOrEqual(layout.middle!.bottom - 0.5);
+            }
+            const above = layout.middle!.top - layout.head!.bottom;
+            const below = (jumps?.top ?? lower.top) - layout.middle!.bottom;
+            expect(above).toBeGreaterThanOrEqual(10);
+            expect(Math.abs(above - below)).toBeLessThanOrEqual(2);
+        }
+        expect(overlaps(layout.nav!, layout.dock!)).toBe(false);
+        for (const tool of layout.tools) {
+            expect(tool.right - tool.left).toBeGreaterThanOrEqual(toolSize - 0.5);
+            // fb11：舞台入口（舞台开着时）单独一行，宽同两格。
+            expect(tool.bottom - tool.top).toBeGreaterThanOrEqual(toolSize - 0.5);
+            expect(tool.left).toBeGreaterThanOrEqual(layout.seam!.left);
+            expect(tool.right).toBeLessThanOrEqual(layout.seam!.right);
+        }
+        for (let i = 0; i < layout.tools.length; i += 1) {
+            for (let j = i + 1; j < layout.tools.length; j += 1) expect(overlaps(layout.tools[i], layout.tools[j])).toBe(false);
+        }
+        expect(layout.dock!.bottom).toBeLessThanOrEqual(layout.safeBottom + 0.5);
+        // 折叠按钮单独一行：在标题之下（标题显示时）、页签列之上，不与页签并排；任何一级都看得见。
+        const fold = layout.fold!;
+        expect(fold.bottom - fold.top).toBeGreaterThan(20);

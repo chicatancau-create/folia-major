@@ -1,0 +1,94 @@
+import type { Locator, Page } from '@playwright/test';
+import { expect, test } from './fixtures';
+
+// test/component/collectionMorph.spec.ts
+// 「移形换影」的浏览器级回归。为什么要组件测试而不是单测：这段转场的失败方式是层叠、
+// 命中测试和时序，不是纯逻辑 —— 封锁层盖住了谁、测量量到了哪个网格、生命周期会不会自己
+// 结束，都只有真的挂进 DOM 才看得出来。
+//
+// 注意：合成层是 portal 到 document.body 的，所以它们只能在 page 上查，不在 mount() 返回的
+// #root 里。探针自己的 UI（按钮、状态读数）才从 #root 查。
+
+const MORPH_LAYER = '[data-folia-collection-morph]';
+const FRAME = '[data-folia-collection-morph="frame"]';
+const COVER = '[data-folia-collection-morph="cover"]';
+const BLOCKER = '[data-folia-collection-morph="input-blocker"]';
+
+/**
+ * 采样某个元素在接下来一段时间里的 transform 矩阵。形变层现在动画的是**盒子**，
+ * 所以 transform 里只应该有等比变换（旋转、均匀缩放）；一旦出现 a ≠ d 的非等比缩放，
+ * object-cover 的图片内容就会被拉变形 —— 那正是「封面比例被压窄」的成因。
+ */
+const sampleTransforms = (locator: Locator, samples: number, gapMs: number) => (
+    locator.evaluate(async (el, [count, gap]) => {
+        const readings: Array<{ a: number; d: number }> = [];
+        for (let i = 0; i < count; i += 1) {
+            const matrix = new DOMMatrix(getComputedStyle(el).transform);
+            readings.push({ a: matrix.a, d: matrix.d });
+            await new Promise(resolve => setTimeout(resolve, gap));
+        }
+        return readings;
+    }, [samples, gapMs] as const)
+);
+
+/**
+ * 形变层在飞行期间的状态快照，由页内观察器累积。
+ */
+type FlightRecord = {
+    /** 每一层在飞行期间出现过的最大数量（出现即记，之后消失也不回退）。 */
+    frame: number;
+    cover: number;
+    title: number;
+    blocker: number;
+    layer: number;
+    /**
+     * 合成层里出现过的所有封面 src（去重累积）。不能只记「第一眼看到的」：源封面先挂上，
+     * 交叉淡化的目标封面晚一拍才挂，只看第一眼拿到的是首页那张图。
+     */
+    coverSources: string[];
+    /** 合成层里出现过的所有标题文本（去重累积），同理：先是源标题，后面接上目标标题。 */
+    titleTexts: string[];
+    /** 飞行期间出现过的计划种类。 */
+    plans: string[];
+};
+
+/**
+ * 把记录器装进页面，**必须在点击之前**调用。
+ *
+ * 三件套与封锁层只活几百毫秒，而这个进程里一次往返（尤其 CI 上同时跑几个 worker 时）就可能
+ * 上百毫秒 —— 用 `expect(locator).toHaveCount(1)` 逐个确认必然漏窗口：查封锁层时它已经收掉了
+ * （真实发生过）。更糟的是漏掉之后 `locator.evaluate` 会开始等这个元素重新出现，于是超时。
+ * 观察器在页内按突变实时记录，测试事后读一次快照，就不依赖往返速度了。
+ */
+const recordFlight = async (page: Page): Promise<void> => {
+    await page.evaluate(() => {
+        const count = (selector: string) => document.querySelectorAll(selector).length;
+        const push = (list: string[], values: string[]) => {
+            for (const value of values) {
+                if (value && !list.includes(value)) list.push(value);
+            }
+        };
+        const record = {
+            frame: 0, cover: 0, title: 0, blocker: 0, layer: 0,
+            coverSources: [] as string[], titleTexts: [] as string[], plans: [] as string[],
+        };
+        const capture = () => {
+            record.frame = Math.max(record.frame, count('[data-folia-collection-morph="frame"]'));
+            record.cover = Math.max(record.cover, count('[data-folia-collection-morph="cover"]'));
+            record.title = Math.max(record.title, count('[data-folia-collection-morph="title"]'));
+            record.blocker = Math.max(record.blocker, count('[data-folia-collection-morph="input-blocker"]'));
+            record.layer = Math.max(record.layer, count('[data-folia-collection-morph]'));
+            push(record.coverSources, Array.from(document.querySelectorAll<HTMLImageElement>('[data-folia-collection-morph="cover"] img'))
+                .map(image => image.getAttribute('src') ?? ''));
+            push(record.titleTexts, [document.querySelector('[data-folia-collection-morph="title"]')?.textContent?.trim() ?? '']);
+            const plan = document.querySelector('[data-probe-plan]')?.textContent?.trim() ?? '';
+            if (plan && plan !== 'none') push(record.plans, [plan]);
+        };
+        capture();
+        const observer = new MutationObserver(capture);
+        observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['src'] });
+        (window as unknown as { __flightRecord?: typeof record }).__flightRecord = record;
+    });
+};
+
+const readFlightRecord = (page: Page) => (

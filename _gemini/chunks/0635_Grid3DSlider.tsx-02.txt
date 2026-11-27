@@ -1,0 +1,123 @@
+        isDiscreteMouseWheel: deltaMode !== 0 || Math.abs(rawDelta) >= DISCRETE_WHEEL_PIXEL_THRESHOLD,
+    };
+};
+
+/**
+ * Serializes item IDs safely to prevent collision when IDs contain commas (e.g. folder paths).
+ */
+export const getGrid3DItemsSignature = (items: { id: string | number }[]): string =>
+    JSON.stringify(items.map(item => String(item.id)));
+
+/**
+ * Calculates clamped target scrollLeft to center the card at the given index.
+ */
+export const getGrid3DTargetScrollLeft = (
+    index: number,
+    containerWidth: number,
+    scrollWidth: number,
+    cardPitch: number,
+    coverSize: number,
+    edgePadding: number,
+): number => {
+    const maxScrollLeft = Math.max(0, scrollWidth - containerWidth);
+    const rawTarget = edgePadding + index * cardPitch + coverSize / 2 - containerWidth / 2;
+    return Math.max(0, Math.min(maxScrollLeft, rawTarget));
+};
+
+/**
+ * Identifies the layout the cached card centers were measured in. The card count alone is not
+ * enough: `coverSize` and `edgePadding` move every card whenever a container breakpoint flips or
+ * the floating player appears, and neither changes the count.
+ */
+export const getGrid3DCardGeometryKey = (
+    cardCount: number,
+    viewportWidth: number,
+    firstCardWidth: number,
+    firstCardOffsetLeft: number,
+): string => `${cardCount}:${viewportWidth}:${firstCardWidth}:${firstCardOffsetLeft}`;
+
+const clampFocusedIndex = (index: number, itemCount: number) => {
+    if (itemCount <= 0 || !Number.isFinite(index)) {
+        return 0;
+    }
+
+    return Math.min(Math.max(0, Math.trunc(index)), itemCount - 1);
+};
+
+export const getGrid3DWindowRange = (
+    focusedIndex: number,
+    itemCount: number,
+    radius = GRID3D_WINDOW_RADIUS,
+): { start: number; end: number } => {
+    const safeIndex = clampFocusedIndex(focusedIndex, itemCount);
+    return {
+        start: Math.max(0, safeIndex - radius),
+        end: Math.min(itemCount, safeIndex + radius + 1),
+    };
+};
+
+export type Grid3DTransitionMode = 'none' | 'direct' | 'leap';
+
+/**
+ * Resolves the transition mode for external focus changes:
+ * - 'none': Immediate jump (list change, same index, or reduced motion).
+ * - 'direct': Continuous smooth scroll within the rendered window radius.
+ * - 'leap': Distant jump that stages cards near the destination before smoothly gliding in.
+ */
+export const resolveGrid3DTransitionMode = ({
+    isListChanged,
+    prevIndex,
+    nextIndex,
+    reduceMicroMotion = false,
+}: {
+    isListChanged: boolean;
+    prevIndex: number;
+    nextIndex: number;
+    reduceMicroMotion?: boolean;
+}): Grid3DTransitionMode => {
+    if (reduceMicroMotion || isListChanged || prevIndex === nextIndex) {
+        return 'none';
+    }
+    if (Math.abs(nextIndex - prevIndex) <= GRID3D_WINDOW_RADIUS) {
+        return 'direct';
+    }
+    return 'leap';
+};
+
+/**
+ * Resolves staging index and scroll direction for leap transitions.
+ */
+export const resolveGrid3DLeapPlan = ({
+    prevIndex,
+    nextIndex,
+    itemCount,
+    leapCards = GRID3D_LEAP_CARDS,
+}: {
+    prevIndex: number;
+    nextIndex: number;
+    itemCount: number;
+    leapCards?: number;
+}): { direction: number; stagingIndex: number } => {
+    const direction = Math.sign(nextIndex - prevIndex);
+    const stagingIndex = clampFocusedIndex(nextIndex - direction * leapCards, itemCount);
+    return { direction, stagingIndex };
+};
+
+export const Grid3DSlider: React.FC<Grid3DSliderProps> = ({
+    items,
+    focusedIndex,
+    onFocusedIndexChange,
+    onSelect,
+    isInteractive = true,
+    isLoading = false,
+    emptyMessage,
+    isDaylight,
+    hasFloatingPlayer = false,
+}) => {
+    const { t } = useTranslation();
+    const grid3dCardStyle = useHomeLayoutSettingsStore(state => state.grid3dCardStyle);
+    const reduceMicroMotion = useReducedMotionFor('uiMicroMotion');
+
+    const scrollContainerRef = useRef<HTMLDivElement>(null);
+    const containerRef = useRef<HTMLDivElement>(null);
+    const onFocusedIndexChangeRef = useRef(onFocusedIndexChange);

@@ -1,0 +1,106 @@
+import { writeFileSync } from 'node:fs';
+import { describe, expect, it, vi } from 'vitest';
+import type { Line } from '@/types';
+import { LUMIERE_PROFILES } from '@/components/visualizer/lumiere/catalog';
+import { awayDrift, createProtectBox, heldDrift, HOLD, PROTECT_FLOOR, protectedAlpha, protectionAt } from '@/components/visualizer/lumiere/text/lineClearance';
+import { createLyricWindow, resolveWindowCursor, type WindowTypography } from '@/components/visualizer/lumiere/text/lyricWindow';
+import { installFakeTextMeasure, syntheticSong } from './lumiereFixtures';
+import { fakePixi, fakeSprites, type FakeContainer } from './lumiereWindowFakes';
+
+// test/unit/visualizer/lumiere/lumiereLineClearance.test.ts
+// 当前行与邻行的间隙：邻行的漂移不朝当前行走（当前行在堆叠方向上只小幅漂），非当前行的字落进当前行墨迹框
+// （外扩一点）时压暗。量的是假精灵上真实画出来的字：位置、字号与透明度。
+vi.mock('@/components/visualizer/lumiere/text/glyphLine', async importOriginal => (
+    (await import('./lumiereWindowFakes')).fakeGlyphLineModule(await importOriginal())
+));
+installFakeTextMeasure();
+
+const WIDTH = 1600;
+const HEIGHT = 900;
+const aspect = WIDTH / HEIGHT;
+/** 设了就只把测量结果写到这个文件（改动前后对比用），不做断言。 */
+const REPORT = process.env.LUMIERE_CLEARANCE_OUT;
+
+const line = (fullText: string, startTime: number): Line => {
+    const chars = Array.from(fullText);
+    return {
+        fullText,
+        startTime,
+        endTime: startTime + chars.length * 0.25,
+        words: chars.map((text, index) => ({ text, startTime: startTime + index * 0.25, endTime: startTime + (index + 1) * 0.25 })),
+    };
+};
+
+/** 长短句交替、段间有长间隙（老的邻行漂得最远）。 */
+const MIXED = [
+    line('光落在晨雾里', 2),
+    line('我们慢慢走回去，星河与风一起落在很远很远的地方', 6),
+    line('迷失在无边际这幽深的森林', 14),
+    line('晚安', 19),
+    line('我听见远方的海潮一遍一遍拍打着沉默的礁石和灯塔', 22),
+    line('风吹过', 30),
+    line('你说夜色会把所有的名字都轻轻藏起来', 33),
+];
+
+const buildWindow = (profileIndex: number, typography: WindowTypography, lines: Line[], decayScale = 1, drift = 1) => {
+    const profile = LUMIERE_PROFILES[profileIndex]!;
+    const region = { cx: profile.region.cx * aspect, cy: profile.region.cy, w: profile.region.w * aspect, h: profile.region.h };
+    const heroPx = profile.heroSize * HEIGHT;
+    const window = createLyricWindow(fakePixi, {
+        width: WIDTH,
+        height: HEIGHT,
+        lines,
+        font: 'sans-serif',
+        weight: 500,
+        resolution: 1,
+        region,
+        heroPx,
+        neighbors: 2,
+        typography,
+        decay: { ...profile.decay, strength: profile.decay.strength * decayScale },
+        drift,
+        seed: `clearance:${profile.kind}`,
+        sprites: fakeSprites,
+        letterSpacing: 0.04,
+    });
+    return { window, heroPx, decay: profile.decay };
+};
+type TestWindow = ReturnType<typeof buildWindow>['window'];
+
+const frameAt = (time: number) => ({
+    time,
+    beams: [],
+    litColor: [1, 0.85, 0.6] as [number, number, number],
+    unlitColor: [0.5, 0.6, 0.8] as [number, number, number],
+    unlitAlpha: 0.15,
+    intensity: 1,
+});
+
+interface InkGlyph {
+    line: number;
+    glyph: number;
+    x: number;
+    y: number;
+    size: number;
+    alpha: number;
+}
+
+/** 字层里每行一个容器，label 是「line-行号」。 */
+const lineOfHolder = (holder: FakeContainer) => Number(holder.label.replace('line-', ''));
+
+/** 从假精灵读出画面上每个可见字：世界坐标（行的位置、缩放、转角 × 字的行内位置）、字号与透明度。 */
+const readInk = (window: TestWindow, heroPx: number): InkGlyph[] => {
+    const glyphLayer = window.view.children[3] as unknown as FakeContainer;
+    const out: InkGlyph[] = [];
+    glyphLayer.children.forEach(holderItem => {
+        const holder = holderItem as FakeContainer;
+        if (!holder.visible) return;
+        const lineIndex = lineOfHolder(holder);
+        const cos = Math.cos(holder.rotation);
+        const sin = Math.sin(holder.rotation);
+        holder.children.forEach((item, glyphIndex) => {
+            const glyph = item as FakeContainer;
+            if (!glyph.visible) return;
+            const lx = glyph.position.x * holder.scale.x;
+            const ly = glyph.position.y * holder.scale.x;
+            out.push({

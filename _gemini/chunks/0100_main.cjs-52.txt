@@ -1,0 +1,98 @@
+      if (!isWindowsWallpaperMode() || !windowsWallpaper.isAttached()) {
+        return;
+      }
+      const helperPath = resolveWallpaperHelperPath();
+      const hwnd = getMainWindowNativeHwnd();
+      if (helperPath && hwnd !== null) {
+        const child = spawn(helperPath, ['move', '--hwnd', String(hwnd)], { stdio: 'ignore' });
+        child.on('error', (err) => {
+          console.warn('[WallpaperWin] helper move failed', err);
+        });
+      }
+    };
+    const scheduleWallpaperGeometryReassert = () => {
+      if (wallpaperGeometryTimer) {
+        clearTimeout(wallpaperGeometryTimer);
+      }
+      wallpaperGeometryTimer = setTimeout(() => {
+        wallpaperGeometryTimer = null;
+        reassertWallpaperGeometry();
+      }, 200);
+    };
+    screen.on('display-added', scheduleWallpaperGeometryReassert);
+    screen.on('display-removed', scheduleWallpaperGeometryReassert);
+    screen.on('display-metrics-changed', scheduleWallpaperGeometryReassert);
+  }
+  // macOS: resolution / display-topology changes must re-assert the wallpaper frame (simple-full
+  // screen geometry) while the session is live. Registered once like the Windows block above,
+  // because the toggle does not restart the process.
+  if (process.platform === 'darwin') {
+    let macWallpaperGeometryTimer = null;
+    const scheduleMacWallpaperFrameReassert = () => {
+      if (macWallpaperGeometryTimer) {
+        clearTimeout(macWallpaperGeometryTimer);
+      }
+      macWallpaperGeometryTimer = setTimeout(() => {
+        macWallpaperGeometryTimer = null;
+        // A deferred entry owns the frame until the full-screen exit lands; do not race it.
+        if (isMacWallpaperActive && !macWallpaperPendingEnter && mainWindow && !mainWindow.isDestroyed()) {
+          applyMacWallpaperFrame();
+          applyMacAmbientLevel();
+        }
+      }, 200);
+    };
+    screen.on('display-added', scheduleMacWallpaperFrameReassert);
+    screen.on('display-removed', scheduleMacWallpaperFrameReassert);
+    screen.on('display-metrics-changed', scheduleMacWallpaperFrameReassert);
+  }
+  scheduleStartupUpdateCheck();
+  voiceInputPauseMonitor.syncState();
+
+  try {
+    modSystem = createModSystem({
+      app,
+      BrowserWindow,
+      getMainWindow: () => mainWindow,
+      getLocaleKey: getMainLocaleKey,
+      isFeatureEnabled: () => readStoredBoolean(MOD_SYSTEM_ENABLED_SETTING_KEY, false),
+    });
+    modSystem.registerIpc();
+    modSystem.loadAll();
+    if (readStoredBoolean(MOD_SYSTEM_ENABLED_SETTING_KEY, false)) {
+      void modSystem.probeFfmpeg();
+    }
+  } catch (error) {
+    console.error('[Mods] Failed to initialize the mod system', error);
+  }
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createWindow();
+      // The mac wallpaper sink is window-bound: a window rebuilt under an active (stored)
+      // wallpaper mode must be sunk again once it exists.
+      if (process.platform === 'darwin' && isMacWallpaperMode()) {
+        enterMacWallpaperMode();
+      }
+    } else {
+      focusMainWindow();
+    }
+  });
+});
+
+// Set in before-quit so window-all-closed can tell an intentional shutdown apart from the main
+// window being destroyed externally (see the Windows wallpaper branch below).
+let isAppQuitting = false;
+
+let isSwappingMainWindow = false;
+
+app.on('window-all-closed', () => {
+  if (isSwappingMainWindow) {
+    return;
+  }
+  clearPendingWindowPlaybackHandoffRequests();
+  // Windows wallpaper mode: the main window is a child of a WorkerW, so an explorer restart
+  // destroys it together with the desktop hierarchy. Quitting here would turn a recoverable
+  // session into a dead wallpaper — rebuild the window instead (the helper's own
+  // window-destroyed recovery may also arrive later over the pipe; whichever wins, the
+  // attach latch and the stdout ownership guard dedupe the two paths). Intentional quits run
+  // before-quit first and take the regular path below.

@@ -1,0 +1,87 @@
+  // reparents an orphan to a subreaper (systemd --user / init), so re-reading process.ppid after
+  // wtl dies returns a live pid and the ESRCH probe would never fire.
+  function startParentLivenessProbe({ parentPid = getPpid() } = {}) {
+    const handle = setIntervalFn(() => {
+      if (recovering) {
+        return;
+      }
+      if (getPpid() !== parentPid) {
+        recoverToNormalWindow();
+        return;
+      }
+      try {
+        killFn(parentPid, 0); // 0 = existence probe only, no signal sent
+      } catch (err) {
+        if (err?.code === 'ESRCH') {
+          recoverToNormalWindow();
+        }
+        // EPERM = the process exists but is not owned by us; treat as alive and ignore.
+      }
+    }, probeIntervalMs);
+    if (typeof handle?.unref === 'function') {
+      handle.unref();
+    }
+    parentProbeHandle = handle;
+    return {
+      stop: () => {
+        if (parentProbeHandle === handle) {
+          parentProbeHandle = null;
+        }
+        clearIntervalFn(handle);
+      },
+    };
+  }
+
+  // Crash-loop breaker: a wrapped session that dies before the watchdog can fire leaves
+  // wallpaper_mode on, so the next launch re-wraps. Count consecutive wrapped launches; a session
+  // that survives healthyUptimeMs resets the count, and once it reaches crashThreshold the wrap
+  // decision disables wallpaper mode to break the loop.
+  function getWrappedCrashCount() {
+    const stored = store.get(WALLPAPER_WRAPPED_CRASH_COUNT_KEY);
+    return typeof stored === 'number' && Number.isFinite(stored) ? stored : 0;
+  }
+
+  function recordWrappedLaunch() {
+    const count = getWrappedCrashCount() + 1;
+    store.set(WALLPAPER_WRAPPED_CRASH_COUNT_KEY, count);
+    const reset = setTimeoutFn(() => {
+      store.set(WALLPAPER_WRAPPED_CRASH_COUNT_KEY, 0);
+    }, healthyUptimeMs);
+    if (typeof reset?.unref === 'function') {
+      reset.unref();
+    }
+    return count;
+  }
+
+  function resetWrappedCrashCount() {
+    // Runs on every plain startup, so avoid a store write when there is nothing to clear.
+    if (getWrappedCrashCount() !== 0) {
+      store.set(WALLPAPER_WRAPPED_CRASH_COUNT_KEY, 0);
+    }
+  }
+
+  function shouldDisableWallpaperMode() {
+    return getWrappedCrashCount() >= crashThreshold;
+  }
+
+  return {
+    recoverToNormalWindow,
+    relaunchSelfNormal,
+    handleWindowBuildFailure,
+    handleRendererGone,
+    startParentLivenessProbe,
+    getWrappedCrashCount,
+    recordWrappedLaunch,
+    resetWrappedCrashCount,
+    shouldDisableWallpaperMode,
+  };
+}
+
+module.exports = {
+  WALLPAPER_MODE_SETTING_KEY,
+  WALLPAPER_WRAPPED_CRASH_COUNT_KEY,
+  isWallpaperModeEnabled,
+  isWallpaperWrapped,
+  isX11WallpaperMode,
+  createWallpaperWatchdog,
+};

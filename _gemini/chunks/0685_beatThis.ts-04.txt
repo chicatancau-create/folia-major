@@ -1,0 +1,95 @@
+        starts.push(start);
+    }
+    if (!starts.length) return [-BORDER_FRAMES];
+    // "avoid_short_end": rather than let the last chunk be a stub with almost no context, it is
+    // pulled back to end flush with the piece. It then overlaps its predecessor by more than the
+    // border, which the keep-first aggregation below already handles.
+    if (frames > stride) starts[starts.length - 1] = frames - (MODEL_CHUNK_FRAMES - BORDER_FRAMES);
+    return starts;
+};
+
+export const splitForModel = (mel: MelSpectrogram): MelChunk[] => {
+    if (!mel.frames) return [];
+    return chunkStarts(mel.frames).map((start) => {
+        const from = Math.max(0, start);
+        const to = Math.min(start + MODEL_CHUNK_FRAMES, mel.frames);
+        const leftPad = Math.max(0, -start);
+        const rightPad = Math.max(0, Math.min(BORDER_FRAMES, start + MODEL_CHUNK_FRAMES - mel.frames));
+        const frames = leftPad + Math.max(0, to - from) + rightPad;
+        const data = new Float32Array(frames * 128);
+        if (to > from) data.set(mel.data.subarray(from * 128, to * 128), leftPad * 128);
+        return { data, frames, start };
+    });
+};
+
+export interface ChunkPrediction {
+    start: number;
+    frames: number;
+    beat: Float32Array;
+    downbeat: Float32Array;
+}
+
+/**
+ * Stitches the chunks back into one prediction per frame of the piece.
+ *
+ * Earlier chunks win where two overlap, which is the reference's "keep_first". The order matters
+ * only for the pulled-back last chunk, whose overlap is larger than the border.
+ */
+export const aggregateChunks = (
+    predictions: readonly ChunkPrediction[],
+    frames: number,
+): { beat: Float32Array; downbeat: Float32Array } => {
+    // Below any threshold the peak picker uses, so a frame no chunk covered can never be a beat.
+    const beat = new Float32Array(frames).fill(-1000);
+    const downbeat = new Float32Array(frames).fill(-1000);
+    for (let index = predictions.length - 1; index >= 0; index -= 1) {
+        const chunk = predictions[index];
+        const wide = chunk.frames >= 2 * BORDER_FRAMES;
+        const from = wide ? BORDER_FRAMES : 0;
+        const to = wide ? chunk.frames - BORDER_FRAMES : chunk.frames;
+        for (let offset = from; offset < to; offset += 1) {
+            const target = chunk.start + offset;
+            if (target < 0 || target >= frames) continue;
+            beat[target] = chunk.beat[offset];
+            downbeat[target] = chunk.downbeat[offset];
+        }
+    }
+    return { beat, downbeat };
+};
+
+/** Seconds of the tail the outgoing tempo is read over. Matches the profile's own window. */
+const OUTRO_WINDOW_SEC = 30;
+/** Fewest beats worth fitting a grid to. Below this a median interval is one number, not a tempo. */
+const MIN_BEATS = 8;
+
+const modulo = (value: number, span: number) => ((value % span) + span) % span;
+
+const median = (values: readonly number[]): number => {
+    if (!values.length) return NaN;
+    const sorted = [...values].sort((a, b) => a - b);
+    const middle = sorted.length >> 1;
+    return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+};
+
+const intervals = (times: readonly number[]): number[] => {
+    const out: number[] = [];
+    for (let index = 1; index < times.length; index += 1) out.push(times[index] - times[index - 1]);
+    return out;
+};
+
+/** The profile's grid fields, in the shape `analyseTrack` returns them. */
+export interface BeatThisGrid {
+    bpm: number;
+    outroBpm: number | null;
+    beatOffset: number;
+    downbeatOffset: number | null;
+    headDownbeatOffset: number | null;
+    beatsPerBar: number;
+}
+
+/**
+ * Folds a list of real beat times into the uniform `{offset, period}` grid everything downstream
+ * speaks.
+ *
+ * Some accuracy is given up, worth naming: the model returns where each beat ACTUALLY is, and a track
+ * that drifts has no single period. But `barGrid`, `snapToGrid` and `alignEntry` all take an offset

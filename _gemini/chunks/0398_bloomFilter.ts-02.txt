@@ -1,0 +1,81 @@
+export interface BloomFilter extends Filter {
+    options: BloomOptions;
+}
+
+export const createBloomFilter = (pixi: PixiModule, initial: BloomOptions): BloomFilter => {
+    const { Filter, GlProgram, TexturePool, UniformGroup } = pixi;
+    const program = (fragment: string, name: string) => GlProgram.from({ vertex, fragment, name });
+
+    const downUniforms = new UniformGroup({ uParams: { value: new Float32Array(4), type: 'vec4<f32>' } });
+    const down = new Filter({ glProgram: program(downFragment, 'lumiere-bloom-down'), resources: { bloomDown: downUniforms } });
+
+    const upUniforms = new UniformGroup({
+        uAddMap: { value: new Float32Array(4), type: 'vec4<f32>' },
+        uAddClamp: { value: new Float32Array(4), type: 'vec4<f32>' },
+    });
+    const up = new Filter({
+        glProgram: program(upFragment, 'lumiere-bloom-up'),
+        resources: { bloomUp: upUniforms, uAdd: pixi.Texture.EMPTY.source },
+    });
+
+    const combineUniforms = new UniformGroup({
+        uAddMap: { value: new Float32Array(4), type: 'vec4<f32>' },
+        uAddClamp: { value: new Float32Array(4), type: 'vec4<f32>' },
+        uTint: { value: new Float32Array([1, 1, 1, 1]), type: 'vec4<f32>' },
+    });
+    const combine = new Filter({
+        glProgram: program(combineFragment, 'lumiere-bloom-combine'),
+        resources: { bloomCombine: combineUniforms, uAdd: pixi.Texture.EMPTY.source },
+    });
+
+    const mapFor = (from: Texture, to: Texture, target: Float32Array, clamp: Float32Array, weight: number) => {
+        target[0] = from.source.width / to.source.width;
+        target[1] = from.source.height / to.source.height;
+        target[2] = weight;
+        clamp[0] = 0.5 / to.source.pixelWidth;
+        clamp[1] = 0.5 / to.source.pixelHeight;
+        clamp[2] = to.frame.width / to.source.width - 0.5 / to.source.pixelWidth;
+        clamp[3] = to.frame.height / to.source.height - 0.5 / to.source.pixelHeight;
+    };
+
+    class LumiereBloomFilter extends Filter {
+        options: BloomOptions;
+
+        constructor(options: BloomOptions) {
+            super({ resources: {}, compatibleRenderers: pixi.RendererType.BOTH });
+            this.options = { ...options };
+            this.padding = options.padding;
+        }
+
+        apply(filterManager: FilterSystem, input: Texture, output: RenderSurface, clearMode: boolean) {
+            const { strength, threshold, knee, levels, spread, tint } = this.options;
+            if (strength <= 0) {
+                mapFor(input, input, combineUniforms.uniforms.uAddMap as Float32Array, combineUniforms.uniforms.uAddClamp as Float32Array, 0);
+                combineUniforms.update();
+                combine.resources.uAdd = input.source;
+                combine.blendMode = this.blendMode;
+                filterManager.applyFilter(combine, input, output, clearMode);
+                return;
+            }
+            const width = input.frame.width;
+            const height = input.frame.height;
+            const baseResolution = input.source.resolution;
+            const chain: Texture[] = [];
+            let source = input;
+            const count = Math.max(1, Math.min(8 + LUMIERE_NEUTRAL_OFFSET, Math.round(levels)));
+            for (let level = 1; level <= count; level += 1) {
+                const resolution = baseResolution / 2 ** level;
+                if (Math.min(width, height) * resolution < 2) break;
+                // 用位置参数的签名：folia 装的 Pixi 8.20 还没有对象形式（8.21 起对象形式为主、位置参数仍可用）。
+                const target = TexturePool.getOptimalTexture(width, height, resolution, false);
+                const params = downUniforms.uniforms.uParams as Float32Array;
+                params[0] = threshold;
+                params[1] = knee;
+                params[2] = level === 1 ? 1 : 0;
+                downUniforms.update();
+                down.blendMode = 'normal';
+                filterManager.applyFilter(down, source, target, true);
+                chain.push(target);
+                source = target;
+            }
+

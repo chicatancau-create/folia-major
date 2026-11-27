@@ -1,0 +1,77 @@
+import { useEffect, useMemo, useRef } from 'react';
+import type { MotionValue } from 'framer-motion';
+import type { Line, SubtitleContentMode, Theme } from '@/types';
+import type { FoliumDisplay, FoliumParamAccess, FoliumParamValues, FoliumStageContext, FoliumSurface, FoliumTheme } from './contract';
+import { toFoliumLines, toFoliumSongFromMeta, toFoliumTheme } from './dto';
+import { createFoliumAudio, type FoliumAudioSource } from './audio';
+import { resolveSingleTrackSubtitleMode } from '@/utils/lyrics/alternateText';
+
+// src/mods/folium/stageContext.ts
+// Builds the FoliumStageContext handed to lyric-synced content (visualizers,
+// background types, stage layers). One rule decides what goes where:
+//   - identity (lyrics, song, staticMode, the static preview line, seed,
+//     preview) is a snapshot, and changing it remounts the content;
+//   - everything that changes while a song plays (line index, pause, themes,
+//     cover, display settings, mod settings, surface) is a getter, and
+//     `subscribe` announces the change.
+// Putting a per-line value into the snapshot would dispose and remount the
+// content on every lyric line, which is what the pre-Folium bridge did.
+
+export interface FoliumStageInputs {
+    lines: Line[];
+    currentTime: MotionValue<number>;
+    currentLineIndex: number;
+    paused: boolean;
+    theme: Theme;
+    isDaylight: boolean;
+    songTitle: string | null;
+    songArtist: string | null;
+    songAlbum: string | null;
+    staticMode: boolean;
+    /** Builtin modes' geometry seed; null where the host has none. */
+    seed: string | number | null | undefined;
+    isPreview: boolean;
+    coverUrl: string | null;
+    /** The subtitle theme; absent means the same as `theme`. */
+    subtitleTheme?: Theme;
+    /** Host-side display state: carries the host's own SubtitleContentMode, which may be 'both'. */
+    display: Partial<Omit<FoliumDisplay, 'subtitleContentMode'>> & { subtitleContentMode?: SubtitleContentMode };
+    surface: FoliumSurface;
+    settings: FoliumParamAccess | null;
+    /** The analyser signals behind `ctx.audio`; absent reads as silence. */
+    audio?: FoliumAudioSource;
+}
+
+const EMPTY_SETTINGS: FoliumParamValues = Object.freeze({});
+const NO_AUDIO: FoliumAudioSource = Object.freeze({});
+
+/*
+ * The defaults builtin modes fall back to when a prop is absent (see
+ * VisualizerShell, VisualizerSubtitleOverlay, VisualizerHarmonyOverlay), so a
+ * mod reads the same effective values they render with.
+ */
+export const resolveFoliumDisplay = (display: FoliumStageInputs['display']): FoliumDisplay => {
+    const showSubtitleTranslation = display.showSubtitleTranslation ?? true;
+    return {
+        showText: display.showText ?? true,
+        lyricsFontScale: display.lyricsFontScale ?? 1,
+        subtitleFontScale: display.subtitleFontScale ?? 1,
+        subtitleOverlayOpacity: display.subtitleOverlayOpacity ?? 0.6,
+        subtitleOverlayBackground: display.subtitleOverlayBackground ?? true,
+        subtitleUpcomingLyricsBlur: display.subtitleUpcomingLyricsBlur ?? true,
+        showHarmonySubtitle: display.showHarmonySubtitle ?? true,
+        harmonySubtitleBackground: display.harmonySubtitleBackground ?? true,
+        showSubtitleTranslation,
+        hideTranslationSubtitle: display.hideTranslationSubtitle ?? false,
+        // The Folium contract only knows single-track modes: mods draw their own text, so the host's
+        // dual-row 'both' (shared bottom overlay only) reads as translation, like Monet / Pendolo / Lattice.
+        subtitleContentMode: resolveSingleTrackSubtitleMode(
+            display.subtitleContentMode ?? (showSubtitleTranslation ? 'translation' : 'none'),
+        ),
+        isPlayerChromeHidden: display.isPlayerChromeHidden ?? false,
+        isPanelOpen: display.isPanelOpen ?? false,
+        visualizerOpacity: display.visualizerOpacity ?? 1,
+    };
+};
+
+const sameDisplay = (left: FoliumDisplay, right: FoliumDisplay) => (

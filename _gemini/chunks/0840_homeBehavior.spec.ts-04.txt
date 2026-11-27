@@ -1,0 +1,66 @@
+    test('favorite albums load every page in upstream order', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        await setTab(page, 'albums');
+        await expect.poll(() => itemIds(page)).toEqual(homeFavoriteAlbumIds(A));
+        expect(HOME_FAVORITE_ALBUM_COUNTS[A]).toBe(120);
+        expect(await distinctPages(page, 'userAlbums', `${A}:userAlbums`)).toEqual(['0+50', '50+50', '100+50']);
+        expect((await items(page)).every(item => item.type === 'album' && !item.hideable)).toBe(true);
+    });
+
+    test('the favorite-albums refresh event re-reads the list from the first page', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        await setTab(page, 'albums');
+        await expect.poll(() => itemIds(page)).toEqual(homeFavoriteAlbumIds(A));
+        await clearLog(page);
+
+        await page.evaluate(() => window.dispatchEvent(new Event('folia-refresh-favorite-albums')));
+        await expect.poll(() => distinctPages(page, 'userAlbums', `${A}:userAlbums`)).toEqual(['0+50', '50+50', '100+50']);
+        await expect.poll(() => itemIds(page)).toEqual(homeFavoriteAlbumIds(A));
+    });
+
+    test('the radio tab puts Personal FM and Daily Recommendations ahead of the recommended playlists', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        await setTab(page, 'radio');
+        const expected = [
+            ['personal_fm', 'radio'],
+            ['daily_recommendations', 'daily_recommendations'],
+            ...Array.from({ length: HOME_RECOMMENDED_COUNTS[A] }, (_, index) => [homeRecommendedId(A, index), 'playlist']),
+        ];
+        await expect.poll(async () => (await items(page)).map(item => [item.id, item.type])).toEqual(expected);
+        expect((await itemById(page, 'daily_recommendations'))?.trackCount).toBe(ONLINE_FIXTURES['online-daily'].rawIndexes.length);
+        for (const op of ['personalFm', 'dailySongs', 'recommendedCollections']) {
+            expect((await requests(page, op)).length, op).toBeGreaterThan(0);
+        }
+    });
+
+    test('opening a playlist, an album and the daily recommendations hands the host provider-aware descriptors', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        expect(await open(page, 'owned')).toBe(true);
+        await expect.poll(async () => (await lastOpened(page))?.key).toBe(`online:${A}:playlist:owned`);
+        expect(await lastOpened(page)).toMatchObject({ source: 'online', providerId: A, type: 'playlist', id: 'owned', name: 'Owned Playlist' });
+        await expect.poll(() => stack(page)).toEqual(['Owned Playlist']);
+        await closeCollection(page);
+
+        await setTab(page, 'albums');
+        await expect.poll(() => itemIds(page)).toEqual(homeFavoriteAlbumIds(A));
+        expect(await open(page, homeFavoriteAlbumIds(A)[3])).toBe(true);
+        await expect.poll(async () => (await lastOpened(page))?.key).toBe(`online:${A}:album:${homeFavoriteAlbumIds(A)[3]}`);
+        await closeCollection(page);
+
+        await setTab(page, 'radio');
+        await expect.poll(() => itemIds(page)).toContain('daily_recommendations');
+        expect(await open(page, 'daily_recommendations')).toBe(true);
+        await expect.poll(async () => (await lastOpened(page))?.key)
+            .toBe(`online:${A}:daily_recommendations:daily_recommendations`);
+        expect(await opened(page)).toHaveLength(3);
+    });
+
+    test('Personal FM plays straight away and opens no collection', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        await setTab(page, 'radio');
+        await expect.poll(() => itemIds(page)).toContain('personal_fm');
+        await clearLog(page);
+
+        expect(await open(page, 'personal_fm')).toBe(true);
+        const fmKeys = Array.from({ length: HOME_FM_COUNT }, (_, index) => onlinePlaybackKey(A, onlineSongId(HOME_FM_PREFIX, index)));
+        await expect.poll(() => calls(page, 'playSong')).toHaveLength(1);

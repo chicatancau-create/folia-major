@@ -1,0 +1,81 @@
+        controller.subscribe(listener);
+
+        controller.dispose();
+
+        await expect(pending).resolves.toEqual({ status: 'declined', providerId: 'beta', reason: 'disposed' });
+        expect(auth.cancelQrLogin).toHaveBeenCalledExactlyOnceWith('gamma', 'key-1');
+        expect(manual.pendingTimers()).toBe(0);
+        expect(accounts.listenerCount()).toBe(0);
+        expect(backend.listenerCount()).toBe(0);
+        expect(controller.getSnapshot()).toMatchObject({ login: null, pendingSwitch: null });
+        expect(listener).not.toHaveBeenCalled();
+    });
+
+    it('drops a method discovery that resolves after dispose', async () => {
+        const discovery = deferred<QrLoginMethod[]>();
+        auth.resolveQrLoginMethods.mockImplementationOnce(() => discovery.promise);
+        const controller = createController();
+        const resolving = controller.startLogin('gamma');
+
+        controller.dispose();
+        discovery.resolve([]);
+
+        await expect(resolving).resolves.toEqual({ status: 'superseded', providerId: 'gamma' });
+        expect(auth.createQrLogin).not.toHaveBeenCalled();
+    });
+
+    it('turns every later call into a safe no-op', async () => {
+        const controller = createController();
+        controller.dispose();
+        controller.dispose();
+        const listener = vi.fn();
+        controller.subscribe(listener)();
+
+        await expect(controller.requestSwitch('beta')).resolves.toEqual({ status: 'declined', providerId: 'beta', reason: 'disposed' });
+        await expect(controller.confirmSwitch(1)).resolves.toEqual({ status: 'stale', requestId: 1 });
+        expect(controller.cancelSwitch(1)).toEqual({ status: 'stale', requestId: 1 });
+        await expect(controller.startLogin('gamma')).resolves.toEqual({ status: 'superseded', providerId: 'gamma' });
+        await expect(controller.selectLoginMethod('qq')).resolves.toEqual({ status: 'no-session' });
+        await expect(controller.retryLogin()).resolves.toEqual({ status: 'no-session' });
+        expect(controller.closeLogin()).toEqual({ status: 'no-session' });
+        await expect(controller.restartLoginBackend()).resolves.toEqual({ status: 'no-session' });
+        await expect(controller.buildLoginDiagnosticReport()).resolves.toEqual({ status: 'no-session' });
+        await expect(controller.logout('alpha')).resolves.toMatchObject({ status: 'failed' });
+        accounts.update('beta', { status: 'error' });
+        await manual.flush();
+
+        expect(auth.resolveQrLoginMethods).not.toHaveBeenCalled();
+        expect(logoutPort).not.toHaveBeenCalled();
+        expect(opsOf('set-active')).toEqual([]);
+        expect(listener).not.toHaveBeenCalled();
+    });
+});
+
+// ─── QQ 的错误不进普通日志 ──────────────────────────────────────────────
+
+// PR #495：QQ 的扫码 / 账户失败由 qqProvider 写白名单过滤后的摘要。controller 里带 providerId 的错误日志
+// （登录方式解析、会话启动、确认后的账户刷新、切换后的刷新、登出）对 QQ 只记固定类别；原 hook 测试里
+// 「确认后账户刷新抛错」那一步在新架构下落到这里的 login:refresh-error。
+// 登录 / 刷新 / 登出的失败对每个 provider 都记完整的错误（名字、原文与 OnlineProviderError 的字段），
+// 诊断报告里能直接看到后端回了什么。
+describe('providerAccountController · failures are logged in full for every provider', () => {
+    const backendError = () => new OnlineProviderError(
+        'network',
+        'QQMusicApi login_status failed: HTTP 502 (upstream unreachable)',
+        'qq',
+        { code: 502, message: 'upstream unreachable' },
+        502,
+    );
+    type Step = 'methods' | 'start' | 'refresh' | 'switch-refresh' | 'logout';
+    const EVENT: Record<Step, string> = {
+        methods: 'login:methods-error',
+        start: 'login:start-rejected',
+        refresh: 'login:refresh-error',
+        'switch-refresh': 'switch:refresh-error',
+        logout: 'logout:error',
+    };
+
+    /** 让 providerId 的某一步抛错，返回那一步记下的日志条目。 */
+    const failAt = async (providerId: OnlineProviderId, step: Step) => {
+        accounts = createAccounts('alpha', [
+            summary('qq', { status: step === 'switch-refresh' ? 'authenticated' : 'anonymous' }),

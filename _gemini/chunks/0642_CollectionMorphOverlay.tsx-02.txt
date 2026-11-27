@@ -1,0 +1,69 @@
+const HERO_STABLE_TOLERANCE_PX = 1.5;
+// settling → fading 之间的停留：交叉淡化（0.28s）走完就够，不需要再多等。
+const CROSSFADE_HOLD_MS = 240;
+// 封面层最多多留这么久等 hero 自己的封面解码；超过就淡掉，宁可闪一下占位也不把合成层
+// 无限期挂在屏幕上。
+const COVER_HOLD_MAX_MS = 1400;
+// 退出的最短寿命。落点会在中途 retarget，framer 对每一段都会报一次「动画完成」，
+// 加上 hold 阶段本身很短，不设这条下限就会在 hero 刚要起飞时把整层收掉。
+const EXIT_MIN_LIFETIME_MS = 420;
+// Absolute watchdog: beyond this the store is consumed whatever happens.
+const WATCHDOG_MS = 3000;
+
+interface CollectionMorphOverlayProps {
+    /**
+     * 是否允许播放转场。由宿主读「降低动态效果」的 collectionMorph 面得出，为 false 时
+     * 既不挂捕获监听也不领任何计划 —— 转场是纯装饰，降级时应当完全不出现，而不是缩短。
+     */
+    enabled?: boolean;
+}
+
+export const CollectionMorphOverlay: React.FC<CollectionMorphOverlayProps> = ({ enabled = true }) => {
+    const pending = useCollectionMorphStore((state) => state.pending);
+    const ackPending = useCollectionMorphStore((state) => state.ackPending);
+    const commitPlan = useCollectionMorphStore((state) => state.commitPlan);
+    const setHero = useCollectionMorphStore((state) => state.setHero);
+    const setLastHome = useCollectionMorphStore((state) => state.setLastHome);
+    const setLastSource = useCollectionMorphStore((state) => state.setLastSource);
+    const consume = useCollectionMorphStore((state) => state.consume);
+    const exit = useCollectionMorphStore((state) => state.exit);
+    const navigationOrigin = useCollectionNavigationStore((state) => state.snapshot?.origin);
+    const navSnapshot = useCollectionNavigationStore((state) => state.snapshot);
+
+    const [stage, setStage] = useState<MorphStage>('idle');
+    const [flown, setFlown] = useState<CollectionMorphPending | null>(null);
+    // 目标是探针量出来的完整落点：除了几何，还带着 key（稳定性判据）和 coverReady
+    // （封面层要不要多顶一会儿）。层只需要几何，但生命周期要读 coverReady。
+    const [targets, setTargets] = useState<CollectionMorphHeroMeasured | null>(null);
+    const [exitPayload, setExitPayload] = useState<CollectionMorphExit | null>(null);
+    // True once a scroll fast-forwarded the flight: fades snap shut and the
+    // lifecycle ends on a hard timer so the input blockade is released fast.
+    const [fastForwarding, setFastForwarding] = useState(false);
+    // 输入封锁在「飞行停下来」的那一刻就解除，而不是等封面解码、等淡出结束。合成层本身是
+    // pointer-events: none，停在 hero 上不挡任何点击；真正挡交互的只有封锁层。
+    const [blockerReleased, setBlockerReleased] = useState(false);
+    // hero 自己的封面还没解码时，封面层单独多留一会儿（不然会露出灰底转圈占位）。
+    // 它一旦解码（交叉淡化那张 img 的 load/error）就立刻放手，超过上限也放手。
+    const [coverHoldExpired, setCoverHoldExpired] = useState(false);
+    const [heroCoverArrived, setHeroCoverArrived] = useState(false);
+    // On-screen rects of the three flying elements at fast-forward time — the
+    // compressed replay starts from these, continuing mid-flight instead of
+    // rewinding or flashing away.
+    const [ffStart, setFfStart] = useState<MorphFastForwardStart | null>(null);
+    const frameFlightRef = useRef<HTMLDivElement | null>(null);
+    const coverFlightRef = useRef<HTMLDivElement | null>(null);
+    const titleFlightRef = useRef<HTMLDivElement | null>(null);
+    // Latches on the first scroll/click intent so repeated events never restart
+    // or extend the accelerated flight; reset when the lifecycle ends.
+    const acceleratedRef = useRef(false);
+    // Nested-back landing: the remounted previous grid's card this level was
+    // pushed from (e.g. the song card that opened the artist page). It cannot
+    // be measured at arm time — the previous grid remounts only AFTER back is
+    // pressed — so a poll hunts it and the exit springs retarget onto it.
+    const [nestedLanding, setNestedLanding] = useState<CollectionMorphTarget | null>(null);
+    const [nestedGaveUp, setNestedGaveUp] = useState(false);
+    const nestedPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+    const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+    const settleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const watchdogTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);

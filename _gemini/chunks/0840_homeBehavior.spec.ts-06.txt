@@ -1,0 +1,74 @@
+        await page.waitForTimeout(200);
+
+        expect(await switchProvider(page, B)).toBe(true);
+        await expect.poll(() => itemIds(page)).toEqual(homeFavoriteAlbumIds(B));
+        // A 的首页应答在切换之后才回来（omni 按 provider / generation 丢弃它）；之后列表仍是 B 的。
+        await expect.poll(() => requests(page, 'userAlbums', `${A}:userAlbums`), { timeout: 5_000 }).toHaveLength(1);
+        await page.waitForTimeout(500);
+        expect(await itemIds(page)).toEqual(homeFavoriteAlbumIds(B));
+    });
+
+    // P3.0 记下的缺陷，P3.3 修复后转正：原先收藏专辑 / 电台的加载 effect 先于「切 provider 清空」的 effect 执行，
+    // 判断 `favoriteAlbums.length === 0` 时读到的还是上一个 provider 的列表，于是不加载，新 provider 的收藏专辑
+    // 一直不出现。现在两份数据是首页资源（core/services/onlineHomeFeeds），绑定在同一个 effect 里先换归属再 ensure。
+    test('switching provider after the albums tab has loaded shows the new provider\'s albums', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        await setTab(page, 'albums');
+        await expect.poll(() => itemIds(page)).toEqual(homeFavoriteAlbumIds(A));
+
+        expect(await switchProvider(page, B)).toBe(true);
+        await expect.poll(() => itemIds(page)).toEqual(homeFavoriteAlbumIds(B));
+    });
+
+    // 同一个缺陷的电台版本（P3.3 修复后转正）。
+    test('switching provider after the radio tab has loaded shows the new provider\'s feed', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        await setTab(page, 'radio');
+        await expect.poll(() => itemIds(page)).toContain(homeRecommendedId(A, 0));
+
+        expect(await switchProvider(page, B)).toBe(true);
+        await expect.poll(() => itemIds(page)).toContain(homeRecommendedId(B, 0));
+        expect(await itemIds(page)).not.toContain(homeRecommendedId(A, 0));
+    });
+});
+
+test.describe(`[${suite}] local tab`, () => {
+    test('the four sections list folders (with the virtual All Songs), albums, artists and playlists', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        await showList(page, 'local');
+        expect(await page.evaluate(() => window.__homeProbe!.sections())).toEqual([
+            { id: 'folders', active: true },
+            { id: 'albums', active: false },
+            { id: 'artists', active: false },
+            { id: 'playlists', active: false },
+        ]);
+        expect(await scope(page)).toBe('local');
+
+        const folders = await items(page);
+        expect(folders.map(item => item.id)).toEqual(HOME_LOCAL_FOLDER_IDS);
+        expect(folders.every(item => item.type === 'folder' && !item.hideable)).toBe(true);
+        // 「全部歌曲」作为虚拟条目交给目录（P3.1 起滑条条目保留 isVirtual，删除守卫按它判断）。
+        expect(folders.filter(item => item.isVirtual).map(item => item.id)).toEqual([HOME_ALL_SONGS_ID]);
+        expect(folders[0].trackIds).toEqual(homeLocalSongIds(HOME_LOCAL_SONGS.map(song => song.index)));
+        for (const folder of ['Extra', 'Music/Alpha', 'Music/Alpha/Live', 'Music/Beta']) {
+            expect(folders.find(item => item.id === homeFolderId(folder))?.trackIds, folder).toEqual(homeLocalSongIds(homeLocalSongsIn(folder)));
+        }
+
+        const grouped = (rows: { name: string; trackIds?: string[] }[]) => Object.fromEntries(
+            rows.map(row => [row.name, [...(row.trackIds ?? [])].sort()]),
+        );
+        const byField = (field: 'album' | 'artist') => {
+            const result: Record<string, string[]> = {};
+            HOME_LOCAL_SONGS.forEach(song => {
+                (result[song[field]] ??= []).push(homeLocalSongId(song.index));
+            });
+            Object.values(result).forEach(ids => ids.sort());
+            return result;
+        };
+
+        await showList(page, 'local', 'albums');
+        expect((await items(page)).every(item => item.type === 'album' && !item.hideable)).toBe(true);
+        expect(grouped(await items(page))).toEqual(byField('album'));
+
+        await showList(page, 'local', 'artists');
+        expect((await items(page)).every(item => item.type === 'artist' && !item.hideable)).toBe(true);

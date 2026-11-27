@@ -1,0 +1,50 @@
+    const issue = normalizeIssue(issueRaw);
+    if (issue.isPullRequest) return triagePr(number);
+    if (issue.labels.includes('bot: skip') && !forced) {
+        notices.push(`#${number} 带 bot: skip，跳过`);
+        return;
+    }
+    const llmClient = env.DEEPSEEK_API_KEY ? createDeepSeek({ apiKey: env.DEEPSEEK_API_KEY, config }) : null;
+    if (!llmClient) notices.push('未配置 DEEPSEEK_API_KEY，只运行确定性规则');
+    const result = await runIssueTriage({
+        gh, llmClient, config, prompts: loadPrompts(config), templateLines: loadTemplateLines(), mode, issueRaw, trigger, now,
+    });
+    plans.push(result.plan);
+    if (result.llmUsage) notices.push(`LLM 调用 ${llmClient.callsUsed} 次，prompt ${result.llmUsage.promptTokens} / completion ${result.llmUsage.completionTokens} tokens`);
+    if (result.breaker?.tripped) notices.push(`熔断：${result.breaker.reasons.join('；')}`);
+    if (result.breaker?.tripped && result.breaker.scope === 'global') {
+        await notify({ windowKey: result.breaker.windowKey, reasons: result.breaker.reasons });
+    }
+    if (result.balanceExhausted) {
+        await notify({ windowKey: `balance:${new Date(now).toISOString().slice(0, 10)}`, reasons: ['DeepSeek 返回 402：账户余额不足，已降级为只跑确定性规则'] });
+    }
+}
+
+async function triagePr(number) {
+    const { plan, comments } = await runPrTriage({ gh, config, prNumber: number });
+    plans.push(plan);
+    return { comments };
+}
+
+async function notify(details) {
+    if (mode !== 'live') {
+        notices.push(`dry-run：本应通知维护者（${details.windowKey}）`);
+        return;
+    }
+    const number = await notifyMaintainers(gh, config, { ...details, now });
+    notices.push(`已通知维护者：#${number}`);
+}
+
+const routed = route();
+if (routed.kind === null) notices.push(`跳过：${routed.why}`);
+if (routed.kind === 'issue') await triageIssue(routed);
+if (routed.kind === 'pr') await triagePr(routed.number);
+if (routed.kind === 'labels') {
+    if (!isEmptyPlan(routed.plan)) plans.push(routed.plan);
+    if (routed.followup) await triageIssue(routed.followup);
+}
+
+if (mode === 'live') {
+    for (const plan of plans) await executePlan(gh, plan, config);
+}
+writeSummary(renderPlanSummary(plans, { mode, title: 'Issue triage' }) + (notices.length ? `\n\n${notices.map(note => `- ${note}`).join('\n')}` : ''));

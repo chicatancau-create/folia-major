@@ -1,0 +1,69 @@
+        description: prepareBodyForLlm(description, { headChars: playbook.descriptionChars, tailChars: 0, codeBlockMaxLines: 10 }),
+    };
+    try {
+        const verdict = validateDiagnosis(await llmClient.completeJson([
+            { role: 'system', content: prompts.loginDiagnose },
+            { role: 'user', content: JSON.stringify(payload) },
+        ]), playbook, provider);
+        return verdict.ok ? { status: 'ok', value: verdict.value } : { status: 'invalid', errors: verdict.errors };
+    } catch (error) {
+        if (error instanceof LlmInsufficientBalance) throw error;
+        return { status: 'error', errors: [error.message] };
+    }
+}
+
+// 主入口。返回 { plan, breaker, balanceExhausted, llmUsage }。
+export async function runIssueTriage({ gh, llmClient, config, prompts, templateLines, mode, issueRaw, trigger, now = Date.now(), overrides = {} }) {
+    const issue = normalizeIssue(issueRaw);
+    const botLogin = config.botLogin;
+    const comments = overrides.comments ?? (await gh.listComments(issue.number)).map(normalizeComment);
+    const timeline = summarizeTimeline(overrides.timeline ?? await gh.listTimeline(issue.number), { botLogin, labels: issue.labels });
+    const history = {
+        reopened: timeline.reopened || trigger === 'reopened',
+        botClosedBefore: timeline.botClosedBefore,
+        maintainerCommented: comments.some(comment => !isBotLogin(comment.author) && comment.author !== issue.author && isMaintainerAssociation(config, comment.authorAssociation)),
+    };
+    const previous = findBotComment(comments, botLogin, 'triage')?.state ?? null;
+    const authorComments = comments.filter(comment => comment.author === issue.author).map(comment => comment.body);
+    const extraText = authorComments.join('\n');
+    const facts = extractFacts({ title: issue.title, body: issue.body, labels: issue.labels, extraText }, { templateLines, config });
+    const bodyHash = createHash('sha256').update(issue.body).digest('hex').slice(0, 16);
+    const manualRuns = [...(previous?.manualRuns ?? []).filter(at => now - Date.parse(at) < DAY_MS), ...(trigger === 'manual' ? [new Date(now).toISOString()] : [])];
+    const needsTldr = facts.proseLength >= config.llm.tldrMinChars;
+
+    const hasModuleLabel = issue.labels.some(name => name.startsWith('module: '));
+    const isMaintainer = isMaintainerAssociation(config, issue.authorAssociation);
+    let wantLlm = !facts.qr && !issue.labels.includes('announcement') && !(isMaintainer && hasModuleLabel);
+    if (trigger === 'author-comment') wantLlm = false;
+    if (trigger === 'edited') wantLlm = wantLlm && needsTldr && previous?.bodyHash !== bodyHash;
+
+    let llm = { status: 'skipped' };
+    let breaker = null;
+    let duplicate = null;
+    let balanceExhausted = false;
+    let candidateNumbers = [];
+    // 分类和登录诊断共用一次熔断检查。
+    let breakerChecked = false;
+    const ensureBreaker = async () => {
+        if (!breakerChecked && !overrides.skipBreaker) {
+            breaker = await checkBreaker(gh, issue, config, now, { trigger, manualRunsLastDay: countRecent(previous?.manualRuns ?? [], now) });
+        }
+        breakerChecked = true;
+        return breaker;
+    };
+
+    if (wantLlm && !llmClient) llm = { status: 'unavailable' };
+    if (wantLlm && llmClient) {
+        await ensureBreaker();
+        if (breaker?.tripped) {
+            llm = { status: 'breaker' };
+        } else {
+            const candidates = overrides.candidates ?? await fetchCandidates(gh, issue, config, now);
+            candidateNumbers = candidates.map(item => item.n);
+            const headChars = needsTldr ? config.llm.longBodyChars - config.llm.bodyTailChars : config.llm.bodyHeadChars;
+            const payload = {
+                issue: {
+                    title: issue.title,
+                    body: prepareBodyForLlm(issue.body, { headChars, tailChars: config.llm.bodyTailChars, codeBlockMaxLines: config.llm.codeBlockMaxLines }),
+                    template: facts.kind,
+                },

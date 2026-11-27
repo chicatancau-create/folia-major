@@ -1,0 +1,72 @@
+import { expect, test } from './fixtures';
+
+// test/component/latticeTitle.spec.ts — three-line fitting from the target width, and the caching
+// and stability that surround it.
+const lines = (title: import('@playwright/test').Locator) => title.evaluate(node => {
+    const style = getComputedStyle(node);
+    return (node.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom))
+        / parseFloat(style.lineHeight);
+});
+
+test('fits to three lines on the first paint and keeps the full title accessible', async ({ mount }) => {
+    const component = await mount('latticeTitle');
+    const title = component.locator('.lattice-poster-copy strong').first();
+    const original = await title.getAttribute('aria-label');
+    await expect(title).toHaveAttribute('data-title-settled', 'true');
+    expect(await title.textContent()).not.toBe(original);
+    expect(await title.textContent()).toMatch(/…$/);
+    expect(await lines(title)).toBeLessThanOrEqual(3.02);
+    await component.screenshot({ path: 'test-results/lattice-title-settled.png' });
+});
+
+test('a new target width refits without waiting out a debounce', async ({ mount, page }) => {
+    const component = await mount('latticeTitle');
+    const title = component.locator('.lattice-poster-copy strong').first();
+    const original = await title.getAttribute('aria-label');
+    await expect(title).toHaveAttribute('data-title-settled', 'true');
+    const width = component.getByLabel('Expanded poster width');
+
+    // Wide enough that nothing has to be dropped: the whole title comes back.
+    await width.fill('1400');
+    await expect(title).toHaveText(original!);
+    await expect(title).toHaveAttribute('data-title-settled', 'true');
+    expect(await lines(title)).toBeLessThanOrEqual(3.02);
+
+    // The fit is arithmetic over font metrics, so a width it has never seen still lands on the
+    // frame it is asked for rather than after a settle timer.
+    const elapsed = await page.evaluate(async () => {
+        const node = document.querySelector<HTMLElement>('.lattice-poster-copy strong')!;
+        const input = document.querySelector<HTMLInputElement>('input[type="number"]')!;
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+        const before = node.textContent;
+        const start = performance.now();
+        setter.call(input, '357');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        for (let i = 0; i < 120 && node.textContent === before; i++) {
+            await new Promise(resolve => requestAnimationFrame(resolve));
+        }
+        return performance.now() - start;
+    });
+    expect(elapsed).toBeLessThan(100);
+    await expect(title).not.toHaveText(original!);
+    await expect(title).toHaveAttribute('data-title-settled', 'true');
+    expect(await lines(title)).toBeLessThanOrEqual(3.02);
+});
+
+test('a transform on the card does not disturb a settled title', async ({ mount, page }) => {
+    const component = await mount('latticeTitle');
+    const title = component.locator('.lattice-poster-copy strong').first();
+    await expect(title).toHaveAttribute('data-title-settled', 'true');
+    await title.evaluate(node => {
+        (window as unknown as { titleMutations: number }).titleMutations = 0;
+        new MutationObserver(() => { (window as unknown as { titleMutations: number }).titleMutations++; })
+            .observe(node, { childList: true, attributes: true, characterData: true, subtree: true });
+        (node.closest('.lattice-poster') as HTMLElement).style.transform = 'scale(1.15)';
+    });
+    await page.waitForTimeout(300);
+    expect(await page.evaluate(() => (window as unknown as { titleMutations: number }).titleMutations)).toBe(0);
+});
+
+test('a remounted title reuses the earlier measurement instead of fitting again', async ({ mount, page }) => {
+    const component = await mount('latticeTitle');
+    const settled = component.locator('.lattice-poster-copy strong[data-title-settled]');

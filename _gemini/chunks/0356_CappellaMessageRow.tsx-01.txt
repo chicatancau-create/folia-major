@@ -1,0 +1,84 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { motion, useMotionValueEvent, type MotionValue } from 'framer-motion';
+import { type CappellaTuning, type Theme } from '../../../types';
+import { resolveThemeFontWeight } from '../../../utils/fontStacks';
+import { mixColors } from '../colorMix';
+import { builtinAvatarImages, type CappellaAvatarImage, resolveCappellaAvatarUrl } from './avatarImages';
+import { type CappellaIntensityConfig, type CappellaMessage, type CappellaTimedMessage, type PreparedBubbleMetrics, isTimedMessage } from './cappellaTypes';
+import { CAPPELLA_BUBBLE_FONT_WEIGHT } from './cappellaConstants';
+import { getBubbleTargetCharacterCount, getCharacterCountAtTime, getTimestampReadyTime } from './cappellaReveal';
+import { getBubbleColors, getTimedMessageState } from './cappellaMessageLayout';
+import { getOrBuildBubbleMetrics, measureBubbleText } from './cappellaBubbleMetrics';
+import { ActiveCappellaText, AnimatedBubbleFrame, CappellaAvatar, CappellaBubbleGlow, CappellaText, CappellaTimestamp } from './CappellaBubbleParts';
+
+// src/components/visualizer/cappella/CappellaMessageRow.tsx
+// 单条聊天消息行：订阅播放时间算出当前字数与状态，组合头像、气泡与时间戳。
+
+interface CappellaMessageRowProps {
+    message: CappellaMessage;
+    currentTime: MotionValue<number>;
+    currentLineIndex: number;
+    theme: Theme;
+    coverUrl?: string | null;
+    cappellaTuning: CappellaTuning;
+    avatarSeed?: string | number;
+    baseFontSize: number;
+    maxTextWidth: number;
+    metricsCache: React.MutableRefObject<Map<string, PreparedBubbleMetrics>>;
+    intensityConfig: CappellaIntensityConfig;
+    customAvatarImages?: CappellaAvatarImage[];
+}
+
+export const CappellaMessageRow = React.forwardRef<HTMLDivElement, CappellaMessageRowProps>(({
+    message,
+    currentTime,
+    currentLineIndex,
+    theme,
+    coverUrl,
+    cappellaTuning,
+    avatarSeed,
+    baseFontSize,
+    maxTextWidth,
+    metricsCache,
+    intensityConfig,
+    customAvatarImages,
+}, ref) => {
+    const isRight = message.side === 'right';
+    const timedData: CappellaTimedMessage | null = isTimedMessage(message) ? message : null;
+    const timedState = timedData ? getTimedMessageState(timedData, currentTime.get(), currentLineIndex) : null;
+    const isActiveMessage = timedState?.isActive ?? false;
+    const isPassedMessage = timedState?.isPassed ?? false;
+    const isEmoMessage = message.kind === 'emo';
+    const motionConfig = intensityConfig.motion;
+    const bubbleFontSize = isActiveMessage
+        ? baseFontSize * motionConfig.activeFontMultiplier
+        : message.kind === 'title'
+            ? baseFontSize
+            : baseFontSize * motionConfig.inactiveFontMultiplier;
+    const bubblePaddingX = isActiveMessage ? motionConfig.activePaddingX : motionConfig.inactivePaddingX;
+    const bubblePaddingY = isActiveMessage ? motionConfig.activePaddingY : motionConfig.inactivePaddingY;
+    const bubbleColors = getBubbleColors(message, theme);
+    const avatarUrl = resolveCappellaAvatarUrl({
+        avatarSource: cappellaTuning.avatarSource,
+        coverUrl,
+        avatarIndex: message.avatarIndex,
+        side: message.side,
+        seed: avatarSeed,
+        avatars: builtinAvatarImages,
+        customAvatarImages,
+    });
+    const useAvatarGridCrop = cappellaTuning.avatarSource === 'cover' && Boolean(coverUrl);
+    const lineHeightPx = bubbleFontSize * 1.45;
+    const preparedMetrics = useMemo(
+        () => message.kind === 'lyric' && isActiveMessage
+            ? getOrBuildBubbleMetrics(metricsCache.current, {
+                line: message.line,
+                theme,
+                fontSize: bubbleFontSize,
+                lineHeightPx,
+                maxTextWidth,
+                paddingX: bubblePaddingX,
+                paddingY: bubblePaddingY,
+            })
+            : null,
+        // eslint-disable-next-line react-hooks/exhaustive-deps

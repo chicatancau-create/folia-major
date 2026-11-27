@@ -1,0 +1,40 @@
+        .replace(/```[\s\S]*?```/g, '')
+        .replace(/!\[[^\]]*\]\([^)]*\)|<img\b[^>]*>/gi, '')
+        .replace(/\s+/g, '')
+        .length;
+}
+
+const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const REQUEST_VERBS = /支持|接入|添加|加个|加入|增加|适配|对接|能不能|可以.*吗|support|add\b|integrat/i;
+
+// 平台请求的确定性兜底：提到受支持列表之外的平台名，并带有「支持 / 接入」一类的动词。
+export function detectProviderRequest(title, text, kind, providerConfig) {
+    if (kind === 'bug' || kind === 'qr') return { isRequest: false, platforms: [] };
+    const haystack = `${title ?? ''}\n${text}`;
+    const platforms = providerConfig.platformNames.filter(name => new RegExp(escapeRegExp(name), 'i').test(haystack));
+    return { isRequest: platforms.length > 0 && REQUEST_VERBS.test(haystack), platforms };
+}
+
+// 汇总所有确定性事实。`extraText` 是作者后续的补充评论，追问是否补齐时一起算。
+export function extractFacts({ title, body, labels, extraText = '' }, { templateLines, config }) {
+    const kind = detectKind(title, labels);
+    // 诊断报告也可能是作者后来在评论里补的。
+    const qr = parseQr(title, `${body ?? ''}\n${extraText}`);
+    const text = `${effectiveText(body, templateLines)}\n${extraText}`.trim();
+    const rawWithExtra = `${body ?? ''}\n${extraText}`;
+    const meaningful = text.replace(/^\s*(?:[-*]|\d+\.)\s*/gm, '').replace(/[\s:：\-—_*#>`]/g, '');
+    return {
+        kind,
+        qr,
+        // 构建类别：诊断报告的 build 行，或设置里复制的版本信息行末尾的固定标记（src/utils/buildProvenance.ts）。
+        unofficialBuild: qr?.build === 'unofficial' || /·\s*Unofficial build\b/.test(rawWithExtra),
+        selfHosted: qr?.build === 'self-hosted' || /·\s*Self-hosted\b/.test(rawWithExtra),
+        version: extractVersion(rawWithExtra.replace(/例如[:：]\s*`[^`]*`/g, '').replace(/\[例如[:：][^\]]*\]/g, '')),
+        deployment: extractDeployment(text) ?? (qr?.hasDiagnostics && /Electron\//.test(body ?? '') ? 'electron' : null),
+        hasErrorLog: hasErrorLog(text),
+        effectivelyEmpty: meaningful.length < 15 && !hasImage(text),
+        proseLength: proseLength(text),
+        providerRequest: detectProviderRequest(title, text, kind, config.providerRequest),
+        mentionsAppleMusic: new RegExp(config.providerRequest.appleMusicPattern, 'i').test(`${title ?? ''}\n${body ?? ''}`),
+    };
+}

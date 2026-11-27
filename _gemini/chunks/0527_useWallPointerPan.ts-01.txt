@@ -1,0 +1,84 @@
+// src/components/wall/useWallPointerPan.ts
+
+import { animate } from 'framer-motion';
+import { useCallback, useEffect, useRef, type MutableRefObject, type PointerEvent, type MouseEvent, type RefObject } from 'react';
+import type { Bounds } from './layout';
+import type { LatticeCamera } from './useWallCameraPan';
+import { createWallWheelClassifier, stepWallWheel, wallWheelDelta, WALL_PAN_INERTIA } from './wallPanMotion';
+
+// Drag and wheel panning. Camera writes bypass React state; only the cull bounds are published.
+// 鼠标滚轮平滑、触控板直接跟手（判别与参数见 wallPanMotion.ts）。平滑滚动占用共享的 animationRef，
+// 所以 panTo / bravais 的补间、按下拖动、键盘输入一开始就会把它停在原地；降低动效时滚轮也一帧到位。
+
+const DRAG_THRESHOLD_PX = 7;
+const CULL_EDGE_MARGIN_PX = 180;
+
+type WallPointerPanOptions = {
+    applyCamera: (camera: LatticeCamera, updateBounds?: boolean) => void;
+    animationRef: MutableRefObject<{ stop: () => void } | null>;
+    stopPan: () => void;
+    containerRef: RefObject<HTMLDivElement | null>;
+    reducedMotion: boolean | null;
+    overscan: number;
+    bounds: Bounds;
+    cameraRef: MutableRefObject<LatticeCamera>;
+    getWorldBounds: (camera: LatticeCamera, viewport: { width: number; height: number }) => Bounds;
+    viewportRef: MutableRefObject<{ width: number; height: number }>;
+};
+
+export const useWallPointerPan = ({
+    applyCamera, animationRef, stopPan, containerRef, reducedMotion, overscan,
+    bounds, cameraRef, getWorldBounds, viewportRef,
+}: WallPointerPanOptions) => {
+    const boundsRef = useRef(bounds);
+    boundsRef.current = bounds;
+    const pointerRef = useRef<{
+        id: number;
+        start: { x: number; y: number };
+        camera: { x: number; y: number };
+        last: { x: number; y: number; time: number };
+        vx: number;
+        vy: number;
+        dragged: boolean;
+    } | null>(null);
+    // Read by the poster click handler so a drag that ends on a card does not open it.
+    const didDragRef = useRef(false);
+
+    // Republishing bounds is what triggers a re-cull, so only do it near the edge of what is culled.
+    const updateCamera = useCallback((x: number, y: number) => {
+        const next = { ...cameraRef.current, x, y };
+        const visible = getWorldBounds(next, viewportRef.current);
+        const culled = boundsRef.current;
+        const padding = overscan - CULL_EDGE_MARGIN_PX;
+        const nearCullEdge = visible.left < culled.left - padding
+            || visible.right > culled.right + padding
+            || visible.top < culled.top - padding
+            || visible.bottom > culled.bottom + padding;
+        applyCamera(next, nearCullEdge);
+    }, [applyCamera, cameraRef, getWorldBounds, overscan, viewportRef]);
+
+    const interrupt = useCallback(() => {
+        stopPan();
+    }, [stopPan]);
+
+    const onPointerDown = useCallback((event: PointerEvent<HTMLDivElement>) => {
+        if (event.button !== 0 || !event.isPrimary || pointerRef.current) return;
+        interrupt();
+        didDragRef.current = false;
+        // Panning stays available while a card is open, but a drag that starts on the open card
+        // belongs to its own controls - the progress bar seeks by dragging.
+        // Only actual controls are excluded; the cover, title and surrounding space can pan.
+        if (event.target instanceof Element && event.target.closest('button, input, select, textarea, a, [contenteditable="true"], [role="slider"]')) return;
+        pointerRef.current = {
+            id: event.pointerId,
+            start: { x: event.clientX, y: event.clientY },
+            camera: { x: cameraRef.current.x, y: cameraRef.current.y },
+            last: { x: event.clientX, y: event.clientY, time: event.timeStamp },
+            vx: 0, vy: 0, dragged: false,
+        };
+    }, [cameraRef, interrupt]);
+
+    const onPointerMove = useCallback((event: PointerEvent<HTMLDivElement>) => {
+        const pointer = pointerRef.current;
+        if (!pointer || pointer.id !== event.pointerId) return;
+        const dx = event.clientX - pointer.start.x;

@@ -1,0 +1,81 @@
+        analyseForAutomix(song, existing.audioUrl);
+        return;
+    }
+
+    console.log(`[Prefetch] Starting prefetch for: ${song.name} (quality: ${audioQuality})`);
+
+    const data: PrefetchedSongData = {
+        songKey,
+        songId,
+        audioUrl: existing?.audioUrl && existing.audioUrlQuality === audioQuality && isUrlValid(existing.audioUrlFetchedAt) ? existing.audioUrl : null,
+        audioUrlFetchedAt: existing?.audioUrlFetchedAt || 0,
+        audioUrlQuality: existing?.audioUrlQuality || null,
+        replayGain: existing?.replayGain ?? song.replayGain,
+        lyrics: existing?.lyrics || null,
+        lyricRaw: existing?.lyricRaw || null,
+        lyricPreferenceSource: existing?.lyricPreferenceSource || null,
+        coverUrl: existing?.coverUrl || null,
+    };
+
+    // Prefetch audio URL (if not cached or expired)
+    if (!data.audioUrl) {
+        const resolved = await resolvePrefetchAudioUrl(song, audioQuality, signal);
+        if (resolved) {
+            data.audioUrl = resolved.audioUrl;
+            data.audioUrlFetchedAt = Date.now();
+            if (resolved.audioUrl !== 'CACHED_IN_DB') {
+                data.audioUrlQuality = audioQuality;
+                data.replayGain = resolved.replayGain
+                    ? { ...data.replayGain, ...resolved.replayGain }
+                    : data.replayGain;
+            }
+        }
+    }
+
+    // Prefetch lyrics (if not cached)
+    if (!data.lyrics) {
+        try {
+            // Check IndexedDB cache first
+            const cachedLyrics = await getSongCacheWithLegacyMigration<LyricData>('lyric', song, migrateLyricDataRenderHints);
+            if (cachedLyrics) {
+                console.log(`[Prefetch] Lyrics in IndexedDB for: ${song.name}`);
+                data.lyrics = cachedLyrics;
+                // The same stamp the fetched path leaves below. Without it a track whose lyrics came
+                // from the cache can never satisfy the "already cached" test at the top of this
+                // function, so every prefetch pass re-enters the whole thing for it.
+                data.lyricPreferenceSource = currentSettingsLyricSettings.autoUseBestLyric
+                    ? currentSettingsLyricSettings.preferredAlternativeLyricSource
+                    : null;
+            } else if (!signal.aborted) {
+                const lyricResult = await omni.getLyrics(song, { userId });
+                const processed = {
+                    mainLrc: lyricResult.mainText ?? null,
+                    yrcLrc: lyricResult.wordByWordText ?? null,
+                    transLrc: lyricResult.translationText ?? null,
+                    isPureMusic: lyricResult.isPureMusic,
+                    lyrics: lyricResult.lyrics,
+                    chorusRanges: lyricResult.chorusRanges || [],
+                };
+                data.lyricRaw = {
+                    mainLrc: processed.mainLrc,
+                    yrcLrc: processed.yrcLrc,
+                    transLrc: processed.transLrc,
+                    isPureMusic: processed.isPureMusic
+                };
+
+                let parsedLyrics = processed.lyrics;
+                let finalLyrics = parsedLyrics;
+
+                const onlineLyricsState = await loadOnlineLyricsState(song);
+                const resolvedLyrics = resolveOnlineLyrics(onlineLyricsState, parsedLyrics);
+
+  const settingsAudioSettings = useAudioSettingsStore.getState();
+  const settingsAutomixSettings = useAutomixSettingsStore.getState();
+  const settingsLyricSettings = useLyricSettingsStore.getState();
+                const autoUseBest = settingsLyricSettings.autoUseBestLyric;
+                const preferredSource = settingsLyricSettings.preferredAlternativeLyricSource;
+                const shouldAutoMatch = autoUseBest && !onlineLyricsState?.hasOnlineOverride;
+
+                if (shouldAutoMatch) {
+                    try {
+                        const metadata = getProviderSongMetadata(song);

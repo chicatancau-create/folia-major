@@ -1,0 +1,113 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
+import { useTranslation } from 'react-i18next';
+import { PlayerState, type Line, type LyricData } from '../../types';
+import { findLatestActiveLineIndex } from '../../utils/appPlaybackHelpers';
+
+// src/components/remote/RemoteLyricOverlay.tsx
+// Renders remote-window lyrics while keeping continuous playback progress out of React state.
+type RemoteLyricOverlayProps = {
+    lyrics: LyricData | null | undefined;
+    currentTime: number;
+    duration: number;
+    playerState: PlayerState;
+    hasTrack: boolean;
+    visible: boolean;
+    baseColor: string;
+    activeColor: string;
+};
+
+type RemoteLyricDisplay = {
+    currentLine: Line | null;
+    nextLine: Line | null;
+};
+
+const EMPTY_DISPLAY: RemoteLyricDisplay = {
+    currentLine: null,
+    nextLine: null,
+};
+
+const clampProgress = (value: number) => Math.max(0, Math.min(100, value));
+
+const getInterpolatedTime = (
+    playerState: PlayerState,
+    duration: number,
+    sync: { snapshotTime: number; localTime: number },
+) => {
+    if (playerState !== PlayerState.PLAYING) {
+        return sync.snapshotTime;
+    }
+
+    const elapsed = (performance.now() - sync.localTime) / 1000;
+    const upperBound = Number.isFinite(duration) && duration > 0 ? duration : Number.POSITIVE_INFINITY;
+    return Math.min(upperBound, sync.snapshotTime + elapsed);
+};
+
+const resolveDisplay = (lyrics: LyricData | null | undefined, time: number): RemoteLyricDisplay => {
+    if (!lyrics?.lines.length) {
+        return EMPTY_DISPLAY;
+    }
+
+    const index = findLatestActiveLineIndex(lyrics.lines, time);
+    if (index !== -1) {
+        return {
+            currentLine: lyrics.lines[index] ?? null,
+            nextLine: lyrics.lines[index + 1] ?? null,
+        };
+    }
+
+    const upcomingIndex = lyrics.lines.findIndex(line => line.startTime > time);
+    const previousIndex = upcomingIndex === -1 ? lyrics.lines.length - 1 : upcomingIndex - 1;
+    return {
+        currentLine: previousIndex >= 0 ? lyrics.lines[previousIndex] ?? null : null,
+        nextLine: upcomingIndex === -1 ? null : lyrics.lines[upcomingIndex] ?? null,
+    };
+};
+
+const getLineKey = (line: Line | null) => (
+    line ? `${line.startTime}-${line.endTime}-${line.fullText}` : 'empty'
+);
+
+const buildGradient = (activeColor: string, baseColor: string, progress: number) => (
+    `linear-gradient(to right, ${activeColor} ${progress}%, ${baseColor} ${progress}%)`
+);
+
+const RemoteLyricOverlay: React.FC<RemoteLyricOverlayProps> = ({
+    lyrics,
+    currentTime,
+    duration,
+    playerState,
+    hasTrack,
+    visible,
+    baseColor,
+    activeColor,
+}) => {
+    const { t } = useTranslation();
+    const [display, setDisplay] = useState<RemoteLyricDisplay>(() => resolveDisplay(lyrics, currentTime));
+    const syncRef = useRef({ snapshotTime: currentTime, localTime: performance.now() });
+    const displayRef = useRef(display);
+    const containerRef = useRef<HTMLDivElement | null>(null);
+    const wordRefs = useRef<HTMLElement[]>([]);
+    const singleLineRef = useRef<HTMLSpanElement | null>(null);
+    const wordCentersRef = useRef<number[]>([]);
+    const scrollMetricsRef = useRef({ containerWidth: 0, maxScroll: 0 });
+    const targetScrollRef = useRef<number>(0);
+    const scrollAnimationRef = useRef<number | null>(null);
+
+    useEffect(() => {
+        displayRef.current = display;
+    }, [display]);
+
+    const currentLine = display.currentLine;
+    const nextLine = display.nextLine;
+    const hasLyrics = Boolean(lyrics?.lines.length);
+    const lineKey = getLineKey(currentLine);
+
+    const words = useMemo(() => currentLine?.words ?? [], [currentLine]);
+
+    const measureScrollTargets = useCallback(() => {
+        const container = containerRef.current;
+        if (!container) {
+            wordCentersRef.current = [];
+            scrollMetricsRef.current = { containerWidth: 0, maxScroll: 0 };
+            return;

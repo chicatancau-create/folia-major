@@ -1,0 +1,93 @@
+    expect(isFullDisplaySurface({ x: 0, y: 0, width: 1400, height: 956 }, displayFrame)).toBe(false);
+    expect(isFullDisplaySurface({ x: 20, y: 20, width: 64, height: 64 }, displayFrame)).toBe(false);
+  });
+
+  it('fails soft when either frame is missing', () => {
+    expect(isFullDisplaySurface({ x: 0, y: 0, width: 1470, height: 956 }, null)).toBe(false);
+    expect(isFullDisplaySurface(null, displayFrame)).toBe(false);
+  });
+});
+
+describe('parseDockMarker', () => {
+  it('parses the JSON markers this build writes (both prior values)', () => {
+    expect(parseDockMarker(JSON.stringify({ autohide: '0', delay: 'absent' })))
+      .toEqual({ autohide: '0', delay: 'absent' });
+    expect(parseDockMarker(JSON.stringify({ autohide: 'absent', delay: '0.8' })))
+      .toEqual({ autohide: 'absent', delay: '0.8' });
+  });
+
+  it('reads first-generation plain-value markers with an unknown delay', () => {
+    expect(parseDockMarker('0')).toEqual({ autohide: '0', delay: 'absent' });
+    expect(parseDockMarker('absent')).toEqual({ autohide: 'absent', delay: 'absent' });
+  });
+
+  it('rejects unknown content so recovery never guesses at the prior state', () => {
+    // A marker is only ever written right before hiding the Dock, so '1' can never be stored.
+    expect(parseDockMarker('1')).toBeNull();
+    expect(parseDockMarker('garbage')).toBeNull();
+    expect(parseDockMarker(JSON.stringify({ autohide: '1', delay: '0.5' }))).toBeNull();
+    expect(parseDockMarker(JSON.stringify({ delay: '0.5' }))).toBeNull();
+    expect(parseDockMarker('{broken json')).toBeNull();
+    expect(parseDockMarker('')).toBeNull();
+  });
+});
+
+describe('isDockAtBottom', () => {
+  const makeController = (execFileSync: () => unknown) => createMacWallpaperController({
+    store: { get: () => null, set: () => undefined },
+    userDataPath: () => null,
+    platform: 'darwin',
+    env: {},
+    testMode: false,
+    logWarn: () => undefined,
+    execFileSync,
+  });
+
+  it('reports bottom only when the dock orientation is bottom', () => {
+    expect(makeController(() => 'bottom').isDockAtBottom()).toBe(true);
+    expect(makeController(() => 'left').isDockAtBottom()).toBe(false);
+    expect(makeController(() => 'right').isDockAtBottom()).toBe(false);
+    expect(makeController(() => Buffer.from('bottom\n')).isDockAtBottom()).toBe(true);
+    expect(makeController(() => 'BOTTOM').isDockAtBottom()).toBe(true);
+  });
+
+  it('fails soft (not bottom) when the orientation cannot be read', () => {
+    expect(makeController(() => { throw new Error('defaults read failed'); }).isDockAtBottom()).toBe(false);
+  });
+});
+
+describe('isMacWallpaperTestMode', () => {
+  it('honours the env switch', () => {
+    expect(isMacWallpaperTestMode({})).toBe(false);
+    expect(isMacWallpaperTestMode({ FOLIA_MAC_WALLPAPER_SELFTEST: '1' })).toBe(true);
+    expect(isMacWallpaperTestMode({ FOLIA_MAC_WALLPAPER_SELFTEST: '0' })).toBe(false);
+  });
+
+  it('honours an injected flag over the env', () => {
+    expect(isMacWallpaperTestMode({ FOLIA_MAC_WALLPAPER_SELFTEST: '1' }, false)).toBe(false);
+    expect(isMacWallpaperTestMode({}, true)).toBe(true);
+  });
+});
+
+describe('Dock auto-hide state machine', () => {
+  let harness: DockHarness;
+
+  beforeEach(() => {
+    harness = createDockHarness({ autohide: '0' });
+  });
+
+  afterEach(() => {
+    fs.rmSync(harness.tempDir, { recursive: true, force: true });
+  });
+
+  it('is a no-op off-mac', async () => {
+    const offMac = createDockHarness({ platform: 'linux', autohide: '0' });
+    await offMac.controller.setDockAutohide(true);
+    expect(offMac.execCalls).toEqual([]);
+    expect(offMac.execSyncCalls).toEqual([]);
+    fs.rmSync(offMac.tempDir, { recursive: true, force: true });
+  });
+
+  it('records the prior autohide and hides the Dock with a zero reveal delay', async () => {
+    await harness.controller.setDockAutohide(true);
+    // prior autohide ('0') and autohide-delay (missing -> 'absent') are read synchronously.

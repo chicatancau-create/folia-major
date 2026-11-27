@@ -1,0 +1,84 @@
+        expect(shape.overlap).toBe(5);
+        expect(shape.crossover).toBeCloseTo(CROSSOVER, 6);
+        expect(shape.snappedToBeat).toBe(false);
+    });
+
+    it('moves the handover onto a beat of the outgoing track', () => {
+        // 120 BPM with the next beat 0.1s away: beats at 0.1, 0.6, 1.1, 1.6, 2.1, ...
+        const shape = planBlendShape({ ...base, nextBeatIn: 0.1, periodSec: 0.5 });
+
+        expect(shape.snappedToBeat).toBe(true);
+        expect(shape.overlap * shape.crossover).toBeCloseTo(2.1, 6);
+    });
+
+    it('never fades past what the outgoing track has left', () => {
+        // The nearest beat would want a longer blend than the track can still supply.
+        const shape = planBlendShape({ ...base, nextBeatIn: 0.35, periodSec: 0.5, maxOverlap: 5 });
+
+        expect(shape.overlap).toBeLessThanOrEqual(5);
+    });
+
+    it('leaves the length alone rather than distorting it to reach a distant beat', () => {
+        // A beat grid this slow would stretch a five second blend to nine.
+        const shape = planBlendShape({ ...base, nextBeatIn: 3.9, periodSec: 4, maxOverlap: 20 });
+
+        expect(shape.snappedToBeat).toBe(false);
+        expect(shape.overlap).toBe(5);
+    });
+
+    it('ignores a grid whose period makes no sense', () => {
+        expect(planBlendShape({ ...base, nextBeatIn: 0.1, periodSec: 0 }).snappedToBeat).toBe(false);
+    });
+});
+
+describe('kWeight', () => {
+    const RATE = 48000;
+    const tone = (hz: number, seconds = 1) => {
+        const samples = new Float32Array(Math.round(seconds * RATE));
+        for (let index = 0; index < samples.length; index += 1) {
+            samples[index] = Math.sin((2 * Math.PI * hz * index) / RATE);
+        }
+        return samples;
+    };
+    /** Steady-state level, past the filter's own settling. */
+    const levelOf = (samples: Float32Array) => rmsDb(samples.subarray(RATE / 2));
+
+    it('leaves the middle alone, lifts the top and throws the rumble away', () => {
+        // The shape the whole of broadcasting normalises to. What it buys here is that two tracks
+        // at the same RMS but different spectral balance stop reading as equally loud, which is
+        // exactly the case a blend gets wrong: the denser master sits on top of the other one.
+        const shift = (hz: number) => levelOf(kWeight(tone(hz), RATE)) - levelOf(tone(hz));
+        // The shelf's corner is at 1.7kHz, so a kilohertz is already on its way up - but by well
+        // under a decibel, which is the sense in which the middle is left alone.
+        expect(Math.abs(shift(1000))).toBeLessThan(1);
+        expect(shift(8000)).toBeCloseTo(4, 0);
+        expect(shift(8000) - shift(1000)).toBeGreaterThan(2.5);
+        expect(shift(20)).toBeLessThan(-10);
+    });
+
+    it('has nothing to say about nothing', () => {
+        expect(kWeight(new Float32Array(0), RATE)).toHaveLength(0);
+        expect(kWeight(tone(100, 0.01), 0)).toHaveLength(Math.round(0.01 * RATE));
+    });
+});
+
+describe('estimateDownbeat', () => {
+    // A kick on the one of every bar and a weaker one on the three: the pattern of essentially all
+    // of the music this plays, and the reason the bottom of the spectrum is where the bar is.
+    const HOP = 0.01;
+    const PERIOD = 0.5;
+
+    /**
+     * The answer, having first insisted there is one.
+     *
+     * `null - 0` is 0 in JavaScript and so is `null % 2`, which means `toBeCloseTo(0)` - on the
+     * answer or on a remainder of it - is PASSED by a null. That is the single answer every test
+     * in this block exists to rule out, and four of them were asserting nothing whatsoever. It is
+     * also why a green suite had nothing at all to say while six of the nine tracks in a listening
+     * log came back with no bar line.
+     */
+    const answered = (value: number | null): number => {
+        expect(value).not.toBeNull();
+        return value as number;
+    };
+    const pattern = (bars: number, strong = 1, mid = 0.4) => {

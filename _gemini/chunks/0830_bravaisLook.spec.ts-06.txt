@@ -1,0 +1,66 @@
+    const seamRect = document.querySelector('[data-bravais-seam]')?.getBoundingClientRect();
+    const tile = [...document.querySelectorAll<HTMLElement>(query)].find((element) => {
+        if (skip && element.dataset.bravaisSlot!.startsWith(`${skip},`)) return false;
+        const rect = element.getBoundingClientRect();
+        const x = rect.left + rect.width / 2;
+        const y = rect.top + rect.height / 2;
+        if (x < 40 || y < 40 || x > window.innerWidth - 40 || y > window.innerHeight - 160) return false;
+        if (seamRect && seamRect.width > 0 && x > seamRect.left - 60 && x < seamRect.right + 60) return false;
+        const hit = document.elementFromPoint(x, y);
+        return Boolean(hit && element.contains(hit));
+    });
+    return tile?.dataset.bravaisSlot ?? null;
+}, [selector, excludeBlock] as const);
+
+const blockOf = (slotKey: string) => slotKey.split(',').slice(0, 2).join(',');
+const expanded = (page: Page) => page.locator('.bravais-tile[data-bravais-expanded]');
+/** 让位放完：没有磁贴还挂着 data-bravais-reflowing（useBravaisReflowDriver 逐帧驱动时挂上，放完摘掉）。 */
+const reflowSettled = (page: Page) => expect(page.locator('.bravais-tile[data-bravais-reflowing]')).toHaveCount(0, { timeout: 3_000 });
+
+/** 此刻点不动的那些东西：聚焦卡、键盘焦点、DOM 焦点、换层序号、两半世界层的位置、在跑的翻牌（WAAPI）。 */
+const wallSnapshot = (page: Page) => page.evaluate(() => ({
+    expanded: document.querySelector<HTMLElement>('.bravais-tile[data-bravais-expanded]')?.dataset.bravaisSlot ?? null,
+    focused: document.querySelector<HTMLElement>('.bravais-tile[data-bravais-focused]')?.dataset.bravaisSlot ?? null,
+    active: document.activeElement?.closest<HTMLElement>('[data-bravais-slot]')?.dataset.bravaisSlot ?? document.activeElement?.className ?? null,
+    shiftSeq: document.querySelector('[data-library-stage="bravais"]')?.getAttribute('data-bravais-shift-seq') ?? null,
+    worlds: [...document.querySelectorAll<HTMLElement>('[data-bravais-half]')].map(element => element.style.transform),
+    flips: document.getAnimations().filter(animation => typeof CSSTransition === 'undefined' || !(animation instanceof CSSTransition)).length,
+}));
+
+test.describe('[bravais] clicking a window', () => {
+    test.beforeEach(async ({ mount, page }) => {
+        await mountBravais(mount, page);
+    });
+
+    test('a window click (or a drag that ends on a window) leaves the focus card, the focus and the camera alone', async ({ page }) => {
+        await openCollection(page);
+        await expect(stage(page)).not.toHaveAttribute('data-bravais-settling', /.*/, { timeout: 10_000 });
+        const track = await topmostSlot(page, '.bravais-tile[data-library-entry]');
+        expect(track).not.toBeNull();
+        await tile(page, track!).locator('article').click();
+        await expect(tile(page, track!)).toHaveAttribute('data-bravais-expanded', 'true');
+        await reflowSettled(page);
+        await page.waitForTimeout(400);
+        const before = await wallSnapshot(page);
+        expect(before).toMatchObject({ expanded: track, focused: track, flips: 0 });
+
+        const windowSlot = await topmostSlot(page, '.bravais-tile[data-bravais-kind="window"]', blockOf(track!));
+        expect(windowSlot).not.toBeNull();
+        await tile(page, windowSlot!).locator('article').click();
+        await page.waitForTimeout(300);
+        expect(await wallSnapshot(page)).toEqual(before);
+        // 也没有收起：外框上没有起过渡。
+        await reflowSettled(page);
+
+        // 在窗上按下、拖一段、松手：只是拖动（相机跟手），松手后的残余点击不收起聚焦卡、不动焦点。
+        const box = (await tile(page, windowSlot!).boundingBox())!;
+        const x = box.x + box.width / 2;
+        const y = box.y + box.height / 2;
+        await page.mouse.move(x, y);
+        await page.mouse.down();
+        for (let step = 1; step <= 8; step += 1) await page.mouse.move(x + step * 6, y + step * 4);
+        await page.waitForTimeout(60);
+        await page.mouse.move(x + 48, y + 32);
+        await page.mouse.up();
+        await page.waitForTimeout(300);
+        const dragged = await wallSnapshot(page);

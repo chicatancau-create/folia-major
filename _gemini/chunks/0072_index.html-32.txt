@@ -1,0 +1,73 @@
+/* ═════════ 键盘（设计稿 §7.6）：沿用 Lattice / TUI 约定，不新增全局键 ═════════ */
+let kbKey = null;
+const slotByKey = key => { if (!key) return null; const [bx, by, si] = key.split(',').map(Number); return getBlock(bx, by)[si]; };
+const drawnRect = slot => { const r = tileRect(slot); return { x: r.x, y: r.y, w: r.w, h: r.h }; };
+// 设置键盘焦点：只换标记，不放大；reveal 时相机最小平移（同聚焦卡），尽量让缝留在屏内
+function setKb(slot, { reveal = true } = {}) {
+    kbKey = slot ? slot.key : null;
+    refreshMarks();
+    if (slot && reveal) { const r = tileRect(slot); revealRect({ ...r, cx: r.x + r.w / 2, cy: r.y + r.h / 2 }); }
+}
+const AXES = { ArrowRight: ['x', 'y', 'w', 'h', 1], ArrowLeft: ['x', 'y', 'w', 'h', -1], ArrowDown: ['y', 'x', 'h', 'w', 1], ArrowUp: ['y', 'x', 'h', 'w', -1] };
+// 照搬 wall/wallNavigation.findAdjacentInstance：候选必须整个在前进方向上；分数 = 步长 + 不共带时的偏移惩罚；
+// 平分时取横向中心更近的。用聚焦后的实际矩形；有限墙跳过空画框，3×3 块内找不到再向外扩一圈
+function findAdjacent(from, key) {
+    const [along, cross, aS, cS, sign] = AXES[key];
+    const src = drawnRect(from), miss = CELL + GAP;
+    for (let radius = 1; radius <= 3; radius++) {
+        let best = null, bestScore = Infinity, bestCross = Infinity;
+        for (let by = from.by - radius; by <= from.by + radius; by++) for (let bx = from.bx - radius; bx <= from.bx + radius; bx++) {
+            for (const slot of getBlock(bx, by)) {
+                if (slot.key === from.key || !contentFor(slot)) continue;
+                const c = drawnRect(slot);
+                const step = sign === 1 ? c[along] - (src[along] + src[aS]) : src[along] - (c[along] + c[aS]);
+                if (step < 0) continue;
+                const overlap = Math.min(src[cross] + src[cS], c[cross] + c[cS]) - Math.max(src[cross], c[cross]);
+                const score = step + (overlap > 0 ? 0 : -overlap * 2 + miss);
+                const cd = Math.abs((c[cross] + c[cS] / 2) - (src[cross] + src[cS] / 2));
+                if (score < bestScore || (score === bestScore && cd < bestCross)) { best = slot; bestScore = score; bestCross = cd; }
+            }
+        }
+        if (best) return best;
+    }
+    return null;
+}
+// 第一次按方向键：落在离缝最近的有内容磁贴（屏内）
+function seedKb() {
+    const p = { x: seamWorldX(), y: state.cam.y };
+    let best = null, bd = Infinity;
+    for (const rec of tiles.values()) {
+        if (!rec.item || !isOnScreen(rec.slot)) continue;
+        const d = Math.hypot(rec.slot.cx - p.x, rec.slot.cy - p.y);
+        if (d < bd) { bd = d; best = rec.slot; }
+    }
+    return best;
+}
+function rankSlot(i) {
+    const layer = cur();
+    if (layer.mode !== 'finite' || !layer.order) return null;
+    const n = layer.count || 0;
+    return n ? layer.order[Math.max(0, Math.min(n - 1, i < 0 ? n - 1 : i))] : null;
+}
+const kbRec = () => kbKey && tiles.get(kbKey);
+const isTextEntry = el => !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable);
+const inSeam = el => !!el && !!el.closest && !!el.closest('#seam');
+const seamFocusables = () => [...seamInner.querySelectorAll('button, input, select, [data-tab]')].filter(el => el.offsetParent !== null);
+// 可过滤页面（模拟 palette 的分发：注册了过滤 → 可打印字符打开过滤框）
+const hasFilterSurface = () => { const l = cur(); return l.kind === 'collection' || l.kind === 'artist' || isBatchMode(l); };
+// 在墙上打字：缝临时展开成完整信息条，把字符交给缝里的过滤框（正式实现是 palette 的 filter-view 内联框）
+let filterRestoreLevel = null;
+async function openFilterWith(ch) {
+    if (state.seamLevel !== 'full') { filterRestoreLevel = state.seamLevel; await setSeamLevel('full'); }
+    seamInput.focus();
+    seamInput.value += ch;
+    seamInput.dispatchEvent(new Event('input'));
+}
+seamInput.addEventListener('blur', () => {
+    if (filterRestoreLevel && !seamInput.value) { const lv = filterRestoreLevel; filterRestoreLevel = null; setTimeout(() => setSeamLevel(lv), 0); }
+});
+// 过滤框里按 ↓：焦点交给墙上 rank 0，过滤内容保留
+seamInput.addEventListener('keydown', e => {
+    if (e.key !== 'ArrowDown' || cur().kind === 'home') return;
+    const sl = rankSlot(0) || seedKb();
+    if (!sl) return;

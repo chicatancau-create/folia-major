@@ -1,0 +1,66 @@
+        clocks[activeDeck].reset();
+
+        if (phase !== 'armed') {
+            // Whatever a cancelled blend left behind, a deck playing outside a transition sits at
+            // unity. Cheap insurance against the only failure that is not self-correcting.
+            if (context && activeChain) rampGain(context, activeChain.fade, 1, 0.02);
+            return;
+        }
+
+        const tailDeck = otherDeck(activeDeck);
+        const tailElement = ports.getElement(tailDeck);
+        const tailChain = ports.getChain(tailDeck);
+
+        if (!context || !plan || !activeChain || !tailChain || !tailElement) {
+            settle({ pauseTail: true });
+            return;
+        }
+
+        // How much of the outgoing track is still worth using, which stops where the music does -
+        // `outStart + overlap` is the plan's own answer. Taking the element's duration instead would offer
+        // the beat snap a track's trailing silence to move the handover into, the one place it must never
+        // land. Clamped by the element as well: the profile and the media are two independent measurements
+        // of the same file and can disagree.
+        const soundingLeft = Math.min(tailElement.duration, plan.outStart + plan.overlap);
+
+        // Where the outgoing track really is, to a fraction of a millisecond, rather than to the
+        // tens of milliseconds `currentTime` reports. Everything below is placed against this.
+        const now = context.currentTime;
+        const tailClock = clocks[tailDeck];
+        const position = tailClock.positionAt(now) ?? tailElement.currentTime;
+        const tailRate = tailClock.rate() ?? 1;
+
+        // The handover starts where the plan put it, not where the incoming deck happened to make its
+        // first sound. The two differ by the release round trip - a tenth of a second or two - and closing
+        // that gap is what makes a bar line a bar line rather than a near miss. Never backwards: if the
+        // deck was late, the blend starts now and is shorter, as it always was. Clamped here rather than
+        // after the fact: everything below measures the blend from this moment, so a wait trimmed later
+        // would leave the length describing a start the transition never had.
+        const startMedia = Math.min(
+            Math.max(position, Math.min(plan.outStart, soundingLeft)),
+            position + MAX_ALIGN_HOLD_SEC,
+        );
+        const remaining = soundingLeft - startMedia;
+        const overlap = resolveOverlap(plan, remaining);
+        // The queue can move under us between planning and playing: a manual skip, or a track
+        // that turned out to be unavailable and auto-skipped. Blending into a song we never
+        // measured is precisely the bad transition this feature exists to refuse.
+        const refusal = currentKey !== plannedNextKey
+            ? 'the queue moved after planning'
+            : overlap <= 0 ? 'the outgoing track ran out first' : null;
+
+        phase = 'fading';
+        diagMark('fading');
+
+        // Two independent ways to lose part of a blend, and the message used to name only one - the deck
+        // being slow. Which sent the next reader looking at load times for a clipped blend whose deck had
+        // started on time: the other way is the planning being late, and it takes seconds off rather than
+        // tenths. They are told apart by where the outgoing track was when its deck spoke, so print that
+        // rather than a conclusion drawn from it.
+        if (overlap > 0 && overlap < plan.overlap - 0.05) {
+            const lateBy = position - plan.outStart;
+            console.log(
+                `[Automix] blend clipped to ${overlap}s of the planned ${plan.overlap}s: `
+                + (lateBy > 0.05
+                    ? `the handover point went by ${lateBy.toFixed(2)}s before this deck spoke`
+                    + ` (its ${AUTOMIX_ARM_LEAD_SEC}s of lead started later than that)`

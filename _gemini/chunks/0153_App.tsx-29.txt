@@ -1,0 +1,55 @@
+                // before it had a source, and then sit fully buffered in silence because the
+                // autoplay intent had already been spent on it.
+                // Never during a transition. There the active deck is *meant* to be rendering the
+                // warmed source while audioSrc still names the track the other deck is finishing -
+                // see resolveDeckSrc, where that fallthrough is what keeps the handover seamless.
+                // Ordinarily the warm load happens seconds before the deck roles move and this is
+                // never reached; entering the last few seconds abruptly, by seeking, collapses the
+                // two into one pass and made this cry wolf.
+                // Nor with no current source to contradict: between songs audioSrc is briefly null
+                // while a deck is already loading the next one, and "differs from nothing" is not
+                // a drift. The state this watches for is the opposite one - a source we are on
+                // that some deck never picked up.
+                if (automix.isTransitionAudible() || !audioSrc) return;
+                if (automix.isActiveDeck(e.currentTarget) && e.currentTarget.getAttribute('src') !== audioSrc) {
+                    console.error('[Audio] the active deck is loading something other than the current source', {
+                        deck,
+                        loading: e.currentTarget.getAttribute('src')?.slice(-40) ?? null,
+                        audioSrc: audioSrc?.slice(-40) ?? null,
+                    });
+                }
+            }}
+            onPlay={(e) => {
+                if (!automix.isActiveDeck(e.currentTarget)) return;
+                shouldAutoPlay.current = false;
+                // The same split onTimeUpdate, onSeeked and onLoadedMetadata all make, and the two
+                // handlers that were missing it: while the picture is held this deck is the track
+                // ARRIVING, so its position belongs to a song whose title nobody can see yet.
+                if (!isShowingTail) currentTime.set(e.currentTarget.currentTime);
+                setPlayerState(PlayerState.PLAYING);
+            }}
+            onPlaying={(e) => {
+                if (!automix.isActiveDeck(e.currentTarget)) return;
+                shouldAutoPlay.current = false;
+                if (!isShowingTail) currentTime.set(e.currentTarget.currentTime);
+                setupAudioAnalyzer();
+                playbackAutoSkipCountRef.current = 0;
+                // The source plays, so a later TTL refresh of the same media is legitimate again.
+                lastAudioRecoverySourceRef.current = null;
+                setPlayerState(PlayerState.PLAYING);
+                // Last chance to refuse the blend, now that we know when this deck really started.
+                automix.handleActiveDeckPlaying();
+            }}
+            onPause={(e) => {
+                // A pause that flushing a fade-out made, while a new song is already being set up:
+                // the transport state and play intent belong to that song now.
+                if (consumeProgrammaticPause(e.currentTarget)) return;
+                if (!automix.isActiveDeck(e.currentTarget)) return;
+                // A deck whose source failed fires `pause` immediately AFTER `error` - Chromium
+                // clears the play state as part of failing the load - and that is not the listener
+                // pausing. Read as one, it dropped the transport to PAUSED and spent the autoplay
+                // intent, and the transcode fallback then read that PAUSED back as "the listener
+                // paused during recovery" and cancelled the resume: the track was transcoded, the
+                // source re-pointed, and the deck left silent until play was pressed by hand.
+                // What happens to a failed source belongs to the error path below.
+                if (e.currentTarget.error) return;

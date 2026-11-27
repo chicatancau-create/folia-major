@@ -1,0 +1,49 @@
+        // 方向键序列：页签之后紧接着是入口（DOM 顺序），下一个是云盘。
+        expect(seen.slice(0, 4)).toEqual(['tab:radio', 'tab:albums', 'tab:local', 'tab:navidrome']);
+        await page.keyboard.press('ArrowDown');
+        expect(await focusedName()).toBe('shortcut-cloud');
+        await page.keyboard.press('ArrowUp');
+        await page.keyboard.press('Enter');
+        await expect.poll(() => stack(page)).toEqual(['Public Playlist']);
+    });
+
+    test('when the strip runs short the jump-ins give way first, into the more menu, before the tabs shrink', async ({ page }) => {
+        await showTab(page, 'local');
+        const root = seam(page).locator('[data-bravais-home-seam]');
+        const state = async () => `${await root.getAttribute('data-bravais-home-fit')}/${await root.getAttribute('data-bravais-home-shortcuts')}`;
+        const order = ['titled/column', 'untitled/column', 'untitled/menu', 'short/menu'];
+        const seenAt = new Map<string, number>();
+        let previous = 0;
+        for (let height = 1100; height >= 480; height -= 10) {
+            await page.setViewportSize({ width: 1440, height });
+            await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+            const current = await state();
+            const rank = order.indexOf(current);
+            expect(rank, `${height}: ${current}`).toBeGreaterThanOrEqual(previous);
+            previous = rank;
+            if (!seenAt.has(current)) seenAt.set(current, height);
+        }
+        expect([...seenAt.keys()]).toEqual(order);
+
+        // 挪进菜单的入口：排在最前，图标 + 全名，后面一道分隔线；点它照样打开。
+        await page.setViewportSize({ width: 1440, height: seenAt.get('untitled/menu')! });
+        await expect(root).toHaveAttribute('data-bravais-home-shortcuts', 'menu');
+        await expect(shortcutsGroup(page)).toHaveCount(0);
+        await seam(page).locator('.bravais-seam-tools [data-bravais-seam-action="more"]').click();
+        const menu = seam(page).locator('[data-bravais-seam-menu]');
+        await expect(menu).toBeVisible();
+        const items = await menu.locator(':scope > *').evaluateAll(elements => elements.map(
+            element => (element as HTMLElement).dataset.bravaisSeamAction ?? (element.getAttribute('role') === 'separator' ? 'rule' : '?'),
+        ));
+        expect(items.slice(0, 3)).toEqual(['shortcut-all-songs', 'shortcut-local-favorites', 'rule']);
+        await expect(menu.locator('[data-bravais-seam-action="shortcut-all-songs"]')).toHaveText('All Songs');
+        await menu.locator('[data-bravais-seam-action="shortcut-all-songs"]').click();
+        await expect.poll(async () => (await lastOpened(page))?.key).toBe(`local:folder:${HOME_ALL_SONGS_ID}`);
+
+        // 拉回高处：入口回到中段。
+        await seam(page).locator('[data-bravais-seam-action="back"]').first().click();
+        await expect.poll(() => stack(page)).toEqual([]);
+        await page.setViewportSize({ width: 1440, height: 1100 });
+        await expect(root).toHaveAttribute('data-bravais-home-shortcuts', 'column');
+    });
+});

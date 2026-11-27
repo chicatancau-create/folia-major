@@ -1,0 +1,102 @@
+import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import {
+    clearCache,
+    getCacheKeysByPrefix,
+    getCacheUsage,
+    removeCacheEntries,
+} from '../services/db';
+import {
+    getProviderCacheKey,
+    getProviderCacheWithLegacyMigration,
+    removeProviderSessionValue,
+} from '../services/onlineMusic/providerStorage';
+import type { MediaId, ProviderCollection, ProviderUser } from '../types/onlineMusic';
+import { StatusMessage } from '../types';
+import { useOnlineProviderAccountStore } from '../stores/useOnlineProviderAccountStore';
+import { omni } from '../services/onlineMusic/omni';
+import {
+    clearProviderAccountSnapshot,
+    getProviderAccountSnapshotCacheKey,
+    loadProviderAccountSnapshot,
+    saveProviderAccountSnapshot,
+} from '../services/onlineMusic/providerAccountCache';
+import { setStatusMessage as setStatusMsg } from '../stores/useStatusMessageStore';
+
+type StatusSetter = Dispatch<SetStateAction<StatusMessage | null>>;
+
+const NETEASE_USER_CACHE_KEYS = {
+    profile: getProviderCacheKey('netease', 'user_profile'),
+    playlists: getProviderCacheKey('netease', 'user_playlists'),
+    likedSongs: getProviderCacheKey('netease', 'user_liked_songs'),
+    cloudPlaylist: getProviderCacheKey('netease', 'user_cloud_playlist'),
+};
+
+const formatBytes = (bytes: number) => {
+    if (bytes === 0) return '0 B';
+    const k = 1024;
+    const sizes = ['B', 'KB', 'MB', 'GB'];
+    const i = Math.floor(Math.log(bytes) / Math.log(k));
+    return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+};
+
+const getAllUserPlaylists = async (userId: MediaId): Promise<ProviderCollection[]> => {
+    const allPlaylists: ProviderCollection[] = [];
+    let offset = 0;
+    const limit = 50;
+    let hasMore = true;
+
+    while (hasMore) {
+        const page = await omni.getProviderUserPlaylists('netease', userId, { limit, offset });
+        allPlaylists.push(...page.items);
+        hasMore = page.hasMore && page.nextOffset > offset;
+        offset = page.nextOffset;
+    }
+
+    return allPlaylists;
+};
+
+const getUserCloudPlaylist = async (user: ProviderUser, t: (key: string) => string): Promise<ProviderCollection | null> => {
+    const collection = await omni.getProviderCloudCollection('netease', user);
+    return collection ? {
+        ...collection,
+        name: t('navidrome.cloudDrive'),
+        description: t('navidrome.cloudDriveDesc'),
+    } : null;
+};
+
+export function useNeteaseLibrary({
+    t,
+}: {
+    t: (key: string) => string;
+}) {
+    const [user, setUser] = useState<ProviderUser | null>(null);
+    const [playlists, setPlaylists] = useState<ProviderCollection[]>([]);
+    const [cloudPlaylist, setCloudPlaylist] = useState<ProviderCollection | null>(null);
+    const [likedSongIds, setLikedSongIds] = useState<Set<MediaId>>(new Set());
+    const [isSyncing, setIsSyncing] = useState(false);
+    const [cacheSize, setCacheSize] = useState<string>('0 B');
+    const [isUserDataReady, setIsUserDataReady] = useState(false);
+    const lastRefreshAuthExpiredRef = useRef(false);
+    const initialBackgroundRefreshStartedRef = useRef(false);
+    const updateProviderAccount = useOnlineProviderAccountStore(state => state.updateAccount);
+    const clearProviderAccount = useOnlineProviderAccountStore(state => state.clearAccount);
+
+    const clearAuthState = useCallback(async () => {
+        removeProviderSessionValue('netease', 'cookie', ['netease_cookie']);
+        setUser(null);
+        setPlaylists([]);
+        setCloudPlaylist(null);
+        setLikedSongIds(new Set());
+        clearProviderAccount('netease');
+
+        try {
+            await Promise.all([
+                removeCacheEntries(Object.values(NETEASE_USER_CACHE_KEYS)),
+                clearProviderAccountSnapshot('netease'),
+            ]);
+        } catch (error) {
+            console.warn('Failed to clear auth cache', error);
+        }
+    }, [clearProviderAccount]);
+
+    useEffect(() => {

@@ -1,0 +1,117 @@
+        console.error('[LocalMusic] Failed to match lyrics:', error);
+        return null;
+    }
+}
+
+// Delete local song
+export async function deleteLocalSong(id: string): Promise<void> {
+    // Remove fileHandle from memory
+    fileHandleMap.delete(id);
+    await Promise.all([
+        dbDeleteLocalSong(id),
+        removeCachedCover(`cover_local_${id}`),
+    ]);
+}
+
+function getRootFolderName(song: LocalSong): string | null {
+    const pathLike = song.filePath || song.folderName;
+    if (!pathLike) return null;
+
+    const [rootFolderName] = pathLike.split('/');
+    return rootFolderName || null;
+}
+
+async function resolveFileHandleFromDirHandle(
+    dirHandle: FileSystemDirectoryHandle,
+    relativePathFromRoot: string
+): Promise<FileSystemFileHandle> {
+    const pathSegments = relativePathFromRoot.split('/').filter(Boolean);
+    if (pathSegments.length === 0) {
+        throw new Error('Cannot resolve a file handle from an empty path.');
+    }
+
+    const fileName = pathSegments[pathSegments.length - 1];
+    const directorySegments = pathSegments.slice(0, -1);
+
+    let currentDir = dirHandle;
+    for (const segment of directorySegments) {
+        currentDir = await currentDir.getDirectoryHandle(segment);
+    }
+
+    return await currentDir.getFileHandle(fileName);
+}
+
+async function recoverFileHandleFromPersistedDirectory(song: LocalSong): Promise<FileSystemFileHandle | null> {
+    const rootFolderName = getRootFolderName(song);
+    if (!rootFolderName || !song.filePath) {
+        return null;
+    }
+
+    const dirHandles = await getDirHandles();
+    const rootDirHandle = dirHandles[rootFolderName];
+    if (!rootDirHandle) {
+        return null;
+    }
+
+    const permissionAwareHandle = rootDirHandle as FileSystemDirectoryHandle & {
+        queryPermission: (descriptor: { mode: 'read' | 'readwrite'; }) => Promise<PermissionState>;
+    };
+    const permission = await permissionAwareHandle.queryPermission({ mode: 'read' });
+    if (permission !== 'granted') {
+        return null;
+    }
+
+    const relativePathFromRoot = song.filePath.startsWith(`${rootFolderName}/`)
+        ? song.filePath.slice(rootFolderName.length + 1)
+        : song.filePath;
+
+    try {
+        const recoveredHandle = await resolveFileHandleFromDirHandle(rootDirHandle, relativePathFromRoot);
+        fileHandleMap.set(song.id, recoveredHandle);
+        song.fileHandle = recoveredHandle;
+        await saveLocalSong(song);
+        return recoveredHandle;
+    } catch (error) {
+        console.warn(`[LocalMusic] Failed to recover file handle for ${song.filePath}:`, error);
+        return null;
+    }
+}
+
+async function getAccessibleFileHandle(song: LocalSong): Promise<FileSystemFileHandle | null> {
+    let fileHandle = fileHandleMap.get(song.id);
+
+    if (!fileHandle && song.fileHandle) {
+        fileHandle = song.fileHandle;
+        fileHandleMap.set(song.id, fileHandle);
+    }
+
+    if (fileHandle) {
+        return fileHandle;
+    }
+
+    return await recoverFileHandleFromPersistedDirectory(song);
+}
+
+async function cleanupDirHandleIfUnused(rootFolderName: string): Promise<void> {
+    if ((await getLocalLibrarySnapshot(rootFolderName))?.ignoredFolderPaths?.length) return;
+    const allSongs = await getLocalSongs();
+    const stillUsed = allSongs.some(song => {
+        const songRoot = getRootFolderName(song);
+        return songRoot === rootFolderName;
+    });
+
+    if (!stillUsed) {
+        await deleteDirHandle(rootFolderName);
+        await deleteLocalLibrarySnapshot(rootFolderName);
+        console.log(`[LocalMusic] Removed persisted directory handle for ${rootFolderName}`);
+    }
+}
+
+// Get audio blob from local song using fileHandle
+// Returns blob URL if fileHandle exists, null otherwise
+export async function getAudioFromLocalSong(song: LocalSong): Promise<string | null> {
+    const fileHandle = await getAccessibleFileHandle(song);
+
+    if (fileHandle) {
+        try {
+            const file = await fileHandle.getFile();

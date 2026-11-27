@@ -1,0 +1,62 @@
+import { describe, expect, it, vi } from 'vitest';
+import { loadPrompts } from '../../../.github/scripts/triage/io/context.mjs';
+import { runIssueTriage } from '../../../.github/scripts/triage/io/run-issue.mjs';
+import { renderMarker } from '../../../.github/scripts/triage/lib/comments.mjs';
+import { extractQrReport, matchPlaybook, mergeDiagnosis, reportForLlm } from '../../../.github/scripts/triage/lib/login-diagnosis.mjs';
+import { validateDiagnosis } from '../../../.github/scripts/triage/lib/schema.mjs';
+import { formatQrLoginDiagnosticReport } from '@/utils/qrLoginDiagnosticReport';
+import { config, makeIssue, NOW, templateLines } from './helpers';
+
+// test/unit/triage/login-diagnosis.test.ts
+// 扫码登录诊断：报告提取、已知原因规则、LLM 输出校验与合并，以及在 triage 流程里的接入。
+
+const playbook = config.loginPlaybook;
+
+// 用应用里真实的格式化函数拼一份报告；providerLines 模拟主进程排好的 details 行。
+const report = (providerId: 'qq' | 'netease' | 'kugou', { appVersion = '0.7.17', userAgent = 'Mozilla/5.0 Folia/0.7.17 Electron/43.7.5', timeline = [] as { at: number; event: string; detail: Record<string, unknown> }[], providerLines = [] as string[] } = {}) => formatQrLoginDiagnosticReport({
+    generatedAt: NOW, appVersion, userAgent, providerId, methodId: providerId, failure: 'check-error', timeline, providerLines,
+});
+
+const deviceLimitReport = report('qq', {
+    timeline: [{ at: NOW, event: 'state', detail: { state: 'error', message: 'code 800: QR login failed (stage credential-validation, reason upstream-rejected)' } }],
+    providerLines: [
+        'auth events (2, oldest first, UTC):',
+        '  14:26:27.974 info qq-auth.upstream-result phase=credential-exchange httpStatus=200 globalCode=0 upstreamCode=20279',
+        '  14:26:28.009 info qq-auth.upstream-result phase=get-login-user httpStatus=200 globalCode=0 upstreamCode=1000',
+        '      at callMusicu (C:\\Folia\\resources\\app.asar\\node_modules\\qrLogin.js:961:15)',
+    ],
+});
+
+const webMissingApiReport = report('netease', {
+    userAgent: 'Mozilla/5.0 (Linux; Android 10; K) Chrome/153.0.0.0 Mobile Safari/537.36',
+    timeline: [{ at: NOW, event: 'start:error', detail: { name: 'Error', message: 'Failed to access environment variables for API base. Please configure VITE_NETEASE_API_BASE.' } }],
+    providerLines: ['runtime: web (remote API not configured)'],
+});
+
+const webFetchFailedReport = (userAgent: string) => report('kugou', {
+    userAgent,
+    timeline: [{ at: NOW, event: 'start:error', detail: { name: 'TypeError', message: 'Failed to fetch' } }],
+});
+
+// #573 的原始报告：照抄 .env.example 的 localhost:3000 打包进安卓 App，自检的 no-cors 探测还被当成了可达。
+const loopbackWebViewReport = report('netease', {
+    userAgent: 'Mozilla/5.0 (Linux; Android 16; 24117RK2CC Build/BP2A.250605.031.A3; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/153.0.8010.39 Mobile Safari/537.36',
+    timeline: [{ at: NOW, event: 'state', detail: { state: 'error', message: 'code 404: Not Found' } }],
+    providerLines: ['runtime: web (remote API http://localhost:3000)', 'session: login cookie=no, anonymous cookie=no'],
+});
+
+const networkResetReport = report('netease', {
+    providerLines: ['login requests (1, oldest first, UTC):', '  20:07:34.253 /api/login/qrcode/client/login rejected status=502 code=502 msg="read ECONNRESET" 114ms'],
+});
+
+describe('login playbook rules', () => {
+    it('extracts the last report from body and author comments', () => {
+        const first = report('qq', { appVersion: '0.7.16' });
+        const second = report('qq', { appVersion: '0.7.17' });
+        expect(extractQrReport([`前言${first}`, '无关评论', second])).toContain('app: 0.7.17');
+        expect(extractQrReport(['没有报告'])).toBeNull();
+    });
+
+    it('recognises the known causes seen in past issues', () => {
+        expect(matchPlaybook(deviceLimitReport, 'qq', playbook)).toEqual(['qq-device-limit']);
+        expect(matchPlaybook(webMissingApiReport, 'netease', playbook)).toEqual(['web-api-not-configured']);

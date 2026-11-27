@@ -1,0 +1,98 @@
+            description: `${playlist.songCount} ${t('playlist.tracks')}`,
+        })));
+    }, [t]);
+
+    useEffect(() => {
+        if (!isNavidrome) {
+            setNavidromePlaylists([]);
+            return;
+        }
+
+        void refreshNavidromePlaylists();
+    }, [currentSong?.id, isNavidrome, refreshNavidromePlaylists]);
+
+    const availablePlaylists = useMemo<PlaylistEntry[]>(() => {
+        if (isLocal) {
+            return localPlaylists.map((playlist) => ({
+                id: playlist.id,
+                name: playlist.name,
+                description: `${playlist.songIds.length} ${t('playlist.tracks')}`,
+            }));
+        }
+
+        if (isOnline) {
+            return onlinePlaylists.map((playlist) => ({
+                id: String(playlist.id),
+                name: playlist.name,
+                description: `${playlist.trackCount || 0} ${t('playlist.tracks')}`,
+            }));
+        }
+
+        if (isNavidrome) {
+            return navidromePlaylists;
+        }
+
+        return [];
+    }, [isLocal, isOnline, isNavidrome, localPlaylists, navidromePlaylists, onlinePlaylists, t]);
+
+    const isApplicable = Boolean(currentSong && !isStage && (isLocal || isOnline || isNavidrome));
+    // Local and Navidrome can make a playlist on the spot, so having none is not a refusal there.
+    const canAdd = (isLocal)
+        || (isOnline && canAddOnlineSong && onlinePlaylists.length > 0)
+        || (isNavidrome);
+    const disabledReason = isOnline && !canAddOnlineSong
+        ? t('status.providerPlaylistMutationUnavailable', { provider: onlineProviderLabel })
+        : (!canAdd ? t('localMusic.noPlaylistsFound') : undefined);
+
+    // The track can change under an open dialog — a blend lands, the queue advances — and the new
+    // one may have nowhere to go. Closing beats leaving a picker up that cannot pick.
+    useEffect(() => {
+        if (isOpen && !(isApplicable && canAdd)) {
+            close();
+        }
+    }, [canAdd, close, isApplicable, isOpen]);
+
+    // Published rather than recomputed by each consumer: the star button and the command both need
+    // this answer, and only one of them can afford to be the thing that fetches it.
+    useEffect(() => {
+        setAvailability({ isApplicable, canAdd: isApplicable && canAdd, disabledReason });
+    }, [canAdd, disabledReason, isApplicable, setAvailability]);
+
+    return (
+        <div className="pointer-events-auto">
+            <PlaylistSelectionDialog
+                isOpen={isOpen}
+                onClose={close}
+                isDaylight={isDaylight}
+                title={t('localMusic.addToPlaylist')}
+                description={t('home.playlists') || 'Playlists'}
+                playlists={availablePlaylists}
+                onSelect={async (playlistId) => {
+                    if (isLocal) {
+                        await onAddCurrentSongToLocalPlaylist(String(playlistId));
+                        return;
+                    }
+
+                    if (isOnline) {
+                        const playlist = onlinePlaylists.find(item => String(item.id) === String(playlistId));
+                        if (!playlist) throw new Error('Selected playlist is unavailable');
+                        await onAddCurrentSongToOnlinePlaylist(playlist);
+                        return;
+                    }
+
+                    if (isNavidrome) {
+                        await onAddCurrentSongToNavidromePlaylist(String(playlistId));
+                        await refreshNavidromePlaylists();
+                    }
+                }}
+                onCreate={(isLocal || isNavidrome) ? () => {
+                    close();
+                    setIsCreateOpen(true);
+                } : undefined}
+                createLabel={t(isNavidrome ? 'navidrome.createPlaylist' : 'localMusic.createPlaylist')}
+            />
+
+            <TextInputDialog
+                isOpen={isCreateOpen}
+                onClose={() => setIsCreateOpen(false)}
+                isDaylight={isDaylight}

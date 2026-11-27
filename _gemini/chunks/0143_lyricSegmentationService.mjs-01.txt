@@ -1,0 +1,109 @@
+import {
+  detectOpenAICompatibleProvider,
+  rejectsOpenAICompatibleParameter,
+  sendOpenAICompatibleRequest,
+} from './openAICompatibleRequest.mjs';
+
+// shared/lyricSegmentationService.mjs
+// Server-side lyric word segmentation, shared by the Vercel edge handler and the Cloudflare
+// Worker. Those two runtimes differ only in where the environment comes from, so they are thin
+// adapters over this and the prompt module rather than a third and fourth copy of the plumbing —
+// which is what the theme feature ended up with.
+//
+// The provider is chosen by whichever key the deployment configured, because unlike the desktop
+// build there is no user-facing setting here: the web deployment owns the credentials.
+
+import {
+  REASONING_SUPPRESSION_ATTEMPTS,
+  SEGMENTATION_GEMINI_GENERATION_CONFIG,
+  SEGMENTATION_JSON_SCHEMA,
+  SEGMENTATION_MAX_OUTPUT_TOKENS,
+  SEGMENTATION_SCHEMA_NAME,
+  buildSegmentationSourcePrompt,
+  buildSegmentationSystemPrompt,
+  parseSegmentationResponse,
+} from './lyricSegmentationPrompt.mjs';
+
+const DEFAULT_OPENAI_CHAT_COMPLETIONS_URL = 'https://api.openai.com/v1/chat/completions';
+const DEFAULT_OPENAI_MODEL = 'gpt-5.6-luna';
+const DEEPSEEK_DEFAULT_MODEL = 'deepseek-v4-flash';
+const DEFAULT_OPENAI_TEMPERATURE = 0.7;
+const GEMINI_ENDPOINT =
+  'https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent';
+
+// An edge function has its own platform deadline, but a request with no signal can still burn the
+// whole budget on one stalled upstream and return nothing useful. Failing at a deadline we chose
+// produces an error the caller can show.
+const DEFAULT_AI_TIMEOUT_MS = 120_000;
+
+const timeoutSignal = (timeoutMs) => (
+  typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+    ? AbortSignal.timeout(timeoutMs)
+    : undefined
+);
+
+const isAbort = (error) => error && (error.name === 'TimeoutError' || error.name === 'AbortError');
+
+/** Thrown with an HTTP status so both adapters can map failures without re-deriving them. */
+export class SegmentationRequestError extends Error {
+  constructor(message, status = 500) {
+    super(message);
+    this.name = 'SegmentationRequestError';
+    this.status = status;
+  }
+}
+
+const normalizeOpenAIChatCompletionsUrl = (rawUrl) => {
+  const trimmedUrl = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmedUrl) {
+    return DEFAULT_OPENAI_CHAT_COMPLETIONS_URL;
+  }
+
+  try {
+    const parsed = new URL(trimmedUrl);
+    const normalizedPath = parsed.pathname.replace(/\/+$/, '');
+
+    if (!normalizedPath || normalizedPath === '/') {
+      parsed.pathname = '/v1/chat/completions';
+      return parsed.toString();
+    }
+    if (/\/v\d+$/.test(normalizedPath)) {
+      parsed.pathname = `${normalizedPath}/chat/completions`;
+      return parsed.toString();
+    }
+    parsed.pathname = normalizedPath;
+    return parsed.toString();
+  } catch {
+    return trimmedUrl.replace(/\/+$/, '');
+  }
+};
+
+const resolveOpenAICompatibleModel = (apiUrl, configuredModel) => {
+  const trimmedModel = typeof configuredModel === 'string' ? configuredModel.trim() : '';
+  if (trimmedModel) {
+    return trimmedModel;
+  }
+  try {
+    const hostname = new URL(apiUrl).hostname.toLowerCase();
+    if (hostname === 'api.deepseek.com' || hostname.endsWith('.deepseek.com')) {
+      return DEEPSEEK_DEFAULT_MODEL;
+    }
+  } catch {
+    // Fall back to the generic OpenAI default when URL parsing fails.
+  }
+  return DEFAULT_OPENAI_MODEL;
+};
+
+const resolveTemperature = (value) => {
+  const temperature = Number.parseFloat(String(value ?? '').trim());
+  return Number.isFinite(temperature) && temperature >= 0 && temperature <= 2
+    ? temperature
+    : DEFAULT_OPENAI_TEMPERATURE;
+};
+
+const readErrorDetail = async (response) => {
+  const rawText = await response.text();
+  try {
+    const parsed = JSON.parse(rawText);
+    const error = parsed && parsed.error;
+    if (typeof error === 'string') return error;

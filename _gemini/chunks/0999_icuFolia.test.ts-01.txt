@@ -1,0 +1,106 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+    applyAutoWordSegmentation,
+    isIcuFoliaReady,
+    loadIcuFolia,
+    resetIcuFoliaForTests,
+    segmentIcuFolia,
+} from '../../../../src/utils/lyrics/icuFolia';
+import { segmentWithIcuFolia, type IcuFoliaEngines } from '../../../../src/utils/lyrics/icuFolia/segmenter';
+import {
+    getWordSegmentationKey,
+    hasWordSegmentationOverride,
+    segmentLyricWords,
+} from '../../../../src/utils/lyrics/wordSegmentation';
+import { getLyricsSignature } from '../../../../src/components/visualizer/songHandover';
+import { buildPostLyricLayoutUnits } from '../../../../src/utils/lyrics/cjkSemanticLayout';
+import type { Line, LyricData, Word } from '../../../../src/types';
+import { GOLDEN, KNOWN_GAPS } from './corpus';
+
+// test/unit/lyrics/icuFolia/icuFolia.test.ts
+// icu-folia against its corpus (corpus.ts), the invariants every consumer of a word split relies
+// on, and how its baked split ranks against the user's saved one. The engines load through the same
+// path the app uses, wasm and all.
+
+/** The corpus notation: word pieces joined by '/', whitespace pieces left out. */
+const notate = (boundaries: string[]) => boundaries.filter(piece => piece.trim()).join('/');
+
+const line = (fullText: string, extra: Partial<Line> = {}): Line => ({
+    startTime: 0,
+    endTime: 4,
+    fullText,
+    words: [],
+    ...extra,
+});
+
+/** Every property the consumers of a split depend on, checked on one output. */
+const expectWellFormed = (text: string, boundaries: string[]) => {
+    expect(boundaries.join('')).toBe(text);
+    expect(boundaries.every(piece => piece.length > 0)).toBe(true);
+    // Whitespace runs stand alone (tempera reads word gaps from them), and never sit inside a word.
+    boundaries.forEach(piece => {
+        if (/\s/u.test(piece)) {
+            expect(piece.trim()).toBe('');
+        }
+    });
+    // No boundary falls inside a grapheme (Thai vowel marks, emoji sequences, surrogate pairs).
+    const graphemeEnds = new Set<number>([0]);
+    let offset = 0;
+    for (const { segment } of new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text)) {
+        offset += segment.length;
+        graphemeEnds.add(offset);
+    }
+    let cursor = 0;
+    boundaries.forEach(piece => {
+        cursor += piece.length;
+        expect(graphemeEnds.has(cursor)).toBe(true);
+    });
+};
+
+const ALL_CASES = Object.values(GOLDEN).flat();
+
+beforeAll(async () => {
+    resetIcuFoliaForTests();
+    expect(await loadIcuFolia()).toBe(true);
+});
+
+afterAll(() => {
+    resetIcuFoliaForTests();
+});
+
+describe('icu-folia corpus', () => {
+    for (const [group, cases] of Object.entries(GOLDEN)) {
+        describe(group, () => {
+            for (const { text, expected } of cases) {
+                it(text, () => {
+                    expect(notate(segmentIcuFolia(text)!)).toBe(expected);
+                });
+            }
+        });
+    }
+
+    describe('known gaps (pinned to today’s output; promote to GOLDEN once fixed)', () => {
+        for (const { text, current, wanted } of KNOWN_GAPS) {
+            it(text, () => {
+                const actual = notate(segmentIcuFolia(text)!);
+                expect(actual).not.toBe(wanted);
+                expect(actual).toBe(current);
+            });
+        }
+    });
+});
+
+describe('icu-folia invariants', () => {
+    it('holds for every corpus line', () => {
+        ALL_CASES.forEach(({ text }) => expectWellFormed(text, segmentIcuFolia(text)!));
+    });
+
+    it('holds for random concatenations of corpus lines', () => {
+        // A fixed LCG so a failure reproduces.
+        let seed = 12345;
+        const next = () => {
+            seed = (seed * 1103515245 + 12345) % 2147483648;
+            return seed / 2147483648;
+        };
+        const glue = ['', ' ', '　', '，', '-', '\t'];
+        for (let round = 0; round < 300; round += 1) {

@@ -1,0 +1,88 @@
+ * 'empty' = anything else), so the UI can report it as a success with a caveat, not a failure.
+ */
+async function runAiConnectionTest(rawInput, { customFetch, timeoutMs = AI_TEST_TIMEOUT_MS, now = Date.now } = {}) {
+  const validated = validateAiConnectionTestInput(rawInput);
+  if (validated.error) {
+    return { ok: false, durationMs: 0, errorKind: 'invalid', error: validated.error };
+  }
+  const { provider, apiKey, apiUrl: rawApiUrl, model: rawModel, stream } = validated.config;
+  const startedAt = now();
+  const finish = (result) => ({ durationMs: now() - startedAt, ...result });
+  const redact = (message) => {
+    let text = String(message);
+    if (apiKey) {
+      text = text.split(apiKey).join('***');
+    }
+    // Servers sometimes echo the request back: Authorization header, Gemini key header, ?key=.
+    return text
+      .replace(/(bearer\s+)[^\s"',;]+/gi, '$1***')
+      .replace(/(x-goog-api-key["']?\s*[:=]\s*["']?)[^\s"',;]+/gi, '$1***')
+      .replace(/([?&](?:key|api[_-]?key|token|access_token)=)[^&\s"']+/gi, '$1***');
+  };
+  const scrub = (message) => truncateText(redact(message), AI_TEST_MAX_ERROR_CHARS);
+  const failure = (error, extra = {}) => finish({
+    ok: false,
+    error: scrub(error instanceof Error ? error.message : error),
+    ...extra,
+  });
+
+  if (!apiKey) {
+    return finish({
+      ok: false,
+      errorKind: 'config',
+      error: provider === 'gemini' ? 'GEMINI_API_KEY is not configured in settings' : 'OPENAI_API_KEY is not configured in settings',
+    });
+  }
+
+  if (provider === 'gemini') {
+    console.log('[ai-test] POST gemini-3-flash-preview');
+    let response;
+    try {
+      response = await customFetch(GEMINI_ENDPOINT, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: AI_TEST_PROMPT }] }],
+          // thinkingBudget 0 as in SEGMENTATION_GEMINI_GENERATION_CONFIG: gemini-3-flash-preview
+          // thinks by default and would spend the budget before answering "hello".
+          generationConfig: { maxOutputTokens: AI_TEST_MAX_TOKENS, thinkingConfig: { thinkingBudget: 0 } },
+        }),
+        signal: timeoutSignal(timeoutMs),
+      });
+    } catch (error) {
+      const failed = describeFetchFailure(error, timeoutMs, 'Request to Gemini');
+      return failure(failed, { errorKind: /timed out/.test(failed.message) ? 'timeout' : 'network' });
+    }
+    if (!response.ok) {
+      let errText = '';
+      try {
+        errText = await response.text();
+      } catch {
+        // Status alone is still informative.
+      }
+      return failure(`Gemini API error: ${response.status} ${response.statusText}${errText ? ` - ${errText}` : ''}`, {
+        status: response.status,
+        errorKind: 'http',
+      });
+    }
+    let data;
+    try {
+      data = await response.json();
+    } catch (error) {
+      const failed = describeFetchFailure(error, timeoutMs, 'Reading the response from Gemini');
+      return failure(failed, { status: response.status, errorKind: /timed out/.test(failed.message) ? 'timeout' : 'network' });
+    }
+    const candidate = data && data.candidates && data.candidates[0];
+    const parts = candidate && candidate.content ? candidate.content.parts : null;
+    const text = Array.isArray(parts)
+      ? parts.filter((part) => part && typeof part.text === 'string').map((part) => part.text).join('')
+      : '';
+    const modelName = data && typeof data.modelVersion === 'string' ? data.modelVersion : 'gemini-3-flash-preview';
+    if (!text.trim()) {
+      const reason = candidate && candidate.finishReason === 'MAX_TOKENS' ? 'reasoning' : 'empty';
+      return finish({ ok: true, status: response.status, model: modelName, text: '', emptyReason: reason });
+    }
+    return finish({ ok: true, status: response.status, model: modelName, text: truncateText(redact(text), AI_TEST_MAX_REPLY_CHARS) });
+  }
+
+  const apiUrl = normalizeOpenAIChatCompletionsUrl(rawApiUrl);

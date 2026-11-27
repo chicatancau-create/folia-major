@@ -1,0 +1,106 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+// test/unit/onlineMusic/kugouProvider.test.ts
+
+const requestMock = vi.hoisted(() => vi.fn());
+const anonymousSearchMock = vi.hoisted(() => vi.fn());
+const legacyPlayInfoMock = vi.hoisted(() => vi.fn());
+const transportState = vi.hoisted(() => ({ hasAuthenticatedSearchSession: true }));
+
+vi.mock('@/services/onlineMusic/kugouTransport', () => ({
+    getKugouTransportAvailability: () => ({ configured: false, reason: 'not-configured' }),
+    hasKugouAuthenticatedSearchSession: () => transportState.hasAuthenticatedSearchSession,
+    requestKugouAnonymousSearch: anonymousSearchMock,
+    requestKugou: requestMock,
+    requestKugouLegacyPlayInfo: legacyPlayInfoMock,
+}));
+
+const sessionState = vi.hoisted(() => ({ userId: 'web-session-user' }));
+
+vi.mock('@/services/onlineMusic/providerStorage', () => ({
+    readProviderSessionValue: () => sessionState.userId,
+    removeProviderSessionValue: vi.fn(),
+}));
+
+import {
+    kugouProvider,
+    normalizeKugouSong,
+    resolveKugouSongCatalogRefs,
+} from '@/services/onlineMusic/kugouProvider';
+import { resolveSongCatalogRef } from '@/services/onlineMusic/catalogRefs';
+import { classifyPlaybackError } from '@/services/playbackRecovery/onlinePlaybackFailure';
+import { resolvePlaybackFailurePolicy } from '@/services/playbackRecovery/playbackFailurePolicy';
+import { OnlineProviderError } from '@/types/onlineMusic';
+
+describe('kugouProvider', () => {
+    beforeEach(async () => {
+        // provider 里的"我喜欢"歌单引用和行号缓存是模块级的，按会话生命周期清理；用例之间必须先登出，
+        // 否则上一条用例写进去的引用会让下一条跳过 user_playlist 请求。
+        requestMock.mockReset();
+        requestMock.mockResolvedValue(undefined);
+        await kugouProvider.auth?.logout?.();
+
+        sessionState.userId = 'web-session-user';
+        vi.useRealTimers();
+        requestMock.mockReset();
+        anonymousSearchMock.mockReset();
+        legacyPlayInfoMock.mockReset();
+        transportState.hasAuthenticatedSearchSession = true;
+    });
+
+    it('uses anonymous signed search when no authenticated KuGou session exists', async () => {
+        transportState.hasAuthenticatedSearchSession = false;
+        anonymousSearchMock.mockResolvedValue({
+            data: {
+                lists: [
+                    {
+                        FileHash: 'anonymous-hash',
+                        SongName: '爱河',
+                        Singers: [{ id: 7, name: '神马乐团' }],
+                        Duration: 226,
+                    },
+                    {
+                        FileHash: 'anonymous-hash',
+                        SongName: '爱河（重复结果）',
+                        Singers: [{ id: 7, name: '神马乐团' }],
+                        Duration: 226,
+                    },
+                ],
+            },
+        });
+
+        const page = await kugouProvider.search!.searchSongs('爱河', 50, 0);
+
+        expect(anonymousSearchMock).toHaveBeenCalledWith('爱河', 1, 50);
+        expect(requestMock).not.toHaveBeenCalled();
+        expect(page.items[0]).toMatchObject({
+            id: 'ANONYMOUS-HASH',
+            name: '爱河',
+            durationMs: 226_000,
+        });
+        expect(page.items).toHaveLength(1);
+        expect(page.nextOffset).toBe(2);
+    });
+
+    it('keeps authenticated searches on the provider transport', async () => {
+        requestMock.mockResolvedValue({
+            data: {
+                lists: [{
+                    FileHash: 'authenticated-hash',
+                    SongName: '爱河',
+                    Singers: [{ id: 7, name: '神马乐团' }],
+                    Duration: 226,
+                }],
+            },
+        });
+
+        const page = await kugouProvider.search!.searchSongs('爱河', 50, 0);
+
+        expect(requestMock).toHaveBeenCalledWith('search', {
+            keywords: '爱河',
+            keyword: '爱河',
+            type: 'song',
+            page: 1,
+            pagesize: 50,
+        });
+        expect(anonymousSearchMock).not.toHaveBeenCalled();

@@ -1,0 +1,93 @@
+        liveSelectedCollection,
+        localTracks,
+        selectedCollection,
+    ]);
+
+    const refreshNavidromePlaylists = useCallback(async () => {
+        const config = getNavidromeConfig();
+        if (!config) {
+            setNavidromePlaylistItems([]);
+            return;
+        }
+
+        const playlists = await navidromeApi.getPlaylists(config);
+        setNavidromePlaylistItems(playlists.map(playlist => ({
+            id: playlist.id,
+            name: playlist.name,
+            description: playlist.owner,
+        })));
+    }, []);
+
+    useEffect(() => {
+        if (selectedCollection && isNavidromeGridViewCollection(selectedCollection)) {
+            void refreshNavidromePlaylists();
+        }
+    }, [refreshNavidromePlaylists, selectedCollection]);
+
+
+    // 「完成」（任意 suite 的返回按钮）：清掉这一层的浏览会话，让每套 suite 忘掉这一层的布局记录，再返回。
+    // 键与 suite 用的会话键一致：歌手页是导航栈那一层的 collectionKey（= 歌手资源的 key），集合是显示用描述的
+    // collectionKey（本地集合在 catalog 就绪后可能换 id，两个都清）。先清再返回：正在离开的 TUI 卸载时想写回焦点，
+    // 会被会话的「代」挡住（core/state/useLibraryBrowseSessionStore）。
+    const handleDoneCollection = useCallback(() => {
+        const keys = new Set([selectedCollectionKey, collectionKey(displaySelectedCollection)].filter(Boolean));
+        const sessions = useLibraryBrowseSessionStore.getState();
+        keys.forEach(key => {
+            forgetLibraryLayouts(key);
+            sessions.clearSession(key);
+        });
+        handleBackCollection();
+    }, [displaySelectedCollection, handleBackCollection, selectedCollectionKey]);
+
+    // 来源动作（本地曲库、Navidrome、对话框、账户刷新）集中在变更端口里，只交给变更控制器；
+    // suite 不直接拿端口，所有变更都经控制器（能力判定、进行中标记与重复提交保护在那里）。
+    const mutationPort = useMemo(() => createLibraryMutationPort({
+        surface: surfaceProps,
+        t,
+        dialogs: {
+            editEntity: setEditingEntityId,
+            organizeFolder: setOrganizingFolder,
+            matchSong: setMatchingSongId,
+        },
+        navidromePlaylists: navidromePlaylistItems,
+        refreshNavidromePlaylists,
+    }), [surfaceProps, t, navidromePlaylistItems, refreshNavidromePlaylists]);
+    // 变更动作控制器：宿主按集合会话创建与释放，自己不订阅快照（不会因进行中的状态重渲染首页）。
+    // 交给集合 surface：网格与 TUI 都订阅它（换 suite 不重建，订阅状态、进行中的删除都留在这里）。
+    const collectionMutations = useCollectionMutations({
+        descriptor: liveSelectedCollection && liveSelectedCollection.type !== 'artist' ? liveSelectedCollection : null,
+        resource: collectionResource,
+        port: mutationPort,
+        currentUserId: surfaceProps.user?.id,
+    });
+    const CollectionSurface = collectionSurface.component;
+    const ArtistSurface = artistSurface.component;
+
+    const editingEntity = editingEntityId
+        ? localLibraryCatalog.entities.find(entity => entity.id === editingEntityId)
+        : undefined;
+    const editingEntityMemberIds = new Set(localLibraryCatalog.assignments
+        .filter(assignment => editingEntity?.kind === 'artist'
+            ? assignment.artistEntityIds.includes(editingEntity.id)
+            : assignment.albumEntityId === editingEntity?.id)
+        .map(assignment => assignment.songId));
+    const editingEntitySongs = surfaceProps.localSongs.filter(song => editingEntityMemberIds.has(song.id));
+    const organizingFolderSongs = organizingFolder
+        ? organizingFolder.songIds
+            .map(songId => surfaceProps.localSongs.find(song => song.id === songId))
+            .filter((song): song is LocalSong => Boolean(song))
+        : [];
+    const matchingSong = matchingSongId
+        ? surfaceProps.localSongs.find(song => song.id === matchingSongId)
+        : undefined;
+    const matchingSongAssignment = matchingSongId
+        ? localLibraryCatalog.assignments.find(assignment => assignment.songId === matchingSongId)
+        : undefined;
+
+    return (
+        <>
+            <div
+                className="absolute inset-0"
+                aria-hidden={Boolean(selectedCollection)}
+                style={{
+                    visibility: layerPresentation.hideHome ? 'hidden' : 'visible',

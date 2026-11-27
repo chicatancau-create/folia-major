@@ -1,0 +1,60 @@
+    if (e.key === 'PageDown' || e.key === 'PageUp') {
+        e.preventDefault();
+        tweenCam({ x: state.cam.x, y: state.cam.y + (e.key === 'PageDown' ? 1 : -1) * state.vh * .85 / state.scale }, 380).then(settleCamera);
+        return;
+    }
+    if (e.key === 'F6' && cur().kind === 'home') {
+        e.preventDefault();
+        const tabs = ['playlist', 'album', 'artist', 'local'];
+        switchTab(tabs[mod(tabs.indexOf(homeTab) + (e.shiftKey ? -1 : 1), tabs.length)]);
+        kbKey = null;
+        return;
+    }
+    if (e.key === 'Insert' && isBatchMode()) {
+        e.preventDefault();
+        const rec = kbRec();
+        if (rec && rec.item) { toggleSelection([rec.item.key], !state.selected.has(rec.item.key)); const nx = findAdjacent(rec.slot, 'ArrowDown'); if (nx) setKb(nx); }
+        return;
+    }
+    if (e.key === 'Delete' && isBatchMode() && state.selected.size) {
+        e.preventDefault();
+        if (confirm(`（原型）从曲库移除所选 ${selectedTracks().length} 首？`)) selectionAction('sel-remove');
+        return;
+    }
+    // 可打印字符：可过滤页面 → 打开过滤框；首页 → s 打开 palette（模拟 useCommandPalette 的分发顺序）
+    if (e.key.length === 1 && e.key !== ' ') {
+        if (hasFilterSurface()) { e.preventDefault(); openFilterWith(e.key); return; }
+        if (e.key.toLowerCase() === 's') { e.preventDefault(); openPalette(); return; }
+        if (e.key === ':') { e.preventDefault(); openPalette(':'); return; }
+    }
+});
+
+/* ═════════ 模拟 command palette：展示「suite 外观动作」（§8.3 第 4 条）生成的命令 ═════════ */
+let palOpen = false, palIndex = 0;
+// 当前 suite 注册的外观动作（LibrarySuiteChromeAction 的原型版）：id 带 bravais- 前缀，执行键在同时可用的命令间无前缀冲突
+function chromeActions() {
+    const layer = cur(), hasSeam = layer.seamFull > 0 && layer.kind !== 'queue';
+    return [
+        { id: 'bravais-seam-full', label: '展开信息条', kw: 'seam expand xinxitiao', key: null, ok: hasSeam && state.seamLevel !== 'full', run: () => setSeamLevel('full') },
+        { id: 'bravais-seam-spine', label: '收起信息条（书脊）', kw: 'collapse spine shouqi shuji', key: null, ok: hasSeam && state.seamLevel !== 'spine' && !layer.forceFull, run: () => setSeamLevel('spine') },
+        { id: 'bravais-seam-hide', label: '折叠信息条', kw: 'fold hide zhedie', key: null, ok: hasSeam && state.seamLevel !== 'hidden', run: () => setSeamLevel('hidden') },
+        { id: 'bravais-seam-here', label: '在这里裂开缝', kw: 'reopen here liekai', key: null, ok: seamCollapsed(), run: () => reopenSeamHere() },
+        { id: 'bravais-panel', label: panelKind(layer) === 'tree' ? '打开目录' : '打开列表', kw: 'panel list tree liebiao mulu', key: 'l', ok: !!panelKind(layer) && !layer.panelOpen, run: () => openPanel() },
+        { id: 'bravais-focus-current', label: '定位正在播放', kw: 'focus current now playing dingwei', key: 'c', ok: !!state.nowKey, run: () => locateNowPlaying() },
+    ].filter(a => a.ok);
+}
+// 页面自身注册的资料命令（grid-surface / artist-surface / directory-surface 的代表），只为展示混排效果
+function surfaceCommands() {
+    const layer = cur(), out = [];
+    if (layer.kind === 'collection' || layer.kind === 'artist') {
+        out.push({ id: 'grid-play-all', label: '播放全部', kw: 'play all', key: null, run: () => { const tr = layerItems(layer).filter(i => i.kind === 'track'); if (tr[0]) play(tr[0]); } });
+        out.push({ id: 'filter-view', label: '过滤当前视图', kw: 'filter guolv', key: null, hot: 'Ctrl+F', run: () => openFilterWith('') });
+    }
+    if (isBatchMode()) out.push({ id: 'directory-select-all', label: '全选文件夹', kw: 'select all', key: null, hot: 'Ctrl+A', run: () => toggleSelection(localFolders.filter(f => !f.virtual).map(f => f.key), true) });
+    out.push({ id: 'navigate-lattice', label: '进入 Lattice', kw: 'lattice queue', key: 'w', hot: 'Ctrl+B', run: () => openQueue() });
+    return out;
+}
+function locateNowPlaying() {
+    let best = null, bd = Infinity;
+    const p = { x: seamWorldX(), y: state.cam.y };
+    const abx = Math.floor(p.x / BW), aby = Math.floor(p.y / BH);

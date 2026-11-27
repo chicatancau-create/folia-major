@@ -1,0 +1,61 @@
+    return (a * (1 - ux) + b * ux) * (1 - uy) + (c * (1 - ux) + d * ux) * uy;
+};
+
+/** 透光条：fract(x) 落在 [0, duty) 里为 1，边缘柔化。 */
+const band = (x: number, duty: number) => {
+    const f = fract(x);
+    return 1 - smoothstep(duty - 0.06, duty + 0.06, f) + smoothstep(1 - 0.06, 1, f);
+};
+
+/** 窗影的影子里仍透过的散射光（全黑的条纹像条形码）。 */
+export const GOBO_LEAK = 0.12;
+
+/** 窗影图样在截面坐标 (u, v) 上的透光率（GLSL 里的 goboMask 与此相同）。 */
+export const goboMask = (pattern: number, frequency: number, duty: number, phase: number, u: number, v: number) => (
+    pattern > 0 ? GOBO_LEAK + (1 - GOBO_LEAK) * goboPattern(pattern, frequency, duty, phase, u, v) : 1
+);
+
+const goboPattern = (pattern: number, frequency: number, duty: number, phase: number, u: number, v: number) => {
+    if (pattern === 1) return Math.min(1, band(u * frequency * 0.5 + phase, duty));
+    if (pattern === 2) return smoothstep(duty * 0.5, duty * 0.5 + 0.08, Math.abs(u));
+    if (pattern === 3) {
+        return Math.min(1, band(u * frequency * 0.5 + v * frequency * 0.8 + phase, duty))
+            * Math.min(1, band(u * frequency * 0.5 - v * frequency * 0.8 - phase, duty));
+    }
+    if (pattern === 4) return smoothstep(duty - 0.12, duty + 0.12, valueNoise2(u * frequency, v * frequency * 0.6 + phase));
+    return 1;
+};
+
+/** 一束光在点 (x, y)（高度单位）处的强度（不含烟雾与颜色）。GLSL 里的 beamMask 与此相同。 */
+export const beamMask = (beam: ResolvedBeam, x: number, y: number) => {
+    const px = x - beam.ox;
+    const py = y - beam.oy;
+    const along = px * beam.dx + py * beam.dy;
+    if (along <= 0) return 0;
+    const perp = Math.abs(px * -beam.dy + py * beam.dx);
+    // 取绝对值：会聚的光束过了焦点再散开。
+    const half = Math.abs(beam.halfWidth + along * beam.tanSpread) + 1e-4;
+    const s = perp / half;
+    const edge = smoothstep(1, 1 - Math.max(beam.softness, 0.02), s);
+    if (edge <= 0) return 0;
+    const signed = s * Math.sign(px * -beam.dy + py * beam.dx);
+    const streak = 1 - beam.streaks + beam.streaks * valueNoise1(signed * beam.streakFreq + beam.streakPhase);
+    const core = 1 - beam.core + beam.core * (1 - s * s);
+    const falloff = Math.exp(-along / Math.max(beam.length, 0.001));
+    const gobo = beam.goboPattern > 0 ? goboMask(beam.goboPattern, beam.goboFreq, beam.goboDuty, beam.goboPhase, signed, along) : 1;
+    // 射程末端的收尾随光束宽度变长：宽光束一刀切会变成方头。
+    const reach = beam.reach > 0 ? 1 - smoothstep(beam.reach - Math.max(0.04, half * 2.5), beam.reach, along) : 1;
+    // 从光源处平滑渐起：光源背后没有光，光源处的光束又有宽度，不渐起就会在光源处留一条硬直边。
+    const start = smoothstep(0, Math.abs(beam.halfWidth) * 2 + 0.01, along);
+    return edge * streak * core * falloff * gobo * reach * start * beam.intensity;
+};
+
+/** 所有光束在 (x, y) 处的总强度（高度单位坐标）。 */
+export const lightAt = (beams: readonly ResolvedBeam[], x: number, y: number) => {
+    let sum = 0;
+    for (const beam of beams) sum += beamMask(beam, x, y);
+    return sum;
+};
+
+/** 与着色器相同的柔和压缩（着色器按最大通道压，这里只有标量强度），避免交叠处爆白。 */
+export const compressLight = (value: number) => 1 - Math.exp(-value);

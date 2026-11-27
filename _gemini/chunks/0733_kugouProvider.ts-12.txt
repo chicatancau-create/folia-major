@@ -1,0 +1,64 @@
+            const albumAudioId = String(sourceRef?.providerData?.albumAudioId || '');
+            // Diagnostic evidence for every failed request; when nothing plays, summarizePlaybackAttempts turns it into
+            // one evidence-based error instead of returning null.
+            const attempts: ProviderPlaybackAttempt[] = [];
+            let lastError: unknown;
+            // An auth failure or timeout stops the remaining /song/url qualities and variants; legacy still runs once.
+            let songUrlChainStopped = false;
+
+            // Tries the preferred KuGou quality first and degrades until a playable URL is returned.
+            for (const candidateQuality of qualities) {
+                if (songUrlChainStopped) break;
+                const requestVariants = sourceRef?.variant === 'cloud'
+                    ? [{ name: 'cloud', operation: 'user_cloud_url' as const, params: {
+                        hash, id: String(sourceRef.providerData?.fileId || ''),
+                    } }]
+                    : [
+                        { name: 'metadata', operation: 'song_url' as const, params: {
+                            hash,
+                            quality: qualityValue(candidateQuality),
+                            album_id: albumId,
+                            album_audio_id: albumAudioId,
+                        } },
+                        ...((albumId || albumAudioId) ? [{ name: 'hash-only', operation: 'song_url' as const, params: {
+                            hash,
+                            quality: qualityValue(candidateQuality),
+                            album_id: '',
+                            album_audio_id: '',
+                        } }] : []),
+                    ];
+
+                // Search metadata can contain album IDs that do not belong to the returned hash, so retry the same quality by hash alone first.
+                for (const requestVariant of requestVariants) {
+                    try {
+                        const response = await requestKugou(requestVariant.operation, requestVariant.params);
+                        const data = dataOf(response);
+                        const payload = Array.isArray(data) ? data[0] : data;
+                        const url = audioUrlOf(
+                            valueOf(payload, 'play_url', 'playUrl', 'url')
+                            ?? valueOf(data?.[0], 'url', 'play_url'),
+                        );
+                        if (url) {
+                            const trackGain = toFiniteNumber(valueOf(payload, 'volume'));
+                            const trackPeak = decibelsToLinearPeak(valueOf(payload, 'volume_peak'));
+                            const replayGain = trackGain === undefined && trackPeak === undefined
+                                ? undefined
+                                : {
+                                    ...(trackGain === undefined ? {} : { trackGain }),
+                                    ...(trackPeak === undefined ? {} : { trackPeak }),
+                                };
+                            console.info('[KuGouProvider] playback:url-resolved', {
+                                hash,
+                                requestedQuality: quality,
+                                resolvedQuality: candidateQuality,
+                                requestVariant: requestVariant.name,
+                            });
+                            return {
+                                // Preserve the upstream candidate here; the shared playback transport normalizes its scheme.
+                                url,
+                                fetchedAt: Date.now(),
+                                quality: candidateQuality,
+                                ...(replayGain ? { replayGain } : {}),
+                            };
+                        }
+                        const status = valueOf(data, 'status') ?? valueOf(response, 'status');

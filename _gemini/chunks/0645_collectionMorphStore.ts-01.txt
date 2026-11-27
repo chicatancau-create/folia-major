@@ -1,0 +1,93 @@
+import { create } from 'zustand';
+import { useCollectionNavigationStore, type CollectionNavigationSnapshot } from '../../../../stores/useCollectionNavigationStore';
+import { measureCardGeometry, type CollectionMorphCapture } from './morphProbes';
+import {
+    COLLECTION_MORPH_OBSERVATION_WINDOW_MS,
+    COLLECTION_MORPH_PLAN_TTL_MS,
+    type CollectionMorphExit,
+    type CollectionMorphHeroMeasured,
+    type CollectionMorphPending,
+    type CollectionMorphPlan,
+    type CollectionMorphSquadGhost,
+} from './morphGeometry';
+
+// src/library/suites/grid/transitions/collectionMorphStore.ts
+// Shared-element「移形换影」transition state — and nothing else.
+//
+// The rectangles it hands around are measured in morphProbes.ts, and the flight
+// itself is driven by CollectionMorphOverlay. What lives here is only what has
+// to outlive a single component: the clicked card's payload, the entrance plan
+// the detail grid reads, the last measured hero (the reverse flight's start
+// point) and the armed exit.
+//
+// A capture only survives the observation window when a collection actually
+// opens within it; a click that merely centers the slider discards it. The
+// overlay then morphs every captured element into the counterpart on the
+// centered hero song card, and hands GridView a morphPlan so the remaining song
+// cards fly in from outside the viewport in sequence.
+
+interface CollectionMorphState {
+    pending: CollectionMorphPending | null;
+    /** Plan committed once the detail grid's hero card is located. */
+    plan: CollectionMorphPlan | null;
+    /** Last measured hero targets — the reverse-flight start point on back. */
+    hero: CollectionMorphHeroMeasured | null;
+    /** The home card this session's forward morph opened from; the reverse
+     * flight's destination. Survives consume() of the forward payload. */
+    lastHome: CollectionMorphPending | null;
+    /** The card the CURRENT nesting level was pushed from (e.g. the song card
+     * whose click opened the artist page); the nested back's destination.
+     * Depth and snapshot identity bind it to this navigation, not a later
+     * async push at the same depth whose capture has already expired. */
+    lastSource: CollectionMorphPending | null;
+    lastSourceDepth: number;
+    lastSourceNavigation: CollectionNavigationSnapshot | null;
+    /** Armed by the host right before leaving a collection. */
+    exit: CollectionMorphExit | null;
+    capture: (payload: CollectionMorphPending) => void;
+    /** Clears an already-launched pending so it can never re-launch. */
+    ackPending: () => void;
+    commitPlan: (plan: CollectionMorphPlan) => void;
+    setHero: (hero: CollectionMorphHeroMeasured | null) => void;
+    setLastHome: (home: CollectionMorphPending) => void;
+    setLastSource: (source: CollectionMorphPending, depth: number) => void;
+    armExit: (from: CollectionMorphHeroMeasured, squad: CollectionMorphSquadGhost[]) => void;
+    armNestedExit: (from: CollectionMorphHeroMeasured, squad: CollectionMorphSquadGhost[]) => void;
+    consume: () => void;
+    clear: () => void;
+}
+
+let discardTimer: ReturnType<typeof setTimeout> | null = null;
+let planTtlTimer: ReturnType<typeof setTimeout> | null = null;
+
+const cancelPlanTtl = () => {
+    if (planTtlTimer !== null) {
+        clearTimeout(planTtlTimer);
+        planTtlTimer = null;
+    }
+};
+
+const cancelDiscard = () => {
+    if (discardTimer !== null) {
+        clearTimeout(discardTimer);
+        discardTimer = null;
+    }
+};
+
+const scheduleDiscard = (clear: () => void) => {
+    cancelDiscard();
+    discardTimer = setTimeout(() => {
+        discardTimer = null;
+        clear();
+    }, COLLECTION_MORPH_OBSERVATION_WINDOW_MS);
+};
+
+export const useCollectionMorphStore = create<CollectionMorphState>((set, get) => ({
+    pending: null,
+    plan: null,
+    hero: null,
+    lastHome: null,
+    lastSource: null,
+    lastSourceDepth: 0,
+    lastSourceNavigation: null,
+    exit: null,

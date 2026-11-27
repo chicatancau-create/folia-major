@@ -1,0 +1,89 @@
+        if (amount <= 0) return;
+        const { points, dash } = path.spec;
+        const limit = Math.min(amount, path.total);
+        const period = dash ? dash[0] + dash[1] : 0;
+        const at = (index: number, distance: number): Point => {
+            const [ax, ay] = points[index - 1]!;
+            const [bx, by] = points[index]!;
+            const segment = path.lengths[index]! - path.lengths[index - 1]!;
+            const f = segment > 0 ? (distance - path.lengths[index - 1]!) / segment : 0;
+            return [(ax + (bx - ax) * f) * height, (ay + (by - ay) * f) * height];
+        };
+        g.moveTo(points[0]![0] * height, points[0]![1] * height);
+        for (let i = 1; i < points.length; i += 1) {
+            const start = path.lengths[i - 1]!;
+            const end = Math.min(path.lengths[i]!, limit);
+            if (start >= limit) break;
+            if (!dash) {
+                const [x, y] = at(i, end);
+                g.lineTo(x, y);
+                continue;
+            }
+            // 虚线：按周期的整数下标取出落在本段里的每一截实线（不用浮点游标，避免卡在边界上）。
+            for (let k = Math.floor(start / period); k * period < end; k += 1) {
+                const from = Math.max(start, k * period);
+                const to = Math.min(end, k * period + dash[0]);
+                if (to <= from) continue;
+                const [ax, ay] = at(i, from);
+                const [bx, by] = at(i, to);
+                g.moveTo(ax, ay);
+                g.lineTo(bx, by);
+            }
+        }
+        const px = path.spec.width * height;
+        g.stroke({ width: px * 3.2, color: 0xffffff, alpha: 0.12, cap: 'round', join: 'round' });
+        g.stroke({ width: px, color: 0xffffff, alpha: 1, cap: 'round', join: 'round' });
+    };
+
+    // resident：画过、GPU 数据可能还在；hiddenSince：这次藏起来的时刻（NaN 表示正在画）。
+    let resident = false;
+    let hiddenSince = Number.NaN;
+
+    const update = (time: number, draw: number, fade: number, beams: readonly ResolvedBeam[], color: number) => {
+        resident = true;
+        hiddenSince = Number.NaN;
+        for (const path of paths) {
+            const { delay, span } = path.spec;
+            const local = clamp01((draw - delay) / Math.max(span, 1e-3));
+            const eased = 1 - (1 - local) ** 3;
+            const amount = eased * path.total;
+            if (Math.abs(amount - path.drawn) > 1e-5) {
+                redraw(path, amount);
+                path.drawn = amount;
+            }
+            const lit = compressLight(lightAt(beams, path.midpoint[0], path.midpoint[1]));
+            // 光束外的线也要看得见（参考图里取景框、叶片都在暗处），受光的部分再亮一截。
+            path.graphics.alpha = Math.min(1, path.spec.alpha * fade * (0.55 + 0.9 * lit));
+            path.graphics.tint = color;
+        }
+        for (const { spec: node, sprite } of nodes) {
+            const appear = clamp01((draw - node.delay) / 0.08);
+            const lit = compressLight(lightAt(beams, node.at[0], node.at[1]));
+            const twinkle = 0.55 + 0.45 * Math.sin(time * 2.3 + node.twinklePhase);
+            const alpha = appear * fade * (0.25 + 0.75 * lit) * twinkle;
+            sprite.visible = alpha > 0.004;
+            if (!sprite.visible) continue;
+            const pop = 1 + (1 - appear) * 1.5;
+            const px = node.size * height * pop * (0.8 + 0.2 * twinkle);
+            sprite.width = px;
+            sprite.height = px;
+            sprite.alpha = alpha;
+            sprite.tint = color;
+        }
+    };
+
+    const idle = (time: number, nextUse: number) => {
+        if (!resident) return;
+        // 刚藏起来，或回拖到了藏起来之前：从这一刻重新计时。
+        if (!(hiddenSince <= time)) hiddenSince = time;
+        if (!shouldUnloadLineArt(hiddenSince, time, nextUse)) return;
+        // 只放 GPU 数据，几何指令留在 context 里；再画到时 Pixi 按指令重建、重传，和描线期间每帧重画走的是同一条路。
+        // context 都是各条线自建的，没有别人共用。
+        for (const path of paths) path.graphics.context.unload();
+        resident = false;
+    };
+
+    return {
+        view,
+        update,
+        idle,

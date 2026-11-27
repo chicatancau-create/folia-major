@@ -1,0 +1,92 @@
+import {
+    connectExpansion,
+    connectStemBus,
+    connectStemDeck,
+    rampGain,
+    rampGainDb,
+    resetThrow,
+    resetTone,
+    scheduleBandBlend,
+    scheduleCrossfade,
+    scheduleEchoThrow,
+    scheduleStemWindow,
+    type AutomixDeckChain,
+    type AutomixStemBus,
+    type AutomixStemChain,
+} from './crossfadeGraph';
+import { diagMark } from './diag'; // TEMPORARY memory-diagnostic marks
+import {
+    envelopeOf,
+    singsInWindow,
+    incomingCurves,
+    outgoingCurves,
+    planStemHandover,
+} from './stemGesture';
+import {
+    expansionMask,
+    planExpansion,
+    renderExpansion,
+    type ExpansionPlan,
+} from './expansionGesture';
+import { STEM_NAMES, type TrackStems } from './stems';
+import { createDeckClock, type DeckClock } from './deckClock';
+import { barGrid, settledBpm, RAW_RATE_LIMIT, type Grid } from './musicalTime';
+import { planBlendShape, trimForBalance, BEATS_PER_BAR } from './signalAnalysis';
+import { applyTempoBend, resetTempoBend } from './tempoBend';
+import { shapeBlend } from './transitionChooser';
+import {
+    AUTOMIX_MIN_OVERLAP_SEC,
+    resolveOverlap,
+    type TransitionPlan,
+    type TransitionTrack,
+} from './transitionPlanner';
+import { planForMode, type TransitionSettings } from './transitionStrategy';
+import { announceTransition } from './transitionCue';
+import type { TrackProfile } from './trackProfile';
+
+// src/services/automix/automixSession.ts
+// The automix state machine, with every browser and React dependency behind a port so the
+// decisions can be exercised without a DOM or an audio device.
+//
+// idle -> armed    a blend was planned; the next track has been requested and the deck roles have
+//                  already swapped, so the outgoing track keeps sounding on the deck it started on
+// armed -> fading  the incoming deck actually made a sound, and the ramp is on the audio clock
+// fading -> idle   the overlap elapsed
+//
+// Arming happens a few seconds BEFORE the blend is due, and the app's autoplay is held over that
+// gap - see AUTOMIX_ARM_LEAD_SEC. Loading a track and starting it are two different events, and
+// the whole length of a blend depends on not treating them as one.
+//
+// Every arrow out of armed and fading also exists as a refusal: the transition can be dropped at
+// any point up to the moment the ramp is scheduled, because a blend nobody can vouch for is worse
+// than the plain cut it replaced.
+
+export type AutomixDeckId = 'A' | 'B';
+export type AutomixPhase = 'idle' | 'armed' | 'fading';
+
+const otherDeck = (deck: AutomixDeckId): AutomixDeckId => (deck === 'A' ? 'B' : 'A');
+
+/**
+ * How early a blend is set up, ahead of the moment it is due to start sounding.
+ *
+ * Arming does two things at once, only one of them cheap. It starts the queue's advance - which puts the
+ * next track's name, lyrics and progress bar on screen - and it used to also begin loading the audio.
+ * Loading takes seconds; the handover does not.
+ *
+ * So the audio is loaded somewhere else entirely: the idle deck is handed the next track's source
+ * seconds earlier, with nothing else moving (see `deckSrc` in useAutomixDecks). By the time this lead
+ * starts the bytes are buffered and all that is left to pay for is `playSong`'s cache reads, a React
+ * commit and `play()`.
+ *
+ * Which is why this is a second rather than the three it started at: a three second lead meant three
+ * seconds of the next track's name on screen against a progress bar stuck at 0:00 while the previous
+ * track was still playing - and on a short blend the frozen window was longer than the transition it was
+ * protecting.
+ */
+export const AUTOMIX_ARM_LEAD_SEC = 1;
+
+/**
+ * How early the hold is lifted, to pay for the round trip between letting go and hearing it.
+ *
+ * Lifting the hold does not start a deck: it re-renders, runs the audio bridge's autoplay effect, calls
+ * play() and waits for the element to say `playing`. Measured across real transitions that round trip is

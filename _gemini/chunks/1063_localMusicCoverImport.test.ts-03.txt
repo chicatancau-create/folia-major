@@ -1,0 +1,87 @@
+        expect(prepareLocalCoverBlob).toHaveBeenCalledOnce();
+        expect(hydratedSongs.every(song => (
+            song.localCoverAssetId === undefined
+            && song.localCoverSource === 'folder'
+            && song.localCoverNeedsAssetMigration === true
+        ))).toBe(true);
+    });
+
+    it('retries without covers when cover-aware parsing fails and still saves metadata', async () => {
+        const handle = new FakeDirectoryHandle('Music', [
+            new FakeDirectoryHandle('Album', [new FakeFileHandle('01 Broken Cover.mp3')]),
+        ]);
+        vi.mocked((window as any).showDirectoryPicker).mockResolvedValue(handle as unknown as FileSystemDirectoryHandle);
+        vi.mocked(parseEmbeddedMetadataAsync).mockImplementation(async (_file, includeCover) => (
+            includeCover
+                ? null
+                : { title: 'Recovered Metadata', artist: 'Artist', album: 'Album', duration: 1 }
+        ));
+
+        await importFolder();
+        const [hydratedSong] = await waitForHydratedSave(1);
+
+        expect(parseEmbeddedMetadataAsync).toHaveBeenCalledTimes(2);
+        expect(vi.mocked(parseEmbeddedMetadataAsync).mock.calls.map(([, includeCover]) => includeCover)).toEqual([true, false]);
+        expect(hydratedSong.importedMetadata).toMatchObject({
+            title: 'Recovered Metadata',
+            albumName: 'Album',
+        });
+        expect(hydratedSong.localCoverAssetId).toBeUndefined();
+        expect(hydratedSong.localCoverNeedsAssetMigration).toBe(true);
+    });
+
+    it.each([
+        { reason: 'pending cover migration', version: EMBEDDED_METADATA_VERSION, needsMigration: true },
+        { reason: 'FLAC metadata parser upgrade', version: 5, needsMigration: undefined },
+    ])('retries cover hydration for an unchanged song after $reason', async ({ version, needsMigration }) => {
+        const fileName = '01 Retry Cover.flac';
+        const handle = new FakeDirectoryHandle('Music', [
+            new FakeDirectoryHandle('Album', [new FakeFileHandle(fileName)]),
+        ]);
+        const existingSong: LocalSong = {
+            id: 'retry-cover',
+            fileName,
+            filePath: `Music/Album/${fileName}`,
+            folderName: 'Music/Album',
+            title: 'Retry Cover',
+            titleOrigin: 'import',
+            importedMetadata: { title: 'Retry Cover', titleSource: 'filename', artistNames: [] },
+            duration: 1,
+            fileSize: 5,
+            fileLastModified: 1000,
+            fileSignature: `Music/Album/${fileName}::5::1000`,
+            mimeType: 'audio/mpeg',
+            addedAt: 1,
+            embeddedMetadataVersion: version,
+            localCoverNeedsAssetMigration: needsMigration,
+        };
+        const previousSnapshot: LocalLibrarySnapshot = {
+            rootFolderName: 'Music',
+            scannedAt: 1,
+            tree: {
+                name: 'Music',
+                relativePath: 'Music',
+                hash: 'old-root',
+                files: [],
+                children: [{
+                    name: 'Album',
+                    relativePath: 'Music/Album',
+                    hash: 'old-album',
+                    files: [{
+                        name: fileName,
+                        relativePath: existingSong.filePath,
+                        kind: 'audio',
+                        size: 5,
+                        lastModified: 1000,
+                        signature: existingSong.fileSignature!,
+                    }],
+                    children: [],
+                }],
+            },
+        };
+        const assetId = `sha256:${'7'.repeat(64)}`;
+        vi.mocked(getDirHandles).mockResolvedValue({ Music: handle as unknown as FileSystemDirectoryHandle });
+        vi.mocked(getLocalSongs).mockResolvedValue([existingSong]);
+        vi.mocked(getLocalLibrarySnapshot).mockResolvedValue(previousSnapshot);
+        vi.mocked(parseEmbeddedMetadataAsync).mockResolvedValue({
+            duration: 1,

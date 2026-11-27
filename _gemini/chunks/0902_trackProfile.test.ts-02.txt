@@ -1,0 +1,76 @@
+        // Every measurement below the vocal band still works; only this one cannot be made.
+        const { mid } = buildTrack();
+        const profile = await analyseTrack(mid, RATE, { side: null });
+
+        expect(profile?.vocalStart).toBeNull();
+        expect(profile?.loudness).toBeLessThan(0);
+    });
+
+    it('answers null when nothing centred ever arrives', async () => {
+        const leftOnly = tone(12, 700, 0.4);
+        const rightOnly = tone(12, 1100, 0.4);
+        const { mid, side } = midSide(leftOnly, rightOnly);
+
+        expect((await analyseTrack(mid, RATE, { side }))?.vocalStart).toBeNull();
+    });
+
+    it('ignores centred content outside the vocal band', async () => {
+        // A centred bass line is not a voice. Without the band limit it reads as one, and every
+        // track with a bass guitar reports its intro as zero seconds.
+        const { mid, side } = buildTrack(80);
+
+        expect((await analyseTrack(mid, RATE, { side }))?.vocalStart).toBeNull();
+    });
+});
+
+describe('analyseTrack, finding the structure', () => {
+    const chord = (seconds: number, hz: readonly number[]) =>
+        mix(...hz.map(one => tone(seconds, one, 0.3)));
+    const VERSE = [261.6, 329.6, 392.0];   // C major
+    const CHORUS = [293.7, 349.2, 440.0];  // D minor - a different set of pitch classes
+
+    it('puts the first boundary where the music becomes a different thing', async () => {
+        // Eight seconds of one harmony, then another. No level change, no tempo change and no
+        // voice, so nothing but the self-similarity of the two halves marks the join.
+        const profile = await analyseTrack(join(chord(8, VERSE), chord(14, CHORUS)), RATE);
+
+        expect(profile?.sectionStart).toBeCloseTo(8, 0);
+    });
+
+    it('finds no boundary in music that never changes', async () => {
+        // The checkerboard's two halves cancel exactly here, so what is left is float noise. A
+        // sigma test on its own promotes that noise to a boundary; the flatness check is why not.
+        expect((await analyseTrack(chord(22, VERSE), RATE))?.sectionStart).toBeNull();
+    });
+
+    it('reads a short intro as a short intro, not as the section after it', async () => {
+        // The kernel used to refuse to score the first four seconds, and the failure mode of
+        // refusing is not "no answer": the first boundary vanishes and the SECOND one is handed
+        // over as `sectionStart`. A three-second intro reported seventeen seconds of room to blend
+        // into - the shortest intros coming out as the longest, which is the one direction this
+        // number is read in. The planner spends it as a ceiling, so being generous is being wrong.
+        const short = await analyseTrack(
+            join(chord(3, VERSE), chord(14, CHORUS), chord(14, VERSE)), RATE,
+        );
+
+        expect(short!.sectionStart).toBeCloseTo(3, 0);
+    });
+
+    it('places a boundary inside its bin rather than on its left edge', async () => {
+        // The self-similarity matrix bins at one second and a peak is reported by its bin index, so
+        // an unrefined boundary is floor(truth) - never late, never right. Half a second does not
+        // sound like much until `quantiseToMusic` spends the ceiling in whole bars: a bar that
+        // misses by a tenth of a second is not shortened, it is dropped.
+        const profile = await analyseTrack(join(chord(8.5, VERSE), chord(14, CHORUS)), RATE);
+
+        expect(profile!.sectionStart).toBeGreaterThan(8.15);
+    });
+
+    it('has nothing to say about a track too short to hold the kernel', async () => {
+        expect((await analyseTrack(join(chord(2, VERSE), chord(2, CHORUS)), RATE))?.sectionStart)
+            .toBeNull();
+    });
+
+    it('keeps every boundary, not only the first', async () => {
+        // The first one answers "where does the intro end". The rest answer "where may a handover
+        // go", which is the larger of the two questions and the one the outgoing track asks.

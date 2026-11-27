@@ -1,0 +1,98 @@
+        const meta: LineMeta = { line, graphemes, randomOffset: offset, timing: undefined, keywordColors: undefined };
+        offset += graphemes.length * GLYPH_RANDOM_DRAWS + LINE_RANDOM_DRAWS;
+        return meta;
+    });
+};
+
+/** 某行的逐字时刻（第一次用到时算，之后缓存）。 */
+export const lineTimingOf = (meta: LineMeta): LineTiming => {
+    if (!meta.timing) {
+        const { line, graphemes } = meta;
+        const timings = buildGlyphTimings(line);
+        const sung = graphemes.flatMap((char, index) => (char.trim().length === 0 ? [] : [timings[index] ?? { start: line.startTime, end: line.endTime }]));
+        meta.timing = {
+            timings,
+            singStart: sung.length ? Math.min(...sung.map(timing => timing.start)) : line.startTime,
+            singEnd: sung.length ? Math.max(...sung.map(timing => timing.end)) : line.endTime,
+        };
+    }
+    return meta.timing;
+};
+
+/** 某行的关键字色（第一次用到时匹配，之后缓存）。 */
+export const keywordColorsOf = (meta: LineMeta, keywords: readonly WordColorMatcher[] | undefined) => {
+    if (meta.keywordColors === undefined) {
+        meta.keywordColors = keywords && keywords.length > 0 ? resolveGlyphKeywordColors(meta.line.fullText, keywords) : null;
+    }
+    return meta.keywordColors;
+};
+
+export interface LineBuildContext {
+    pixi: PixiModule;
+    font: string;
+    weight: number;
+    resolution: number;
+    heroPx: number;
+    spacing: number;
+    seed: string;
+    sprites: LightSprites;
+    measurer: TextMeasurer;
+    limits: { horizontal: number; vertical: number };
+    keywords: readonly WordColorMatcher[] | undefined;
+    driftSpeed: readonly [number, number];
+    placementsOf: (lineIndex: number) => Map<number, Slot>;
+}
+
+/**
+ * 构建第 lineIndex 行（不挂到任何层上，由窗口按行号插进去）。rng 必须已经跳到这一行的起点（meta.randomOffset），
+ * 取值的个数固定为 GLYPH_RANDOM_DRAWS × 字数 + LINE_RANDOM_DRAWS。
+ */
+export const buildLineView = (context: LineBuildContext, lineIndex: number, meta: LineMeta, rng: () => number): LineView => {
+    const { pixi, heroPx, sprites } = context;
+    const { line } = meta;
+    const { timings, singStart, singEnd } = lineTimingOf(meta);
+    // 字形纹理按最大的词字号画，放大的词只缩小不放大。
+    const layout = buildGlyphLine(pixi, {
+        text: line.fullText,
+        fontPx: heroPx * MAX_WORD_SCALE,
+        font: context.font,
+        weight: context.weight,
+        resolution: context.resolution,
+        letterSpacing: context.spacing,
+    });
+    const keywordColors = keywordColorsOf(meta, context.keywords);
+
+    // 分词与字号：每个字归到一个词，带上那个词的字号倍率与错落。
+    const words = segmentWords(line);
+    const wordSeed = `${context.seed}:${lineIndex}:${line.fullText}`;
+    const scales = wordScales(words, wordSeed);
+    const jags = wordJags(words, scales, wordSeed);
+    const wordOf = layout.glyphs.map((_, index) => Math.max(0, words.findIndex(word => index >= word.start && index < word.end)));
+    const glyphScale = (index: number) => scales[wordOf[index]!] ?? 1;
+    const glyphJag = (index: number) => (jags[wordOf[index]!] ?? 0) * heroPx;
+
+    // 横排：按词字号推进，基线对齐（小字往下沉一点），每个词再上下错开；竖排：按列推进，居中对齐，每个词左右错开。
+    // 词宽用 pretext 量，太长时折成两行 / 两列（lineWrap），四种排版一次算好。
+    const flow = flowLine(
+        context.measurer,
+        layout.glyphs.map((slice, index) => ({
+            char: slice.char,
+            scale: glyphScale(index),
+            advance: (slice.charWidth / MAX_WORD_SCALE) * glyphScale(index),
+            upright: slice.upright,
+            jag: glyphJag(index),
+        })),
+        words,
+        { heroPx, limits: context.limits },
+    );
+
+    const holder = new pixi.Container();
+    const haloLayer = new pixi.Container();
+    const starLayer = new pixi.Container();
+    holder.label = `line-${lineIndex}`;
+    const glyphs: GlyphView[] = layout.glyphs.map((slice, index) => {
+        const glyph = new pixi.Sprite(slice.texture);
+        glyph.anchor.set(slice.anchorX, slice.anchorY);
+        holder.addChild(glyph);
+        // 飞行曲线：第一个控制点朝随机方向甩出去，第二个在它的基础上转过半圈左右（弧线或 S 形、打卷）。
+        const a1 = rng() * Math.PI * 2;

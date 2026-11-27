@@ -1,0 +1,62 @@
+    it('lists each layer, skipping what was not checked', () => {
+        const items = summarizeLoginSelfCheck(result({
+            providerId: 'qq',
+            proxy: { env: {}, system: 'PROXY 127.0.0.1:7890' },
+            hosts: [host('u.y.qq.com', {
+                connections: [
+                    { address: '59.111.181.35', family: 4, tcpMs: 20, tlsMs: 60, error: null },
+                    { address: '240e::7', family: 6, tcpMs: 30, tlsMs: null, error: reset },
+                ],
+                https: { httpStatus: 200, durationMs: 90, remote: null, error: null, clockSkewMs: 9 * 60_000 },
+            })],
+        }));
+        expect(items).toEqual([
+            { id: 'backend', state: 'ok', detail: null },
+            { id: 'credential-store', state: 'ok', detail: null },
+            { id: 'dns', state: 'ok', detail: null },
+            { id: 'ipv4', state: 'ok', detail: null },
+            { id: 'ipv6', state: 'fail', detail: 'u.y.qq.com: ECONNRESET (tls)' },
+            { id: 'https', state: 'ok', detail: null },
+            // 系统代理只是信息：内嵌后端的请求不走它。
+            { id: 'proxy', state: 'ok', detail: 'PROXY 127.0.0.1:7890' },
+            { id: 'clock', state: 'warn', detail: '9 min' },
+        ]);
+        expect(summarizeLoginSelfCheck(result({ hosts: [host('x.163.com', { connections: [], https: null })] })).find(item => item.id === 'ipv6'))
+            .toEqual({ id: 'ipv6', state: 'skip', detail: null });
+    });
+
+    it('has only the remote API on the web build', () => {
+        expect(summarizeLoginSelfCheck(result({
+            runtime: 'web',
+            backend: { status: 'remote', port: null, error: null, url: 'https://api.example.test', probe: { ok: true, httpStatus: null, durationMs: 40, error: null } },
+            hosts: [],
+            proxy: null,
+        }))).toEqual([{ id: 'backend', state: 'ok', detail: null }]);
+        expect(resolveLoginSelfCheckItemLabel('backend', 'web')).toEqual({ key: 'home.qrSelfCheckItemRemote' });
+        expect(resolveLoginSelfCheckItemLabel('backend', 'electron')).toEqual({ key: 'home.qrSelfCheckItemBackend' });
+    });
+
+    it('hands out keys that exist in every locale', () => {
+        const kinds: LoginSelfCheckVerdictKind[] = [
+            'backend-down', 'remote-unreachable', 'credential-store', 'dns-failed', 'tls-reset',
+            'upstream-unreachable', 'ipv6-failed', 'https-failed', 'clock-skew', 'network-ok',
+        ];
+        const keys = [
+            ...kinds.map(kind => resolveLoginSelfCheckVerdictMessage({ kind, detail: 'd', proxy: null }, '网易云').key),
+            ...(['fake-ip', 'env'] as const).map(proxy => resolveLoginSelfCheckProxyMessage({ kind: 'network-ok', detail: null, proxy }, 'QQ音乐')!.key),
+            ...(['backend', 'credential-store', 'dns', 'ipv4', 'ipv6', 'https', 'proxy', 'clock'] as const).map(id => resolveLoginSelfCheckItemLabel(id, 'electron').key),
+            resolveLoginSelfCheckItemLabel('backend', 'web').key,
+            LOGIN_SELF_CHECK_COPY.title.key,
+            LOGIN_SELF_CHECK_COPY.running.key,
+            LOGIN_SELF_CHECK_COPY.failedKey,
+            'home.qrDiagnosticsDisclosure',
+        ];
+        for (const locale of [en, zh, inLocale]) {
+            const home = (locale as unknown as { home: Record<string, unknown> }).home;
+            for (const key of keys) expect(home[key.replace(/^home\./, '')], key).toBeTruthy();
+        }
+        expect(resolveLoginSelfCheckProxyMessage({ kind: 'network-ok', detail: null, proxy: 'system' }, 'x')).toBeNull();
+        expect(resolveLoginSelfCheckVerdictMessage({ kind: 'tls-reset', detail: 'host: ECONNRESET', proxy: null }, '网易云'))
+            .toEqual({ key: 'home.qrSelfCheckTlsReset', values: { provider: '网易云', detail: 'host: ECONNRESET' } });
+    });
+});

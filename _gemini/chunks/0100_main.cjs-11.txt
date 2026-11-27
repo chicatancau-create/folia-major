@@ -1,0 +1,95 @@
+// visible frame (a menu-bar strip of the real desktop shows through the translucent menu bar)
+// with the simple-full-screen flag already set and no later event to re-assert it — measured
+// on-device. The posture is therefore deferred until the exit has fully landed.
+// 'leave-full-screen' is the primary signal; a bounded poller is the fallback when the event
+// never arrives (e.g. an exit the system cancelled mid-flight).
+function deferMacWallpaperEnterUntilFullScreenExit() {
+  if (!isMacWallpaperActive || !mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+  macWallpaperPendingEnter = true;
+  macWallpaperEnterPollElapsed = 0;
+  let leftFullScreenSeen = false;
+  let masksClearSince = 0; // timestamp once both full-screen kinds report off
+  const applyPosture = () => {
+    if (!macWallpaperPendingEnter || !isMacWallpaperActive || !mainWindow || mainWindow.isDestroyed()) {
+      return false;
+    }
+    if (mainWindow.isFullScreen() || isMacSimpleFullScreen(mainWindow)) {
+      return false;
+    }
+    macWallpaperPendingEnter = false;
+    if (macWallpaperEnterPollTimer) {
+      clearTimeout(macWallpaperEnterPollTimer);
+      macWallpaperEnterPollTimer = null;
+    }
+    macWallpaperEnterPollElapsed = 0;
+    const controller = getMacWallpaperController();
+    return applyMacWallpaperPosture(controller);
+  };
+  const onLeftFullScreen = () => {
+    if (!macWallpaperPendingEnter || !mainWindow || mainWindow.isDestroyed()) {
+      return;
+    }
+    leftFullScreenSeen = true;
+    applyPosture();
+  };
+  mainWindow.once('leave-full-screen', onLeftFullScreen);
+  if (mainWindow.isFullScreen()) {
+    mainWindow.setFullScreen(false);
+  }
+  if (isMacSimpleFullScreen(mainWindow)) {
+    mainWindow.setSimpleFullScreen(false);
+  }
+  const poll = () => {
+    macWallpaperEnterPollTimer = null;
+    if (!macWallpaperPendingEnter || !isMacWallpaperActive || !mainWindow || mainWindow.isDestroyed()) {
+      return;
+    }
+    const nativeOn = mainWindow.isFullScreen();
+    const simpleOn = isMacSimpleFullScreen(mainWindow);
+    if (nativeOn || simpleOn) {
+      masksClearSince = 0;
+    } else if (masksClearSince === 0) {
+      masksClearSince = Date.now();
+    }
+    // Apply once the exit has fully landed: the leave event, or masks clear AND stable for a
+    // beat (the native exit animation can outlive the mask flip by a few hundred ms — applying
+    // during it is exactly the stuck-frame state this deferral exists to avoid).
+    if (!nativeOn && !simpleOn) {
+      if (leftFullScreenSeen || Date.now() - masksClearSince >= 1000) {
+        applyPosture();
+      }
+    }
+    if (!macWallpaperPendingEnter) {
+      return; // the posture ran (or rolled back); stop polling
+    }
+    macWallpaperEnterPollElapsed += MAC_WALLPAPER_FULLSCREEN_EXIT_POLL_MS;
+    if (macWallpaperEnterPollElapsed >= MAC_WALLPAPER_FULLSCREEN_EXIT_MAX_WAIT_MS) {
+      // The exit never settled: do not sink the window mid-transition (the exact failure this
+      // deferral exists to avoid) — roll the mode back instead of leaving it half-entered.
+      console.warn('[WallpaperMac] full-screen exit did not settle, wallpaper mode rolled back');
+      macWallpaperPendingEnter = false;
+      try {
+        exitMacWallpaperMode();
+      } catch (error) {
+        // ignore
+      }
+      return;
+    }
+    macWallpaperEnterPollTimer = setTimeout(poll, MAC_WALLPAPER_FULLSCREEN_EXIT_POLL_MS);
+  };
+  macWallpaperEnterPollTimer = setTimeout(poll, MAC_WALLPAPER_FULLSCREEN_EXIT_POLL_MS);
+}
+
+function notifyMacWallpaperModeChanged() {
+  refreshTrayMenu();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('wallpaper-mode-changed', getPublicSettings());
+  }
+}
+
+// Input Monitoring is required to forward desktop clicks/hover into the wallpaper window. When it
+// is missing the renderer shows a toast pointing at System Settings (mirrors the Windows
+// wallpaper-transparent-refused prompt pattern).
+function notifyMacWallpaperInputMonitoringNeeded() {

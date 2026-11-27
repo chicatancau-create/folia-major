@@ -1,0 +1,72 @@
+        const album = setup({ descriptor: localAlbum, resource: createStaticCollectionResource('k', []) });
+        expect(await album.controller.editEntity()).toEqual({ ok: true });
+        expect(album.port.local.editEntity).toHaveBeenCalledWith('e-al');
+        expect(await album.controller.matchSong(onlineSong('x'))).toEqual({ ok: false, reason: 'unsupported' });
+    });
+
+    it('adds a Navidrome album to a playlist, or creates one, with the tracks the renderer passes', async () => {
+        const resource = await navidromeResource([naviSong('a'), naviSong('b')]);
+        const { controller, port } = setup({ descriptor: naviAlbum, resource });
+        const tracks = resource.getSnapshot().tracks;
+
+        expect(controller.getSnapshot().availablePlaylists).toEqual([{ id: 'np', name: 'Navi' }]);
+        expect(await controller.addToPlaylist('np', tracks)).toEqual({ ok: true });
+        expect(port.navidrome.addToPlaylist).toHaveBeenCalledWith('np', tracks);
+        expect(await controller.createPlaylist('Fresh', tracks)).toEqual({ ok: true });
+        expect(port.navidrome.createPlaylist).toHaveBeenCalledWith('Fresh', tracks);
+
+        // Navidrome 歌单本身不提供「加入歌单」（与网格的按钮一致）。
+        const navi = setup({ descriptor: naviPlaylist, resource });
+        expect(await navi.controller.addToPlaylist('np', tracks)).toEqual({ ok: false, reason: 'unsupported' });
+    });
+});
+
+describe('controller lifecycle', () => {
+    it('follows the host: capabilities change with the inputs and only real changes notify', async () => {
+        const { resource } = await onlineResource(ownedPlaylist(), [onlineSong('s0')]);
+        const { controller, port } = setup({ descriptor: ownedPlaylist(), resource, currentUserId: null });
+        const listener = vi.fn();
+        controller.subscribe(listener);
+        await settle();
+        listener.mockClear();
+        // 用户信息还没到：看起来是别人的歌单，可以订阅、不能删。
+        expect(controller.getSnapshot().capabilities).toMatchObject({ subscribe: { supported: true }, removeEntry: { supported: false } });
+
+        controller.update({ currentUserId: 'u1' });
+        expect(listener).toHaveBeenCalledTimes(1);
+        expect(controller.getSnapshot().capabilities).toMatchObject({ subscribe: { supported: false }, removeEntry: { supported: true } });
+
+        const before = controller.getSnapshot();
+        controller.update({ currentUserId: 'u1', port: { ...port } });
+        expect(listener).toHaveBeenCalledTimes(1);
+        expect(controller.getSnapshot()).toBe(before);
+
+        controller.update({ port: { ...port, navidrome: { ...port.navidrome, availablePlaylists: [{ id: 'n2', name: 'Other' }] } } });
+        expect(listener).toHaveBeenCalledTimes(2);
+        expect(controller.getSnapshot().availablePlaylists).toEqual([{ id: 'n2', name: 'Other' }]);
+        expect(controller.getSnapshot().capabilities).toBe(before.capabilities);
+    });
+
+    it('after dispose: no notifications and a frozen snapshot, while the upstream request completes once', async () => {
+        const { resource } = await onlineResource(ownedPlaylist(), [onlineSong('s0'), onlineSong('s1')]);
+        const upstream = deferred<void>();
+        const status = deferred<boolean>();
+        const omni = fakeOmni({
+            updateCollectionTracks: vi.fn(() => upstream.promise),
+            getSubscriptionStatus: vi.fn(() => status.promise),
+        });
+        const { controller, port } = setup({ descriptor: ownedPlaylist(), resource, omni });
+        const listener = vi.fn();
+        controller.subscribe(listener);
+
+        const pending = controller.removeEntry(entryIn(resource, 0));
+        const frozen = controller.getSnapshot();
+        listener.mockClear();
+        controller.dispose();
+        upstream.resolve();
+        status.resolve(true);
+
+        expect(await pending).toEqual({ ok: true });
+        await settle();
+        expect(listener).not.toHaveBeenCalled();
+        expect(controller.getSnapshot()).toBe(frozen);

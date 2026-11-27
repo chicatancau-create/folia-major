@@ -1,0 +1,70 @@
+ * one square meets the next is a section change. Sliding a checkerboard kernel down the diagonal scores
+ * exactly that corner shape: high where the music before and after are each self-similar but unlike
+ * each other.
+ *
+ * Published by Foote in 2000 and still the standard non-neural method; librosa and msaf ship it. It
+ * matters here because it answers a question that can be answered from a finished mix - "did this just
+ * become a different piece of music" - rather than "is that a human", which needs a separated stem.
+ */
+const findBoundaries = (bins: readonly Float64Array[], binSec: number): number[] => {
+    const half = NOVELTY_HALF_KERNEL;
+    if (bins.length < half * 2 + 3) return [];
+
+    const unit = bins.map(bin => {
+        let energy = 0;
+        for (const value of bin) energy += value * value;
+        const scale = energy > 0 ? 1 / Math.sqrt(energy) : 0;
+        return bin.map(value => value * scale);
+    });
+    const similarity = (a: number, b: number) => {
+        let dot = 0;
+        for (let index = 0; index < 12; index += 1) dot += unit[a][index] * unit[b][index];
+        return dot;
+    };
+
+    // Gaussian-tapered checkerboard: +1 on the two on-diagonal quadrants, -1 on the off-diagonal ones,
+    // faded at the edges so a boundary is not scored by the far corners of the window.
+    //
+    // The kernel SHRINKS towards the two ends rather than refusing to score there. Refusing looks safe
+    // and is not: with the first scorable bin four seconds in, a track whose intro ends before that does
+    // not report "no boundary", it reports its SECOND boundary as its first - so the shortest intros
+    // come out as the longest, the one direction this number must never be wrong in.
+    //
+    // It shrinks symmetrically, because a lopsided window is not a smaller measurement but a different
+    // one: with more future than past inside it, the two on-diagonal quadrants outweigh the off-diagonal
+    // pair and every edge bin scores high whatever the music is doing. Kept square and divided by its
+    // own taper mass, a four-second kernel and a two-second one answer on the same scale and share one
+    // threshold.
+    const novelty = new Array<number>(bins.length).fill(0);
+    const first = NOVELTY_MIN_KERNEL;
+    const last = bins.length - 1 - NOVELTY_MIN_KERNEL;
+    for (let centre = first; centre <= last; centre += 1) {
+        const reach = Math.min(half, centre, bins.length - 1 - centre);
+        let score = 0;
+        let mass = 0;
+        for (let a = -reach; a < reach; a += 1) {
+            for (let b = -reach; b < reach; b += 1) {
+                const sign = (a < 0) === (b < 0) ? 1 : -1;
+                const taper = Math.exp(-(a * a + b * b) / (2 * (half / 2) ** 2));
+                score += sign * taper * similarity(centre + a, centre + b);
+                mass += taper;
+            }
+        }
+        novelty[centre] = mass > 0 ? score / mass : 0;
+    }
+
+    const scored = novelty.slice(half, bins.length - half);
+    // Music that never changes scores a flat zero (the kernel's two halves cancel), and a flat
+    // curve has no peaks - only floating-point noise, which a sigma test would happily promote.
+    if (Math.max(...scored) - Math.min(...scored) < 1e-6) return [];
+
+    const mean = scored.reduce((sum, value) => sum + value, 0) / scored.length;
+    const variance = scored.reduce((sum, value) => sum + (value - mean) ** 2, 0) / scored.length;
+    const threshold = mean + NOVELTY_SIGMAS * Math.sqrt(variance);
+
+    // Where inside its own bin the peak really sits, from how it leans against its two neighbours.
+    //
+    // A bin is a whole second and is reported by its LEFT edge, so an unrefined peak is `floor(boundary)`
+    // - never late, never right, and short by half a second on average. Not a rounding nicety
+    // downstream: the ceiling this number sets is spent by `quantiseToMusic` in whole bars, so a bar
+    // that misses by a tenth of a second is not shortened, it is dropped.

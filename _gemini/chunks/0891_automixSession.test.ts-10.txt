@@ -1,0 +1,79 @@
+    it('takes the low end off the arriving track and gives it back at the handover', () => {
+        // The one thing two overlapping tracks cannot share. Everything below ~250Hz doubles in
+        // level, beats against itself and cancels; the mids overlap perfectly happily.
+        const harness = createHarness({ A: { loudnessDb: -20 } });
+        harness.arm({
+            from: { ...BLENDABLE_FROM, profile: profile({ outroSlope: -3 }) },
+            to: withIntro({ leadIn: 2 }),
+        });
+
+        harness.session.handleActiveDeckPlaying('local:next-song');
+
+        // The arriving deck opens with no low end and ends with all of it; the leaving deck does
+        // the opposite, and both are back at flat by the time the curve is over.
+        const arriving = lastCurve(harness.chains.B.toneParams[0])!.curve;
+        const leaving = lastCurve(harness.chains.A.toneParams[0])!.curve;
+        expect(arriving[0]).toBeLessThan(-12);
+        expect(arriving.at(-1)).toBeCloseTo(0, 5);
+        expect(leaving[0]).toBeCloseTo(0, 5);
+        expect(leaving.at(-1)!).toBeLessThan(-12);
+    });
+
+    it('puts every band back to flat on both decks when the transition settles', () => {
+        const harness = createHarness();
+        harness.arm({
+            from: { ...BLENDABLE_FROM, profile: profile({ outroSlope: -3 }) },
+            to: withIntro({ leadIn: 2 }),
+        });
+        harness.session.handleActiveDeckPlaying('local:next-song');
+
+        vi.advanceTimersByTime(9_000);
+
+        // A deck left shelved would come back thin the next time it is used - the same failure
+        // mode the trim reset exists for, and now in three places rather than one.
+        for (const deck of ['A', 'B'] as const) {
+            for (const band of harness.chains[deck].toneParams) expect(finalTarget(band)).toBe(0);
+        }
+    });
+
+    it('blends a pair the record already runs together, instead of doing nothing', () => {
+        // Both ends at full level off one album used to take a six-millisecond splice, on the
+        // grounds that the record already joins them. It does - and on a continuous album that was
+        // two thirds of the song changes, so switching blending on produced no audible blending.
+        const harness = createHarness();
+        // A two second blend starts at 98s rather than the harness default's 95s.
+        harness.arm({
+            time: 98,
+            from: { ...BLENDABLE_FROM, profile: profile({ endsHot: true }) },
+            // 0.3s, measured off a real master: less than a beat, so not enough to place a cut in.
+            to: { ...BLENDABLE_TO, profile: profile({ startsHot: true, leadIn: 0.3 }) },
+        });
+
+        harness.session.handleActiveDeckPlaying('local:next-song');
+
+        const blend = lastCurve(harness.chains.A.fadeNode);
+        expect(blend?.duration).toBeGreaterThanOrEqual(AUTOMIX_MIN_OVERLAP_SEC);
+        // And it is a real overlap, so the low end is handed over rather than stacked.
+        expect(harness.chains.A.toneParams[0].events.length).toBeGreaterThan(0);
+    });
+
+    it('cuts rather than fades into a track that starts at full level', () => {
+        const harness = createHarness();
+        const plan = harness.arm({
+            time: 99,
+            from: { ...BLENDABLE_FROM, profile: profile({ bpm: 120 }) },
+            // A beat of leading silence: at 120 BPM that is the half second the cut needs to be
+            // placeable. Without it the chooser keeps a short overlap instead.
+            to: { ...BLENDABLE_TO, profile: profile({ startsHot: true, leadIn: 0.8 }) },
+        });
+        expect(plan?.style).toBe('beatCut');
+
+        harness.session.handleActiveDeckPlaying('local:next-song');
+
+        expect(lastCurve(harness.chains.A.fadeNode)?.duration).toBeCloseTo(0.04, 4);
+    });
+
+    it('leaves an unanalysed pair on the plain crossfade it always had', () => {
+        const harness = createHarness();
+        const plan = harness.arm();
+

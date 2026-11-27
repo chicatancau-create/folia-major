@@ -1,0 +1,94 @@
+      await appDatabase.local_cover_assets.put(descriptor);
+      migrated += 1;
+    } catch (error) {
+      if (signal.aborted) throw error;
+      failedIds.add(record.id);
+      console.warn(`[LocalCoverAsset] Legacy asset migration will retry later: ${record.id}`, error);
+    }
+  }
+  return { attempted: legacyAssets.length, migrated };
+};
+
+const migrateLegacySongRecords = async (
+  failedIds: Set<string>,
+  signal: AbortSignal,
+): Promise<LegacyMigrationBatchResult> => {
+  const legacySongs = await appDatabase.local_music
+    .filter(song => isBlob((song as LegacyLocalSongRecord).embeddedCover) && !failedIds.has(song.id))
+    .limit(MIGRATION_BATCH_SIZE)
+    .toArray() as LegacyLocalSongRecord[];
+  let migrated = 0;
+  for (const legacySong of legacySongs) {
+    try {
+      throwIfMigrationAborted(signal);
+      const blob = normalizeLocalCoverBlob(legacySong.embeddedCover!);
+      if (!blob) throw new Error('Invalid legacy song cover');
+      let assetId = legacySong.localCoverAssetId;
+      if (!isValidLocalCoverAssetId(assetId)) {
+        const hashed = await hashLocalCoverBlobAsync(blob);
+        if (!hashed) throw new Error('SHA-256 is unavailable');
+        assetId = hashed.coverAssetId;
+      }
+      const result = await writeLegacyBinary(assetId, blob, signal);
+      const descriptor = toDescriptor(assetId, result);
+      if (!descriptor) throw new Error('Local cover binary storage is unavailable');
+      const { embeddedCover: _legacyBlob, ...lightweightSong } = legacySong;
+      await appDatabase.transaction('rw', [appDatabase.local_music, appDatabase.local_cover_assets], async () => {
+        await appDatabase.local_cover_assets.put(descriptor);
+        await appDatabase.local_music.put({
+          ...lightweightSong,
+          localCoverAssetId: assetId,
+          localCoverSource: lightweightSong.localCoverSource || 'embedded',
+          localCoverNeedsAssetMigration: undefined,
+        });
+      });
+      migrated += 1;
+    } catch (error) {
+      if (signal.aborted) throw error;
+      failedIds.add(legacySong.id);
+      console.warn(`[LocalCoverAsset] Legacy song migration will retry later: ${legacySong.id}`, error);
+    }
+  }
+  return { attempted: legacySongs.length, migrated };
+};
+
+// Migrates bounded batches and leaves every failed Blob untouched for the next startup.
+export const migrateLegacyLocalCoverAssetsInBackground = (): Promise<void> => {
+  if (migrationPromise) return migrationPromise;
+  const controller = new AbortController();
+  migrationAbortController = controller;
+  const run = (async () => {
+    const failedAssetIds = new Set<string>();
+    const failedSongIds = new Set<string>();
+    let totalMigrated = 0;
+    while (true) {
+      throwIfMigrationAborted(controller.signal);
+      const [assets, songs] = await Promise.all([
+        migrateLegacyAssetRecords(failedAssetIds, controller.signal),
+        migrateLegacySongRecords(failedSongIds, controller.signal),
+      ]);
+      totalMigrated += assets.migrated + songs.migrated;
+      if (assets.attempted === 0 && songs.attempted === 0) break;
+      await yieldToBrowser();
+    }
+    if (totalMigrated > 0 && !controller.signal.aborted) {
+      window.dispatchEvent(new CustomEvent('folia-local-music-updated'));
+    }
+  })();
+  const tracked = run.catch(error => {
+    if (!controller.signal.aborted) {
+      console.warn('[LocalCoverAsset] Background migration stopped; it will retry on the next startup', error);
+    }
+  }).finally(() => {
+    if (migrationAbortController === controller) migrationAbortController = null;
+    if (migrationPromise === tracked) migrationPromise = null;
+  });
+  migrationPromise = tracked;
+  return tracked;
+};
+
+export const cancelLocalCoverAssetMigration = async (): Promise<void> => {
+  pendingPayloads.clear();
+  migrationAbortController?.abort();
+  await migrationPromise;
+};

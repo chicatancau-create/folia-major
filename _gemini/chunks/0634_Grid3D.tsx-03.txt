@@ -1,0 +1,116 @@
+    const [focusedIndex, setFocusedIndex] = useState(0);
+    const gridRootRef = useRef<HTMLDivElement>(null);
+    const searchInputRef = useRef<HTMLInputElement>(null);
+    const [scanDetailsExpanded, setScanDetailsExpanded] = useState(false);
+
+    const [updateStatus, setUpdateStatus] = useState<any>(null);
+
+    useEffect(() => {
+        if (!window.electron?.getUpdateStatus) {
+            return;
+        }
+
+        let disposed = false;
+
+        window.electron.getUpdateStatus().then((status) => {
+            if (!disposed) {
+                setUpdateStatus(status);
+            }
+        }).catch(() => {
+            if (!disposed) {
+                setUpdateStatus(null);
+            }
+        });
+
+        const unsubscribe = window.electron.onUpdateStatusChanged?.((status) => {
+            setUpdateStatus(status);
+        });
+
+        return () => {
+            disposed = true;
+            unsubscribe?.();
+        };
+    }, []);
+
+    const showUpdateIndicator = Boolean(
+        updateStatus?.updateCheckEnabled &&
+        updateStatus.availableVersion &&
+        !updateStatus.updateSeen
+    );
+
+    // Reset focused index when switching tabs.
+    useEffect(() => {
+        setFocusedIndex(0);
+    }, [homeViewTab]);
+
+    // 选平台、登出都交给账户 controller（选哪一支的规则、登录、切换确认都在 core；登录弹窗与确认框由账户宿主渲染）。
+    const { providers: accountProviders } = useLibraryAccountProviders(account);
+    // Shared by the switcher and the connect panel: switch now when there is nothing to sign in to.
+    const selectProvider = (provider: ProviderAccountSummary) => {
+        void account.selectProvider(provider.providerId);
+    };
+
+    useEffect(() => {
+        setFocusedIndex(0);
+    }, [activeProviderId, activeUser?.id]);
+
+    // Delegate GridView opening to the app-level host so Grid3D remains only the home surface.
+    // If Personal FM is clicked, it plays Personal FM directly instead of opening GridView.
+    const handleSelectCollectionCard = (card: LibraryHomeCard) => {
+        void homeActions.openOnlineCard(card, activeProviderId, collection => onOpenGridView?.(collection));
+    };
+
+    // 首页模型交给 core 的首页 surface 句柄：页签条，以及在线页签的列表（本地与 Navidrome 由各自的视图注册）。
+    useLibraryHomeTabsRegistration({
+        getState: () => ({ active: homeViewTab, tabs: homeTabs }),
+        setTab: tab => {
+            const target = homeTabs.find(candidate => candidate.key === tab);
+            if (!target || target.disabledReason) return false;
+            setHomeViewTab(tab);
+            return true;
+        },
+    });
+    useLibraryHomeListRegistration({
+        enabled: showOnlineList,
+        getState: (): LibraryHomeListState => ({
+            tab: homeViewTab,
+            directoryKey,
+            hiddenScope,
+            sections: [],
+            items: onlineList.items,
+            isLoading: onlineList.isLoading,
+            actions: [],
+            batchSelectionType: null,
+        }),
+        setSection: () => false,
+        runAction: () => false,
+    });
+
+    // Search committed callback
+    const handleSearch = async (e?: React.FormEvent) => {
+        e?.preventDefault();
+        const query = searchQuery.trim();
+        if (!query) return;
+
+        const searchSource = isOnlineTab ? activeProviderId : resolveSearchSource(homeViewTab);
+        const didSearch = await submitSearch({
+            query,
+            sourceTab: searchSource,
+            deps: {
+                localSongs,
+                localLibraryCatalog,
+                t: (key, fallback) => t(key, fallback ?? ''),
+            },
+        });
+
+        if (didSearch) {
+            onSearchCommitted(query, searchSource);
+        }
+    };
+
+    const isSearchingActive = isSearching;
+
+    // Background style mappings
+    const mainBg = isDaylight ? 'bg-white/40' : 'bg-black/20';
+    const inputBg = isDaylight ? 'bg-black/5 focus:bg-black/10' : 'bg-white/5 focus:bg-white/10';
+    const navPillBg = isDaylight ? 'bg-black/5' : 'bg-white/10';

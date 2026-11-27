@@ -1,0 +1,91 @@
+import { createDeckAnalyser, type DeckAnalyser } from './deckAnalyser';
+import {
+    buildBandCurves,
+    buildCrossfadeCurves,
+    dbToGain,
+    type BandBlendRequest,
+    TONE_EDGE_HZ,
+    TONE_MID_HZ,
+} from './signalAnalysis';
+import { STEM_NAMES, type StemName, type TrackStems } from './stems';
+import { OTHER_SWEEP_END, OTHER_SWEEP_HZ } from './stemGesture';
+
+// src/services/automix/crossfadeGraph.ts
+// The Web Audio half of automix: two identical deck chains feeding one mix point, and the ramp
+// that hands loudness from one to the other. No React, no DOM queries.
+
+/** The three filters that give each region of the spectrum its own seam. All flat at rest. */
+export interface AutomixToneStack {
+    /** Low shelf at TONE_EDGE_HZ[0]. Owns the region an overlap goes muddy in. */
+    low: BiquadFilterNode;
+    /** Bell over the middle. Where both tracks stay recognisable; touched only by the tone match. */
+    mid: BiquadFilterNode;
+    /** High shelf at TONE_EDGE_HZ[1]. The outgoing track loses this on its way out. */
+    high: BiquadFilterNode;
+}
+
+/** A short delay the outgoing track can be thrown into so a cut scatters instead of stopping. */
+export interface AutomixThrow {
+    send: GainNode;
+    delay: DelayNode;
+    feedback: GainNode;
+}
+
+export interface AutomixDeckChain {
+    source: MediaElementAudioSourceNode;
+    /** Per-track loudness compensation from the track's own metadata. Owned by the audio bridge. */
+    replayGain: GainNode;
+    /** Balance correction applied to the outgoing deck for the length of one blend. */
+    trim: GainNode;
+    /** Per-band shaping, so a handover is not one gain curve for the whole spectrum. */
+    tone: AutomixToneStack;
+    /** The 0..1 crossfade envelope. The only node a scheduled blend automates end to end. */
+    fade: GainNode;
+    /** The echo throw. Silent unless a transition asks for it. */
+    throw: AutomixThrow;
+    /** Measures this deck ahead of the fade, so it reads the track and not the blend. */
+    analyser: DeckAnalyser;
+    /** The shared mix point. Kept so a stem window can be wired in past this deck's own fade. */
+    output: AudioNode;
+}
+
+/**
+ * Bell width for the middle band.
+ *
+ * Wide - a Q under one spans well over two octaves - because this is not an equaliser correcting a
+ * resonance, it is a tone control asked to lean a whole master slightly one way. A narrow bell
+ * would be audible as a filter rather than as a difference in character.
+ */
+const MID_BELL_Q = 0.8;
+
+/** Longest a scheduled band curve is allowed to still be running once its deck is alone. */
+const TONE_RESET_SEC = 0.12;
+/**
+ * How far past a curve's end its reset is scheduled.
+ *
+ * Two render quanta at 48kHz. The engine's clock only moves in quanta, so a `currentTime` read just
+ * before a curve is inserted can be one behind the one the engine compares against - and the tail
+ * of a curve is not a boundary that forgives being crossed.
+ */
+const CURVE_TAIL_GUARD_SEC = 0.006;
+
+/**
+ * How long the thrown echo takes to repeat, when there is no tempo to derive it from.
+ *
+ * An eighth note at 120, which is the tempo nothing in a library is far from. With a tempo it is
+ * derived instead, because an echo that repeats off the grid is heard as a fault rather than as an
+ * effect.
+ */
+const DEFAULT_THROW_DELAY_SEC = 0.25;
+/** How much of each repeat survives into the next. Four or five audible repeats, then gone. */
+const THROW_FEEDBACK = 0.45;
+/** How much of the outgoing track is fed in at the moment of the throw. */
+const THROW_SEND = 0.6;
+/** How long the send takes to open. Long enough not to click, short enough to be one gesture. */
+const THROW_OPEN_SEC = 0.15;
+
+/**
+ * Wires one deck into the shared mix point.
+ *
+ * Gain is split across three nodes rather than one because three authorities set it on different
+ * timescales - the track's ReplayGain metadata, the blend's balance correction, and the crossfade

@@ -1,0 +1,134 @@
+import type { NowPlayingConnectionStatus, NowPlayingLyricPayload, NowPlayingTrackSnapshot } from '../types';
+
+export const NOW_PLAYING_WS_URL = 'ws://localhost:9863/api/ws/lyric';
+const NOW_PLAYING_RECONNECT_DELAY_MS = 2000;
+
+// Build the now-playing lyric WS URL from a host (e.g. 'localhost:9863'); lets the OBS web page pick the endpoint via a URL param.
+export const buildNowPlayingWsUrl = (host: string): string => `ws://${host}/api/ws/lyric`;
+
+type NowPlayingTrackMessage = {
+    author?: string;
+    title?: string;
+    album?: string;
+    cover?: string;
+    duration?: number;
+    id?: string | number;
+};
+
+type NowPlayingPlayerStateMessage = {
+    hasSong?: boolean;
+    isPaused?: boolean;
+    seekbarCurrentPosition?: number;
+    statePercent?: number;
+};
+
+type NowPlayingLyricMessage = {
+    source?: string;
+    title?: string;
+    author?: string;
+    duration?: number;
+    hasLyric?: boolean;
+    hasTranslatedLyric?: boolean;
+    hasKaraokeLyric?: boolean;
+    lrc?: string;
+    translatedLyric?: string;
+    karaokeLyric?: string;
+};
+
+type NowPlayingWsEnvelope = {
+    event?: string;
+    data?: unknown;
+};
+
+export type NowPlayingProgressUpdate = {
+    progressMs: number;
+    isReplay: boolean;
+    quality: 'precise' | 'coarse';
+};
+
+export type NowPlayingProviderSnapshot = {
+    connectionStatus: NowPlayingConnectionStatus;
+    track: NowPlayingTrackSnapshot | null;
+    lyric: NowPlayingLyricPayload | null;
+    isPaused: boolean;
+    progressMs: number;
+};
+
+const areTracksEqual = (
+    left: NowPlayingTrackSnapshot | null,
+    right: NowPlayingTrackSnapshot | null,
+) => (
+    left?.id === right?.id
+    && left?.title === right?.title
+    && left?.artist === right?.artist
+    && left?.album === right?.album
+    && left?.coverUrl === right?.coverUrl
+    && left?.durationMs === right?.durationMs
+);
+
+const areLyricsEqual = (
+    left: NowPlayingLyricPayload | null,
+    right: NowPlayingLyricPayload | null,
+) => (
+    left?.source === right?.source
+    && left?.title === right?.title
+    && left?.artist === right?.artist
+    && left?.durationMs === right?.durationMs
+    && left?.hasLyric === right?.hasLyric
+    && left?.hasTranslatedLyric === right?.hasTranslatedLyric
+    && left?.hasKaraokeLyric === right?.hasKaraokeLyric
+    && left?.lrc === right?.lrc
+    && left?.translatedLyric === right?.translatedLyric
+    && left?.karaokeLyric === right?.karaokeLyric
+);
+
+const decodeXmlEntities = (value: string): string => {
+    return value
+        .replace(/&quot;/g, '"')
+        .replace(/&apos;/g, "'")
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&amp;/g, '&')
+        .replace(/&#10;|&#x0A;/gi, '\n')
+        .replace(/&#13;|&#x0D;/gi, '\r');
+};
+
+const extractQrcLyricContent = (value: string): string => {
+    const trimmed = value.trim();
+    if (!trimmed.startsWith('<?xml') && !trimmed.includes('<Lyric_')) {
+        return value;
+    }
+
+    const contentMatch = trimmed.match(/LyricContent="([\s\S]*?)"\s*\/?>/i);
+    if (!contentMatch?.[1]) {
+        return value;
+    }
+
+    return decodeXmlEntities(contentMatch[1]).replace(/\r\n/g, '\n');
+};
+
+type NowPlayingProviderCallbacks = {
+    debug?: boolean;
+    onConnectionStatusChange?: (status: NowPlayingConnectionStatus) => void;
+    onTrack?: (track: NowPlayingTrackSnapshot | null) => void;
+    onLyric?: (lyric: NowPlayingLyricPayload | null) => void;
+    onPauseState?: (isPaused: boolean) => void;
+    onProgress?: (update: NowPlayingProgressUpdate) => void;
+};
+
+const clampProgressMs = (value: unknown): number => {
+    const numericValue = typeof value === 'number' ? value : Number(value);
+    if (!Number.isFinite(numericValue)) {
+        return 0;
+    }
+
+    return Math.max(0, Math.floor(numericValue));
+};
+
+const normalizeDurationMs = (value: unknown): number => {
+    const numericValue = typeof value === 'number' ? value : Number(value);
+    if (!Number.isFinite(numericValue)) {
+        return 0;
+    }
+
+    const safeValue = Math.max(0, numericValue);

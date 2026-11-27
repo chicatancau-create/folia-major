@@ -1,0 +1,75 @@
+const failed = (reason: PlaybackFailureReason): OnlineAudioSourceResult => ({ kind: 'failed', failure: { reason, stage: 'resolve-url' } });
+const message = () => useStatusMessageStore.getState().message as StatusMessage | null;
+// App 持有的播放代次在多次“渲染”之间是同一个 ref。
+const playbackGenerationRef = { current: 0 };
+// react 被 mock 成不跑 effect：需要 Stage 接管订阅的用例显式执行这次登记的 effect；清理函数在 afterEach 里调用，订阅不漏到下一个用例。
+const effectCleanups: Array<() => void> = [];
+const runEffects = () => {
+    for (const [effect] of vi.mocked(useEffect).mock.calls) {
+        const cleanup = (effect as () => unknown)();
+        if (typeof cleanup === 'function') effectCleanups.push(cleanup as () => void);
+    }
+};
+const deferred = <T,>() => {
+    let resolve!: (value: T) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+};
+
+beforeEach(() => {
+    vi.clearAllMocks();
+    stateSetters.length = 0;
+    hookRefs.list.length = 0;
+    loader.mockReset();
+    vi.mocked(isSongUnavailable).mockReset().mockImplementation(() => false);
+    vi.mocked(getSongReplacement).mockReset().mockImplementation(async () => null);
+    vi.mocked(loadOnlineLyricsState).mockReset().mockImplementation(async () => null);
+    vi.mocked(getCachedSongCoverUrl).mockReset().mockImplementation(async () => null);
+    playbackGenerationRef.current = 0;
+    vi.stubGlobal('window', { setTimeout: vi.fn(() => 1), setInterval: vi.fn(() => 2), clearTimeout: vi.fn(), clearInterval: vi.fn() });
+    usePlaybackStore.setState({ activePlaybackContext: 'main', currentSong: songs[0], playQueue: songs,
+        playerState: PlayerState.PLAYING, isFmMode: false, audioSrc: 'https://cdn.example/1.mp3' });
+    useStatusMessageStore.setState({ message: null });
+});
+afterEach(() => {
+    effectCleanups.splice(0).forEach(cleanup => cleanup());
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+});
+
+function controller({ mainPlaybackSnapshotRef = { current: null } }: { mainPlaybackSnapshotRef?: { current: unknown } } = {}) {
+    hookRefs.index = 0;
+    const pause = vi.fn();
+    const shouldAutoPlayRef = { current: true };
+    const currentSongRef = { current: getPlaybackSongKey(songs[0]) as string | number | null };
+    const playbackAutoSkipCountRef = { current: 0 };
+    const blobUrlRef = { current: null as string | null };
+    const persistLastPlaybackCache = vi.fn(async () => undefined);
+    const setLyrics = vi.fn();
+    const result = usePlaybackQueueController({
+        localSongs: [], localLibraryCatalog: {}, isNowPlayingStageActive: false, shouldNavigateToPlayerOnTrackChange: true,
+        audioRef: { current: { pause } }, shouldAutoPlayRef, currentSongRef, playbackGenerationRef, playbackAutoSkipCountRef,
+        blobUrlRef, pendingResumeTimeRef: { current: null },
+        lastAudioRecoverySourceRef: { current: null }, currentOnlineAudioUrlFetchedAtRef: { current: null },
+        mainPlaybackSnapshotRef,
+        setIsLyricsLoading: vi.fn(), setLyrics, persistLastPlaybackCache,
+        navigateToPlaybackView: vi.fn(), restoreCachedThemeForSong: vi.fn(async () => undefined),
+        interruptStagePlaybackForMainTransition: vi.fn(),
+    } as never);
+    const setPendingUnavailableReplacement = stateSetters.at(-1)!;
+    return {
+        ...result, pause, shouldAutoPlayRef, currentSongRef, playbackAutoSkipCountRef, blobUrlRef,
+        persistLastPlaybackCache, setLyrics, setPendingUnavailableReplacement,
+    };
+}
+
+describe('online playback stop conditions', () => {
+    it.each([
+        ['not-signed-in', 'status.songLoginRequired'],
+        ['session-expired', 'status.loginExpired'],
+        ['membership-required', 'status.songMembershipRequired'],
+        ['purchase-required', 'status.songPurchaseRequired'],
+        ['entitlement-required', 'status.songEntitlementRequired'],
+        ['preview-only', 'status.songPreviewOnly'],
+        ['region-restricted', 'status.songRegionRestricted'],

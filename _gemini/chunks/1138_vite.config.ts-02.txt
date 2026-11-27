@@ -1,0 +1,100 @@
+          res.statusCode = response.status;
+          res.statusMessage = response.statusText;
+          const contentType = response.headers.get('content-type');
+          if (contentType) {
+            res.setHeader('Content-Type', contentType);
+          }
+
+          const buffer = Buffer.from(await response.arrayBuffer());
+          res.end(buffer);
+        } catch (error) {
+          console.error('Vite lyric proxy request failed:', error);
+          sendLyricProxyJson(res, 500, { error: 'Proxy request failed', details: String(error) });
+        }
+      });
+    },
+  };
+}
+
+export default async function viteConfig(_config: ConfigEnv): Promise<UserConfig> {
+  let commitHash = '';
+  if (process.env.VERCEL_GIT_COMMIT_SHA) {
+    commitHash = process.env.VERCEL_GIT_COMMIT_SHA.substring(0, 7);
+  } else {
+    try {
+      commitHash = execSync('git rev-parse --short HEAD').toString().trim();
+    } catch (e) {
+      console.warn('Could not get commit hash:', e);
+      commitHash = 'unknown, probably dev version';
+    }
+  }
+
+  let gitBranch = '';
+  if (process.env.VERCEL_GIT_COMMIT_REF) {
+    gitBranch = process.env.VERCEL_GIT_COMMIT_REF;
+  } else {
+    try {
+      gitBranch = execSync('git rev-parse --abbrev-ref HEAD').toString().trim();
+    } catch (e) {
+      console.warn('Could not get git branch:', e);
+      gitBranch = 'unknown';
+    }
+  }
+
+  let commitSuffix = '';
+  const canResolveCommitName = /^[0-9a-f]{7,40}$/i.test(commitHash) && !/^0+$/.test(commitHash);
+  if (canResolveCommitName) {
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 2000);
+      const res = await fetch(`https://namoe.izuna.top/api/namoe?hash=${commitHash}`, {
+        signal: controller.signal
+      });
+      clearTimeout(timeout);
+
+      if (res.ok) {
+        const data = await res.json() as { name?: string };
+        if (data?.name) {
+          commitSuffix = `/${data.name}`;
+        }
+      }
+    } catch (e) {
+      // Ignore errors during fetch to prevent build failure
+    }
+  }
+  if (process.env.REQUIRE_COMMIT_NAME === 'true' && canResolveCommitName && !commitSuffix) {
+    throw new Error(`Could not resolve the commit name for ${commitHash}`);
+  }
+
+  // 请求 AMLL 官方 API 时 UA 里的构建身份，见 dev/build/buildIdentity.mjs
+  const buildRepo = resolveBuildRepo(process.env, () => execSync('git remote get-url origin', { stdio: ['ignore', 'pipe', 'ignore'] }).toString());
+  const buildCommit = normalizeBuildCommit(commitHash);
+  // 官方 / 自部署 / 非官方：设置里的版本号、扫码诊断报告和反馈入口都会读它
+  const buildKind = resolveBuildKind(process.env);
+
+  const appVersionLabel = process.env.APP_VERSION_LABEL?.trim() || 'Realeco';
+  const appReleaseChannel = process.env.APP_RELEASE_CHANNEL?.trim().toLowerCase() || 'realeco';
+  const dockerStackVersion = process.env.DOCKER_STACK_VERSION?.trim() || '';
+
+  // The /__folia_cover/ route (public/folia-cover-sw.js) runs inside the PWA worker instead of as a
+  // worker of its own: a scope holds one registration, so a second script at '/' replaced sw.js and
+  // left the precache with nothing to serve it offline. The query is the file's content hash: an edit
+  // to it alone still changes sw.js, and the new copy is not taken from the HTTP cache (imported
+  // scripts go through it under the default updateViaCache).
+  const localCoverWorkerImport = `folia-cover-sw.js?v=${createHash('sha256')
+    .update(fs.readFileSync(path.resolve(__dirname, 'public/folia-cover-sw.js')))
+    .digest('hex')
+    .slice(0, 12)}`;
+
+  return {
+    base: process.env.ELECTRON === 'true' ? './' : '/',
+    worker: {
+      format: 'es'
+    },
+    optimizeDeps: {
+      // Only metadataParser.worker.ts imports music-metadata, and the startup dep scan does not
+      // follow worker entries. Left out, the first local import discovers it at runtime, Vite
+      // re-optimizes, and every open page is force-reloaded ("optimized dependencies changed").
+      include: ['music-metadata'],
+    },
+    build: {

@@ -1,0 +1,78 @@
+        mainPlaybackSnapshotRef.current = {
+            currentSong: fm[0], lyrics: null, cachedCoverUrl: null, audioSrc: 'https://cdn.example/f1.mp3', playQueue: fm,
+            isFmMode: false, playerState: PlayerState.PLAYING, currentTime: 12, duration: 200, currentLineIndex: -1,
+        };
+        usePlaybackStore.setState({ activePlaybackContext: 'stage', isFmMode: false });
+        expect(mainPlaybackSnapshotRef.current).toMatchObject({ isFmMode: true, currentSong: fm[0] });
+
+        load.resolve(failed('network'));
+        await pending;
+        // The superseded request no longer puts its FM state back into the live (Stage) store.
+        expect(usePlaybackStore.getState().isFmMode).toBe(false);
+        expect(queue.pause).not.toHaveBeenCalled();
+    });
+});
+
+describe('skipAfterPlaybackFailure', () => {
+    it('shows a retry for a mid-playback network failure instead of counting down', () => {
+        const retry = vi.fn();
+        const queue = controller();
+        queue.skipAfterPlaybackFailure({ reason: 'network', stage: 'media-element' }, {
+            failedSongKey: getPlaybackSongKey(songs[0]), retry,
+        });
+        expect(window.setTimeout).not.toHaveBeenCalled();
+        expect(queue.pause).toHaveBeenCalledOnce();
+        expect(usePlaybackStore.getState().playerState).toBe(PlayerState.PAUSED);
+        expect(message()).toMatchObject({ text: 'status.songNetworkFailed', actionLabel: 'ui.retry', persistent: true });
+        message()?.onAction?.();
+        expect(retry).toHaveBeenCalledOnce();
+        expect(message()).toBeNull();
+    });
+
+    it('replays the current song when no retry is supplied', async () => {
+        loader.mockResolvedValue(failed('unknown'));
+        const queue = controller();
+        queue.skipAfterPlaybackFailure({ reason: 'unknown', stage: 'media-element' });
+        message()?.onAction?.();
+        await vi.waitFor(() => expect(loader).toHaveBeenCalledOnce());
+        expect(loader.mock.calls[0][0]).toBe(songs[0]);
+    });
+
+    it('skips along the queue as it is when the button is pressed, not as it was when the failure showed', async () => {
+        const extra = makeSong('9');
+        loader.mockResolvedValue(failed('unknown'));
+        const queue = controller();
+        queue.skipAfterPlaybackFailure({ reason: 'network', stage: 'media-element' }, {
+            failedSongKey: getPlaybackSongKey(songs[0]),
+        });
+        const shown = message()!;
+        const edited = [songs[0], extra, songs[1], songs[2]];
+        usePlaybackStore.setState({ playQueue: edited });
+        controller(); // the store change re-renders the hook
+
+        shown.onCancel?.();
+        await vi.waitFor(() => expect(loader).toHaveBeenCalledOnce());
+        expect(loader.mock.calls[0][0]).toBe(extra);
+        expect(usePlaybackStore.getState().playQueue).toBe(edited);
+    });
+
+    it('replays the failed song against the latest queue so queue edits survive the retry', async () => {
+        const extra = makeSong('9');
+        loader.mockResolvedValue({ kind: 'ok', audioSrc: 'https://cdn.example/1-fresh.mp3' });
+        const queue = controller();
+        queue.skipAfterPlaybackFailure({ reason: 'unknown', stage: 'media-element' }, {
+            failedSongKey: getPlaybackSongKey(songs[0]),
+        });
+        const shown = message()!;
+        const edited = [songs[0], extra];
+        usePlaybackStore.setState({ playQueue: edited });
+        const rerendered = controller();
+
+        shown.onAction?.();
+        await vi.waitFor(() => expect(rerendered.persistLastPlaybackCache).toHaveBeenCalledOnce());
+        expect(loader.mock.calls[0][0]).toBe(songs[0]);
+        expect(usePlaybackStore.getState().playQueue).toEqual(edited);
+        expect(rerendered.persistLastPlaybackCache).toHaveBeenCalledWith(expect.objectContaining({ id: '1' }), edited);
+        expect(queue.persistLastPlaybackCache).not.toHaveBeenCalled();
+    });
+

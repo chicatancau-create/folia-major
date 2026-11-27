@@ -1,0 +1,99 @@
+    const segments = getWordSegments(line);
+    if (!segments) {
+        return fallbackUnits;
+    }
+
+    return mapSegmentsToWords(segments, line.words) ?? fallbackUnits;
+};
+
+// Attaches punctuation-like layout units to the previous unit before a visualizer splits rows/chunks.
+// This prevents source fragments such as `It`, `’`, `s` from being placed in separate visual layers.
+export const applyStickyPunctuationLayoutUnits = (units: LyricLayoutUnit[]): LyricLayoutUnit[] => {
+    const merged: LyricLayoutUnit[] = [];
+
+    for (let index = 0; index < units.length; index += 1) {
+        const current = units[index];
+        const previous = merged[merged.length - 1];
+        if (!previous) {
+            merged.push(cloneUnit(current));
+            continue;
+        }
+
+        const next = units[index + 1];
+        if (
+            isApostropheOnlyUnit(current)
+            && next
+            && canAttachToPrevious(previous.text)
+            && isContractionSuffixUnit(next)
+        ) {
+            appendUnitToStickyUnit(previous, current);
+            appendUnitToStickyUnit(previous, next);
+            index += 1;
+            continue;
+        }
+
+        if (isDirectContractionUnit(current) && canAttachToPrevious(previous.text)) {
+            appendUnitToStickyUnit(previous, current);
+            continue;
+        }
+
+        if (isContractionSuffixUnit(current) && endsWithApostrophe(previous.text)) {
+            appendUnitToStickyUnit(previous, current);
+            continue;
+        }
+
+        if (isStickyTrailingPunctuationUnit(current) && canAttachToPrevious(previous.text)) {
+            appendUnitToStickyUnit(previous, current);
+            continue;
+        }
+
+        merged.push(cloneUnit(current));
+    }
+
+    return merged.map(unit => (
+        hasAttachedTrailingPunctuation(unit) || hasInlineContraction(unit)
+            ? { ...unit, isSticky: true }
+            : unit
+    ));
+};
+
+// Main post-parser entry point for visualizer layout preparation.
+// Order is intentional: semantic grouping first, sticky punctuation second.
+//
+// Examples:
+//
+//   buildPostLyricLayoutUnits(line, { semantic: false, sticky: false })
+//   -> one layout unit per parser word
+//
+//   buildPostLyricLayoutUnits(line, { semantic: true, sticky: false })
+//   -> CJK semantic units only
+//
+//   buildPostLyricLayoutUnits(line, { semantic: true, sticky: true })
+//   -> CJK semantic units, then punctuation/contraction attachment
+export const buildPostLyricLayoutUnits = (
+    line: SegmentableLine,
+    options: BuildPostLyricLayoutUnitsOptions = {}
+): LyricLayoutUnit[] => {
+    const rawUnits = options.semantic
+        ? buildCjkSemanticLayoutUnits(line)
+        : createSingleWordLayoutUnits(line.words);
+
+    return options.sticky
+        ? applyStickyPunctuationLayoutUnits(rawUnits)
+        : rawUnits;
+};
+
+// Converts layout units into the words a renderer should actually draw.
+// Sticky non-semantic units become one rendered Word, e.g. It + ’ + s -> It’s.
+// Semantic CJK units return their original words so per-character timing remains available.
+export const buildDisplayWordsFromLayoutUnits = (units: LyricLayoutUnit[]): Word[] => units.flatMap(unit => {
+    if (!unit.isSticky || unit.isSemantic) {
+        return unit.words;
+    }
+
+    return [{
+        text: unit.text,
+        startTime: unit.startTime,
+        endTime: unit.endTime,
+    }];
+});

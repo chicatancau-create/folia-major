@@ -1,0 +1,94 @@
+            setDrag({ from: session.from, to });
+        }
+        placeGhost(session, rect);
+        // 指针停在边缘不动时也要继续滚；滚到头了就停，等下一次移动再续上。
+        if (scrolled) schedule();
+    };
+
+    const schedule = () => {
+        const session = sessionRef.current;
+        if (!session || !session.active || session.frame !== null) return;
+        session.frame = requestAnimationFrame(step);
+    };
+
+    /** 结束这次拖拽：commit 时复核队列后交给 onDrop，否则只撤掉。 */
+    const finish = useCallback((commit: boolean) => {
+        const session = sessionRef.current;
+        if (!session) return;
+        sessionRef.current = null;
+        session.detach();
+        if (session.frame !== null) cancelAnimationFrame(session.frame);
+        try {
+            if (session.target.hasPointerCapture(session.pointerId)) session.target.releasePointerCapture(session.pointerId);
+        } catch {
+            // 元素已经不在文档里：捕获早就没了。
+        }
+        if (!session.active) return;
+        setDrag(null);
+        const { keyAt: readKey, onDrop: drop, rowCount: count } = latest.current;
+        if (!commit || session.from === session.to || session.to >= count) return;
+        if (readKey(session.from) !== session.songKey) return;
+        drop(session.from, session.to);
+    }, []);
+
+    /** 手柄上按下指针（只认主键 / 主指针）。 */
+    const beginDrag = useCallback((index: number, event: ReactPointerEvent<HTMLElement>) => {
+        if (event.button !== 0 || !event.isPrimary || sessionRef.current) return;
+        const target = captureRef.current;
+        const songKey = latest.current.keyAt(index);
+        const row = event.currentTarget.closest<HTMLElement>('[data-queue-index]');
+        if (!target || songKey === null || !row) return;
+        // 不让按下变成选字或把焦点挪到别处。
+        event.preventDefault();
+        try {
+            target.setPointerCapture(event.pointerId);
+        } catch {
+            return;
+        }
+
+        const handleMove = (moveEvent: PointerEvent) => {
+            const session = sessionRef.current;
+            if (!session || moveEvent.pointerId !== session.pointerId) return;
+            // 主键已经不在按着：pointerup 丢了，撤掉这次拖拽（不提交）。
+            if ((moveEvent.buttons & 1) === 0) {
+                finish(false);
+                return;
+            }
+            session.clientY = moveEvent.clientY;
+            if (!session.active) {
+                const distance = Math.hypot(moveEvent.clientX - session.startX, moveEvent.clientY - session.startY);
+                if (distance <= QUEUE_DRAG_THRESHOLD_PX) return;
+                session.active = true;
+                setDrag({ from: session.from, to: session.from });
+            }
+            schedule();
+        };
+        const handleUp = (upEvent: PointerEvent) => {
+            if (upEvent.pointerId === sessionRef.current?.pointerId) finish(true);
+        };
+        const handleCancel = (cancelEvent: PointerEvent) => {
+            if (cancelEvent.pointerId === sessionRef.current?.pointerId) finish(false);
+        };
+        // 拖拽中用滚轮滚列表：落点跟着变。
+        const scrollElement = latest.current.getScrollElement();
+        const scrollRect = scrollElement?.getBoundingClientRect();
+        const handleScroll = () => schedule();
+
+        target.addEventListener('pointermove', handleMove);
+        target.addEventListener('pointerup', handleUp);
+        target.addEventListener('pointercancel', handleCancel);
+        target.addEventListener('lostpointercapture', handleCancel);
+        scrollElement?.addEventListener('scroll', handleScroll, { passive: true });
+
+        sessionRef.current = {
+            pointerId: event.pointerId,
+            from: index,
+            to: index,
+            songKey,
+            startX: event.clientX,
+            startY: event.clientY,
+            clientY: event.clientY,
+            grabOffset: event.clientY - row.getBoundingClientRect().top,
+            suppressedEdge: scrollRect
+                ? autoScrollEdgeAt({ pointerY: event.clientY, top: scrollRect.top, bottom: scrollRect.bottom })
+                : null,

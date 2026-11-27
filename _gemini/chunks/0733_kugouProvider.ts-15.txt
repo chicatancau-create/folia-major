@@ -1,0 +1,64 @@
+        },
+        async createQr(key) {
+            const response = await requestKugou('login_qr_create', { key, qrimg: true });
+            const data = dataOf(response);
+            return String(valueOf(data, 'base64', 'qrimg', 'qrcode', 'url') || '');
+        },
+        async checkQr(key) {
+            const response = await requestKugou('login_qr_check', { key, qrcode: key });
+            const data = dataOf(response);
+            const status = Number(valueOf(data, 'status', 'code') ?? valueOf(response, 'status', 'code'));
+            if (status === 0) return { state: 'expired' };
+            if (status === 1) return { state: 'waiting' };
+            if (status === 2 || status === 3) return { state: 'scanned' };
+            if (status === 4 || data?.token) return { state: 'confirmed' };
+            return { state: 'error', message: String(valueOf(data, 'message', 'msg', 'error') || '') };
+        },
+    },
+    library: {
+        async getUserPlaylists(userId, limit, offset) {
+            const requestLimit = Math.min(Math.max(1, limit), KUGOU_MAX_PAGE_SIZE);
+            const response = await requestKugou('user_playlist', { userid: String(userId), page: Math.floor(offset / requestLimit) + 1, pagesize: requestLimit });
+            const rawItems = listOf(response);
+            const playlistItems = rawItems
+                .filter(item => getKugouUserCollectionType(item) === 'playlist')
+                .map(item => ({ raw: item, collection: normalizeCollection(item, 'playlist', isKugouOwnedPlaylist(item)) }))
+                .filter(({ collection }) => collection.id !== '');
+            const items = await Promise.all(playlistItems.map(async ({ raw, collection }) => {
+                if (collection.coverUrl || !isKugouOwnedPlaylist(raw)) return collection;
+                const fallbackCover = await getKugouPlaylistFallbackCover(raw).catch(() => undefined);
+                return fallbackCover ? { ...collection, coverUrl: fallbackCover } : collection;
+            }));
+            return pageOfWithRawItemCount(items, response, requestLimit, offset, rawItems.length);
+        },
+        async getUserAlbums(userId, limit, offset) {
+            const requestLimit = Math.min(Math.max(1, limit), KUGOU_MAX_PAGE_SIZE);
+            const response = await requestKugou('user_playlist', { userid: String(userId), page: Math.floor(offset / requestLimit) + 1, pagesize: requestLimit });
+            const rawItems = listOf(response);
+            const items = rawItems
+                .filter(item => getKugouUserCollectionType(item) === 'album')
+                .map(item => normalizeCollection(item, 'album'))
+                .filter(collection => collection.id !== '');
+            return pageOfWithRawItemCount(items, response, requestLimit, offset, rawItems.length);
+        },
+        async getLikedSongIds(userId) {
+            const songs = await getKugouLikedPlaylistTracks(userId);
+            return songs.map(song => song.id).filter(Boolean);
+        },
+        async getLikedSongs(userId) {
+            return getKugouLikedPlaylistTracks(userId);
+        },
+    },
+    catalog: {
+        canResolveSongCatalogRefs: song => Boolean(getKugouCatalogLookupId(song)),
+        resolveSongCatalogRefs: resolveKugouSongCatalogRefs,
+        async getPlaylistTracks(id, limit, offset, collection) {
+            const recommendationPage = await getKugouRecommendationPage(collection, limit, offset);
+            if (recommendationPage) return recommendationPage;
+
+            const requestLimit = Math.min(Math.max(1, limit), KUGOU_MAX_PAGE_SIZE);
+            const response = await requestKugou('playlist_track_all', { id: String(id), pagesize: requestLimit, page: Math.floor(offset / requestLimit) + 1 });
+            return pageOf(listOf(response).map(normalizeKugouSong), response, requestLimit, offset);
+        },
+        async getCloudTracks(limit, offset) {
+            const requestLimit = Math.min(Math.max(1, limit), KUGOU_MAX_PAGE_SIZE);

@@ -1,0 +1,52 @@
+    it.each<[string, (call: WireCall) => WireReply, boolean, Expected, PlaybackFailureReason]>([
+        ['status 7 with a session', checkRight({ code: 200, data: { status: 7 } }), true,
+            { code: 'entitlement-required' }, 'entitlement-required'],
+        ['status 7 without a session', checkRight({ code: 200, data: { status: 7 } }), false,
+            { code: 'auth-required', details: { auth: 'signed-out' } }, 'not-signed-in'],
+        ['status 3 without audition', checkRight({ code: 200, data: { status: 3 } }), true,
+            { code: 'preview-only' }, 'preview-only'],
+        ['missing status with a session', checkRight({ code: 200, data: {} }), true,
+            { code: 'not-playable' }, 'unknown'],
+        ['missing status without a session', checkRight({ code: 200, data: {} }), false,
+            { code: 'auth-required', details: { auth: 'signed-out' } }, 'not-signed-in'],
+        ['business code 20018', checkRight({ code: 20018 }), true,
+            { code: 'entitlement-required', details: { upstreamCode: 20018 } }, 'entitlement-required'],
+        ['business code 11012', checkRight({ code: 11012 }), true,
+            { code: 'auth-required', details: { auth: 'expired', upstreamCode: 11012 } }, 'session-expired'],
+        ['other business code', checkRight({ code: 500 }), true,
+            { code: 'invalid-response', details: { upstreamCode: 500 } }, 'invalid-response'],
+        ['missing business code', checkRight({ data: { status: 1 } }), true,
+            { code: 'invalid-response', details: { upstreamCode: 'missing' } }, 'invalid-response'],
+        ['HTTP 503', checkRight({ httpStatus: 503, code: 503 }), true,
+            { code: 'network', httpStatus: 503 }, 'service-unavailable'],
+        ['HTTP 429', checkRight({ httpStatus: 429 }), true,
+            { code: 'network', httpStatus: 429 }, 'rate-limited'],
+        ['HTTP 401', checkRight({ httpStatus: 401 }), true,
+            { code: 'auth-required', details: { auth: 'expired' }, httpStatus: 401 }, 'session-expired'],
+        ['empty audioUrl', ({ url }) => url.pathname.endsWith(AUDIO_URL)
+            ? { code: 200, data: { audioUrl: '' } } : { code: 200, data: { status: 1 } }, true,
+            { code: 'invalid-response' }, 'invalid-response'],
+        ['region restriction', checkRight({ code: 407, msg: REGION_MESSAGE }), true,
+            { code: 'region-restricted' }, 'region-restricted'],
+        ['request failure', () => Promise.reject(new Error('socket hang up')), true,
+            { code: 'network' }, 'network'],
+    ])('maps %s from the real package', async (_label, respond, signedIn, expected, reason) => {
+        const source = await requestAudioError(respond, signedIn);
+        const error = toBodianProviderError(source);
+        expectMapped(error, source, expected);
+        expect(classifyPlaybackError(error, { stage: 'resolve-url', providerId: 'bodian' }).reason).toBe(reason);
+    });
+
+    it('maps a request that never answers to timeout after 15 seconds', async () => {
+        vi.useFakeTimers();
+        const { bridge, wire } = createBridge(() => new Promise<never>(() => {}), true);
+        const pending = bridge.request('audio', { id: '228908', quality: 'high' });
+        await vi.advanceTimersByTimeAsync(15_000);
+        const result = await pending;
+        expect(wire.calls).toHaveLength(1);
+        expect(result.ok).toBe(false);
+        const error = toBodianProviderError(result.error);
+        expectMapped(error, result.error, { code: 'timeout' });
+        expect(classifyPlaybackError(error, { stage: 'resolve-url', providerId: 'bodian' }).reason).toBe('timeout');
+    });
+});

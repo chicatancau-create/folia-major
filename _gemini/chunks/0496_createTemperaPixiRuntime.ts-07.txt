@@ -1,0 +1,76 @@
+            return Promise.resolve();
+        }
+
+        return this.songSwap.begin(next, signal);
+    }
+
+    /** The cut itself. Mirrors `setTuning`'s rebuild branch, minus the synchronous teardown. */
+    private commitSongContext(
+        next: TemperaSongContext,
+        staged?: TemperaStagedSong | null,
+    ) {
+        this.options.songSeed = next.seed;
+        this.options.program = next.program;
+        this.options.theme = next.theme;
+        this.options.coverColors = next.coverColors;
+        // Neither of these walks a staged scene: it is deliberately not in the cache yet, so it
+        // survives the removal of the song it is replacing.
+        if (staged) this.retireScenes();
+        else this.clearScenes();
+        if (staged) {
+            staged.scene.container.visible = true;
+            this.sceneContainer.addChild(staged.scene.container);
+            this.sceneCache.adopt(staged.index, staged.scene);
+            // Adopted as the active paragraph so the frame that cuts builds nothing at all.
+            this.activeParagraphIndex = staged.index;
+        }
+        // Before the first resize pass there is nothing sized to redraw; the install pass
+        // will draw both against real dimensions.
+        if (this.lastWidth > 0 && this.lastHeight > 0) {
+            this.drawOverlay(this.lastWidth, this.lastHeight);
+            if (staged) this.creditsLayer.adopt(staged.credits, this.lastWidth, this.lastHeight);
+            else this.drawCredits(this.lastWidth, this.lastHeight);
+        }
+    }
+
+    /** Frees a staged scene and poster that will never be adopted. */
+    private discardStaged(staged: { scene: TemperaSceneView; credits: TemperaCreditsView | null }) {
+        this.destroyScene(staged.scene);
+        if (staged.credits) this.creditsLayer.destroyView(staged.credits);
+    }
+
+    /**
+     * Builds the incoming scene and poster off screen. This is the expensive half of a track
+     * change - the layout fit loop over every grapheme, a `pixi.Text` per glyph, and the poster's
+     * own filters and discs - and it is spent here so the frame that cuts does none of it.
+     */
+    private stageSong(song: TemperaSongContext): TemperaStagedSong | null {
+        const index = findTemperaParagraphIndexAtTime(song.program, this.options.currentTime.get());
+        if (index < 0 || index >= song.program.paragraphs.length) return null;
+        const scene = this.buildScene(song, index);
+        scene.container.visible = false;
+        this.sceneContainer.addChild(scene.container);
+        const credits = this.buildCreditsView(song, scene.palette, this.lastWidth, this.lastHeight);
+        return { scene, index, credits };
+    }
+
+    /**
+     * Applies a tuning change in place. Rebuilding the renderer for one is ruinous: sliders
+     * fire continuously while dragged, and a rebuild re-initialises WebGL, re-decodes every
+     * placed image and re-measures every line. Only settings that change what a scene *is*
+     * drop the cached scenes; the rest are read live or re-applied to the sprites.
+     */
+    setTuning(tuning: TemperaTuning) {
+        if (this.destroyed) return;
+        const previous = this.options.tuning;
+        if (previous === tuning) return;
+        this.options.tuning = tuning;
+        // Compared on the snapped value, not the setting: two nearby slider positions can share
+        // one pool bucket, and re-pointing the surface at the resolution it already has would
+        // reallocate it for nothing. `requiresSceneRebuild` still watches the raw setting, so a
+        // move inside one bucket costs a scene rebuild but not a surface one.
+        const resolution = this.resolveRenderResolution(tuning);
+        if (resolution !== this.renderResolution) {
+            this.renderResolution = resolution;
+            // Pixi can resize the backing surface without recreating the WebGL application or
+            // decoding the shared image pool again. The scene rebuild below refreshes text and

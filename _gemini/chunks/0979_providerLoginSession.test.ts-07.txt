@@ -1,0 +1,81 @@
+        const session = createProviderLoginSession({
+            auth: auth as unknown as LibraryAccountAuthPort,
+            clock: manual.clock,
+            diagnostics: { appVersion: null, userAgent: '' },
+        });
+
+        await session.start('qq').settled;
+
+        expect(info).toHaveBeenCalledWith('[ProviderQrLogin] start', { providerId: 'qq', methodId: undefined, elapsedMs: 0 });
+        info.mockRestore();
+    });
+});
+
+// 失败的记录对每个 provider 都一样完整：错误名、原文、错误类别、HTTP 状态、后端的原始响应都进日志与报告。
+// 后面是要码串行、冷却、轮询的瞬时失败容忍与失败后的自检。
+describe('providerLoginSession · failures, serial requests, cooldown and self-check', () => {
+    const backendError = () => new OnlineProviderError(
+        'network',
+        'QQMusicApi login_qr_check failed: HTTP 502 (upstream unreachable)',
+        'qq',
+        { code: 502, failureStage: 'qr-poll', failureReason: 'network-error' },
+        502,
+    );
+    type Step = 'start' | 'check' | 'state' | 'confirm' | 'cancel';
+    const EVENT: Record<Step, [string, string]> = {
+        start: ['start:error', 'start-error'],
+        check: ['check:error', 'check-error'],
+        state: ['state', 'check-error'],
+        confirm: ['check:error', 'check-error'],
+        cancel: ['cancel:error', ''],
+    };
+
+    beforeEach(() => {
+        manual = createManualClock();
+        log = vi.fn<LibraryAccountLogger>();
+        onConfirmed = vi.fn<ProviderLoginConfirmedHandler>();
+        auth = {
+            resolveQrLoginMethods: vi.fn().mockResolvedValue([]),
+            getProviderCapabilities: vi.fn().mockReturnValue({ auth: true }),
+            createQrLogin: vi.fn().mockResolvedValue({ key: 'qr-key-1', imageUrl: 'qr-1.png' }),
+            checkQrLogin: vi.fn().mockResolvedValue({ state: 'waiting' } satisfies QrLoginState),
+            cancelQrLogin: vi.fn().mockResolvedValue(undefined),
+            getQrTtlMs: vi.fn().mockReturnValue(QR_TTL_MS),
+            getQrLoginDiagnostics: vi.fn().mockResolvedValue(['runtime: test']),
+            canRunQrLoginSelfCheck: vi.fn().mockReturnValue(false),
+            runQrLoginSelfCheck: vi.fn().mockResolvedValue(null),
+        };
+    });
+
+    /** 让某一步失败，返回那一步记下的日志条目与诊断报告。 */
+    const failAt = async (providerId: string, step: Step) => {
+        if (step === 'start') auth.createQrLogin.mockRejectedValueOnce(backendError());
+        if (step === 'check') auth.checkQrLogin.mockRejectedValueOnce(backendError());
+        if (step === 'state') {
+            auth.checkQrLogin.mockResolvedValueOnce({
+                state: 'error',
+                message: 'code 800: QR login failed (stage credential-exchange, reason upstream-rejected)',
+                detail: { code: 800, failureStage: 'credential-exchange', failureReason: 'upstream-rejected', upstreamCode: 1000 },
+            });
+        }
+        if (step === 'confirm') {
+            auth.checkQrLogin.mockResolvedValueOnce({ state: 'confirmed' });
+            onConfirmed.mockRejectedValueOnce(backendError());
+        }
+        if (step === 'cancel') auth.cancelQrLogin.mockRejectedValueOnce(backendError());
+        const session = createSession();
+        await session.start(providerId, 'wechat').settled;
+        if (step === 'cancel') session.stop();
+        else if (step !== 'start') await manual.advance(QR_POLL_INTERVAL_MS);
+        await manual.flush();
+        const [event, failure] = EVENT[step];
+        const entry = log.mock.calls.find(([level, name]) => level === 'warn' && name === event);
+        return { session, entry, failure, report: await session.buildDiagnosticReport() };
+    };
+
+    it.each([
+        ...(['start', 'check', 'state', 'confirm', 'cancel'] as const).map(step => ['qq', step] as const),
+        ...(['start', 'check', 'state', 'confirm', 'cancel'] as const).map(step => ['kugou', step] as const),
+    ])('logs the full %s %s failure and puts it into the report', async (providerId, step) => {
+        const { session, entry, failure, report } = await failAt(providerId, step);
+

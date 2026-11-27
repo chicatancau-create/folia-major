@@ -1,0 +1,61 @@
+import type { Line, LyricData, Word } from '../types';
+import { finalizeParsedLyricLines } from './lyrics/parserCore';
+import type {
+  PlayerCapAllLyricsData,
+  PlayerCapLyricLine,
+  PlayerCapMaybeDetailed,
+  PlayerCapSongInfoData,
+  PlayerCapTextDetailed,
+} from '../types/playerCap';
+
+// Pure mapping from PlayerCap events to Folia shapes (black-box consumption, no side effects, unit-testable).
+// The time basis is chosen by the timeBasis switch; both modes clock on progress×duration (realtime, offset-independent):
+//   - 'play_time' (default): lines/words use play_time (already includes each PlayerCap player's offset tuning).
+//     Since PlayerCap only pushes lyric_update when realtime≈play_time, lines keyed on play_time align naturally
+//     with the progress clock, matching PlayerCap's display timing — no need to recompute offset on the Folia side.
+//   - 'timestamp': lines/words use the raw timestamp (on-beat, ignores PlayerCap offset; can be fine-tuned via Folia's own offset control).
+
+export type PlayerCapTimeBasis = 'timestamp' | 'play_time';
+
+const DEFAULT_TIME_BASIS: PlayerCapTimeBasis = 'play_time';
+const LAST_LINE_FALLBACK_SEC = 5;
+// Matches parserCore attachInterludes' interlude threshold (only gaps >3s get an interlude "……").
+// Word-by-word line content may end before the next line; this constant distinguishes "small gap attached to next line"
+// vs "large gap handed to the interlude" (see buildLine).
+const INTERLUDE_GAP_SEC = 3;
+
+const hasWords = (td: PlayerCapMaybeDetailed): td is PlayerCapTextDetailed =>
+  !!td && Array.isArray((td as PlayerCapTextDetailed).words) && (td as PlayerCapTextDetailed).words.length > 0;
+
+// Content end of a line: for word-by-word lines = last word's endTime; line-level lines have no internal duration,
+// so content end equals their (converged) start. Used for monotonic start convergence.
+function lineContentEnd(line: PlayerCapLyricLine, basis: PlayerCapTimeBasis, start: number): number {
+  const td = line.text_detailed;
+  return hasWords(td) ? td.words.reduce((end, w) => Math.max(end, w[basis] + w.duration), start) : start;
+}
+
+// A single PlayerCap lyric line → Folia Line. Word-by-word lines use the words' timing; line-level lines degrade to one Word for the whole line.
+// startTime/nextStart are computed uniformly by buildLyricLines (already monotonic-start-converged) and passed in; basis selects timestamp or play_time.
+function buildLine(line: PlayerCapLyricLine, basis: PlayerCapTimeBasis, startTime: number, nextStart: number | undefined): Line {
+  const detailed = hasWords(line.text_detailed) ? line.text_detailed : null;
+  let rawEnd: number;
+  if (detailed) {
+    rawEnd = detailed.words.reduce((end, w) => Math.max(end, w[basis] + w.duration), startTime);
+  } else if (nextStart === undefined) {
+    rawEnd = startTime + LAST_LINE_FALLBACK_SEC;
+  } else {
+    // Line-level lines have no internal duration: cap at Folia's native parseLRC reading duration (text.length×0.5+2,
+    // capping only when the gap exceeds both that value and 5s), so long instrumental gaps leave room for
+    // attachInterludes to insert "……", matching native LRC rendering; short gaps are still snapped below to the next line's start.
+    const gap = nextStart - startTime;
+    const readingCap = line.text.length * 0.5 + 2;
+    rawEnd = gap > readingCap && gap > 5 ? startTime + readingCap : nextStart;
+  }
+  // Snap strategy: the last line uses content end; if it overlaps the next line, snap to the next line's start. Word-by-word
+  // content (last word's end) often finishes before the next line — a small gap (≤3s, no interlude) snaps to the next line's
+  // start to avoid the "content sung early then disappears → blank" look under large offsets; a large gap (>3s) keeps the
+  // content end and hands it to attachInterludes to insert an interlude "……".
+  let endTime: number;
+  if (nextStart === undefined) {
+    endTime = rawEnd;
+  } else if (rawEnd >= nextStart || nextStart - rawEnd <= INTERLUDE_GAP_SEC) {

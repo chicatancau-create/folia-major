@@ -1,0 +1,69 @@
+    isHomeFullyHidden: boolean;
+
+    /** The surface that currently owns typed characters, or null when nothing does. */
+    commandFilter: CommandFilterHandle | null;
+    /** True while the palette is standing in as that surface's filter box. */
+    isCommandFilterOpen: boolean;
+    /**
+     * A surface asking the palette to do something, without knowing anything about it: put this
+     * surface's filter box up, take it down, or open the ordinary command list. The counter is
+     * what makes two identical requests in a row both land.
+     */
+    commandPaletteRequest: CommandPaletteRequest;
+
+    /** Written only by useAppNavigation, which owns the history transitions. */
+    setView: (view: AppView) => void;
+    setIsPanelOpen: React.Dispatch<React.SetStateAction<boolean>>;
+    setPanelTab: React.Dispatch<React.SetStateAction<PanelTab>>;
+    setIsHomeFullyHidden: React.Dispatch<React.SetStateAction<boolean>>;
+    /** Returns the unregister function. Registering replaces whoever held it. */
+    registerCommandFilter: (handle: CommandFilterHandle) => () => void;
+    setIsCommandFilterOpen: (isOpen: boolean) => void;
+    requestCommandPalette: (kind: 'filter' | 'dismiss-filter' | 'root') => void;
+    requestCommandPaletteCommand: (commandId: string) => void;
+};
+
+const resolve = <T,>(next: React.SetStateAction<T>, previous: T): T => (
+    typeof next === 'function' ? (next as (prev: T) => T)(previous) : next
+);
+
+export const useAppViewStore = create<AppViewState>((set, get) => ({
+    view: 'home',
+    isPanelOpen: false,
+    panelTab: 'cover',
+    isHomeFullyHidden: false,
+    commandFilter: null,
+    isCommandFilterOpen: false,
+    commandPaletteRequest: { seq: 0, kind: 'filter' },
+
+    setView: (view) => set({ view }),
+    setIsPanelOpen: (next) => set({ isPanelOpen: resolve(next, get().isPanelOpen) }),
+    setPanelTab: (next) => set({ panelTab: resolve(next, get().panelTab) }),
+    setIsHomeFullyHidden: (next) => set({ isHomeFullyHidden: resolve(next, get().isHomeFullyHidden) }),
+    registerCommandFilter: (handle) => {
+        set({ commandFilter: handle });
+        // Grids unmount in either order during a view change, so a late teardown from an owner
+        // that has already been replaced must not clear the new one.
+        return () => {
+            if (get().commandFilter === handle) {
+                set({ commandFilter: null, isCommandFilterOpen: false });
+            }
+        };
+    },
+    setIsCommandFilterOpen: (isOpen) => set({ isCommandFilterOpen: isOpen }),
+    requestCommandPalette: (kind) => set({ commandPaletteRequest: { seq: get().commandPaletteRequest.seq + 1, kind } }),
+    requestCommandPaletteCommand: (commandId) => set({
+        commandPaletteRequest: { seq: get().commandPaletteRequest.seq + 1, kind: 'command', commandId },
+    }),
+}));
+
+// Module-level handles for the assembly layer: these are actions, so they need no subscription.
+// Importing them where they are used keeps App.tsx out of the chain (see setStatusMessage).
+export const setIsPanelOpen: AppViewState['setIsPanelOpen'] = (next) => useAppViewStore.getState().setIsPanelOpen(next);
+export const setPanelTab: AppViewState['setPanelTab'] = (next) => useAppViewStore.getState().setPanelTab(next);
+export const registerCommandFilter: AppViewState['registerCommandFilter'] = (handle) => useAppViewStore.getState().registerCommandFilter(handle);
+export const setIsCommandFilterOpen: AppViewState['setIsCommandFilterOpen'] = (isOpen) => useAppViewStore.getState().setIsCommandFilterOpen(isOpen);
+/** Put this surface's filter box back up — it is already filtered, or a button asked for it. */
+export const openCommandFilter = () => useAppViewStore.getState().requestCommandPalette('filter');
+/** Take it down again, for the clicks that used to dismiss a grid's own box. */
+export const closeCommandFilter = () => useAppViewStore.getState().requestCommandPalette('dismiss-filter');

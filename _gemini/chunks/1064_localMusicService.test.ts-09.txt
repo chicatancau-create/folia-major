@@ -1,0 +1,79 @@
+        vi.mocked(getLocalLibrarySnapshot).mockResolvedValue(createSnapshotWithLegacyOtherLyricKind());
+
+        const importedSongs = await resyncFolder('Music');
+
+        expect(importedSongs).toHaveLength(1);
+        expect(saveLocalSongs).toHaveBeenCalledWith([
+            expect.objectContaining<Partial<LocalSong>>({
+                id: 'local-track-01',
+                filePath: 'Music/Disc 1/Track 01.mp3',
+                hasLocalLyrics: true,
+                localLyricsContent: lyricContent,
+                localLyricsFormat: 'ttml',
+            }),
+        ]);
+    });
+
+    it('deduplicates nested folders before rescanning all imported roots', async () => {
+        const musicHandle = createLibraryHandle('music-root');
+        const otherHandle = createLibraryHandle('other-root');
+        vi.mocked(getDirHandles).mockResolvedValue({
+            Music: musicHandle as unknown as FileSystemDirectoryHandle,
+            Other: otherHandle as unknown as FileSystemDirectoryHandle,
+        });
+        vi.mocked(getLocalSongs).mockResolvedValue([
+            createSong({ id: 'music-track-01', folderName: 'Music/Disc 1', filePath: 'Music/Disc 1/Track 01.mp3' }),
+            createSong({ id: 'music-track-02', folderName: 'Music/Disc 1/Sub', filePath: 'Music/Disc 1/Sub/Track 02.mp3' }),
+            createSong({ id: 'other-track-01', folderName: 'Other/Disc 1', filePath: 'Other/Disc 1/Track 01.mp3' }),
+        ]);
+
+        const importedSongs = await resyncAllFolders();
+
+        expect(importedSongs).toHaveLength(2);
+        expect(saveLocalLibrarySnapshot).toHaveBeenCalledTimes(2);
+        expect(saveLocalLibrarySnapshot).toHaveBeenCalledWith(expect.objectContaining({ rootFolderName: 'Music' }));
+        expect(saveLocalLibrarySnapshot).toHaveBeenCalledWith(expect.objectContaining({ rootFolderName: 'Other' }));
+    });
+
+    it('removes the external cover cache when deleting a local song', async () => {
+        await deleteLocalMusicSong('local-track-01');
+
+        expect(deleteLocalSong).toHaveBeenCalledWith('local-track-01');
+        expect(removeCachedCover).toHaveBeenCalledWith('cover_local_local-track-01');
+    });
+
+    it('removes every external cover cache when deleting a folder tree', async () => {
+        vi.mocked(getLocalSongs).mockResolvedValue([
+            createSong({ id: 'song-1' }),
+            createSong({
+                id: 'song-2',
+                folderName: 'Music/Disc 1/Sub',
+                filePath: 'Music/Disc 1/Sub/Track 02.mp3',
+            }),
+            createSong({
+                id: 'song-3',
+                folderName: 'Other',
+                filePath: 'Other/Track 03.mp3',
+            }),
+        ]);
+
+        await deleteFolderSongs('Music/Disc 1');
+
+        expect(deleteLocalSongs).toHaveBeenCalledWith(['song-1', 'song-2']);
+        expect(removeCachedCover).toHaveBeenCalledTimes(2);
+        expect(removeCachedCover).toHaveBeenCalledWith('cover_local_song-1');
+        expect(removeCachedCover).toHaveBeenCalledWith('cover_local_song-2');
+    });
+
+    it('persists a deleted child as ignored, skips its contents, and restores it after clearing ignore', async () => {
+        let snapshot: LocalLibrarySnapshot | null = null;
+        vi.mocked(getLocalLibrarySnapshot).mockImplementation(async () => snapshot);
+        vi.mocked(saveLocalLibrarySnapshot).mockImplementation(async value => { snapshot = value; });
+        const ignoredChild = new FakeDirectoryHandle('Disc 1', [new FakeFileHandle('Hidden.mp3')]);
+        const traverseChild = vi.spyOn(ignoredChild, 'values');
+        const root = new FakeDirectoryHandle('Music', [ignoredChild]);
+        vi.mocked(getDirHandles).mockResolvedValue({ Music: root as unknown as FileSystemDirectoryHandle });
+
+        await deleteFolderSongs('Music/Disc 1');
+        expect(snapshot!.ignoredFolderPaths).toEqual(['Music/Disc 1']);
+        expect(snapshot!.tree.children[0]).toMatchObject({ ignored: true, files: [], children: [] });

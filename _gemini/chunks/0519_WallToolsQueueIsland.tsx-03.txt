@@ -1,0 +1,89 @@
+            // 不管能不能删都消费掉（只读、当前行也一样），免得落到 bravais 的批量移除。
+            event.preventDefault();
+            if (altKey || shiftKey || locked || isPlayingRow(index)) return;
+            currentHost.removeQueueSong(index);
+            focusRow(Math.min(index, queue.length - 2));
+        }
+    }, [focusRow, isPlayingRow, moveSong]);
+
+    const actions = useMemo<QueueIslandRowActions>(() => ({
+        play: index => {
+            const song = latest.current.playQueue[index];
+            if (song) latest.current.host.playQueueSong(song);
+        },
+        playNext: index => {
+            if (!latest.current.readOnly && !isPlayingRow(index)) latest.current.host.playQueueSongNext(index);
+        },
+        moveToEnd: index => {
+            if (!latest.current.readOnly) latest.current.host.moveQueueSongToEnd(index);
+        },
+        remove: index => {
+            if (!latest.current.readOnly && !isPlayingRow(index)) latest.current.host.removeQueueSong(index);
+        },
+        keyDown: handleRowKeyDown,
+        beginDrag: (index, event) => {
+            if (!latest.current.readOnly) beginDrag(index, event);
+        },
+    }), [beginDrag, handleRowKeyDown, isPlayingRow]);
+
+    const labels = useMemo<QueueIslandRowProps['labels']>(() => ({
+        unavailable: t('status.songUnavailableTag'),
+        playNext: t('queue.playNext'),
+        moveToEnd: t('queue.moveToEnd'),
+        remove: t('queue.remove'),
+        dragHandle: t('wallTools.queueDragHandle'),
+    }), [t]);
+
+    const rowProps = useMemo<QueueIslandRowProps>(
+        () => ({ playQueue, currentSongKey, playingSongKey, readOnly, drag, actions, labels }),
+        [actions, currentSongKey, drag, labels, playQueue, playingSongKey, readOnly],
+    );
+
+    useLayoutEffect(() => {
+        const frame = frameRef.current;
+        if (!frame) return undefined;
+        // 先同步量一次（layout 阶段，绘制前）：打开时的居中滚动用真实高度，而不是测量前按行数算的理想高度
+        // （窗口矮、浮岛被压缩时两者不同，居中会偏）。之后的变化交给 ResizeObserver。
+        const initialHeight = Math.round(frame.clientHeight);
+        setMeasuredListHeight(previous => (previous === initialHeight ? previous : initialHeight));
+        if (typeof ResizeObserver === 'undefined') return undefined;
+        const observer = new ResizeObserver(entries => {
+            const height = Math.round(entries[entries.length - 1].contentRect.height);
+            setMeasuredListHeight(previous => (previous === height ? previous : height));
+        });
+        observer.observe(frame);
+        return () => observer.disconnect();
+    }, []);
+
+    // 打开后、量到列表真实高度之后，等一帧（react-window 拿到自己的元素）再把当前歌曲滚到正中；只做一次。
+    const hasMeasured = measuredListHeight !== null;
+    const centeredRef = useRef(false);
+    useEffect(() => {
+        if (!hasMeasured || centeredRef.current) return undefined;
+        const frame = requestAnimationFrame(() => {
+            centeredRef.current = true;
+            const index = latest.current.currentIndex;
+            if (index >= 0) listRef.current?.scrollToRow({ index, align: 'center', behavior: 'instant' });
+        });
+        return () => cancelAnimationFrame(frame);
+    }, [hasMeasured, listRef]);
+
+    // 切歌：smart 平滑滚动（已经在视口里就不动）；拖拽中跳过。
+    const scrolledKeyRef = useRef(currentSongKey);
+    useEffect(() => {
+        if (scrolledKeyRef.current === currentSongKey) return;
+        scrolledKeyRef.current = currentSongKey;
+        if (currentIndex < 0 || isDragging()) return;
+        listRef.current?.scrollToRow({ index: currentIndex, align: 'smart', behavior: 'smooth' });
+    }, [currentIndex, currentSongKey, isDragging, listRef]);
+
+    // Esc：拖拽中只撤拖拽（捕获阶段，先于头部与面板的监听）。
+    const dragging = drag !== null;
+    useEffect(() => {
+        if (!dragging) return undefined;
+        const handleKeyDown = (event: KeyboardEvent) => {
+            if (event.key !== 'Escape' || event.isComposing || !isDragging()) return;
+            cancelDrag();
+            event.preventDefault();
+        };
+        document.addEventListener('keydown', handleKeyDown, true);

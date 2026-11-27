@@ -1,0 +1,128 @@
+      stagePlayerWebSocketServer = new WebSocketServer({ noServer: true });
+    }
+
+    stagePlayerWebSocketServer.handleUpgrade(req, socket, head, (webSocket) => {
+      stagePlayerWebSockets.add(webSocket);
+      webSocket.on('close', () => {
+        stagePlayerWebSockets.delete(webSocket);
+      });
+      sendStagePlayerWebSocketEvent(webSocket, 'STATUS', buildStagePlayerStatus());
+    });
+  };
+
+  const clearPendingStagePlayerRequests = (pendingRequests, reason, code) => {
+    for (const [requestId, pendingRequest] of pendingRequests.entries()) {
+      clearTimeout(pendingRequest.timer);
+      pendingRequest.reject(new StageApiError(reason, {
+        statusCode: 503,
+        code,
+        details: { requestId },
+      }));
+    }
+    pendingRequests.clear();
+  };
+
+  const ensureStageSessionsDirectory = async () => {
+    await fsp.mkdir(getStageSessionsDirectory(), { recursive: true });
+  };
+
+  const createStageWorkingDirectory = async (sessionId) => {
+    const workingDirectory = getStageSessionDirectory(sessionId);
+    await fsp.mkdir(workingDirectory, { recursive: true });
+    return workingDirectory;
+  };
+
+  const removeStageSessionDirectory = async (workingDirectory) => {
+    if (!workingDirectory) {
+      return;
+    }
+    try {
+      await fsp.rm(workingDirectory, { recursive: true, force: true });
+    } catch (error) {
+      logStage('warn', 'Failed to remove Stage working directory.', {
+        workingDirectory,
+        reason: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
+  const cleanupInactiveStageSessions = async () => {
+    const retainedSessionIds = Array.from(stageSessionAssetIndex.keys()).slice(-STAGE_SESSION_RETENTION_LIMIT);
+    const keepSessionIds = new Set(retainedSessionIds);
+    if (stageActiveSessionId) {
+      keepSessionIds.add(stageActiveSessionId);
+    }
+
+    for (const [sessionId, sessionAssets] of Array.from(stageSessionAssetIndex.entries())) {
+      if (keepSessionIds.has(sessionId)) {
+        continue;
+      }
+
+      stageSessionAssetIndex.delete(sessionId);
+      await removeStageSessionDirectory(sessionAssets.workingDirectory);
+    }
+  };
+
+  const rememberStageSessionAssets = (sessionId, sessionFiles) => {
+    if (!sessionId) {
+      return;
+    }
+
+    if (stageSessionAssetIndex.has(sessionId)) {
+      stageSessionAssetIndex.delete(sessionId);
+    }
+
+    stageSessionAssetIndex.set(sessionId, {
+      audioPath: sessionFiles?.audioPath || null,
+      coverPath: sessionFiles?.coverPath || null,
+      workingDirectory: getStageSessionDirectory(sessionId),
+    });
+  };
+
+  const getStageSessionAssets = (sessionId) => {
+    if (!sessionId) {
+      return null;
+    }
+
+    return stageSessionAssetIndex.get(sessionId) || null;
+  };
+
+  const clearPendingExternalPlayRequests = (reason) => {
+    for (const [requestId, entry] of Array.from(pendingExternalPlayRequests.entries())) {
+      clearTimeout(entry.timer);
+      entry.reject(new StageApiError(reason || 'Stage external play request was canceled.', {
+        statusCode: 503,
+        code: 'STAGE_PLAY_CANCELED',
+        details: { requestId },
+      }));
+      pendingExternalPlayRequests.delete(requestId);
+    }
+  };
+
+  const clearStageStateData = async () => {
+    clearPendingExternalPlayRequests('Stage state was cleared.');
+    stageLyricsSession = null;
+    stageMediaSession = null;
+    stageActiveEntryKind = null;
+    stageActiveSessionId = null;
+    stageActiveSessionFiles = {
+      audioPath: null,
+      coverPath: null,
+    };
+    return buildStageStatus();
+  };
+
+  const clearStageState = async () => {
+    await clearStageStateData();
+    broadcastStageEvent('stage-session-cleared');
+    broadcastStageEvent('stage-session-updated');
+    return buildStageStatus();
+  };
+
+  const loadMusicMetadata = async () => {
+    if (!musicMetadataModulePromise) {
+      musicMetadataModulePromise = import('music-metadata');
+    }
+    return musicMetadataModulePromise;
+  };
+

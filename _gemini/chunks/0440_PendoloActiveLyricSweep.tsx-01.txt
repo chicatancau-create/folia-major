@@ -1,0 +1,96 @@
+import React, { useMemo } from 'react';
+import { motion, useTransform, type MotionValue } from 'framer-motion';
+import { type Line, type Theme } from '../../../types';
+import { colorWithAlpha, mixColors } from '../colorMix';
+import { buildLineGraphemeTimeline, splitLyricGraphemes } from '../../../utils/lyrics/graphemeTiming';
+import { measureMonetGraphemeOffsets } from '../monet/monetLyricsModel';
+import { buildPendoloTextLayout, type PendoloWrappedTextLine } from './pendoloTextLayout';
+import { prepareWordColorMatchers, buildWordColorRangesFromMatchers, resolveTokenColorMap, type WordColorToken } from '../wordColoring';
+import { buildPendoloColorRuns, type PendoloColorRun } from './pendoloColorRuns';
+
+// src/components/visualizer/pendolo/PendoloActiveLyricSweep.tsx
+
+interface PendoloActiveLyricSweepProps {
+    line: Line;
+    currentTime: MotionValue<number>;
+    fontFamily: string;
+    fontWeight: number;
+    maxWidth: number;
+    primaryTextColor: string;
+    accentTextColor: string;
+    fontPx?: number;
+    wordColors?: Theme['wordColors'];
+    isChorus?: boolean;
+    accentMix?: number;
+    chorusGlowMultiplier?: number;
+}
+
+interface PendoloSweepLineProps {
+    layoutLine: PendoloWrappedTextLine;
+    timings: ReturnType<typeof buildLineGraphemeTimeline>;
+    currentTime: MotionValue<number>;
+    fontPx: number;
+    fontSpec: string;
+    lineHeight: number;
+    lineEndTime: number;
+    primaryTextColor: string;
+    colorRuns: PendoloColorRun[];
+    glowFilter?: string;
+    glowPaddingPx: number;
+}
+
+const PendoloSweepLine: React.FC<PendoloSweepLineProps> = ({
+    layoutLine,
+    timings,
+    currentTime,
+    fontPx,
+    fontSpec,
+    lineHeight,
+    lineEndTime,
+    primaryTextColor,
+    colorRuns,
+    glowFilter,
+    glowPaddingPx,
+}) => {
+    const graphemeOffsets = useMemo(
+        () => measureMonetGraphemeOffsets(layoutLine.text, fontPx, fontSpec),
+        [fontPx, fontSpec, layoutLine.text],
+    );
+    const fillWidth = useTransform(currentTime, latest => {
+        const fullWidth = graphemeOffsets[graphemeOffsets.length - 1] ?? layoutLine.width;
+        if (timings.length === 0) return latest >= lineEndTime ? fullWidth : 0;
+        if (latest <= timings[0]!.startTime) return 0;
+
+        for (let index = 0; index < timings.length; index += 1) {
+            const timing = timings[index]!;
+            const startWidth = graphemeOffsets[index] ?? 0;
+            const endWidth = graphemeOffsets[index + 1] ?? startWidth;
+            if (latest < timing.startTime) return startWidth;
+            if (latest <= timing.endTime) {
+                return startWidth + (endWidth - startWidth)
+                    * ((latest - timing.startTime) / Math.max(0.001, timing.endTime - timing.startTime));
+            }
+        }
+        return fullWidth;
+    });
+    const maskImage = useTransform(fillWidth, width => {
+        const edgeSoftness = Math.min(Math.max(fontPx * 0.42, 8), 16);
+        const paddedFillWidth = glowPaddingPx + width;
+        return `linear-gradient(90deg, #000 0px, #000 ${Math.max(paddedFillWidth - edgeSoftness, 0)}px, rgba(0, 0, 0, 0.84) ${paddedFillWidth}px, transparent ${paddedFillWidth + edgeSoftness}px)`;
+    });
+    const fillOpacity = useTransform(currentTime, latest => (
+        latest < (timings[0]?.startTime ?? lineEndTime) ? 0 : 1
+    ));
+
+    return (
+        <span className="relative block whitespace-pre overflow-visible" style={{ width: `${layoutLine.width}px`, height: `${lineHeight}px` }}>
+            <span style={{ color: colorWithAlpha(primaryTextColor, 0.52) }}>
+                {colorRuns.map(run => <span key={run.key}>{run.text}</span>)}
+            </span>
+            <span
+                aria-hidden
+                className="pointer-events-none absolute inset-0 block whitespace-pre overflow-visible"
+            >
+                <span
+                    className="absolute block whitespace-pre overflow-visible"
+                    style={{

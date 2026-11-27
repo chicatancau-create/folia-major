@@ -1,0 +1,101 @@
+import type { SongResult, UnifiedSong } from '../../types';
+import {
+    OnlineProviderError,
+    type AudioQualityPreference,
+    type ChorusRange,
+    type JsonValue,
+    type MediaId,
+    type OnlineMusicProvider,
+    type ProviderCatalogRef,
+    type ProviderCollection,
+    type ProviderHistoryEntry,
+    type ProviderPage,
+    type ProviderPlaybackAttempt,
+    type ProviderUser,
+} from '../../types/onlineMusic';
+import { getSizedCoverUrl } from '../../utils/coverUrl';
+import { parseLyricsByFormat } from '../../utils/lyrics/parserCore';
+import { isPureMusicLyricText } from '../../utils/lyrics/pureMusic';
+import { hasRenderableLyrics } from '../../utils/lyrics/validity';
+import { getPlaybackSongKey } from '../../utils/appPlaybackGuards';
+import { decibelsToLinearPeak, toFiniteNumber } from '../../utils/replayGain';
+import { createProviderSongMetadata } from '../../utils/songMetadata';
+import {
+    buildKugouLyricSearchQuery,
+    normalizeSongTitleForLyricSearch,
+} from '../../utils/lyrics/searchQuery';
+import { removeProviderSessionValue, readProviderSessionValue } from './providerStorage';
+import { attemptChainDecision, attemptFromError, emptyAttempt, summarizePlaybackAttempts } from './playbackAttempts';
+import {
+    getKugouTransportAvailability,
+    hasKugouAuthenticatedSearchSession,
+    requestKugouAnonymousSearch,
+    requestKugou,
+    requestKugouLegacyPlayInfo,
+} from './kugouTransport';
+
+// src/services/onlineMusic/kugouProvider.ts
+
+const valueOf = (raw: any, ...keys: string[]) => {
+    for (const key of keys) {
+        if (raw?.[key] !== undefined && raw?.[key] !== null) return raw[key];
+    }
+    return undefined;
+};
+
+const KUGOU_CANONICAL_COVER_SIZE = 1024;
+
+// Selects one playable URL without coercing KuGou's candidate URL arrays into a comma-joined path.
+const audioUrlOf = (raw: unknown): string | undefined => {
+    const values = Array.isArray(raw) ? raw : [raw];
+    const candidates = values.flatMap(value => (
+        typeof value === 'string' ? value.split(/,\s*(?=https?:\/\/)/i) : []
+    ));
+
+    return candidates.find(candidate => {
+        try {
+            const protocol = new URL(candidate.trim()).protocol;
+            return protocol === 'http:' || protocol === 'https:';
+        } catch {
+            return false;
+        }
+    })?.trim();
+};
+
+const dataOf = (raw: any): any => raw?.data ?? raw?.body?.data ?? raw?.body ?? raw;
+
+// Unwrap the nested envelopes used by the different KuGou recommendation endpoints.
+const listOf = (raw: any): any[] => {
+    const queue: any[] = [dataOf(raw)];
+    const listKeys = [
+        'lists', 'list', 'info', 'songs', 'song_list', 'songlist', 'songList', 'audios', 'albums', 'items', 'records',
+        'special', 'specials', 'special_list', 'playlist', 'playlists',
+        'recommend_list', 'recommendations', 'data', 'result', 'response',
+    ];
+    const visited = new Set<object>();
+
+    while (queue.length > 0) {
+        const current = queue.shift();
+        if (Array.isArray(current)) return current;
+        if (!current || typeof current !== 'object' || visited.has(current)) continue;
+        visited.add(current);
+
+        for (const key of listKeys) {
+            const value = current[key];
+            if (Array.isArray(value)) return value;
+            if (value && typeof value === 'object') queue.push(value);
+        }
+    }
+
+    return [];
+};
+
+const coverOf = (raw: any): string | undefined => {
+    // Youth card songs carry the album art in album_info/audio_info; user_pic is only the uploader avatar.
+    const value = valueOf(raw?.album_info, 'sizable_cover', 'cover')
+        ?? valueOf(raw?.albumInfo, 'sizable_cover', 'cover')
+        ?? valueOf(raw?.audio_info?.trans_param, 'union_cover')
+        ?? valueOf(raw?.audioInfo?.transParam, 'union_cover')
+        ?? valueOf(raw?.trans_param, 'union_cover')
+        ?? valueOf(raw, 'sizable_cover', 'Image', 'image', 'img', 'pic', 'picUrl', 'cover', 'coverUrl', 'sizable_avatar');
+    if (!value) return undefined;

@@ -1,0 +1,118 @@
+  const createStageValidationError = (message, code, details) => (
+    new StageApiError(message, {
+      statusCode: 400,
+      code,
+      details,
+    })
+  );
+
+  const sendStageJson = (res, statusCode, payload) => {
+    const body = JSON.stringify(payload);
+    res.writeHead(statusCode, {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+      'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': Buffer.byteLength(body),
+    });
+    res.end(body);
+  };
+
+  const sendStageBinary = (res, statusCode, buffer, contentType) => {
+    res.writeHead(statusCode, {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+      'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+      'Content-Type': contentType || 'application/octet-stream',
+      'Content-Length': buffer.length,
+    });
+    res.end(buffer);
+  };
+
+  const sendStageFile = async (req, res, filePath, contentType) => {
+    const fileStat = await fsp.stat(filePath);
+    const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : '';
+
+    if (!rangeHeader) {
+      res.writeHead(200, {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Headers': 'Authorization, Content-Type, Range',
+        'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+        'Accept-Ranges': 'bytes',
+        'Content-Type': contentType || 'application/octet-stream',
+        'Content-Length': fileStat.size,
+      });
+      fs.createReadStream(filePath).pipe(res);
+      return;
+    }
+
+    const rangeMatch = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader);
+    if (!rangeMatch) {
+      sendStageJson(res, 416, { error: 'Invalid byte range.' });
+      return;
+    }
+
+    const requestedStart = rangeMatch[1] ? Number(rangeMatch[1]) : 0;
+    const requestedEnd = rangeMatch[2] ? Number(rangeMatch[2]) : fileStat.size - 1;
+    const start = Number.isFinite(requestedStart) ? Math.max(0, requestedStart) : 0;
+    const end = Number.isFinite(requestedEnd) ? Math.min(fileStat.size - 1, requestedEnd) : fileStat.size - 1;
+
+    if (start > end || start >= fileStat.size) {
+      sendStageJson(res, 416, { error: 'Requested range is outside the file.' });
+      return;
+    }
+
+    res.writeHead(206, {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Headers': 'Authorization, Content-Type, Range',
+      'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+      'Accept-Ranges': 'bytes',
+      'Content-Type': contentType || 'application/octet-stream',
+      'Content-Length': end - start + 1,
+      'Content-Range': `bytes ${start}-${end}/${fileStat.size}`,
+    });
+    fs.createReadStream(filePath, { start, end }).pipe(res);
+  };
+
+  const readRequestBodyWithLimit = async (req, maxBytes) => {
+    const chunks = [];
+    let totalBytes = 0;
+
+    for await (const chunk of req) {
+      totalBytes += chunk.length;
+      if (totalBytes > maxBytes) {
+        throw new StageApiError('Stage request body exceeded the size limit.', {
+          statusCode: 413,
+          code: 'STAGE_BODY_TOO_LARGE',
+          details: {
+            maxBytes,
+            totalBytes,
+          },
+        });
+      }
+      chunks.push(chunk);
+    }
+
+    return Buffer.concat(chunks);
+  };
+
+  const getStageBearerTokenFromRequest = (req, requestUrl = null) => {
+    const authorizationHeader = req.headers.authorization;
+    if (typeof authorizationHeader === 'string') {
+      const match = /^Bearer\s+(.+)$/i.exec(authorizationHeader.trim());
+      if (match) {
+        return match[1];
+      }
+    }
+
+    if (requestUrl) {
+      const queryToken = requestUrl.searchParams.get('token');
+      if (queryToken) {
+        return queryToken;
+      }
+    }
+
+    return null;
+  };
+
+  const matchesStageBearerToken = (req, requestUrl = null) => {

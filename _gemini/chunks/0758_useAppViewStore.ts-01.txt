@@ -1,0 +1,74 @@
+import { create } from 'zustand';
+import type React from 'react';
+import type { PanelTab } from '../components/UnifiedPanel';
+import type { LibraryQueryPort } from '../library/core/contracts/session';
+
+// src/stores/useAppViewStore.ts
+// Which surface the app is showing, and the unified panel's own open/tab state.
+//
+// `view` was a useState inside useAppNavigation and reached ~25 places in App.tsx; the panel state
+// was two more useStates in App.tsx handed down through the player-panel model. Both are read far
+// from where they were declared, which is exactly what a store is for.
+//
+// The navigation *actions* deliberately stay in useAppNavigation: they drive window.history and
+// carry refs, and nothing outside that hook should be able to move the view without going through
+// them. This store is the readable truth about where the app is, not a second way to navigate.
+
+export type AppView = 'home' | 'player' | 'lattice';
+
+/**
+ * A surface that reads typed characters as filter input — today the three home grids. It hands the
+ * palette everything needed to stand in as its filter box, so there is one input, one command and
+ * one place that knows what typing means, instead of a keydown listener and an `<input>` copied
+ * into every grid.
+ *
+ * `getAnchor` is the element the palette portals its inline shell into. Each grid already places
+ * its own box, and the palette borrowing that position is what keeps the box exactly where it was.
+ */
+/** What a surface can ask the palette for. See `commandPaletteRequest`. */
+export type CommandPaletteRequest =
+    | { seq: number; kind: 'filter' | 'dismiss-filter' | 'root' }
+    // A button pointed at one specific command, so the palette opens straight into its surface.
+    // Carrying the id here rather than threading a callback keeps buttons deep in the panel tree
+    // from needing a prop chain back to the palette hook.
+    | { seq: number; kind: 'command'; commandId: string };
+
+/**
+ * Where the palette's inline box goes. Only the renderer knows that — it is a DOM element — so it is
+ * kept apart from the query itself, which may come from Library Core (a browse session) and must
+ * not drag `HTMLElement` into it.
+ */
+export type CommandFilterAnchor = {
+    getAnchor: () => HTMLElement | null;
+    /**
+     * ↓ in the filter box hands the keyboard to the first result on screen (the bravais wall's rank 0). Returns
+     * true when it took the key — the palette then swallows it, so the same press does not also move the
+     * wall's own focus one step further. Surfaces without it keep the box's default arrow handling.
+     */
+    focusResults?: () => boolean;
+    /**
+     * The surface draws its own filter input (the bravais seam) instead of borrowing the palette's inline box.
+     * Bare typing and `openCommandFilter` requests go to it; the palette keeps its own keys (`:`, the opt-in `s`)
+     * and the `filter-view` command itself — picked from the list or by its hotkey it still opens the palette's
+     * box (as the overlay, since such a surface gives no anchor), with the `--play` / `--add` dialect.
+     */
+    ownInput?: {
+        /**
+         * A modifier-free printable key (or an IME's opening `Process`) pressed outside any text field. Returns true
+         * when the surface took it; it calls preventDefault itself only when the keystroke must not land anywhere.
+         * Returning false leaves the key alone (Space, a key the surface reserves for something else).
+         */
+        takeKey: (event: KeyboardEvent) => boolean;
+        /** Put the input up and focus it. */
+        open: () => void;
+    };
+};
+
+/** The registered owner of typed characters: a query port (read/write the filter text) plus its anchor. */
+export type CommandFilterHandle = LibraryQueryPort & CommandFilterAnchor;
+
+type AppViewState = {
+    view: AppView;
+    isPanelOpen: boolean;
+    panelTab: PanelTab;
+    /** The home surface has finished animating out, so it can stop rendering entirely. */

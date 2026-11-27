@@ -1,0 +1,55 @@
+                    : isPureMusicLyricText,
+            }
+            : null,
+        // Named after the audio file whatever the source: a single export of a local song is most
+        // often meant to be saved right next to it.
+        localPath: getLocalLyricExportPath(localSong),
+    };
+};
+
+const fallbackSource = (song: SongResult, activeLocalLyricsSource: ActiveLocalLyricsSource | null): FoliaLyricDocumentSource => {
+    if (isLocalPlaybackSong(song)) return activeLocalLyricsSource ?? 'local';
+    if (isNavidromePlaybackSong(song)) return 'navidrome';
+    return song.onlineLyricsState?.lyricsSource === 'imported' ? 'imported' : 'online';
+};
+
+/** The current song as an export entry, or null when it has no lyrics worth writing. */
+export const buildCurrentSongExportEntry = async ({
+    song,
+    onScreenLyrics,
+    activeLocalLyricsSource,
+    localLyricsPriority,
+}: CurrentSongExportContext): Promise<ExportableLyric | null> => {
+    const sourceRef = getPlaybackSourceRef(song);
+    const local = sourceRef.kind === 'local' ? await readLocalLyrics(song, localLyricsPriority) : null;
+    const raw = sourceRef.kind === 'online' ? await readOnlineLyrics(song) : local?.raw ?? null;
+    const picked: RawLyrics | null = raw ?? (onScreenLyrics
+        ? { lyrics: onScreenLyrics, source: fallbackSource(song, activeLocalLyricsSource), isPureMusic: isPureMusicLyricText }
+        : null);
+    // Same verdict the batch collectors reach, so one song never exports alone but not in a batch.
+    if (!picked || judgeLyricsForExport(picked.lyrics, picked.isPureMusic) !== 'export') return null;
+
+    const songKey = getPlaybackSongKey(song);
+    return applyUserAdjustments({
+        songKey,
+        lyrics: picked.lyrics,
+        source: picked.source,
+        song: { ...songToExportMetadata(song), key: songKey },
+        offsetKey: song.id,
+        ...(local?.localPath ? { localPath: local.localPath } : {}),
+    });
+};
+
+/** Downloads the current song's lyrics; resolves false when there is nothing to export. */
+export const exportCurrentSongLyrics = async (
+    context: CurrentSongExportContext,
+    format: LyricExportFormat,
+): Promise<boolean> => {
+    const entry = await buildCurrentSongExportEntry(context);
+    if (!entry) return false;
+    downloadLyricFile(entry, format, {
+        includeTranslation: true,
+        includeRomanization: true,
+    });
+    return true;
+};

@@ -1,0 +1,62 @@
+        await expect.poll(() => chromeAvailable(page)).toEqual(expect.arrayContaining(['wall-look', 'more-windows', 'fewer-windows']));
+        expect(await runChrome(page, 'more-windows')).toBe(true);
+        await expect.poll(() => windowsPerRenderedBlock(page)).toEqual([4]);
+        expect(await runChrome(page, 'fewer-windows')).toBe(true);
+        expect(await runChrome(page, 'fewer-windows')).toBe(true);
+        await expect.poll(() => windowsPerRenderedBlock(page)).toEqual([2]);
+
+        // 全透明：墙上没有结构窗，内容磁贴只留标题（2026-10-09 起没有封面底条），底板在它们上面挖洞。
+        expect(await runChrome(page, 'wall-look')).toBe(true);
+        await expect(stage(page)).toHaveAttribute('data-bravais-look', 'clear');
+        await expect.poll(() => windowsPerRenderedBlock(page)).toEqual([0]);
+        await expect.poll(() => plateHoleCounts(page)).toEqual(['12']);
+        await expect.poll(() => chromeAvailable(page)).not.toContain('more-windows');
+        const seeThrough = page.locator('.bravais-tile[data-bravais-see-through] > article').first();
+        await expect(seeThrough).toBeAttached();
+        expect(await seeThrough.evaluate(element => element.style.backgroundImage)).toBe('');
+        await expect(seeThrough.locator('.bravais-tile-strip')).toHaveCount(0);
+        await expect(seeThrough.locator('.lattice-poster-copy strong')).toHaveCount(1);
+        expect(await noiseOverlay(page)).toBe('none');
+
+        // 聚焦卡照常显示封面。
+        await openCollection(page);
+        const track = await visibleSlot(page, '.bravais-tile[data-library-entry]');
+        await tile(page, track!).locator('article').click();
+        await expect(tile(page, track!)).toHaveAttribute('data-bravais-expanded', 'true');
+        await expect(tile(page, track!)).not.toHaveAttribute('data-bravais-see-through', /.*/);
+        expect(await tile(page, track!).locator('article').first().evaluate(element => element.style.backgroundImage)).not.toBe('');
+
+        // 实色：没有底板、没有窗，根节点画墙面。
+        expect(await runChrome(page, 'wall-look')).toBe(true);
+        await expect(stage(page)).toHaveAttribute('data-bravais-look', 'solid');
+        await expect(plates(page)).toHaveCount(0);
+        await expect(page.locator('.bravais-tile[data-bravais-see-through], .bravais-tile[data-bravais-kind="window"]')).toHaveCount(0);
+        expect(await stage(page).evaluate(element => getComputedStyle(element).backgroundImage)).toContain('radial-gradient');
+        // 实色档照旧有颗粒噪点（与 Lattice 一致）。
+        expect(await noiseOverlay(page)).toBe('block');
+    });
+
+    test('a focus reflow redraws only its own block plate, with the holes riding on the moving windows', async ({ page }) => {
+        await openCollection(page);
+        await expect(plates(page).first()).toBeAttached();
+        const track = await visibleSlot(page, '.bravais-tile[data-library-entry]');
+        const blockKey = track!.split(',').slice(0, 2).join(',');
+        // 每次块底板的路径被写：记下是哪一块，并对照洞与窗磁贴此刻的实际位置（watchPlateWrites）。
+        await watchPlateWrites(page, blockKey);
+        await tile(page, track!).locator('article').click();
+        // 让位期间：只有聚焦的块挂着 data-bravais-plate-live；落定后摘掉。
+        await expect(page.locator('[data-bravais-plate-live]')).toHaveAttribute('data-bravais-plate-block', blockKey);
+        await expect(page.locator('[data-bravais-plate-live]')).toHaveCount(0, { timeout: 3_000 });
+        await expect(tile(page, track!)).toHaveAttribute('data-bravais-expanded', 'true');
+        const result = await page.evaluate(() => ({
+            writes: (window as CountWindow).__plateWrites ?? [],
+            error: (window as CountWindow).__reflowError ?? [],
+        }));
+        // 逐帧重画的只有这一块（远多于落定时的一次），别的块一次都没重画。
+        expect(new Set(result.writes)).toEqual(new Set([blockKey]));
+        expect(result.writes.length).toBeGreaterThan(5);
+        // 洞贴着窗磁贴走：每次写入时的误差都在 1.5 屏幕像素以内（磁贴外框与洞在同一帧里写，useBravaisReflowDriver）。
+        expect(result.error.length).toBeGreaterThan(5);
+        expect(Math.max(...result.error)).toBeLessThan(1.5);
+    });
+

@@ -1,0 +1,74 @@
+    if (typeof window !== 'undefined' && window.electron?.kugouRequest) {
+        // Account credentials are injected by the main-process bridge. Drop legacy renderer values
+        // at the IPC boundary so an old localStorage token cannot keep circulating after migration.
+        const electronParams = Object.fromEntries(
+            Object.entries(params).filter(([key]) => !['token', 'dfid', 'cookie'].includes(key.toLowerCase())),
+        );
+        let response: unknown;
+        try {
+            response = await window.electron.kugouRequest(operation, electronParams);
+        } catch (error) {
+            throw toKugouProviderError(operation, error);
+        }
+        persistElectronAccountHint(operation, response);
+        return response as T;
+    }
+
+    const base = getWebApiBase();
+    if (!base) {
+        throw new OnlineProviderError(
+            'unavailable',
+            'VITE_KUGOU_API_BASE is not configured',
+            'kugou',
+            undefined,
+            undefined,
+            undefined,
+            { stage: 'config', transient: false },
+        );
+    }
+    const execute = async (targetOperation: KugouOperation, targetParams: KugouParams): Promise<any> => {
+        const query = new URLSearchParams();
+        Object.entries(targetParams).forEach(([key, value]) => {
+            if (value !== undefined) query.set(key, String(value));
+        });
+        const cookie = getWebSessionCookie();
+        if (cookie) query.set('cookie', cookie);
+        query.set('timestamp', String(Date.now()));
+
+        let response: Response;
+        try {
+            response = await fetch(`${base}${ENDPOINTS[targetOperation]}?${query}`, { credentials: 'include' });
+        } catch (error) {
+            // fetch only throws a TypeError when no HTTP answer arrived (offline, DNS, CORS); rethrow anything else.
+            if (error instanceof TypeError) {
+                throw new OnlineProviderError('network', `KuGouMusicApi ${targetOperation} unreachable`, 'kugou', error);
+            }
+            throw error;
+        }
+        if (!response.ok) {
+            throw await toKugouWebHttpError(response);
+        }
+        let responseBody: any;
+        try {
+            responseBody = await response.json();
+        } catch (error) {
+            throw new OnlineProviderError(
+                'invalid-response',
+                `KuGouMusicApi ${targetOperation} returned an unreadable body`,
+                'kugou',
+                error,
+            );
+        }
+        persistWebSession(responseBody);
+        const body = responseBody?.body ?? responseBody;
+        return body;
+    };
+
+    let body = await execute(operation, params);
+    if (operation !== 'register_dev' && isDeviceVerificationRequired(body)) {
+        clearWebDeviceIdentity();
+        await execute('register_dev', {});
+        body = await execute(operation, params);
+    }
+    return body as T;
+};

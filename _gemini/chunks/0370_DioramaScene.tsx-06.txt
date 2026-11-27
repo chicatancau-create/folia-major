@@ -1,0 +1,62 @@
+    // Rasterise + lay out the active line's units. Layout measures PREFIX strings of the full line, so
+    // every unit lands at its exact kerned slot; each unit's base/glow textures share one canvas
+    // geometry, so the glow registers on the strokes exactly. Synchronous - ready the frame it's built.
+    const activeUnitsRaster = useMemo(
+        () => layoutDioramaActiveUnits(activeLine, activeLineUnits, fontSpec),
+        [activeLine, activeLineUnits, fontSpec],
+    );
+    // Dispose the previous line's unit textures once a new set is in place.
+    useEffect(() => {
+        const current = activeUnitsRaster;
+        return () => {
+            current?.units.forEach((u) => {
+                u.raster.baseTexture.dispose();
+                u.raster.glowTexture.dispose();
+            });
+        };
+    }, [activeUnitsRaster]);
+
+    // Neighbour line rasters, cached per line index and built INCREMENTALLY off the render frame. A song
+    // change wants several new line textures at once; rasterising them all synchronously during render is
+    // a main source of the switch-frame hitch. Instead this effect prunes/flushes synchronously (cheap)
+    // but rasterises the MISSING lines only a couple per animation frame - and since incoming lines start
+    // fog-hidden, the few-frame delay before a plane can mount is invisible. The tick state re-renders as
+    // textures land (so their planes mount); every consumer reads the cache ref live.
+    const lineRasterCacheRef = useRef<DioramaLineRasterCache | null>(null);
+    if (!lineRasterCacheRef.current) lineRasterCacheRef.current = new DioramaLineRasterCache();
+    const lineRasters = lineRasterCacheRef.current;
+    const [, bumpNeighborTick] = useState(0);
+    useEffect(() => lineRasters.sync({
+        visibleLines,
+        globalIndex,
+        fontSpec,
+        fontStack,
+        fontWeight,
+        linesEpoch,
+        onChange: () => bumpNeighborTick((v) => v + 1),
+    }), [visibleLines, globalIndex, fontSpec, fontStack, fontWeight, linesEpoch, lineRasters]);
+
+    // Free the neighbour cache's WebGL textures on UNMOUNT. The incremental effect above only disposes
+    // textures it prunes (index no longer wanted) or flushes (font change); its cleanup just cancels the
+    // rAF. three.js never frees manually-created textures on its own, so without this every mount/unmount
+    // of the diorama (switching visualizer, leaving the player) would leak the still-cached CanvasTextures
+    // on the GPU. A dedicated []-deps effect: its cleanup runs ONLY on unmount, so it can't drop textures
+    // that are still in use across an ordinary re-render.
+    useEffect(() => () => {
+        lineRasters.disposeAll();
+    }, [lineRasters]);
+
+    // The line the camera is LEAVING was, until this frame, drawn as per-glyph units (which never build a
+    // whole-line neighbour raster). The instant a transition demotes it to a receding plane it needs that
+    // raster THIS render, or it blinks out for the frame or two the async builder above would take (a
+    // one-frame disappear/reappear of the outgoing lyric). Build just that ONE line synchronously - no
+    // spike - so the swap from units to plane is seamless; all the genuinely new lines stay async.
+    if (transitionOutgoingIndex != null) {
+        lineRasters.ensureOutgoing(transitionOutgoingIndex, visibleLines, fontStack, fontWeight);
+    }
+
+    // Fog toward the shell's background colour (the colour itself is damped per-frame below): distant
+    // lines and set-pieces melt into the same haze the lifecycle fade births them from.
+    // Owned IMPERATIVELY, on purpose. three only ever reads fog off the SCENE, and R3F's `attach` is a
+    // plain parent-property write - so an `<fog attach="fog"/>` element rendered inside this component's
+    // own <group> silently sets group.fog, which nothing reads. That is exactly what used to happen here:

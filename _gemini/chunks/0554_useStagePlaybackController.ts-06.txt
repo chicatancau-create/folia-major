@@ -1,0 +1,96 @@
+        }
+
+        syncNowPlayingClock(candidateTimeSec, Math.max(durationSec, candidateTimeSec), paused);
+        if (isNowPlayingStageActive) {
+            syncNowPlayingDisplaySurface(candidateTimeSec);
+        }
+        return true;
+    }, [
+        getNowPlayingDisplayTime,
+        getNowPlayingDurationSec,
+        isNowPlayingStageActive,
+        syncNowPlayingClock,
+        syncNowPlayingDisplaySurface,
+    ]);
+    applyNowPlayingPreciseAnchorRef.current = applyNowPlayingPreciseAnchor;
+
+    const queryNowPlayingPreciseProgress = useCallback(async (
+        paused: boolean,
+        options: { onlyIfDrifted?: boolean; source: NowPlayingDebugInfo['lastQuerySource']; }
+    ) => {
+        const requestId = nowPlayingPreciseQueryRequestIdRef.current + 1;
+        nowPlayingPreciseQueryRequestIdRef.current = requestId;
+        const requestStartedAt = performance.now();
+        updateNowPlayingDebugInfo(current => ({
+            ...current,
+            lastQuerySource: options.source,
+            lastQueryStatus: 'pending',
+            lastError: null,
+        }));
+
+        try {
+            const response = await fetch(NOW_PLAYING_PROGRESS_QUERY_URL, { cache: 'no-store' });
+            if (!response.ok) {
+                throw new Error(`HTTP ${response.status}`);
+            }
+
+            const payload = await response.json() as { progress?: unknown };
+            const responseAt = performance.now();
+            const progressMs = parseNowPlayingProgressResponseMs(payload.progress);
+            if (progressMs === null) {
+                throw new Error('Missing progress value');
+            }
+
+            if (nowPlayingPreciseQueryRequestIdRef.current !== requestId) {
+                return false;
+            }
+
+            return applyNowPlayingPreciseAnchor(progressMs, paused, {
+                rttMs: responseAt - requestStartedAt,
+                onlyIfDrifted: options.onlyIfDrifted,
+                source: options.source,
+            });
+        } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            updateNowPlayingDebugInfo(current => ({
+                ...current,
+                lastQuerySource: options.source,
+                lastQueryStatus: 'failed',
+                lastError: message,
+            }));
+            console.warn('[NowPlaying] Failed to query precise progress', {
+                source: options.source,
+                paused,
+                error: message,
+            });
+            return false;
+        }
+    }, [applyNowPlayingPreciseAnchor, isDev, updateNowPlayingDebugInfo]);
+
+    const buildStageLyricsPlaybackSong = useCallback((session: StageLyricsSession, lyricData: LyricData): SongResult => ({
+        id: -Math.max(1, Math.floor(session.updatedAt || Date.now())),
+        name: session.title || lyricData.title || 'Stage Lyrics',
+        artists: [{ id: 0, name: session.artist || lyricData.artist || 'Stage' }],
+        album: { id: 0, name: session.album || 'Stage' },
+        durationMs: Math.max(0, Math.floor(getStageLyricsTimelineBounds(lyricData).endTimeSec * 1000)),
+        sourceType: 'cloud',
+        isStage: true,
+        sourceRef: { kind: 'stage', mediaId: String(session.updatedAt) },
+        stageData: session,
+    } as SongResult), []);
+
+    const buildNowPlayingLyricsSession = useCallback((track: NowPlayingTrackSnapshot | null, payload: NowPlayingLyricPayload): StageLyricsSession | null => {
+        const lyricSource = buildNowPlayingLyricSource(payload);
+        if (!lyricSource) {
+            return null;
+        }
+
+        return {
+            title: track?.title || payload.title || 'Now Playing',
+            artist: track?.artist || payload.artist || 'Now Playing',
+            album: track?.album || undefined,
+            lyricSource,
+            updatedAt: Date.now(),
+        };
+    }, []);
+

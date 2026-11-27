@@ -1,0 +1,68 @@
+        [geometryMode, mountedIndices, sequencer, motion.weaveScale, motion.subMode, geometryVisibility, particleScale],
+    );
+
+    // Background mote field: one Points draw call holding a sliding WINDOW of lines around the read head
+    // (see dioramaMoteField.ts). The buffer is fixed-size and recycled in place per-frame below, so the
+    // draw cost is bounded by the density cap no matter how long the song is.
+    const activeSegKey = activeSeg?.key ?? 'x';
+    // Two independent axes for the dust shell: 圆周 (motes around each ring) x 径向 (layers across the
+    // shell thickness). The per-line count is their product; the buffer is sized from it as before.
+    const moteCircumference = resolveDioramaMoteCircumference(backgroundParticleCircumference);
+    const moteRadial = resolveDioramaMoteRadial(backgroundParticleRadial);
+    const moteDensity = moteCircumference * moteRadial;
+    const motePositions = useMemo(
+        () => new Float32Array(DIORAMA_MOTE_WINDOW_LINES * moteDensity * 3),
+        [moteDensity]
+    );
+    const moteAttrRef = useRef<THREE.BufferAttribute>(null);
+    // slot -> the line index currently written there. Empty = every slot is stale and will be rewritten.
+    const moteWrittenRef = useRef<number[]>([]);
+    // A new buffer (density change) or a new song's dust must not be read as the old window. Key on BOTH
+    // axes, not their product: 28x2 and 14x4 share moteDensity=56, so keying on the product alone would
+    // leave every slot marked current and the frame loop would keep the old distribution until a line
+    // recycled or the song changed.
+    useEffect(() => { moteWrittenRef.current = []; }, [moteCircumference, moteRadial, activeSegKey]);
+    const particleKey = `dust-${activeSegKey}-${moteCircumference}x${moteRadial}`;
+
+    const activeResolved = resolveGlobal(sequencer, globalIndex);
+    const activeLine = activeResolved?.line ?? null;
+    const activeEntry = useMemo(
+        () => visibleLines.find((entry) => entry.index === globalIndex) ?? null,
+        [visibleLines, globalIndex]
+    );
+    // Per-grapheme timing for the active line - same source every other visualizer reveals against.
+    const activeLineTimeline: GraphemeTiming[] = useMemo(
+        () => (activeLine ? buildLineGraphemeTimeline(activeLine) : []),
+        [activeLine]
+    );
+    // Split the active line into individually-rendered units: every CJK grapheme is its own unit,
+    // consecutive non-CJK graphemes of the same word form one unit. Whitespace separates units and is
+    // never a unit itself (its advance still shapes the layout via prefix measurement).
+    const activeLineUnits: LyricUnit[] = useMemo(
+        () => splitDioramaLyricUnits(activeLine, activeLineTimeline),
+        [activeLine, activeLineTimeline],
+    );
+
+    // 关键字着色. The keywords and their colours are the THEME's own `wordColors` - written by the AI
+    // theme from the song's own lyrics, and the exact source every other visualizer draws from -
+    // prepared by the shared matcher, then resolved onto units by character RANGE. What comes out is a
+    // per-unit follow-sing TARGET, never a resting colour; see the colour block in useFrame.
+    // Colour never reaches a texture (the rasters are pure white and are tinted by the material), so
+    // keyword colouring adds no texture, no cache key and nothing to dispose: it only changes which
+    // colour a material is dyed toward each frame.
+    const keywordMatchers = useMemo(
+        () => prepareDioramaKeywordMatchers(theme.wordColors, keywordColoringEnabled),
+        [theme.wordColors, keywordColoringEnabled],
+    );
+    const keywordUnitColors = useMemo(
+        () => resolveDioramaKeywordUnitColors(
+            activeLine?.fullText ?? '',
+            activeLineUnits,
+            keywordMatchers,
+            colorTargets.primary,
+            colorTargets.accent,
+            colorTargets.bg,
+        ),
+        [activeLine, activeLineUnits, keywordMatchers, colorTargets],
+    );
+

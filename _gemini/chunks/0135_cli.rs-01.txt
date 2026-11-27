@@ -1,0 +1,95 @@
+// packaging/windows/wallpaper-helper/src/cli.rs
+// Pure command-line parsing for the wallpaper helper. No Win32 imports, so the unit tests at the
+// bottom of this file run on any host OS (see `cargo test`) — the Windows-dependent code paths
+// live in attach.rs / monitor.rs / mouse_forward.rs and are cfg-gated to Windows.
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Resident mode: attach the Folia window into the WorkerW layer, then keep monitoring
+    /// (heartbeat, z-order guard, explorer restarts) until a `detach` line arrives on stdin.
+    Attach {
+        hwnd: isize,
+        forward_mouse: bool,
+        zguard: bool,
+    },
+    /// One-shot: re-assert the window geometry to fill the monitor it currently sits on
+    /// (used by the main process on display change / resolution change).
+    Move { hwnd: isize },
+    /// One-shot fallback: un-parent the window from WorkerW and restore normal styles.
+    /// The resident attach process also accepts `detach` on stdin; this subcommand exists
+    /// for the case where the resident helper is hung or was killed first.
+    Detach { hwnd: isize },
+    Refresh,
+}
+
+fn parse_isize(value: &str) -> Result<isize, String> {
+    value
+        .parse::<isize>()
+        .map_err(|_| format!("invalid integer value: {value}"))
+}
+
+const KNOWN_OPTIONS: &[&str] = &["--hwnd", "--forward-mouse", "--zguard"];
+
+/// Parses `args` (already stripped of argv[0] and the command name is expected first).
+pub fn parse(args: &[String]) -> Result<Command, String> {
+    let Some(command) = args.first() else {
+        return Err("missing command (attach | move | detach)".to_string());
+    };
+
+    // Collect flags as (name, Option<value>) pairs; both `--hwnd 12` and `--hwnd=12` are accepted.
+    let mut options: Vec<(String, Option<String>)> = Vec::new();
+    let mut iter = args[1..].iter();
+    while let Some(arg) = iter.next() {
+        let (name, inline_value) = match arg.split_once('=') {
+            Some((name, value)) => (name.to_string(), Some(value.to_string())),
+            None => (arg.clone(), None),
+        };
+        if !name.starts_with("--") {
+            return Err(format!("unexpected argument: {arg}"));
+        }
+        if !KNOWN_OPTIONS.contains(&name.as_str()) {
+            return Err(format!("unknown option: {name}"));
+        }
+        if inline_value.is_none() && name == "--hwnd" {
+            // Value-taking options also accept the space-separated form.
+            match iter.next() {
+                Some(value) => options.push((name, Some(value.clone()))),
+                None => return Err(format!("missing value for {name}")),
+            }
+        } else {
+            options.push((name, inline_value));
+        }
+    }
+
+    let take_flag = |name: &str, default: bool| -> Result<bool, String> {
+        let present = options.iter().find(|(key, _)| key == name);
+        match present {
+            Some((_, value)) => match value.as_deref() {
+                None | Some("true") | Some("1") => Ok(true),
+                Some("false") | Some("0") => Ok(false),
+                Some(other) => Err(format!("invalid boolean for {name}: {other}")),
+            },
+            None => Ok(default),
+        }
+    };
+
+    let take_hwnd = || -> Result<isize, String> {
+        let value = options
+            .iter()
+            .find(|(key, _)| key == "--hwnd")
+            .map(|(_, value)| value.clone().unwrap_or_default());
+        match value {
+            Some(value) => parse_isize(&value),
+            None => Err("missing required option --hwnd <n>".to_string()),
+        }
+    };
+
+    match command.as_str() {
+        "attach" => Ok(Command::Attach {
+            hwnd: take_hwnd()?,
+            forward_mouse: take_flag("--forward-mouse", false)?,
+            zguard: take_flag("--zguard", false)?,
+        }),
+        "move" => Ok(Command::Move { hwnd: take_hwnd()? }),
+        "detach" => Ok(Command::Detach { hwnd: take_hwnd()? }),
+        "refresh" => {

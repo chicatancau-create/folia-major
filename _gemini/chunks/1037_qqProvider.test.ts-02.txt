@@ -1,0 +1,121 @@
+                { songid: 2, songmid: 'album-song-2', songname: '爸爸妈妈', albummid: '0016l2F430zMux', interval: 245 },
+                { songid: 3, songmid: 'album-song-3', songname: '情人', albummid: '0016l2F430zMux', interval: 289 },
+            ],
+        },
+        message: 'succ',
+        subcode: 0,
+    },
+};
+
+// `music.musichallAlbum.AlbumListServer / GetAlbumList` 条目的宽松写法：
+// 同一批 musicu 模块里 mid 字段有 `albumMID` / `albumMid` 两种拼法，正规化两种都要认。
+const SINGER_ALBUM_ITEM = {
+    albumID: 8112,
+    albumMID: '0016l2F430zMux',
+    albumName: '乐与怒',
+    publishDate: '1993-05-01',
+    singerID: 4558,
+    singerMID: '0025NhlN2yWrP4',
+    singerName: 'Beyond',
+    songNum: 10,
+};
+
+// 实测 `/getSingerAlbum` 真实返回的条目形状（已脱敏）：mid 是小驼峰、曲目数字段叫
+// `totalNum` 且恒为 0，而且**条目里根本没有歌手 mid**，只有 `singerName` 一个字符串。
+const SINGER_ALBUM_ITEM_UPSTREAM = {
+    albumMid: '0016l2F430zMux',
+    albumName: '乐与怒',
+    albumTranName: '',
+    publishDate: '1993-05-01',
+    totalNum: 0,
+    albumType: '录音室专辑',
+    albumID: 8112,
+    singerName: 'Beyond',
+    tags: null,
+};
+
+// 脱敏后的 `music.web_singer_info_svr / get_singer_detail_info` singer_info 区块。
+const SINGER_INFO_BLOCK = {
+    id: 4558,
+    mid: '0025NhlN2yWrP4',
+    name: 'Beyond',
+};
+
+// 简介与两个总数在上游是 singer_info 的兄弟字段，getArtistDetail 摊平后才交给正规化。
+const SINGER_INFO_ITEM = {
+    ...SINGER_INFO_BLOCK,
+    total_song: 810,
+    total_album: 31,
+    singer_brief: '香港摇滚乐队。',
+};
+
+describe('qqProvider', () => {
+    beforeEach(() => {
+        requestMock.mockReset();
+        clearSessionMock.mockReset();
+        writeSessionValueMock.mockReset();
+        searchQQLyricsMock.mockReset();
+        fetchQQLyricsMock.mockReset();
+        transportState.hasSession = true;
+        resetQqProviderRuntimeCache();
+    });
+
+    it('declares readable library features without exposing unsupported mutations or recommendations', () => {
+        expect(qqProvider.capabilities).toMatchObject({
+            userLibrary: true,
+            playlists: true,
+            userAlbums: true,
+            likes: true,
+            recommendations: false,
+            mutations: false,
+        });
+        expect(qqProvider.mutations).toBeUndefined();
+        expect(qqProvider.recommendations).toBeUndefined();
+    });
+
+    it('normalizes a song onto songmid identity and keeps the numeric id in provider data', () => {
+        const song = normalizeQqSong(SEARCH_ITEM);
+
+        expect(song).toMatchObject({
+            id: 5105918,
+            name: '海阔天空',
+            qqMid: '003rJSwm3TechU',
+            durationMs: 326_000,
+        });
+        expect(song.sourceRef).toEqual({
+            kind: 'online',
+            providerId: 'qq',
+            mediaId: '003rJSwm3TechU',
+            providerData: {
+                songId: 5105918,
+                songMid: '003rJSwm3TechU',
+                albumMid: '0016l2F430zMux',
+                mediaMid: '001MediaMidFixture',
+            },
+        });
+    });
+
+    // 上游同一条目里数字 id 与 mid 并存，选错一个的代价是专辑页 / 歌手页整片空白：
+    // `/getAlbumInfo?albummid=8112` 回的是 HTTP 200 加 `code: 1101 para error!`。
+    it('picks the album and singer mid over the numeric ids that sit beside them', () => {
+        const song = normalizeQqSong(SEARCH_ITEM);
+
+        expect(song.album).toEqual({
+            id: '0016l2F430zMux',
+            name: '乐与怒',
+            coverUrl: 'https://y.gtimg.cn/music/photo_new/T002M0000016l2F430zMux.jpg?max_age=2592000',
+            catalogRef: { providerId: 'qq', kind: 'album', id: '0016l2F430zMux' },
+        });
+        expect(song.artists).toEqual([{
+            id: '0025NhlN2yWrP4',
+            name: 'Beyond',
+            catalogRef: { providerId: 'qq', kind: 'artist', id: '0025NhlN2yWrP4' },
+        }]);
+
+        // 数字 id 一个都不该出现在身份位上。
+        expect(song.album.id).not.toBe(SEARCH_ITEM.album.id);
+        expect(song.artists[0]?.id).not.toBe(SEARCH_ITEM.singer[0]?.id);
+    });
+
+    // `/getAlbumInfo` 的曲目条目没有嵌套 album 节点，albummid 平铺在顶层。
+    it('reads a flat albummid from an album track entry', () => {

@@ -1,0 +1,79 @@
+    it('covers every reason exactly once', () => {
+        expect(Object.keys(PLAYBACK_FAILURE_POLICY).sort()).toEqual([...ALL_REASONS].sort());
+    });
+
+    it.each(TABLE)('%s', (reason, expected) => {
+        expect(resolvePlaybackFailurePolicy(failure(reason), 'play')).toMatchObject(expected);
+    });
+
+    it('lets only taken-down count down to a skip and offer a replacement', () => {
+        for (const reason of ALL_REASONS) {
+            const policy = resolvePlaybackFailurePolicy(failure(reason), 'play');
+            const isTakenDown = reason === 'taken-down';
+            expect(policy.autoSkip === 'countdown', reason).toBe(isTakenDown);
+            expect(policy.offerReplacement, reason).toBe(isTakenDown);
+            expect(Boolean(policy.countdownKey), reason).toBe(isTakenDown);
+        }
+        expect(PLAYBACK_FAILURE_POLICY['taken-down'].countdownKey).toBe('status.songUnavailablePrompt');
+    });
+
+    it('never says "unavailable" for anything but taken-down', () => {
+        for (const reason of ALL_REASONS.filter(candidate => candidate !== 'taken-down')) {
+            const variants = [
+                failure(reason),
+                failure(reason, { retryAfterMs: 5_000 }),
+                failure(reason, { transient: false }),
+                failure(reason, { hint: 'sign-in-may-help' }),
+            ];
+            for (const variant of variants) {
+                for (const context of ['play', 'restore', 'mid-playback'] as const) {
+                    const policy = resolvePlaybackFailurePolicy(variant, context);
+                    expect(['status.songUnavailable', 'status.songUnavailablePrompt']).not.toContain(policy.messageKey);
+                    expect(policy.countdownKey).toBeUndefined();
+                }
+            }
+        }
+    });
+
+    it('retries quietly only for network and timeout', () => {
+        for (const reason of ALL_REASONS) {
+            const delays = resolvePlaybackFailurePolicy(failure(reason), 'play').autoRetryDelaysMs;
+            if (reason === 'network') expect(delays).toEqual([1000, 3000]);
+            else if (reason === 'timeout') expect(delays).toEqual([2000]);
+            else expect(delays, reason).toEqual([]);
+        }
+    });
+});
+
+describe('policy variants', () => {
+    it.each([
+        [25_000, 25],
+        [1_200, 2],
+        [1, 1],
+    ])('rate-limited with retryAfterMs %s asks to wait %s seconds', (retryAfterMs, seconds) => {
+        const policy = resolvePlaybackFailurePolicy(failure('rate-limited', { retryAfterMs }), 'play');
+        expect(policy).toMatchObject({ messageKey: 'status.songRateLimited', messageParams: { seconds } });
+        expect(getPlaybackFailureMessage(failure('rate-limited', { retryAfterMs }))).toEqual({ key: 'status.songRateLimited', params: { seconds } });
+    });
+
+    it('rate-limited without a wait has no seconds', () => {
+        const policy = resolvePlaybackFailurePolicy(failure('rate-limited'), 'play');
+        expect(policy.messageKey).toBe('status.songRateLimitedNoWait');
+        expect(policy.messageParams).toBeUndefined();
+    });
+
+    it('a service that is not configured offers no retry', () => {
+        const policy = resolvePlaybackFailurePolicy(failure('service-unavailable', { transient: false }), 'play');
+        expect(policy).toMatchObject({ messageKey: 'status.songServiceNotConfigured', actions: ['skip'] });
+    });
+
+    it('a service that may come back keeps retry', () => {
+        const policy = resolvePlaybackFailurePolicy(failure('service-unavailable', { transient: true }), 'play');
+        expect(policy).toMatchObject({ messageKey: 'status.songServiceUnavailable', actions: ['retry', 'skip'] });
+    });
+
+    it('unknown with a sign-in hint says signing in may help', () => {
+        expect(resolvePlaybackFailurePolicy(failure('unknown', { hint: 'sign-in-may-help' }), 'play').messageKey)
+            .toBe('status.songTemporarilyUnavailableSignInHint');
+    });
+

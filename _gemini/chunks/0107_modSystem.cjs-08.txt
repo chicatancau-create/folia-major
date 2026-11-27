@@ -1,0 +1,104 @@
+        return discovered;
+    };
+
+    // Placeholder manifest for a discovery that never produced a usable one, so
+    // broken mods still show up in the panel with their validation errors.
+    const brokenManifest = (id, discovery) => ({
+        id,
+        name: discovery.manifest?.name ?? id,
+        version: discovery.manifest?.version ?? null,
+        author: discovery.manifest?.author ?? null,
+        description: discovery.manifest?.description ?? null,
+        permissions: [],
+        experimental: [],
+        embedOrigins: [],
+        folia: null,
+        main: null,
+        client: null,
+    });
+
+    /*
+     * Deactivates every mod currently active. Every loadAll re-executes each
+     * enabled mod's entry, so the previous activation has to be torn down first
+     * or each reload would leave another generation of the mod's timers and
+     * listeners behind.
+     */
+    const unloadAll = () => {
+        mods.forEach((runtime) => {
+            if (runtime.status === 'loaded' && typeof runtime.unload === 'function') {
+                runtime.unload();
+            }
+        });
+    };
+
+    /*
+     * Full load cycle: deactivate what is running, then discover, validate,
+     * digest, resolve the dependency graph for the *enabled* mods only, and
+     * activate each entry in order inside per-mod error boundaries. Returns the
+     * renderer-facing state list. Re-entrant: reloads replace previous state.
+     */
+    const loadAll = () => {
+        unloadAll();
+        if (!isModSystemEnabled()) {
+            mods.clear();
+            notifyStateChanged();
+            return listMods();
+        }
+        const discovered = readManifestFiles();
+        const manifestsById = new Map();
+        const prepared = new Map();
+        const broken = [];
+
+        discovered.forEach((discovery, key) => {
+            // A duplicate id carries a manifest *and* validation errors; both
+            // copies stay visible under the discovery key so neither silently
+            // replaces the other.
+            if (!discovery.manifest || discovery.validationErrors) {
+                broken.push({ key, discovery });
+                return;
+            }
+            const modId = discovery.manifest.id;
+            const digest = computeModDigest(discovery.dirPath);
+            const devSource = isDevSourceMod(discovery.dirPath);
+            const trust = resolveTrust(modId, digest, { devSource });
+            manifestsById.set(modId, discovery.manifest);
+            prepared.set(modId, {
+                manifest: discovery.manifest,
+                dirPath: discovery.dirPath,
+                digest,
+                signature: verifyModSignature(discovery.dirPath, discovery.manifest),
+                devSource,
+                enabled: trust.enabled,
+                trustStale: trust.trustStale,
+            });
+        });
+
+        // Only enabled mods are roots of the resolution, and a broken subgraph
+        // fails only the mods inside it. A mod nobody enabled — including one
+        // dropped in specifically to declare a missing dependency or a cycle —
+        // can no longer take the whole loader down with it.
+        const enabledIds = [];
+        prepared.forEach((entry, modId) => {
+            if (entry.enabled) {
+                enabledIds.push(modId);
+            }
+        });
+        const plan = resolveLoadPlan(manifestsById, {
+            roots: enabledIds,
+            source: 'mods',
+            isEnabled: (modId) => Boolean(prepared.get(modId)?.enabled),
+        });
+
+        const buildEntry = (entry, status, error) => ({
+            manifest: entry.manifest,
+            dirPath: entry.dirPath,
+            digest: entry.digest,
+            signature: entry.signature,
+            devSource: entry.devSource,
+            status,
+            error,
+            enabled: entry.enabled,
+            trustStale: entry.trustStale,
+            ...buildModRuntime(entry.manifest, entry),
+        });
+

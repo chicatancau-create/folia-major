@@ -1,0 +1,83 @@
+        this.lastX = x + Math.cos(start + diff) * r;
+        this.lastY = y + Math.sin(start + diff) * r;
+        return this;
+    }
+
+    rect(x: number, y: number, w: number, h: number) {
+        this.currentPath.push({ type: 'rect_hint', x, y, w, h });
+        this.moveTo(x, y).lineTo(x + w, y).lineTo(x + w, y + h).lineTo(x, y + h).lineTo(x, y);
+        return this;
+    }
+
+    stroke(options: any) {
+        if (this.currentPath.length > 0) {
+            this.commands.push({ type: 'stroke', path: [...this.currentPath], length: this.currentLength, options });
+            this.currentPath = [];
+            this.currentLength = 0;
+        }
+        return this;
+    }
+
+    fill(options: any) {
+        if (this.currentPath.length > 0) {
+            this.commands.push({ type: 'fill', path: [...this.currentPath], length: this.currentLength, options });
+            this.currentPath = [];
+            this.currentLength = 0;
+        }
+        return this;
+    }
+
+    // Assigns each stroke/fill its own deterministic time window so growth layers
+    // across the whole shot instead of everything finishing together. Golden-ratio
+    // slots spread the start times evenly (no aliasing clusters), per-command jitter
+    // varies the durations, and every span is clamped so all commands complete
+    // exactly at progress 1. Pure function of command order — seek-safe.
+    private scheduleStagger() {
+        const GOLDEN = 0.6180339887498949;
+        let strokeIndex = 0;
+        let fillIndex = 0;
+        for (const cmd of this.commands) {
+            const isStroke = cmd.type === 'stroke';
+            const index = isStroke ? strokeIndex++ : fillIndex++;
+            const slot = (index * GOLDEN) % 1;
+            const jitter = ((index * 2654435761) >>> 0) / 4294967296;
+            const delay = slot * (isStroke ? 0.5 : 0.45);
+            const span = isStroke ? 0.32 + jitter * 0.26 : 0.4 + jitter * 0.25;
+            cmd.staggerDelay = delay;
+            cmd.staggerSpan = Math.min(span, 1 - delay);
+        }
+        this.staggerScheduled = true;
+    }
+
+    update(rawProgress: number) {
+        // Every command's local window sits inside 0..1, so any progress outside it draws the
+        // same thing as the nearest end. Once a shot has fully drawn in, re-tessellating the
+        // identical geometry every frame is pure waste.
+        const key = Math.min(1, Math.max(0, rawProgress));
+        if (key === this.drawnProgress && this.commands.length === this.drawnCommandCount) return;
+        this.drawnProgress = key;
+        this.drawnCommandCount = this.commands.length;
+        this.display.clear();
+        if (!this.staggerScheduled) this.scheduleStagger();
+        for (let index = 0; index < this.commands.length; index++) {
+            const cmd = this.commands[index];
+            // A command still waiting for its stagger window draws nothing visible (an alpha-0 fill or
+            // a stroke of bare moveTos), but Pixi would still convert its style and tessellate it.
+            // Skip it only when neither it nor the next command leans on the shared path state: an
+            // arc-led stroke links to the previous end point, or re-strokes the previous fill's path
+            // when it emits nothing itself.
+            if (
+                rawProgress <= cmd.staggerDelay
+                && opensOwnPath(cmd)
+                && (index + 1 >= this.commands.length || opensOwnPath(this.commands[index + 1]))
+            ) continue;
+            if (cmd.type === 'fill') {
+                this.display.moveTo(0, 0);
+                const localRaw = Math.min(
+                    1,
+                    Math.max(0, (rawProgress - cmd.staggerDelay) / cmd.staggerSpan),
+                );
+                const localProgress = 1 - Math.pow(1 - localRaw, 3); // Cubic ease-out locally
+                let isRectWipe = false;
+                if (cmd.path.length === 6 && cmd.path[0].type === 'rect_hint') {
+                    isRectWipe = true;

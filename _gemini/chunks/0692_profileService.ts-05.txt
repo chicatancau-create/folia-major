@@ -1,0 +1,64 @@
+                // hypothetical misreading: it is the one this log was actually put through, on a
+                // pair of tracks whose profiles had been on disk for days. Leads with the same two
+                // figures `analysed` does, so the two cases sit beside each other.
+                console.log(`[Automix] "${request.song.name}" was measured on an earlier run:`
+                    + ` ${usable.bpm ? `${Math.round(usable.bpm)} BPM` : 'no tempo'}`
+                    + `${usable.gridless === false ? ' (Beat This!)' : ''}`
+                    + `, ${usable.loudness.toFixed(1)} LUFS`);
+                return;
+            }
+
+            const result = await readBytes(request, Boolean(usable?.partial));
+            if ('skipped' in result) {
+                if (usable) {
+                    remember(songKey, usable);
+                    return;
+                }
+                // Once per track, not once per prefetch pass. Without this the feature can sit
+                // completely inert - every transition falling through to the plain crossfade -
+                // and print nothing at all to say why.
+                if (result.skipped && skipped.get(songKey) !== result.skipped) {
+                    skipped.set(songKey, result.skipped);
+                    console.log(`[Automix] not analysing "${request.song.name}": ${result.skipped}`);
+                }
+                return;
+            }
+            skipped.delete(songKey);
+            // Asked a second time, because reading the bytes is the slow part: a full track off the
+            // media cache or the network is seconds, and everything after this line - the decode, the
+            // spectrogram, the beat model - is the expensive part it would be buying for nobody.
+            if (!wanted.has(songKey)) return;
+
+            const buffer = await decodeAtProfileRate(result.bytes);
+            const channels = buffer ? toMidSide(buffer) : null;
+            // The beat grid, from a model rather than autocorrelation, when this build has one. Asked
+            // for here rather than inside `analyseTrack` because it is the impure step - it crosses
+            // into the main process. Null keeps `analyseTrack` on the estimator it has always used,
+            // the browser build's permanent state and no worse than before.
+            //
+            // The guard is here with the spectrogram and has to be: it used to sit inside
+            // `analyseBeatGrid`, in front of the mel pass it now receives instead of making, and
+            // leaving it there would make a model-less build pay a second of FFT per track to hand the
+            // answer to nobody. `runModel` records whether the model RUNS; what it then answers is
+            // separate, and the profile records this one - see `TrackProfile.gridless`.
+            const runModel = request.wantGrid && canRunBeatThis();
+            const grid = channels && runModel
+                ? await analyseBeatGrid(await melSpectrogramOffThread(channels.mid))
+                : null;
+            const profile = buffer && channels
+                ? await analyseTrackOffThread(channels.mid, buffer.sampleRate, {
+                    partial: result.partial,
+                    side: channels.side,
+                    grid,
+                    gridless: !runModel,
+                })
+                : null;
+            remember(songKey, profile);
+            if (profile) {
+                await saveToCache(storageKey(songKey), profile);
+                // The analysed length is printed for the partial case on purpose: "nothing found"
+                // and "nothing found in the twelve seconds we were allowed to read" look identical
+                // in every other field, and only one of them says the measurement is wrong.
+                const at = (seconds: number | null) => (seconds === null ? 'none' : `${seconds.toFixed(2)}s`);
+                console.log(
+                    `[Automix] analysed "${request.song.name}"`

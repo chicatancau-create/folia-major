@@ -1,0 +1,68 @@
+            + `${outgoingDb === null ? '' : `, outgoing ${outgoingDb.toFixed(1)} LUFS`}`
+            + `${splitGrid ? `, laid out on ${Math.round(gridBpm!)} BPM but started on ${Math.round(snapBpm!)}` : ''}`
+            + `${tailClock.fit() === null ? ', position estimated' : ''}`,
+        );
+
+        // Announced from here rather than from the arm, the whole reason these lines are where they are:
+        // `requestTransition` fires seconds early so the next track can load, and nothing at that point
+        // knows how long the blend will be or whether there will be one. By here both are settled, and the
+        // numbers below are the ones actually scheduled.
+        //
+        // Every scheduled handover is announced, with `plain` saying which kind it is. It used to be
+        // announced only when `plan.fellBack` was clear, which got both halves wrong: it withheld the
+        // cue from the remote window, which wants every handover including a crossfade so it can align
+        // its cover and title to the audio - and it let a mix be drawn over a plain fade, because
+        // `fellBack` marks only the branch where automix found NO evidence and lyrics alone count as
+        // evidence. A track with words and no analysis - an online song with the media cache off, which
+        // is the ordinary case rather than the corner one - kept the flag clear and laid out a plain
+        // fade anyway.
+        //
+        // `plainBlend` is that fact: both planners reach it by the same road, nothing measured about
+        // either end, and it is what the crossfade planner emits every time. Marking it here rather
+        // than deciding here, because the two audiences want opposite things - see `TransitionCue`.
+        //
+        // `hold` folded into the length rather than reported beside it: the two are one span from the
+        // screen's side, so the crossover is re-expressed against that same span instead of leaving a
+        // fraction that means something different from the number next to it. Divided by `applied` for the
+        // same reason `wall` is - a bent outgoing track counts beats faster than its own tempo says, and a
+        // pulse on the untouched period would drift across the window.
+        announceTransition({
+            seconds: hold + wall,
+            crossover: hold + wall > 0 ? (hold + wall * shape.crossover) / (hold + wall) : 0,
+            periodSec: periodSec === null ? null : periodSec / applied,
+            ...(shape.style === 'plainBlend' ? { plain: true } as const : {}),
+        });
+
+        if (stemmed) {
+            cleanupTimer = setTimeout(
+                () => settle({ pauseTail: true }),
+                (hold + wall) * 1000 + FADE_CLEANUP_MARGIN_MS,
+            );
+            return;
+        }
+
+        if (shape.shapeBands) {
+            scheduleBandBlend(context, tailChain.tone, activeChain.tone, startAt, wall, {
+                crossover: shape.crossover,
+                swapBass: true,
+                sweepOut: shape.sweepOut,
+                tiltDb: plan.tiltDb,
+            });
+        }
+        if (plan.echoThrow) {
+            // A cut goes at the start of its own 40ms; an overlap goes where the two change places,
+            // which is the moment the outgoing track stops being the one being listened to.
+            scheduleEchoThrow(
+                context,
+                tailChain.throw,
+                startAt + (shape.style === 'beatCut' ? 0 : wall * shape.crossover),
+                periodSec,
+            );
+        }
+        scheduleCrossfade(
+            context, tailChain.fade, activeChain.fade, wall, shape.crossover, hold, shape.together,
+        );
+        // Only where there is an overlap to balance. Across a splice or a cut the two tracks are
+        // never both audible, so pulling one down would just be a level step nobody asked for.
+        if (shape.overlap >= AUTOMIX_MIN_OVERLAP_SEC) {
+            startBalanceCorrection(

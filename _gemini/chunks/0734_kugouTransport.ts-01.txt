@@ -1,0 +1,87 @@
+import md5 from 'blueimp-md5';
+import { OnlineProviderError } from '../../types/onlineMusic';
+import { readProviderSessionValue, removeProviderSessionValue, writeProviderSessionValue } from './providerStorage';
+
+// src/services/onlineMusic/kugouTransport.ts
+
+export const KUGOU_OPERATIONS = [
+    'register_dev', 'login_qr_key', 'login_qr_create', 'login_qr_check', 'logout',
+    'user_detail', 'user_vip_detail', 'youth_union_vip', 'youth_day_vip', 'youth_day_vip_upgrade',
+    'user_playlist', 'user_cloud', 'user_cloud_url', 'search',
+    'audio', 'krm_audio', 'song_url', 'song_climax', 'search_lyric', 'lyric', 'playlist_track_all',
+    'playlist_detail',
+    'album_detail', 'album_songs', 'artist_detail', 'artist_albums', 'artist_audios',
+    'everyday_recommend', 'everyday_history', 'personal_fm', 'top_card_youth', 'playlist_add',
+    'playlist_del', 'playlist_tracks_add', 'playlist_tracks_del',
+] as const;
+
+export type KugouOperation = typeof KUGOU_OPERATIONS[number];
+export type KugouParams = Record<string, string | number | boolean | undefined>;
+
+const ENDPOINTS: Record<KugouOperation, string> = {
+    register_dev: '/register/dev',
+    login_qr_key: '/login/qr/key',
+    login_qr_create: '/login/qr/create',
+    login_qr_check: '/login/qr/check',
+    logout: '/logout',
+    user_detail: '/user/detail',
+    user_vip_detail: '/user/vip/detail',
+    youth_union_vip: '/youth/union/vip',
+    youth_day_vip: '/youth/day/vip',
+    youth_day_vip_upgrade: '/youth/day/vip/upgrade',
+    user_playlist: '/user/playlist',
+    user_cloud: '/user/cloud',
+    user_cloud_url: '/user/cloud/url',
+    search: '/search',
+    audio: '/audio',
+    krm_audio: '/krm/audio',
+    song_url: '/song/url',
+    song_climax: '/song/climax',
+    search_lyric: '/search/lyric',
+    lyric: '/lyric',
+    playlist_track_all: '/playlist/track/all',
+    playlist_detail: '/playlist/detail',
+    album_detail: '/album/detail',
+    album_songs: '/album/songs',
+    artist_detail: '/artist/detail',
+    artist_albums: '/artist/albums',
+    artist_audios: '/artist/audios',
+    everyday_recommend: '/everyday/recommend',
+    everyday_history: '/everyday/history',
+    personal_fm: '/personal/fm',
+    top_card_youth: '/top/card/youth',
+    playlist_add: '/playlist/add',
+    playlist_del: '/playlist/del',
+    playlist_tracks_add: '/playlist/tracks/add',
+    playlist_tracks_del: '/playlist/tracks/del',
+};
+
+const getWebApiBase = (): string => {
+    const viteValue = typeof import.meta !== 'undefined' && import.meta.env?.MODE !== 'test'
+        ? String((import.meta as ImportMeta & { env?: Record<string, string> }).env?.VITE_KUGOU_API_BASE || '')
+        : '';
+    const processValue = typeof process !== 'undefined'
+        ? String(process.env?.VITE_KUGOU_API_BASE || '')
+        : '';
+    const value = viteValue || processValue;
+    return value.trim().replace(/\/$/, '');
+};
+
+const isDeviceVerificationRequired = (body: any): boolean => {
+    const errorCode = Number(body?.errcode ?? body?.error_code);
+    const message = String(body?.error ?? body?.error_msg ?? body?.msg ?? '');
+    return errorCode === 20028 || message.includes('本次请求需要验证');
+};
+
+// HTTP-like statuses that unambiguously mean the account session is no longer accepted.
+const KUGOU_AUTH_FAILURE_STATUSES: ReadonlySet<number> = new Set([401, 403]);
+
+// docs/ku-go-api-docs.md: an authenticated request without valid cookie credentials fails with error_code 152.
+// KuGouMusicApi reports every other upstream failure (including plain network errors) as status 502 with
+// no stable login-expired code, so anything outside this set must not be treated as a logout signal.
+const KUGOU_AUTH_FAILURE_ERROR_CODES: ReadonlySet<number> = new Set([152]);
+
+const BRIDGE_ERROR_PREFIX = /^Error invoking remote method '[^']*':\s*(?:\w*Error:\s*)?/;
+const BRIDGE_FIELDS = /KuGouApi\[([^\]]*)\](?::\s*(.*))?/;
+
+// kugouApiBridge.cjs writes Node/axios failures as `CODE: message`; without an error_code, these codes mean a timeout.

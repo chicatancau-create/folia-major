@@ -1,0 +1,84 @@
+            return liveSelectedCollection;
+        }
+
+        const coverUrl = resolvedLocalCollectionCoverUrl
+            || getPersistentCoverUrl(liveSelectedCollection.coverUrl);
+
+        return {
+            ...liveSelectedCollection,
+            coverUrl,
+        };
+    }, [liveSelectedCollection, resolvedLocalCollectionCoverUrl]);
+
+    // 本地集合的曲目在渲染期算好：放在 effect 里的话，新打开的网格第一帧会带着上一个集合的曲目。
+    const localTracks = useMemo(() => (
+        liveSelectedCollection && isLocalGridViewCollection(liveSelectedCollection)
+            ? resolveLocalGridViewTracks(liveSelectedCollection, surfaceProps.localSongs, localLibraryCatalog) as UnifiedSong[]
+            : undefined
+    ), [liveSelectedCollection, localLibraryCatalog, surfaceProps.localSongs]);
+    // 宿主持有集合资源，网格（以及别的 renderer）只订阅它：切换 renderer 不会重新请求。
+    // 宿主自己不订阅快照，所以分页到达不会让首页这棵大树重渲染。歌手页同理，见下面的 artistResource。
+    const collectionResource = useCollectionResource({
+        descriptor: liveSelectedCollection && liveSelectedCollection.type !== 'artist' ? liveSelectedCollection : null,
+        currentUserId: surfaceProps.user?.id,
+        localTracks,
+    });
+    // 歌手资源：宿主按导航栈里那一层的 collectionKey 持有（本地描述的 id 会在 catalog 就绪后改写，不拿它算 key），
+    // 本地歌手由宿主这一份 catalog 派生（歌手页不再自带第二个 catalog 实例）。宿主同样不订阅它的快照。
+    const artistLocalLibrary = useMemo(() => ({
+        catalog: localLibraryCatalog,
+        songs: surfaceProps.localSongs,
+    }), [localLibraryCatalog, surfaceProps.localSongs]);
+    const isArtistSelected = selectedCollection?.type === 'artist';
+    const artistResource = useArtistResource({
+        key: isArtistSelected ? selectedCollectionKey : null,
+        descriptor: isArtistSelected ? liveSelectedCollection : null,
+        local: artistLocalLibrary,
+    });
+    // 播放与入队的语义集中在端口里，网格与别的 renderer 共用。
+    const playbackPort = useMemo(() => createLibraryPlaybackPort(surfaceProps), [surfaceProps]);
+
+    const openGridView = useCallback((collection: GridViewCollectionDescriptor) => {
+        onOpenCollection(collection);
+    }, [onOpenCollection]);
+
+    // 压栈 / 返回之前先让负责集合层的 suite 安排转场（网格：级联入场计划、反向移形换影，原先写在这里的
+    // 两段逻辑原样搬进了 suites/grid/transitions/gridHostTransitions）。
+    // 只有真的压栈才安排入场：要进入的正好是上一层时（N1 折叠紧邻往返）是一次返回，反向转场由弹栈通知跑；
+    // 就是当前这一层时什么都不发生，也不该留下一个没人用的入场计划。
+    const handlePushCollection = useCallback((col: GridViewCollectionDescriptor) => {
+        const decision = resolveCollectionPush(useCollectionNavigationStore.getState().snapshot, col);
+        if (decision.kind === 'push') {
+            activeTransitions?.beforePush?.(readNavigationContext());
+        }
+        onPushCollection(col);
+    }, [activeTransitions, onPushCollection]);
+
+    // 应用内返回已经跑过 beforeBack 的那次弹栈（弹栈前的快照）：随后 history.back() 的 popstate 再通知时认出它、不重跑。
+    // 快照每次导航都是新对象，按引用比较；没等来通知（例如返回被忽略）也无妨，下一次弹栈的快照不会是它。
+    const armedBackRef = useRef<CollectionNavigationSnapshot | null>(null);
+    const handleBackCollection = useCallback(() => {
+        activeTransitions?.beforeBack?.(readNavigationContext());
+        armedBackRef.current = useCollectionNavigationStore.getState().snapshot;
+        onBackCollection();
+    }, [activeTransitions, onBackCollection]);
+
+    // 浏览器后退（popstate 直接恢复历史里的栈，不经过上面的 handleBackCollection）：在 store 变化之前跑同一个
+    // beforeBack，网格的反向移形换影与卡片散开和应用内返回一样出现。
+    const activeTransitionsRef = useRef(activeTransitions);
+    activeTransitionsRef.current = activeTransitions;
+    useEffect(() => subscribeCollectionPop((from) => {
+        const armed = armedBackRef.current;
+        armedBackRef.current = null;
+        if (armed === from) return;
+        activeTransitionsRef.current?.beforeBack?.(readNavigationContext());
+    }), []);
+
+    useEffect(() => {
+        if (
+            localLibraryCatalog.ready &&
+            selectedCollection &&
+            isLocalGridViewCollection(selectedCollection) &&
+            selectedCollection.entityId &&
+            liveSelectedCollection &&
+            isLocalGridViewCollection(liveSelectedCollection) &&

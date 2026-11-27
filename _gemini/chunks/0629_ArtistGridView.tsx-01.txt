@@ -1,0 +1,72 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { motion, useMotionValue, animate, AnimatePresence, useDragControls, useIsPresent } from 'framer-motion';
+import { ChevronLeft, Disc, ListPlus, Loader2, RefreshCw } from 'lucide-react';
+import GridPanelToggleIndicator from '../shared/GridPanelToggleIndicator';
+import { useTranslation } from 'react-i18next';
+import { SongResult, Theme } from '../../../../types';
+import { getSizedCoverUrl } from '../../../../utils/coverUrl';
+import { getSongCoverUrl } from '../../../../services/onlineMusic/songMetadata';
+import type { LibraryArtistResource } from '../../../core/contracts/artist';
+import type { LibraryPlaybackPort } from '../../../core/contracts/ports';
+import type { LibraryDeclaredActions } from '../../../core/contracts/suite';
+import { useArtistResourceState } from '../../../core/bindings/useArtistResourceState';
+import { useArtistView } from '../../../core/bindings/useArtistView';
+import { useLibraryArtistSurfaceRegistration } from '../../../core/bindings/useLibraryArtistSurfaceRegistration';
+import {
+    getLibraryBrowseSession,
+    registerLibrarySessionFlush,
+    useLibraryBrowseSessionStore,
+} from '../../../core/state/useLibraryBrowseSessionStore';
+import {
+    artistAlbumCoverUrl,
+    artistAlbumLink,
+    toHttpsCoverUrl,
+} from '../../../core/model/artistModel';
+import { artistAlbumEntryKey, artistSongEntryKey } from '../../../core/model/artistSurface';
+import { PolaroidCard } from '../shared/PolaroidCard';
+import { useGridStayPlayback } from '../shared/useGridStayPlayback';
+import { HEX_CARD_CENTER_SCALE } from '../shared/hexCardTransform';
+import { squareGridCardBox } from '../shared/gridCardLayout';
+import {
+    ARTIST_AVATAR_ATTR,
+    ARTIST_BIO_TITLE_ATTR,
+    ARTIST_INTRO_ATTR,
+    ARTIST_INTRO_VALUE_AVATAR,
+    ARTIST_INTRO_VALUE_BIO,
+    GRID_CARD_ITEM_ID_ATTR,
+} from '../transitions/gridMorphContract';
+import ActiveGridMarker from '../shared/ActiveGridMarker';
+import { shouldApplyInitialGridFocus } from '../shared/gridViewRestore';
+import {
+    collectionMorphEntranceTravel,
+    collectionMorphFlyIn,
+    collectionMorphSeed,
+    type CollectionMorphPlan,
+} from '../transitions/morphGeometry';
+import { useGridViewSettingsStore } from '../../../../stores/useGridViewSettingsStore';
+import { HexGridCoord, CubeCoord, getHexCubicSpiral } from '../shared/hexViewport';
+import { useFoliaHexViewport } from '../shared/useFoliaHexViewport';
+import { CollectionListItem, SidePanelList } from '../../../../components/shared/SidePanelList';
+import { GridListSearchButton } from '../../../../components/shared/GridListSearchButton';
+import { useGridCommandFilter } from '../../../../hooks/useGridCommandFilter';
+import { hasBlockingWindow } from '../../../../utils/keyboardTargets';
+import { closeCommandFilter } from '../../../../stores/useAppViewStore';
+import { deriveProgressiveLoadingState } from '../shared/progressiveGrid';
+import { useProgressiveItemEntrance } from '../shared/useProgressiveItemEntrance';
+import { ArtistGridInfoCutInPanel } from './ArtistGridInfoCutInPanel';
+import { setStatusMessage } from '../../../../stores/useStatusMessageStore';
+
+/*
+ * ArtistGridView.tsx
+ *
+ * This file implements the new Grid view style for the Artist profile.
+ * It uses an infinite draggable and zoomable canvas representing the artist details.
+ * Specifically, the artist avatar and editorial newspaper biography card are placed at custom central grid coordinates,
+ * while popular tracks and albums are automatically distributed in the nearest and outer hexagonal cells.
+ *
+ * P4.1 起数据来自宿主持有的歌手资源（core/services/artistResource，经 useArtistResourceState 订阅）：
+ * 详情、热门歌曲、专辑与专辑的后台分页、失败与重试都在资源里；这里只负责展示与交互。
+ *
+ * P4.2 起筛选词与「看到哪一项」（条目键：song:… / album:…）在浏览会话里（core/bindings/useArtistView），
+ * 换 suite 不丢；这里另存的 sessionStorage 记录只放网格自己的布局（相机位置与焦点卡的下标），键带版本与完整的
+ * collectionKey（folia_artist_grid_state:v2:<key>），旧版只按来源与 id 存的记录不再读取。

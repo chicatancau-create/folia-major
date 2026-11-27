@@ -1,0 +1,114 @@
+function setMainWindowAlwaysOnTop(enabled) {
+  // Always-on-top would fight the wallpaper's desktop-layer z-order, so wallpaper mode refuses it.
+  if (Boolean(enabled) && isWallpaperModeEnabled()) {
+    return mainWindowAlwaysOnTop;
+  }
+
+  mainWindowAlwaysOnTop = Boolean(enabled);
+  store.set(MAIN_WINDOW_ALWAYS_ON_TOP_SETTING_KEY, mainWindowAlwaysOnTop);
+  applyMainWindowAlwaysOnTop();
+  patchRemoteControlSnapshot({
+    mainWindowAlwaysOnTop,
+  });
+  refreshTrayMenu();
+  return mainWindowAlwaysOnTop;
+}
+
+function isDesktopLyricModeActive() {
+  return mainWindowClickThroughEnabled
+    && mainWindowAlwaysOnTop
+    && isTransparentPlayerBackgroundEnabled()
+    && mainWindowSkipTaskbarEnabled;
+}
+
+async function setDesktopLyricMode(enabled) {
+  const nextEnabled = Boolean(enabled);
+  if (nextEnabled && isWallpaperModeEnabled()) {
+    return false;
+  }
+
+  // The preset has no state of its own: it only applies one exact combination of independent
+  // window switches. Drop click-through before a possible window rebuild, then reapply it last.
+  setMainWindowClickThroughEnabled(false);
+  setMainWindowAlwaysOnTop(nextEnabled);
+  persistMainWindowSkipTaskbarEnabled(nextEnabled);
+  if (isTransparentPlayerBackgroundEnabled() !== nextEnabled) {
+    await setMainWindowTransparentModeFromRemote(nextEnabled);
+  }
+  if (nextEnabled) {
+    setMainWindowClickThroughEnabled(true);
+  }
+  return nextEnabled;
+}
+
+async function resetMainWindowPresentation() {
+  return setDesktopLyricMode(false);
+}
+
+async function enableDesktopLyricsLeavingWallpaperMode() {
+  store.set(WALLPAPER_MODE_SETTING_KEY, false);
+  refreshTrayMenu();
+
+  if (process.platform === 'linux') {
+    mainWindowAlwaysOnTop = true;
+    mainWindowSkipTaskbarEnabled = true;
+    store.set(MAIN_WINDOW_ALWAYS_ON_TOP_SETTING_KEY, true);
+    store.set(HIDE_TASKBAR_ICON_SETTING_KEY, true);
+    store.set(TRANSPARENT_PLAYER_BACKGROUND_SETTING_KEY, true);
+    process.env.FOLIA_PENDING_DESKTOP_LYRIC = '1';
+    scheduleWallpaperModeRelaunch(false);
+    return;
+  }
+
+  wallpaperModeRelaunchGeneration += 1;
+  const generation = wallpaperModeRelaunchGeneration;
+  if (wallpaperModeRelaunchTimer) {
+    clearTimeout(wallpaperModeRelaunchTimer);
+    wallpaperModeRelaunchTimer = null;
+  }
+  await relaunchForWallpaperModeChange(false, generation);
+  await setDesktopLyricMode(true);
+  refreshTrayMenu();
+}
+
+function refreshTrayMenu() {
+  if (!appTray) {
+    return;
+  }
+
+  const locale = getMainLocale();
+  const hasMainWindow = Boolean(mainWindow && !mainWindow.isDestroyed());
+  const remoteOpen = Boolean(remoteControlWindow && !remoteControlWindow.isDestroyed());
+  const wallpaperOn = isWallpaperModeEnabled();
+  // Reset only has something to undo while the window sits in a non-default presentation.
+  const canResetPresentation = hasMainWindow && (
+    mainWindowClickThroughEnabled
+    || mainWindowAlwaysOnTop
+    || isTransparentPlayerBackgroundEnabled()
+    || mainWindowSkipTaskbarEnabled
+  );
+  // One flat level, grouped by separators: window presence, whole-window modes, the individual
+  // switches those modes are made of, then reset and quit. No submenu: every switch is one click
+  // away, and a mode and its parts stay visible together so the checkboxes explain each other.
+  const menu = Menu.buildFromTemplate([
+    {
+      label: isMainWindowVisible() ? locale.trayHideWindow : locale.trayShowWindow,
+      enabled: hasMainWindow,
+      click: () => {
+        toggleMainWindowVisibility();
+      },
+    },
+    {
+      label: locale.trayOpenRemote,
+      type: 'checkbox',
+      checked: remoteOpen,
+      click: () => {
+        // Both createRemoteControlWindow and the window's 'closed' handler refresh the tray.
+        if (remoteControlWindow && !remoteControlWindow.isDestroyed()) {
+          remoteControlWindow.close();
+        } else {
+          createRemoteControlWindow();
+        }
+      },
+    },
+    ...(shouldShowRemoteUnlockTrayItem({ remoteOpen, clickThrough: remoteControlClickThroughEnabled }) ? [{

@@ -1,0 +1,79 @@
+        expect(await toggleHidden(page, localPlaylistId)).toBe(true);
+        await expect.poll(() => visibleIds(page)).toEqual(localPlaylists.filter(item => item.id !== localPlaylistId).map(item => item.id));
+        await hideMap(page);
+
+        await showList(page, 'navidrome', 'playlists');
+        await showMap(page);
+        expect(await toggleHidden(page, '__navi_random__')).toBe(true);
+        await expect.poll(() => visibleIds(page)).toEqual(['__navi_favorites__', 'navi-pl-1', 'navi-pl-2']);
+        await hideMap(page);
+
+        expect(await storedHidden(page)).toEqual({
+            [`online:${A}`]: ['same'],
+            local: [localPlaylistId],
+            navidrome: ['__navi_random__'],
+        });
+
+        await setTab(page, 'playlist');
+        expect(await switchProvider(page, A)).toBe(true);
+        await expect.poll(() => visibleIds(page)).toEqual(['public', 'cloud', 'owned', 'big']);
+    });
+
+    test('hiding survives a remount; folders, albums and artists cannot be hidden', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        await showMap(page);
+        await toggleHidden(page, 'owned');
+        await expect.poll(() => visibleIds(page)).not.toContain('owned');
+        await hideMap(page);
+
+        await page.evaluate(() => window.__homeProbe!.remount());
+        await expect.poll(() => itemIds(page)).toEqual(['public', 'cloud', 'owned', 'big', 'same']);
+        await expect.poll(() => visibleIds(page)).toEqual(['public', 'cloud', 'big', 'same']);
+
+        for (const section of ['folders', 'albums', 'artists']) {
+            await showList(page, 'local', section);
+            await showMap(page);
+            const [first] = await mapIds(page);
+            expect(await toggleHidden(page, first), section).toBe(false);
+            await hideMap(page);
+        }
+        expect(await storedHidden(page)).toEqual({ [`online:${A}`]: ['owned'] });
+    });
+
+    test('batch-capable sections have nothing hideable and hideable lists have no batch', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        expect(await page.evaluate(() => window.__homeProbe!.batchAvailable())).toBe(false);
+        for (const section of ['folders', 'albums', 'artists']) {
+            await showList(page, 'local', section);
+            expect(await page.evaluate(() => window.__homeProbe!.batchAvailable()), section).toBe(true);
+            expect((await items(page)).some(item => item.hideable), section).toBe(false);
+        }
+        await showList(page, 'navidrome', 'playlists');
+        expect(await page.evaluate(() => window.__homeProbe!.batchAvailable())).toBe(false);
+    });
+});
+
+test.describe(`[${suite}] imports`, () => {
+    test('folder import calls the import service and refreshes the library', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        await showList(page, 'local');
+        await clearLog(page);
+
+        expect(await page.evaluate(() => window.__homeProbe!.runAction('import-folder'))).toBe(true);
+        await expect.poll(() => serviceCalls(page)).toEqual([{ name: 'importFolder', args: [] }]);
+        await expect.poll(() => calls(page, 'refreshLocalSongs')).toHaveLength(1);
+        await expect.poll(() => itemIds(page)).toContain(homeFolderId('Imported'));
+    });
+
+    test('refresh re-syncs all roots and refreshes the library', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        await showList(page, 'local');
+        await clearLog(page);
+
+        expect(await page.evaluate(() => window.__homeProbe!.runAction('refresh-folders'))).toBe(true);
+        await expect.poll(() => serviceCalls(page)).toEqual([{ name: 'resyncAllFolders', args: [] }]);
+        await expect.poll(() => calls(page, 'refreshLocalSongs')).toHaveLength(1);
+    });
+
+    test('a playlist file import creates a playlist from matching paths and reports the result', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);

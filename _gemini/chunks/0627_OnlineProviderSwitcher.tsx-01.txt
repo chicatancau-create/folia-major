@@ -1,0 +1,84 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { ChevronRight, LogIn, LogOut, UserRound } from 'lucide-react';
+import { AnimatePresence, motion, useMotionValueEvent } from 'framer-motion';
+import { useTranslation } from 'react-i18next';
+import type { OnlineProviderId, ProviderAccountSummary } from '../../../../types/onlineMusic';
+import { canSwitchToProviderDirectly } from '../../../core/model/onlineProviderAccountView';
+import { canLogoutProvider } from '../../../core/model/accountRules';
+import { playerBottomBarLiveOffset } from '../../../../stores/motionSignals';
+import {
+    PLAYER_BOTTOM_BAR_BASE_OFFSET_PX,
+    resolvePlayerBottomComponentBottomPx,
+} from '../../../../utils/playerBottomBarLayout';
+
+// src/library/suites/grid/account/OnlineProviderSwitcher.tsx
+
+type OnlineProviderSwitcherProps = {
+    providers: ProviderAccountSummary[];
+    activeProviderId: OnlineProviderId;
+    isDaylight: boolean;
+    onSelect: (provider: ProviderAccountSummary) => void;
+    onLogout: (provider: ProviderAccountSummary) => void;
+    onBackToPlayer: () => void;
+};
+
+// 在线平台使用统一的纯色圆形文字徽章。
+const AVATAR_BADGE_BY_PROVIDER: Record<string, { label: string; iconUrl?: string; className: string }> = {
+    netease: { label: '云', className: 'bg-red-600' },
+    kugou: { label: 'K', className: 'bg-blue-600' },
+    qq: { label: 'Q', className: 'bg-green-600' },
+    bodian: { label: '波', className: 'bg-teal-600' },
+};
+
+// Providers without a builtin badge (Folium mod sources) get their name's first letter, like the
+// connect panel, rather than a person icon that reads as an account.
+const fallbackBadge = (provider: ProviderAccountSummary) => ({
+    label: Array.from(provider.shortName)[0] ?? '',
+    className: 'bg-zinc-600',
+});
+
+const ProviderAvatar = ({ provider, className }: { provider: ProviderAccountSummary; className: string }) => {
+    const badge = AVATAR_BADGE_BY_PROVIDER[provider.providerId] ?? fallbackBadge(provider);
+    return provider.user?.avatarUrl
+        ? <img src={typeof window !== 'undefined' && window.electron ? provider.user.avatarUrl : provider.user.avatarUrl.replace(/^http:/, 'https:')} alt={provider.user.nickname} className={`${className} object-cover`} />
+        : (
+            <span
+                aria-label={provider.displayName}
+                className={`${className} flex items-center justify-center overflow-hidden font-black text-white ${badge.className}`}
+            >
+                {badge.iconUrl
+                    ? <img src={badge.iconUrl} alt="" aria-hidden="true" className="h-3/5 w-3/5 object-contain" />
+                    : badge.label || <UserRound size={20} />}
+            </span>
+        );
+};
+
+const OnlineProviderSwitcher: React.FC<OnlineProviderSwitcherProps> = ({
+    providers,
+    activeProviderId,
+    isDaylight,
+    onSelect,
+    onLogout,
+    onBackToPlayer,
+}) => {
+    const { t } = useTranslation();
+    const [open, setOpen] = useState(false);
+    const [showProviderLabel, setShowProviderLabel] = useState(false);
+    const rootRef = useRef<HTMLDivElement>(null);
+    const baseBottomPxRef = useRef(16);
+    const previousProviderIdRef = useRef(activeProviderId);
+    const visibleProviders = providers.filter(provider => provider.availability.reason !== 'runtime-unavailable');
+    const activeProvider = visibleProviders.find(provider => provider.providerId === activeProviderId) || visibleProviders[0];
+    const surfaceClass = isDaylight ? 'bg-white text-zinc-900' : 'bg-zinc-950 text-white';
+
+    /**
+     * 默认高度保留原 CSS（`bottom-4 md:bottom-6`），只有真的产生抬升量时才写内联 bottom。
+     *
+     * 不是洁癖：把位置常驻交给 motion 的 style 会给这一层加上 will-change，元素被提升成
+     * 独立合成层，文字栅格化随之改变 —— app.screenshot 的 local-library 基线能直接照出来。
+     */
+    const syncBottomOffset = useCallback((globalOffsetPx: number) => {
+        const root = rootRef.current;
+        if (!root) return;
+        if (globalOffsetPx === PLAYER_BOTTOM_BAR_BASE_OFFSET_PX) {
+            root.style.removeProperty('bottom');

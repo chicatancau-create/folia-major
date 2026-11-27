@@ -1,0 +1,119 @@
+name: Pre-Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Base version (e.g. 0.5.13). Leave empty to use package.json version.'
+        required: false
+        type: string
+      channel:
+        description: 'Pre-release channel'
+        required: true
+        default: beta
+        type: choice
+        options:
+          - beta
+          - rc
+      prerelease_number:
+        description: 'Pre-release number (e.g. 1 -> vX.Y.Z-beta.1 or vX.Y.Z-rc.1)'
+        required: false
+        default: '1'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pre-release-${{ github.ref }}-${{ github.event.inputs.channel }}-${{ github.event.inputs.prerelease_number }}
+  cancel-in-progress: false
+
+jobs:
+  prepare-release:
+    name: Prepare pre-release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      base_version: ${{ steps.meta.outputs.base_version }}
+      prerelease_label: ${{ steps.meta.outputs.prerelease_label }}
+      release_version: ${{ steps.meta.outputs.release_version }}
+      tag: ${{ steps.meta.outputs.tag }}
+
+    steps:
+      - name: Check out Git repository
+        uses: actions/checkout@v6
+
+      - name: Determine pre-release version
+        id: meta
+        shell: bash
+        env:
+          BASE_VERSION_INPUT: ${{ github.event.inputs.version }}
+          CHANNEL: ${{ github.event.inputs.channel }}
+          PRERELEASE_NUMBER: ${{ github.event.inputs.prerelease_number }}
+        run: |
+          if [ -n "${BASE_VERSION_INPUT}" ]; then
+            BASE_VERSION="${BASE_VERSION_INPUT}"
+          else
+            BASE_VERSION=$(jq -r .version package.json)
+          fi
+
+          if [[ ! "${BASE_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Base version must be a plain semver version like 0.5.13, got: ${BASE_VERSION}" >&2
+            exit 1
+          fi
+
+          if [[ ! "${PRERELEASE_NUMBER}" =~ ^[0-9]+$ ]]; then
+            echo "Pre-release number must be numeric, got: ${PRERELEASE_NUMBER}" >&2
+            exit 1
+          fi
+
+          PRERELEASE_LABEL="${CHANNEL}.${PRERELEASE_NUMBER}"
+          RELEASE_VERSION="${BASE_VERSION}-${PRERELEASE_LABEL}"
+          TAG="v${RELEASE_VERSION}"
+
+          echo "base_version=${BASE_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "prerelease_label=${PRERELEASE_LABEL}" >> "$GITHUB_OUTPUT"
+          echo "release_version=${RELEASE_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Clean up orphaned pre-release tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        shell: bash
+        run: |
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Release ${RELEASE_TAG} already exists, deleting it so the draft can be recreated."
+            gh release delete "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --cleanup-tag --yes
+          fi
+
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "Found orphaned tag ${RELEASE_TAG}, deleting it."
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${RELEASE_TAG}"
+          else
+            echo "No orphaned tag found for ${RELEASE_TAG}."
+          fi
+
+  build:
+    name: Build pre-release on ${{ matrix.os }}
+    needs: prepare-release
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    steps:
+      - name: Check out Git repository
+        uses: actions/checkout@v6
+
+      - name: Install Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Update package.json version for pre-release build
+        shell: bash
+        env:
+          TARGET_VERSION: ${{ needs.prepare-release.outputs.release_version }}
+        run: |

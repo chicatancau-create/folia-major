@@ -1,0 +1,89 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createRequire } from 'module';
+import crypto from 'crypto';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+
+// test/unit/mod-system/modSignature.test.ts
+// Official mod signatures. The vector here is shared with the folium-compound
+// signing tools (test/signing.test.mjs there): the signed digest and the signed
+// message must match byte for byte, or signatures made there fail here. Also
+// pins that the key built into the host verifies a mod signed with it, and that
+// the loader carries the signature state into the confirm dialog and the list.
+//
+// TEST_KEY is a test-only key ("folium-test-vector"), in no trusted key list.
+
+const require = createRequire(import.meta.url);
+
+const VECTOR_DIGEST = 'sha256:954b2e8f88ba256336eebe96506da418cdd089553b1cc3f1e460dcf467d373eb';
+const TEST_KEY = {
+    keyId: 'folium-test-vector',
+    publicKey: { kty: 'OKP', crv: 'Ed25519', x: 'eFPb57OC44VB-NMjj74WnUVLARt7gz38aBcXpykspvE' },
+    privateKey: { kty: 'OKP', crv: 'Ed25519', x: 'eFPb57OC44VB-NMjj74WnUVLARt7gz38aBcXpykspvE', d: 'CmEPWKhK8Rtwoh4xPYIMdKzUh34cc1pJhKqPFaOCWJI' },
+};
+const VECTOR_FIELDS = {
+    modId: 'vector',
+    modVersion: '1.0.0',
+    digest: VECTOR_DIGEST,
+    keyId: 'folium-test-vector',
+    signedAt: '2026-01-01T00:00:00.000Z',
+};
+const VECTOR_SIGNATURE = 'PoZgJ8TJCS17TyAV2UizP6m7JZSt8KeCzB9TPXgYwffq3w9kT5PvJPu3S0sUF1tviFA4fA4LphBDzu00K9VcAA==';
+const TEST_KEYS = [{ keyId: TEST_KEY.keyId, label: 'Test', publicKey: TEST_KEY.publicKey, revoked: false }];
+const VECTOR_MANIFEST = { id: 'vector', version: '1.0.0' };
+const OFFICIAL_FIXTURE = path.resolve(__dirname, '../../fixtures/folium-signature/official-fixture');
+
+// Electron is replaced before the loader is required (see modSystemFileGrants.test.ts).
+let dialogDetails: string[] = [];
+const persisted = new Map<string, unknown>();
+class FakeStore {
+    get(key: string) { return persisted.get(key); }
+    set(key: string, value: unknown) { persisted.set(key, JSON.parse(JSON.stringify(value))); }
+}
+const stubModule = (name: string, exports: unknown) => {
+    const resolved = require.resolve(name);
+    require.cache[resolved] = { id: resolved, filename: resolved, loaded: true, exports } as NodeJS.Module;
+};
+stubModule('electron', {
+    dialog: {
+        showMessageBox: async (...args: unknown[]) => {
+            const options = args[args.length - 1] as { detail: string };
+            dialogDetails.push(options.detail);
+            return { response: 0 };
+        },
+    },
+    ipcMain: { handle: () => {}, removeHandler: () => {} },
+    protocol: { handle: () => {} },
+    shell: { openPath: async () => '' },
+});
+stubModule('electron-store', FakeStore);
+
+const {
+    SIGNATURE_FILE,
+    buildSignedMessage,
+    computeSignedDigest,
+    computeSignedDigestDetailed,
+    verifyModSignature,
+} = require('../../../electron/modSystem/modSignature.cjs');
+const { TRUSTED_SIGNING_KEYS } = require('../../../electron/modSystem/trustedKeys.cjs');
+const { createModSystem } = require('../../../electron/modSystem/modSystem.cjs');
+
+const tempDirs: string[] = [];
+const tempDir = (prefix: string) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+    tempDirs.push(dir);
+    return dir;
+};
+
+/*
+ * The shared vector tree: code-unit order (B before a), CRLF bytes kept as is,
+ * an NFD file name hashed as NFC, and skipped files (OS clutter, the signature).
+ */
+const writeVectorTree = () => {
+    const dir = tempDir('folium-vector-');
+    fs.mkdirSync(path.join(dir, 'lib'));
+    fs.writeFileSync(path.join(dir, 'mod.json'), '{"folium":1,"id":"vector","name":"Vector","version":"1.0.0","client":"client.mjs"}\n');
+    fs.writeFileSync(path.join(dir, 'client.mjs'), 'export default function activate() {}\n');
+    fs.writeFileSync(path.join(dir, 'B.txt'), 'upper\n');
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'lower\n');

@@ -1,0 +1,107 @@
+    ...(background ? [background] : []),
+    ...(portrait ? [portrait] : []),
+    ...emojiEntries.map((entry) => entry.encoded),
+    ...avatarEntries.map((entry) => entry.encoded),
+  ];
+  const totalBytes = () => collectAssets().reduce((sum, asset) => sum + asset.dataUrl.length, 0);
+  let degradedGifCount = 0;
+  while (totalBytes() > TOTAL_CSS_MAX_BYTES) {
+    const rawEntries = collectAssets().filter((asset) => asset.isRawGif);
+    if (rawEntries.length === 0) break;
+    rawEntries.sort((a, b) => b.dataUrl.length - a.dataUrl.length);
+    const target = rawEntries[0];
+    try {
+      const snapshot = await encodeBoundedDataUrl(target.sourceUrl, target.canvasMaxSize, target.canvasMime, target.canvasQuality);
+      if (!snapshot) {
+        // Canvas path also unusable for this asset; mark non-raw so we don't retry it forever.
+        target.isRawGif = false;
+        continue;
+      }
+      target.dataUrl = snapshot;
+      target.isRawGif = false;
+      degradedGifCount += 1;
+    } catch (err) {
+      console.warn('OBS CSS: failed to downgrade raw GIF asset, dropping animation.', err);
+      target.isRawGif = false;
+    }
+  }
+
+  const declarations: string[] = [];
+  if (background) {
+    declarations.push(`  ${OBS_CSS_BACKGROUND_VAR}: url("${background.dataUrl}");`);
+  }
+  if (portrait) {
+    declarations.push(`  ${OBS_CSS_PORTRAIT_VAR}: url("${portrait.dataUrl}");`);
+  }
+  const emojiList = serialiseEncodedPack(emojiEntries);
+  if (emojiList) {
+    declarations.push(`  ${OBS_CSS_CAPPELLA_EMOJIS_VAR}: "${emojiList}";`);
+  }
+  const avatarList = serialiseEncodedPack(avatarEntries);
+  if (avatarList) {
+    declarations.push(`  ${OBS_CSS_CAPPELLA_AVATARS_VAR}: "${avatarList}";`);
+  }
+
+  if (declarations.length === 0) {
+    return null;
+  }
+
+  const css = [
+    '/* Folia OBS custom assets. Paste into OBS Browser Source -> Custom CSS. */',
+    'body { background-color: rgba(0, 0, 0, 0); margin: 0; overflow: hidden; }',
+    ':root {',
+    ...declarations,
+    '}',
+    '',
+  ].join('\n');
+  return { css, degradedGifCount };
+};
+
+// Pull the data URL out of a `url("data:...")` custom-property value. Returns null for anything that
+// is not a data URL (empty property, hand-edited CSS), so the overlay only ever adopts a real asset.
+export const parseObsCssDataUrl = (value: string | null | undefined): string | null => {
+  if (!value) {
+    return null;
+  }
+  const match = value.match(/url\(\s*["']?(data:[^"')]+)["']?\s*\)/);
+  return match ? match[1] : null;
+};
+
+// Decode a base64(JSON) image-list custom property back into {id, name, url} entries. Any decode /
+// shape failure yields an empty list so a hand-mangled CSS field can never throw in the overlay.
+export const parseObsCssImageList = (value: string | null | undefined): NamedImageAsset[] => {
+  if (!value) {
+    return [];
+  }
+  const stripped = value.trim().replace(/^["']|["']$/g, '');
+  if (!stripped) {
+    return [];
+  }
+  try {
+    const parsed = JSON.parse(decodeBase64Utf8(stripped));
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    return parsed
+      .filter((entry) => entry && typeof entry.url === 'string' && entry.url.startsWith('data:'))
+      .map((entry) => ({ id: String(entry.id ?? ''), name: String(entry.name ?? ''), url: entry.url as string }));
+  } catch {
+    return [];
+  }
+};
+
+export interface ObsCustomCssAssets {
+  backgroundUrl: string | null;
+  portraitUrl: string | null;
+  cappellaEmojis: CappellaEmojiImage[];
+  cappellaAvatars: CappellaAvatarImage[];
+}
+
+// Consumer side (OBS overlay): read the assets OBS injected via the Custom CSS field. Absent field ->
+// empty, i.e. fall back to the previous cover-derived / builtin-pack behaviour.
+export const readObsCustomCssAssets = (): ObsCustomCssAssets => {
+  if (typeof document === 'undefined' || typeof getComputedStyle !== 'function') {
+    return { backgroundUrl: null, portraitUrl: null, cappellaEmojis: [], cappellaAvatars: [] };
+  }
+  const style = getComputedStyle(document.documentElement);
+  return {

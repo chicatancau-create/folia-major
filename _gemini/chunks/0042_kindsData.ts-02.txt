@@ -1,0 +1,75 @@
+            g.fillStyle = hsl(hue + 180, 30, 12);
+            g.fillRect(size * (0.15 + next() * 0.2), size * (0.2 + next() * 0.2), size * 0.4, size * 0.4);
+            g.fillStyle = hsl(hue + 10, 75, 48);
+            g.fillRect(size * 0.3, size * 0.62, size * 0.6, 20);
+        }
+    }
+    canvas.toBlob(blob => resolve(blob ? URL.createObjectURL(blob) : ''), 'image/jpeg', 0.86);
+});
+
+const TRACKS: [string, string][] = [
+    ['夜に駆ける', 'YOASOBI'], ['カタオモイ', 'Aimer'], ['Lemon', '米津玄師'], ['残響散歌', 'Aimer'], ['群青', 'YOASOBI'],
+    ['晴天', '周杰伦'], ['稻香', '周杰伦'], ['KICK BACK', '米津玄師'], ['春泥棒', 'ヨルシカ'], ['ただ君に晴れ', 'ヨルシカ'],
+    ['阿楚姑娘', '许巍'], ['蓝莲花', '许巍'], ['Pretender', 'Official髭男dism'], ['Subtitle', 'Official髭男dism'],
+    ['水星', 'tofubeats'], ['白日', 'King Gnu'], ['逆夢', 'King Gnu'], ['花に亡霊', 'ヨルシカ'], ['勇者', 'YOASOBI'],
+    ['平凡之路', '朴树'], ['那些花儿', '朴树'], ['Plastic Love', '竹内まりや'], ['真夜中のドア', '松原みき'], ['愛にできることはまだあるかい', 'RADWIMPS'],
+];
+const ALBUMS: [string, string, number][] = [
+    ['THE BOOK', 'YOASOBI · 2021', 12], ['Walpurgis', 'Aimer · 2021', 14], ['STRAY SHEEP', '米津玄師 · 2020', 15],
+    ['盗作', 'ヨルシカ · 2020', 14], ['CEREMONY', 'King Gnu · 2020', 13], ['叶惠美', '周杰伦 · 2003', 11],
+    ['时光·漫步', '许巍 · 2002', 10], ['我去2000年', '朴树 · 1999', 10], ['Editorial', 'Official髭男dism · 2021', 14],
+    ['VARIETY', '竹内まりや · 1984', 11], ['人間開花', 'RADWIMPS · 2016', 15], ['LOST CORNER', '米津玄師 · 2024', 20],
+];
+const ARTISTS = ['YOASOBI', 'Aimer', '米津玄師', 'ヨルシカ', '周杰伦', '许巍', 'King Gnu', '朴树'];
+const PLAYLISTS: [string, number][] = [['深夜通勤', 48], ['雨の日に', 31], ['写代码', 112], ['City Pop 入门', 60], ['周末下午', 27], ['跑步 170 BPM', 44]];
+
+/** 测取色回退的两位歌手：没有头像；头像地址加载不出来（同源 404）。 */
+export const KINDS_ARTIST_NO_COVER = 'card:artist:no-cover';
+export const KINDS_ARTIST_BROKEN_COVER = 'card:artist:broken-cover';
+export const KINDS_BROKEN_COVER_URL = '/__bravais_kinds_missing__/portrait.jpg';
+/** 默认正在播放的那首（第 2 首）。 */
+export const KINDS_DEFAULT_CURRENT = 'kinds-track-1';
+
+export type KindsCovers = { byId: ReadonlyMap<string, string> };
+
+/** 整页只画一次。 */
+let coversPromise: Promise<KindsCovers> | null = null;
+export const loadKindsCovers = (): Promise<KindsCovers> => {
+    coversPromise ??= (async () => {
+        const entries: [string, Promise<string>][] = [
+            ...TRACKS.map((_, index) => [`track-${index}`, drawCover(`t${index}`, false)] as [string, Promise<string>]),
+            ...ALBUMS.map((_, index) => [`album-${index}`, drawCover(`a${index}`, false)] as [string, Promise<string>]),
+            ...ARTISTS.map((_, index) => [`artist-${index}`, drawCover(`r${index}`, true)] as [string, Promise<string>]),
+            ...PLAYLISTS.map((_, index) => [`playlist-${index}`, drawCover(`p${index}`, false)] as [string, Promise<string>]),
+            ...['liked', 'daily', 'fm', 'folder'].map(id => [id, drawCover(id, false)] as [string, Promise<string>]),
+        ];
+        const urls = await Promise.all(entries.map(([, url]) => url));
+        return { byId: new Map(entries.map(([id], index) => [id, urls[index]!])) };
+    })();
+    return coversPromise;
+};
+
+/**
+ * 混排的条目：歌曲约一半，其余是专辑、歌手、歌单与几张特殊卡，按确定的乱序排开（无限拼贴会循环，墙上同一项会出现
+ * 多次）。labels 是已翻译的种类与「N 首」。mix = 'artists' 时只有歌手（开销对比用）。
+ */
+export const buildKindsItems = (
+    covers: KindsCovers,
+    labels: HomeCardLabels,
+    mix: 'mixed' | 'artists' = 'mixed',
+    /** 再加一位歌手，头像是这个地址（用例拿它测「图片能显示、但没有 CORS 头读不了像素」的回退）。 */
+    extraArtistCover?: string,
+): BravaisItem[] => {
+    const cover = (id: string) => covers.byId.get(id);
+    const describe = (track: SongResult): TrackDescription => ({
+        artists: track.artists.map(artist => artist.name),
+        album: track.album?.name ?? '',
+        coverUrl: cover(`track-${Number(track.id)}`),
+        durationMs: 200_000 + Number(track.id) * 3000,
+        playbackKey: `kinds:${track.id}`,
+        unavailable: false,
+    });
+    const songs = TRACKS.map(([name, artist], index) => ({
+        id: index,
+        name,
+        artists: [{ id: artist, name: artist }],

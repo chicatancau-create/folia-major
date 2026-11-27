@@ -1,0 +1,94 @@
+        const collection = recommended?.find(item => item.id === 'kugou-card-3004');
+        const tracks = collection
+            ? await kugouProvider.catalog?.getPlaylistTracks?.(collection.id, 30, 0, collection)
+            : undefined;
+
+        expect(collection).toMatchObject({
+            name: '小众宝藏佳作',
+            coverUrl: 'https://imge.kugou.com/stdmusic/1024/20240621/20240621175302755566.jpg',
+            trackCount: 1,
+        });
+        expect(tracks?.items[0]).toMatchObject({
+            name: '晴天的乐章',
+            artists: [{ id: '5883556', name: '玩音符的依舟' }],
+            album: {
+                id: '96920808',
+                name: '晴天的乐章（芙宁娜原创曲）',
+                coverUrl: 'https://imge.kugou.com/stdmusic/1024/20240621/20240621175302755566.jpg',
+            },
+            durationMs: 206654,
+        });
+        expect(collection?.name).not.toBe(youthSong.nick_name);
+        expect(collection?.coverUrl).not.toBe(youthSong.user_pic);
+    });
+
+    it('unwraps nested recommendation response envelopes', async () => {
+        requestMock
+            .mockResolvedValueOnce({ data: { data: { songs: [{ hash: 'abc123', name: 'Daily song' }] } } })
+            .mockResolvedValueOnce({ body: { data: { result: { info: [{ hash: 'def456', name: 'FM song' }] } } } })
+            .mockResolvedValue({ data: { result: { song_list: [{ hash: 'card123', name: 'Nested card song' }] } } });
+
+        const dailySongs = await kugouProvider.recommendations?.getDailySongs?.();
+        const personalFm = await kugouProvider.recommendations?.getPersonalFm?.();
+        const recommended = await kugouProvider.recommendations?.getRecommendedCollections?.(35);
+
+        expect(dailySongs?.[0].id).toBe('ABC123');
+        expect(personalFm?.[0].id).toBe('DEF456');
+        expect(recommended).toHaveLength(6);
+        expect(recommended?.[0]).toMatchObject({ id: 'kugou-card-3006', type: 'playlist', trackCount: 1 });
+    });
+
+    it('derives playlist subscription status from the mixed user-library response', async () => {
+        requestMock.mockResolvedValue({
+            data: {
+                info: [{
+                    type: 1,
+                    source: 1,
+                    listid: 12,
+                    global_collection_id: 'collection_3_user_12_0',
+                }],
+            },
+        });
+
+        await expect(kugouProvider.catalog?.getSubscriptionStatus?.('playlist', 'collection_3_user_12_0'))
+            .resolves.toBe(true);
+        expect(requestMock).toHaveBeenCalledWith('user_playlist', {
+            userid: 'web-session-user', page: 1, pagesize: 100,
+        });
+    });
+
+    it('derives album subscription status from source-2 user-library entries', async () => {
+        requestMock.mockResolvedValue({
+            data: {
+                info: [{ type: 1, source: 2, musiclib_id: '164446399', listid: 9 }],
+            },
+        });
+
+        await expect(kugouProvider.catalog?.getSubscriptionStatus?.('album', '164446399'))
+            .resolves.toBe(true);
+    });
+
+    it('uses playlist add with source 2 to subscribe an album', async () => {
+        requestMock
+            .mockResolvedValueOnce({
+                data: [{
+                    album_id: '164446399',
+                    album_name: '原神-幽暮衬映之月 Outside It Is Growing Dark',
+                    authors: [{ author_id: '789658', author_name: 'HOYO-MiX' }],
+                }],
+            })
+            .mockResolvedValueOnce({});
+
+        await kugouProvider.mutations?.subscribeAlbum?.('164446399', true);
+
+        expect(requestMock).toHaveBeenNthCalledWith(1, 'album_detail', { id: '164446399' });
+        expect(requestMock).toHaveBeenNthCalledWith(2, 'playlist_add', {
+            source: 2,
+            name: '原神-幽暮衬映之月 Outside It Is Growing Dark',
+            type: 1,
+            list_create_userid: '789658',
+            list_create_listid: '164446399',
+        });
+    });
+
+    it('uses the matched user playlist listid to unsubscribe an album', async () => {

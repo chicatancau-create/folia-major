@@ -1,0 +1,91 @@
+  const buildStagePlayerQueueStatus = (direction = 'inside-out', requestUrl = null) => {
+    const status = buildStagePlayerStatus();
+    const snapshot = stagePlayerSnapshot || getFallbackStagePlayerSnapshot();
+    const queue = snapshot.queue || getFallbackStagePlayerSnapshot().queue;
+    const { offset, limit } = normalizeStagePlayerQueueWindow(requestUrl, queue);
+    const items = Array.isArray(queue.items) ? queue.items.slice(offset, offset + limit) : [];
+    const nextOffset = offset + items.length < queue.length ? offset + items.length : null;
+    const payload = {
+      playbackContext: status.playbackContext,
+      queueCapabilities: status.queueCapabilities,
+      queue: {
+        ...buildStagePlayerQueueSummary(snapshot),
+        items,
+        offset,
+        limit,
+        returned: items.length,
+        hasMore: nextOffset !== null,
+        nextOffset,
+      },
+    };
+
+    return direction === 'outside-in'
+      ? withStagePlayerOutsideInMetadata(payload)
+      : withStagePlayerInsideOutMetadata(payload);
+  };
+
+  const handleStagePlayerQueueRequest = async (req) => {
+    const payload = await readStageJsonPayload(
+      req,
+      'Failed to parse Stage player queue JSON payload.',
+      'INVALID_STAGE_PLAYER_QUEUE_JSON',
+    );
+    const action = normalizeStageText(payload.action);
+    const status = ensureStagePlayerQueueAllowed(action);
+
+    const result = await requestStagePlayerQueueOperation({
+      action,
+      songId: Number.isInteger(Number(payload.songId)) ? Number(payload.songId) : undefined,
+      songIds: Array.isArray(payload.songIds) ? payload.songIds.map(Number).filter((songId) => Number.isInteger(songId) && songId > 0) : undefined,
+      queueItemId: normalizeStageText(payload.queueItemId) || undefined,
+      fromQueueItemId: normalizeStageText(payload.fromQueueItemId) || undefined,
+      fromIndex: Number.isInteger(Number(payload.fromIndex)) ? Number(payload.fromIndex) : undefined,
+      toIndex: Number.isInteger(Number(payload.toIndex)) ? Number(payload.toIndex) : undefined,
+      index: Number.isInteger(Number(payload.index)) ? Number(payload.index) : undefined,
+    });
+
+    return withStagePlayerOutsideInMetadata({
+      accepted: true,
+      action,
+      playbackContext: status.playbackContext,
+      ...(result?.changed !== undefined ? { changed: result.changed } : {}),
+      ...(result?.deduplicated !== undefined ? { deduplicated: result.deduplicated } : {}),
+      ...(result?.affectedCount !== undefined ? { affectedCount: result.affectedCount } : {}),
+      ...(result?.diff ? { diff: result.diff } : {}),
+      queue: buildStagePlayerQueueSummary(stagePlayerSnapshot || getFallbackStagePlayerSnapshot()),
+    });
+  };
+
+  const handleStageHttpRequest = async (req, res) => {
+    const requestUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    const pathname = requestUrl.pathname;
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+        'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+      });
+      res.end();
+      return;
+    }
+
+    if (pathname === '/stage/health' && req.method === 'GET') {
+      sendStageJson(res, 200, {
+        enabled: isStageEnabled(),
+        modeEnabled: isStageModeEnabled(),
+        source: isStageModeEnabled() ? getStageModeSource() : null,
+        port: getConfiguredStagePort(),
+        activeEntryKind: stageActiveEntryKind,
+      });
+      return;
+    }
+
+    if (!isStageEnabled()) {
+      logStage('warn', `Rejected ${req.method || 'UNKNOWN'} ${pathname} because Stage mode is disabled.`);
+      sendStageJson(res, 503, { error: 'Stage mode is disabled.' });
+      return;
+    }
+
+    if (pathname === '/stage/media/current/audio' && req.method === 'GET') {
+      if (stageActiveEntryKind !== 'media' || !stageMediaSession || !stageMediaSession.audioSrc.startsWith('http://127.0.0.1:')) {

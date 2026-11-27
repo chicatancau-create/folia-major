@@ -1,0 +1,84 @@
+        expect(counts[name] ?? 0, `${name} re-rendered for an unrelated visualizer tuning write`).toBe(0);
+    }
+});
+
+test('a volume drag renders only the panel that owns the slider', async ({ page }) => {
+    await openApp(page, 'player');
+    const counts = await measureVolume(page, 'player: 10x volume write');
+
+    expect(counts.PlayerPanel ?? 0, 'the panel owns the volume slider and must re-render').toBeGreaterThan(0);
+    for (const name of ['Home', 'AppOverlays', 'AppDialogs']) {
+        expect(counts[name] ?? 0, `${name} re-rendered for a volume write it does not read`).toBe(0);
+    }
+});
+
+test('the home grid is skipped for writes it does not read', async ({ page }) => {
+    await openApp(page, 'home');
+
+    // Grid3D and its overlay host are the widest subtree in the app and only exist on this view.
+    const tuning = await measureTuning(page, 'home: 10x backgroundOpacity write');
+    for (const name of ['Grid3D', 'GridViewOverlayHost', 'Home']) {
+        expect(tuning[name] ?? 0, `${name} re-rendered for a visualizer tuning write`).toBe(0);
+    }
+
+    const volume = await measureVolume(page, 'home: 10x volume write');
+    for (const name of ['Grid3D', 'GridViewOverlayHost', 'Home']) {
+        expect(volume[name] ?? 0, `${name} re-rendered for a volume write`).toBe(0);
+    }
+});
+
+test('a day/night switch reaches every surface', async ({ page }) => {
+    await openApp(page, 'player');
+
+    // The counterpart to the tests above: this one MUST cross the memo boundary. A memo that holds
+    // here would be a correctness bug, not an optimisation.
+    await waitForQuiet(page);
+    await arm(page);
+    await page.evaluate(async () => {
+        const modulePath = '/src/stores/useThemeSettingsStore.ts';
+        const { useThemeSettingsStore } = await import(modulePath);
+        useThemeSettingsStore.getState().setDaylightPreference(true);
+    });
+
+    // Poll instead of waiting a fixed slice: a theme change lands over two commits (the switch, then
+    // the regenerated palette), and on a slow machine the second one arrives after any timeout worth
+    // writing. Waiting for the names to appear is what this test is actually about.
+    const expected = ['Home', 'PlayerPanel', 'AppOverlays', 'AppDialogs'];
+    let counts: Counts = {};
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+        await page.waitForTimeout(300);
+        counts = await collect(page);
+        if (expected.every(name => (counts[name] ?? 0) > 0)) {
+            break;
+        }
+    }
+    show('player: 1x daylight toggle', counts);
+
+    for (const name of expected) {
+        expect(counts[name] ?? 0, `${name} did not see the theme change`).toBeGreaterThan(0);
+    }
+});
+
+// Opens the wall on a seeded queue. The wall is the widest subtree in the app after the grid — one
+// poster component per visible slot, ~50 of them — and unlike the grid it is mounted while playback
+// is changing, which is when App renders most.
+const openWall = async (page: import('@playwright/test').Page) => {
+    await page.addInitScript(([version, guideKey]) => {
+        localStorage.clear();
+        localStorage.setItem('library_suite_prompt_seen', 'true');
+        localStorage.setItem('i18nextLng', 'en');
+        localStorage.setItem('static_mode', 'true');
+        localStorage.setItem(guideKey, version);
+    }, [APP_VERSION, GUIDE_VERSION_STORAGE_KEY]);
+    await page.route('**/__mock_netease__/**', route => (
+        route.fulfill({ status: 200, contentType: 'application/json', body: '{}' })
+    ));
+    await page.goto('/');
+    await page.waitForTimeout(1500);
+    await page.evaluate(async () => {
+        const playbackPath = '/src/stores/usePlaybackStore.ts';
+        const viewsPath = '/src/stores/useAppViewStore.ts';
+        const playback = await import(playbackPath);
+        const views = await import(viewsPath);
+        const queue = Array.from({ length: 40 }, (_, index) => ({
+            id: String(index), name: `Song ${index}`, artists: [{ id: 1, name: 'Artist' }],

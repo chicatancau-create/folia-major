@@ -1,0 +1,86 @@
+    wallLook: BravaisWallLook = SOLID_WALL_LOOK,
+): BravaisDisplay => {
+    const reservedPerBlock = resolveReservedPerBlock(wallLook);
+    const start = resolveStartSlotKey(startSlotKey, reservedPerBlock);
+    return {
+        layer,
+        startSlotKey: start,
+        wrapOffset: resolveWrapOffset(start, layerPeriodCount(layer), reservedPerBlock),
+        flips: flip ? toFlipSteps(flip.token, flip.plan) : NO_FLIPS,
+        flipToken: flip?.token ?? 0,
+        look: wallLook.look,
+        reservedPerBlock,
+    };
+};
+
+/** 显示用的透光偏好是不是已经是这一份（换档 / 换窗数走同一层的数据更新）。 */
+export const isDisplayedWallLook = (display: BravaisDisplay, wallLook: BravaisWallLook) => (
+    display.look === wallLook.look && display.reservedPerBlock === resolveReservedPerBlock(wallLook)
+);
+
+/** 一个 slot 显示的条目；墙面（空画框）为 null。 */
+export const resolveSlotItem = (display: BravaisDisplay | null, slot: Pick<WallSlot, 'column' | 'row' | 'slotIndex'>): BravaisItem | null => {
+    if (!display) return null;
+    const { items } = display.layer;
+    if (items.length === 0) return null;
+    // B7：有限拼贴按 rank 取（rank ≥ 条目数是墙面）；无限拼贴的周期可能大于条目数（补页中），超出的位置是墙面。
+    // B6b③：两种拼贴都跳过部分透明的结构窗（有限拼贴的 rank 顺序本身就不含窗位；无限拼贴的窗位是 null）。
+    const index = display.finite
+        ? resolveFiniteRank(display.finite, { key: wallSlotKeyOf(slot) })
+        : getInfiniteSlotItem(slot, layerPeriodCount(display.layer), display.wrapOffset, display.reservedPerBlock);
+    const item = index === null ? null : items[index] ?? null;
+    return item && display.hiddenKeys?.has(item.key) ? null : item;
+};
+
+export const resolveSlotItemKey = (display: BravaisDisplay | null, slot: WallSlot) => resolveSlotItem(display, slot)?.key ?? null;
+
+/** 一个 slot 的内容与种类（透光：没有内容的 slot 是窗还是空画框）。 */
+export const resolveSlotFace = (
+    display: BravaisDisplay | null,
+    slot: Pick<WallSlot, 'column' | 'row' | 'slotIndex'>,
+): { item: BravaisItem | null; kind: BravaisTileKind } => {
+    const item = resolveSlotItem(display, slot);
+    if (item) return { item, kind: 'content' };
+    if (!display) return { item: null, kind: 'wall' };
+    const reserved = display.reservedPerBlock > 0
+        && getBlockReservedMask(slot.column, slot.row, display.reservedPerBlock)[slot.slotIndex] === true;
+    return { item: null, kind: resolveEmptySlotKind(display.look, reserved, display.layer.mode) };
+};
+
+/** 翻牌比较用的「面」的身份（不考虑聚焦卡：换层与换档都会先收起它）。 */
+export const resolveSlotFaceKey = (display: BravaisDisplay | null, slot: WallSlot): string | null => {
+    const { item, kind } = resolveSlotFace(display, slot);
+    return bravaisFaceKey(item?.key ?? null, kind, isSeeThroughFace(display?.look ?? 'solid', kind, false));
+};
+
+/** 换显示前后，已渲染的 slot 各显示什么（交给 planFlip）。比较的是「面」：开窗、关窗、透不透也算变化。 */
+export const diffDisplays = (
+    before: BravaisDisplay | null,
+    after: BravaisDisplay,
+    slots: readonly WallSlot[],
+): FlipSlotChange[] => slots.map(slot => ({
+    slot,
+    from: resolveSlotFaceKey(before, slot),
+    to: resolveSlotFaceKey(after, slot),
+}));
+
+export const toFlipSteps = (token: number, plan: FlipPlan): ReadonlyMap<string, BravaisFlipStep> => {
+    if (plan.flips.length === 0) return NO_FLIPS;
+    return new Map(plan.flips.map(step => [step.key, { token, to: step.to, delay: step.delay, direction: step.direction }]));
+};
+
+/** 整墙出场 / 入场的计划 → 每张磁贴的安排（B9：换首页页签）。 */
+export const toWaveSteps = (token: number, plan: WallWavePlan): ReadonlyMap<string, BravaisFlipStep> => {
+    if (plan.steps.length === 0) return NO_FLIPS;
+    return new Map(plan.steps.map(step => [step.key, { token, to: step.to, delay: step.outDelay, direction: 1, wave: { inDelay: step.inDelay } }]));
+};
+
+/** 离一个世界点最近的 slot（没有起点的层用缝点定起点；第一次按方向键落在离缝最近的磁贴）。 */
+export const findNearestSlot = <T extends Pick<WallSlot, 'centerX' | 'centerY'>>(
+    slots: readonly T[],
+    point: { x: number; y: number },
+    accept: (slot: T) => boolean = () => true,
+): T | null => {
+    let best: T | null = null;
+    let bestDistance = Number.POSITIVE_INFINITY;
+    for (const slot of slots) {

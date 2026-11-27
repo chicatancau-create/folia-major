@@ -1,0 +1,74 @@
+            expect(transition.startTime).toBeGreaterThanOrEqual(paragraph.startTime);
+            expect(transition.endTime - transition.startTime).toBeLessThanOrEqual(1.1 + 1e-9);
+            const previous = program.paragraphs[index - 1]?.transitionOut;
+            if (previous) expect(transition.kind).not.toBe(previous.kind);
+        });
+        program.paragraphs.forEach((paragraph, index) => {
+            const previous = program.paragraphs[index - 1];
+            expect(paragraph.opening).toBe(!previous || paragraph.startTime - previous.lyricEndTime >= REOPEN_GAP);
+        });
+        expect(program.paragraphs[0]!.opening).toBe(true);
+    });
+
+    it('前奏够长时单独出一个间奏段，第一句所在的段不再重播开场', () => {
+        const shifted = lines.map(line => ({
+            ...line,
+            startTime: line.startTime + 20,
+            endTime: line.endTime + 20,
+            words: line.words.map(word => ({ ...word, startTime: word.startTime + 20, endTime: word.endTime + 20 })),
+        }));
+        const withIntro = compileLumiereProgram(shifted, 'lumiere');
+        const intro = withIntro.paragraphs[0]!;
+        expect(intro).toMatchObject({ boundary: 'intro', kind: 'break', startTime: 0, lineIndices: [], opening: true });
+        expect(intro.endTime).toBeCloseTo(shifted[0]!.startTime, 9);
+        expect(intro.shots.every(shot => shot.isBridge)).toBe(true);
+        expect(withIntro.paragraphs[1]!.opening).toBe(false);
+    });
+
+    it('歌曲比歌词长时最后一段延伸到歌曲结束，尾奏出间奏镜头；长间奏切成几个镜头', () => {
+        const end = program.lyricEndTime! + 60;
+        const extended = compileLumiereProgram(lines, 'lumiere', {}, { duration: end });
+        const last = extended.paragraphs.at(-1)!;
+        expect(extended.duration).toBe(end);
+        expect(last.endTime).toBe(end);
+        const tail = last.shots.filter(shot => shot.isBridge && shot.startTime >= program.lyricEndTime!);
+        expect(tail.length).toBeGreaterThan(1);
+        tail.forEach(shot => expect(shot.endTime - shot.startTime).toBeLessThanOrEqual(16));
+        expect(tail.at(-1)!.endTime).toBe(end);
+    });
+
+    it('纯音乐：没有歌词时在给定时长上铺只有间奏镜头的段落', () => {
+        const instrumental = compileLumiereProgram([], 'song-1', {}, { duration: 200 });
+        expect(instrumental.instrumental).toBe(true);
+        expect(instrumental.lyricEndTime).toBeNull();
+        expect(instrumental.duration).toBe(200);
+        expect(instrumental.paragraphs.length).toBeGreaterThan(1);
+        expect(instrumental.paragraphs[0]!.startTime).toBe(0);
+        expect(instrumental.paragraphs.at(-1)!.endTime).toBe(200);
+        instrumental.paragraphs.forEach((paragraph, index) => {
+            expect(paragraph.lines).toEqual([]);
+            expect(paragraph.opening).toBe(index === 0);
+            paragraph.shots.forEach(shot => {
+                expect(shot.isBridge).toBe(true);
+                expect(['motes', 'astral', 'zenith']).toContain(profileOf(shot.kind).family);
+            });
+        });
+        expect(compileLumiereProgram([], 'song-1', {}, { duration: 200 })).toEqual(instrumental);
+        // 不给时长时用缺省的 480 秒。
+        expect(compileLumiereProgram([], undefined).duration).toBe(480);
+    });
+
+    it('按时间找段落：第一段之前算第一段', () => {
+        expect(findLumiereParagraphIndexAtTime(program, -5)).toBe(0);
+        program.paragraphs.forEach((paragraph, index) => {
+            expect(findLumiereParagraphIndexAtTime(program, paragraph.startTime + 0.01)).toBe(index);
+        });
+        expect(findLumiereParagraphIndexAtTime(program, 1e6)).toBe(program.paragraphs.length - 1);
+    });
+
+    it('场景镜头：行号换成段内下标', () => {
+        const paragraph = program.paragraphs.find(item => item.lineIndices.length > 2)!;
+        const shots = buildLumiereSceneShots(paragraph);
+        expect(shots).toHaveLength(paragraph.shots.length);
+        shots.forEach((shot, index) => {
+            expect(shot.profile.kind).toBe(paragraph.shots[index]!.kind);

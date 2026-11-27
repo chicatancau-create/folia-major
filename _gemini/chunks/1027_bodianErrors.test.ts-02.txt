@@ -1,0 +1,61 @@
+        ['HTTP 504', { code: 'network', message: 'Bodian HTTP 504' }, { code: 'network', httpStatus: 504 }],
+        ['HTTP 404', { code: 'network', message: 'Bodian HTTP 404' }, { code: 'network', httpStatus: 404 }],
+        ['request failed', { code: 'network', message: 'Bodian request failed' }, { code: 'network' }],
+        ['response interrupted', { code: 'network', message: 'Bodian response was interrupted' }, { code: 'network' }],
+        ['other business code', { code: 'invalid-response', message: 'Bodian rejected the request (code 500)' },
+            { code: 'invalid-response', details: { upstreamCode: 500 } }],
+        ['missing business code', { code: 'invalid-response', message: 'Bodian rejected the request (code missing)' },
+            { code: 'invalid-response', details: { upstreamCode: 'missing' } }],
+        ['invalid audio URL', { code: 'invalid-response', message: 'Bodian returned an invalid audio URL' },
+            { code: 'invalid-response' }],
+        ['region restriction', { code: 'region-restricted', message: REGION_MESSAGE }, { code: 'region-restricted' }],
+        ['library sign-in', { code: 'auth-required', message: 'Bodian sign-in is required' }, { code: 'auth-required' }],
+        ['unsupported operation', { code: 'unsupported', message: 'Unsupported Bodian operation' }, { code: 'unsupported' }],
+        ['expired QR code', { code: 'unavailable', message: 'Bodian QR code expired' }, { code: 'unavailable' }],
+    ])('maps %s', (_label, source, expected) => {
+        expectMapped(toBodianProviderError(source), source, expected);
+    });
+
+    it.each([
+        'Bodian requires additional playback rights', 'Bodian playback rights are unavailable', 'Bodian HTTP 401',
+        'Bodian rejected the request (code 11012)', 'Bodian account changed', 'Bodian session identity is inconsistent', 'anything else',
+    ])('never renames auth-required (%s)', message => {
+        expect(toBodianProviderError({ code: 'auth-required', message }).code).toBe('auth-required');
+    });
+
+    it('does not read business codes that are not part of the matching template', () => {
+        // 只有 11012 属于鉴权、只有 20018 属于权限；其他业务码不会被挪进这两类。
+        expect(toBodianProviderError({ code: 'auth-required', message: 'Bodian rejected the request (code 500)' }).details).toBeUndefined();
+        expect(toBodianProviderError({ code: 'not-playable', message: 'Bodian rejected the request (code 500)' }).code).toBe('not-playable');
+        expect(toBodianProviderError({ code: 'network', message: 'Bodian HTTP 5030' }).httpStatus).toBeUndefined();
+    });
+});
+
+// 用真实的 bodian-music-api@0.1.2 + 桌面桥产生错误，确认模板没有漂移；升级包时这里先红。
+describe('bodian-music-api@0.1.2 contract', () => {
+    type WireCall = { url: URL };
+    type WireReply = Record<string, unknown> | Promise<never>;
+
+    const CHECK_RIGHT = '/api/play/music/v2/checkRight';
+    const AUDIO_URL = '/api/play/music/v2/audioUrl';
+
+    const createBridge = (respond: (call: WireCall) => WireReply, signedIn: boolean) => {
+        const store = createStore(), safeStorage = cipher();
+        if (signedIn) createSessionRepository({ store, safeStorage }).set(account);
+        const wire = createWire(respond);
+        return { bridge: createBodianApiBridge({ store, safeStorage, requestFactory: wire.factory }), wire };
+    };
+
+    const requestAudioError = async (respond: (call: WireCall) => WireReply, signedIn: boolean) => {
+        const { bridge } = createBridge(respond, signedIn);
+        const result = await bridge.request('audio', { id: '228908', quality: 'high' });
+        expect(result.ok).toBe(false);
+        return result.error as BodianBridgeError;
+    };
+
+    const checkRight = (reply: Record<string, unknown>) => ({ url }: WireCall) => (
+        url.pathname.endsWith(CHECK_RIGHT) ? reply : { code: 200, data: { audioHttpsUrl: 'https://audio.example.test/full.mp3' } }
+    );
+
+    afterEach(() => vi.useRealTimers());
+

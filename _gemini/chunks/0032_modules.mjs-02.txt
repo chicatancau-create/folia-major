@@ -1,0 +1,61 @@
+    const typeOnly = new Set();
+    const globEdges = new Set();
+    const uiSeeds = new Set();
+    const dynamic = new Set();
+    let unresolved = 0;
+
+    for (const file of tracked) {
+        let text;
+        try {
+            text = fs.readFileSync(path.join(root, file), 'utf8');
+        } catch {
+            continue;
+        }
+        SPECIFIER.lastIndex = 0;
+        let match;
+        while ((match = SPECIFIER.exec(text)) !== null) {
+            const spec = match[2] ?? match[3];
+            if (!spec) continue;
+            const isDynamic = match[3] !== undefined;
+            const isTypeImport = Boolean(match[1] && TYPE_ONLY.test(match[1]));
+            if (UI_PACKAGES.test(spec) && !isTypeImport) uiSeeds.add(file);
+            const target = resolveSpecifier(spec, file, fileSet);
+            if (!target) {
+                if (spec.startsWith('.') || spec.startsWith('@/')) unresolved++;
+                continue;
+            }
+            if (target === file) continue;
+            addEdge(forward, file, target);
+            addEdge(reverse, target, file);
+            if (isTypeImport) typeOnly.add(edgeKey(file, target));
+            if (isDynamic) dynamic.add(edgeKey(file, target));
+        }
+
+        for (const target of resolveGlobs(text, file, tracked)) {
+            addEdge(forward, file, target);
+            addEdge(reverse, target, file);
+            globEdges.add(edgeKey(file, target));
+        }
+    }
+
+    return { files: tracked, fileSet, forward, reverse, typeOnly, dynamic, globEdges, uiSeeds, unresolved };
+}
+
+/** 从一组起点沿 forward 或 reverse 走 depth 层，返回 rel -> 命中层数。 */
+export function closure(graph, starts, direction, depth) {
+    const edges = direction === 'reverse' ? graph.reverse : graph.forward;
+    const seen = new Map();
+    let frontier = [...starts];
+    for (let level = 1; level <= depth && frontier.length > 0; level++) {
+        const next = [];
+        for (const node of frontier) {
+            for (const neighbour of edges.get(node) ?? []) {
+                if (seen.has(neighbour) || starts.includes(neighbour)) continue;
+                seen.set(neighbour, level);
+                next.push(neighbour);
+            }
+        }
+        frontier = next;
+    }
+    return seen;
+}

@@ -1,0 +1,69 @@
+        // 冷却中：网格与 bravais 的重试按钮在但不能点（bravais 还显示秒数）；TUI 不给重试，Enter 不要码。
+        if (suite !== 'tui') {
+            await expect(retryButton(page)).toBeDisabled();
+        } else {
+            await expect(retryButton(page)).toHaveCount(0);
+            await page.keyboard.press('Enter');
+        }
+        expect(await countCalls(page, 'create', ACCOUNT_GAMMA)).toBe(1);
+
+        // 冷却结束：状态行换成不带秒数的文案，重试恢复。
+        await expect(loginDialog(page).getByText('Login was canceled on your phone. You can get a new QR code.', { exact: true }))
+            .toBeVisible({ timeout: ACCOUNT_CANCEL_COOLDOWN_MS + 2_000 });
+        await scriptQr(page, ACCOUNT_GAMMA, ['waiting']);
+        await driver.retry(page);
+        await expect.poll(() => countCalls(page, 'create', ACCOUNT_GAMMA)).toBe(2);
+        await expect(statusText(page, 'waiting')).toBeVisible();
+    });
+
+    test(`[${suite}] a failed QQ sign-in offers retry and diagnostics like other providers`, async ({ page }) => {
+        await scriptQr(page, ACCOUNT_GAMMA, ['error']);
+        await driver.selectProvider(page, ACCOUNT_GAMMA);
+        await expect(statusText(page, 'error')).toBeVisible();
+        await expect(failureHelpEntry(page)).toBeVisible();
+        await driver.closeLogin(page);
+        await expect(loginDialog(page)).toHaveCount(0);
+
+        await scriptQr(page, ACCOUNT_QQ, ['scanned', 'error']);
+        await driver.selectProvider(page, ACCOUNT_QQ);
+        await expect(statusText(page, 'scanned')).toBeVisible();
+        await expect(statusText(page, 'error')).toBeVisible();
+        await expect(retryButton(page)).toBeVisible();
+        await expect(failureHelpEntry(page)).toBeVisible();
+        if (suite === 'tui') {
+            await expect(loginDialog(page).locator('[data-tui-login-diagnostics]')).toHaveCount(1);
+            // F4 复制 QQ 的诊断报告：换掉剪贴板写入，读回写进去的内容。
+            await page.evaluate(() => {
+                Object.defineProperty(navigator, 'clipboard', {
+                    configurable: true,
+                    value: { writeText: async (text: string) => { (window as unknown as { __copied?: string }).__copied = text; } },
+                });
+            });
+            await page.keyboard.press('F4');
+            await expect(loginDialog(page).locator('[data-tui-login-diagnostics-copy]')).toHaveAttribute('data-tui-login-diagnostics-copy', 'copied');
+            const copied = await page.evaluate(() => (window as unknown as { __copied?: string }).__copied ?? '');
+            expect(copied).toContain('### Folia QR login diagnostics');
+            expect(copied).toContain(`provider: ${ACCOUNT_QQ}`);
+        }
+
+        // 重试后新会话失败同样给诊断。
+        await scriptQr(page, ACCOUNT_QQ, ['error']);
+        await driver.retry(page);
+        await expect.poll(() => countCalls(page, 'create', ACCOUNT_QQ)).toBe(2);
+        await expect(statusText(page, 'error')).toBeVisible();
+        await expect(failureHelpEntry(page)).toBeVisible();
+    });
+
+    test(`[${suite}] a failed sign-in runs the automatic check once and shows where the connection broke`, async ({ page }) => {
+        await setSelfCheck(page, ACCOUNT_GAMMA, 'tls-reset');
+        await scriptQr(page, ACCOUNT_GAMMA, ['error']);
+        await driver.selectProvider(page, ACCOUNT_GAMMA);
+        await expect(statusText(page, 'error')).toBeVisible();
+
+        // 先给简单办法（重启；换网络再重启），自检结论在它后面。
+        await expect(tipsList(page)).toBeVisible();
+        await expect(loginDialog(page).getByText('Switch to another network (for example a phone hotspot), then restart Folia.')).toBeVisible();
+        const verdict = loginDialog(page).getByText(/The connection to the Gamma servers was cut during the encryption handshake \(probe\.example 203\.0\.113\.7 \(IPv4\): ECONNRESET\)/);
+        await expect(verdict).toBeVisible();
+        await expect(loginDialog(page).getByText(/IPv4 connection: probe\.example: ECONNRESET \(tls\)/)).toBeVisible();
+        await expect(failureHelpEntry(page)).toBeVisible();

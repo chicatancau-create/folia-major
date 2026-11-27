@@ -1,0 +1,106 @@
+            TAG: process.env.RELEASE_TAG,
+            MACOS_UNSIGNED_HELP_URL: process.env.MACOS_UNSIGNED_HELP_URL,
+          };
+          const notes = Object.entries(replacements).reduce((text, [key, value]) => text.split(`{{${key}}}`).join(value || ''), template);
+          fs.mkdirSync('build', { recursive: true });
+          fs.writeFileSync('build/release-notes.md', `${notes.trim()}\n`);
+          NODE
+
+      - name: Build web app for Electron
+        env:
+          ELECTRON: 'true'
+          APP_VERSION_LABEL: Realeco
+          APP_RELEASE_CHANNEL: realeco
+        run: npm run build
+
+      - name: Package Electron app
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+        run: npx electron-builder --publish never --config.publish.channel=latest
+
+      - name: Upload packaged artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: realeco-${{ matrix.os }}
+          path: |
+            release/*.dmg
+            release/*.zip
+            release/*.exe
+            release/*.blockmap
+            release/*.yml
+            !release/builder-debug.yml
+            release/*.deb
+            release/*.rpm
+            release/*.tar.gz
+            build/release-notes.md
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-release:
+    name: Publish Realeco draft
+    needs: [validate-release, build]
+    if: needs.validate-release.outputs.should_build == 'true' && github.event.inputs.publish_aur_only != 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download packaged artifacts
+        uses: actions/download-artifact@v7
+        with:
+          path: realeco-artifacts
+
+      - name: Publish GitHub draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.validate-release.outputs.tag }}
+        shell: bash
+        run: |
+          NOTES_FILE=$(find realeco-artifacts -type f -name 'release-notes.md' | head -n 1)
+          mapfile -d '' files < <(find realeco-artifacts -type f ! -name 'release-notes.md' -print0)
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" "${files[@]}" --repo "${GITHUB_REPOSITORY}" --clobber
+            gh release edit "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --title "Realeco ${RELEASE_TAG}" --notes-file "${NOTES_FILE}"
+          else
+            gh release create "${RELEASE_TAG}" "${files[@]}" --repo "${GITHUB_REPOSITORY}" --title "Realeco ${RELEASE_TAG}" --notes-file "${NOTES_FILE}" --target "${GITHUB_SHA}" --draft
+          fi
+
+  publish-aur:
+    name: Publish AUR package
+    needs: validate-release
+    if: needs.validate-release.outputs.version_valid == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out Git repository
+        uses: actions/checkout@v6
+
+      - name: Check AUR secrets
+        id: aur-secrets
+        shell: bash
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          AUR_REPO_SSH_URL: ${{ secrets.AUR_REPO_SSH_URL }}
+        run: |
+          if [[ -z "${AUR_SSH_PRIVATE_KEY}" || -z "${AUR_REPO_SSH_URL}" ]]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Prepare AUR metadata
+        if: steps.aur-secrets.outputs.configured == 'true'
+        run: ./packaging/aur/folia-major-bin/update.sh "${{ needs.validate-release.outputs.version }}"
+
+      - name: Set up SSH key
+        if: steps.aur-secrets.outputs.configured == 'true'
+        shell: bash
+        run: |
+          install -dm700 ~/.ssh
+          printf '%s\n' "${{ secrets.AUR_SSH_PRIVATE_KEY }}" > ~/.ssh/aur
+          chmod 600 ~/.ssh/aur
+          ssh-keyscan aur.archlinux.org >> ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<'EOF'
+          Host aur.archlinux.org
+            IdentityFile ~/.ssh/aur
+            IdentitiesOnly yes
+          EOF
+

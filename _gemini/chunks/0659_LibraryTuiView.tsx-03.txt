@@ -1,0 +1,84 @@
+        if (result.reason === 'limit-reached') {
+            onStatusMessage?.({ type: 'info', text: t('home.noMoreDailyRecommendations'), nonce: Date.now() });
+        } else if (result.reason === 'failed' && isDailyRecommendations) {
+            onStatusMessage?.({ type: 'error', text: t('home.dislikeRecommendationFailed'), nonce: Date.now() });
+        }
+    }, [canRemoveEntry, focus, isDailyRecommendations, mutations, onStatusMessage, t, view.displayTracks]);
+
+    const canMatchSong = offers('match-song');
+    const matchRow = (row: number) => {
+        const track = trackAtRow(row);
+        if (track && canMatchSong) void mutations?.matchSong(track);
+    };
+
+    const isLocalFolder = mutationSnapshot.branches.isLocalFolderCollection;
+    const openRenamePrompt = () => setPrompt({ kind: 'rename', initialValue: displayTitle });
+    const openDeletePrompt = () => setPrompt({
+        kind: 'confirm-delete',
+        // 文件夹沿用网格确认框的说明（子文件夹与根文件夹的后果不同）。
+        message: isLocalFolder
+            ? t(collection.name.replace(/\\/g, '/').includes('/') ? 'localMusic.deleteSubfolderMessage' : 'localMusic.deleteRootFolderMessage', { folderName: collection.name })
+            : t('libraryTui.confirmDelete', { name: displayTitle }),
+    });
+    // 改名没改成就留在提示里（与网格留在编辑模式一致）；删除先收起提示，成功才返回上一层。
+    const submitPrompt = async (value: string) => {
+        if (!prompt || !mutations) return;
+        if (prompt.kind === 'rename') {
+            const result = await mutations.rename(value);
+            if (isMountedRef.current && result.ok) setPrompt(null);
+            return;
+        }
+        setPrompt(null);
+        const result = await mutations.deleteCollection();
+        if (isMountedRef.current && result.ok) onBack();
+    };
+
+    // 行上的专辑 / 歌手：suite 声明了 open-album / open-artist、且这一行能解析出目录引用（core/model/trackLinks，
+    // 与网格卡片上的链接同一条规则）才能打开。压入下一层之前把焦点写回会话：返回时焦点回到这一行。
+    const canOpenAlbum = declaredActions.actions.includes('open-album');
+    const canOpenArtist = declaredActions.actions.includes('open-artist');
+    const openAlbumAt = (row: number) => {
+        const track = trackAtRow(row);
+        const link = track && canOpenAlbum ? resolveTrackAlbumLink(track, canResolveSongCatalogRef) : null;
+        if (!track || !link) return;
+        focus.focusRow(row);
+        focus.persistFocus(row);
+        onOpenAlbum(link.targetId, { ...link.album }, track);
+    };
+    const openArtistAt = (row: number, link?: TrackArtistLink) => {
+        const track = trackAtRow(row);
+        if (!track || !canOpenArtist) return;
+        // 键盘没有指定哪一位歌手：打开这一行上第一个能打开的。
+        const target = link ?? resolveTrackArtistLinks(track, canResolveSongCatalogRef).find(candidate => candidate.targetId !== undefined);
+        if (!target || target.targetId === undefined) return;
+        focus.focusRow(row);
+        focus.persistFocus(row);
+        onOpenArtist(target.targetId, { ...target.artist }, track);
+    };
+
+    const playRow = (row: number) => {
+        const track = trackAtRow(row);
+        if (!track) return;
+        focus.focusRow(row);
+        focus.persistFocus(row);
+        actions.playTrack(track);
+    };
+    const enqueueRow = (row: number) => {
+        const track = trackAtRow(row);
+        if (track) actions.enqueueTrack(track);
+    };
+
+    useLibraryTuiKeyboard({
+        isActive,
+        isFiltering,
+        rowCount: focus.rowDisplayIndexes.length,
+        pageSize: Math.max(1, Math.floor((listRegionRef.current?.clientHeight ?? 560) / LIBRARY_TUI_ROW_HEIGHT) - 1),
+        moveFocus: focus.moveFocus,
+        onPlayFocused: () => playRow(focus.focusedRow),
+        onEnqueueFocused: () => enqueueRow(focus.focusedRow),
+        onPlayScope: actions.playScope,
+        onEnqueueScope: actions.enqueueScope,
+        onDeleteFocused: () => void removeFocused(),
+        onOpenAlbumFocused: () => openAlbumAt(focus.focusedRow),
+        onOpenArtistFocused: () => openArtistAt(focus.focusedRow),
+        isPromptOpen: prompt !== null,

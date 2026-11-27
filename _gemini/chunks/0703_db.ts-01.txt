@@ -1,0 +1,131 @@
+import type { LocalLibrarySnapshot, LocalSong } from '../types';
+import type { MigrationResult } from '../utils/lyrics/renderHints';
+import { appDatabase } from './appDatabase';
+import type { CacheData, SessionData } from './dbTypes';
+import {
+  assignImportedSongs,
+  deleteSongAssignment,
+  deleteSongAssignments,
+  ensureLocalLibraryInitialized,
+} from './localLibraryCatalogService';
+import {
+  clearBrowserCacheByCategory,
+  clearCacheTables,
+  getBrowserCacheUsage,
+  getBrowserCacheUsageByCategory,
+  getCacheKeysByPrefix,
+  putCacheEntry,
+  readCacheEntriesByKey,
+  readCacheEntriesByPrefix,
+  readCacheEntry,
+  removeCacheEntries,
+  removeCacheEntriesByPrefix,
+  removeCacheEntry,
+  type CacheCategory,
+  type CacheTableName,
+} from './repositories/cacheRepository';
+import {
+  readLocalSong,
+  readLocalSongs,
+} from './repositories/localSongRepository';
+import { clearSessionValues, putSessionValue, readSession } from './repositories/sessionRepository';
+import { readThemeRegistryEntries, writeThemeRegistryEntries } from './repositories/themeRegistryRepository';
+import { clearCoverAssets, getCoverAssetUsage } from './binaryAssetStore';
+import { clearLocalCoverBinaries } from './localCoverBinaryStore';
+import {
+  cancelLocalCoverAssetMigration,
+  resetLocalCoverAssetRuntime,
+} from './localCoverAssetService';
+
+// src/services/db.ts
+// Keeps the historical storage API stable while delegating every IndexedDB operation to Dexie repositories.
+
+export type { CacheData, SessionData } from './dbTypes';
+export { getCacheKeysByPrefix, removeCacheEntries, removeCacheEntriesByPrefix };
+
+const hasElectronAudioCacheBridge = () => (
+  typeof window !== 'undefined' &&
+  Boolean(window.electron?.getAudioCacheUsage && window.electron?.clearAudioCache)
+);
+
+const hasElectronAudioCacheStatsBridge = () => (
+  typeof window !== 'undefined' && Boolean(window.electron?.getAudioCacheStats)
+);
+
+export const saveSessionData = async (key: keyof SessionData, value: unknown): Promise<void> => {
+  try {
+    await putSessionValue(key, value);
+  } catch (error) {
+    console.error('Failed to save to DB', error);
+  }
+};
+
+export const getSessionData = async (): Promise<SessionData> => {
+  try {
+    return await readSession();
+  } catch (error) {
+    console.error('Failed to read DB', error);
+    return {};
+  }
+};
+
+export const clearSession = async (): Promise<void> => {
+  try {
+    await clearSessionValues();
+  } catch (error) {
+    console.error('Failed to clear DB', error);
+  }
+};
+
+export const saveToCache = async (key: string, data: unknown): Promise<void> => {
+  try {
+    await putCacheEntry(key, data);
+  } catch (error) {
+    console.error('Cache save failed', error);
+  }
+};
+
+export const getFromCache = async <T>(key: string): Promise<T | null> => {
+  try {
+    return await readCacheEntry<T>(key);
+  } catch {
+    return null;
+  }
+};
+
+export const getCacheEntriesByPrefix = async <T>(prefix: string): Promise<Array<{ key: string; data: T; timestamp: number }>> => {
+  try {
+    return await readCacheEntriesByPrefix<T>(prefix);
+  } catch (error) {
+    console.error('Cache prefix scan failed', error);
+    return [];
+  }
+};
+
+export const getCacheEntriesByKey = async <T>(
+  predicate: (key: string) => boolean,
+  tableNames?: CacheTableName[],
+): Promise<Array<{ key: string; data: T; timestamp: number }>> => {
+  try {
+    return await readCacheEntriesByKey<T>(predicate, tableNames);
+  } catch (error) {
+    console.error('Cache key scan failed', error);
+    return [];
+  }
+};
+
+export const getFromCacheWithMigration = async <T>(
+  key: string,
+  migrate: (data: T) => MigrationResult<T>,
+): Promise<T | null> => {
+  const cached = await getFromCache<T>(key);
+  if (!cached) return null;
+  const migration = migrate(cached);
+  if (migration.changed) {
+    void saveToCache(key, migration.value).catch(error => {
+      console.warn(`[DB] Failed to write back migrated cache entry: ${key}`, error);
+    });
+  }
+  return migration.value;
+};
+

@@ -1,0 +1,106 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import type { MotionValue } from 'framer-motion';
+import { useTranslation } from 'react-i18next';
+import { DEFAULT_SONNET_TUNING } from '../../../types';
+import type { Line } from '../../../types';
+import { resolveThemeFontStack, resolveThemeFontWeight } from '../../../utils/fontStacks';
+import { getLineRenderEndTime } from '../../../utils/lyrics/renderHints';
+import type { VisualizerSharedProps } from '../definition';
+import { useVisualizerPixiHost } from '../pixiRuntimeHost';
+import { useVisualizerRuntime } from '../runtime';
+import { useVisualizerSongCommit } from '../songHandover';
+import { useFoliumTunings } from '@/mods/folium/registries/tunings';
+import VisualizerShell from '../VisualizerShell';
+import VisualizerSubtitleOverlay from '../VisualizerSubtitleOverlay';
+import type {
+    SonnetPixiRuntime,
+    SonnetSongContext,
+    SonnetSongMetadata,
+} from './createSonnetPixiRuntime';
+import { compileSonnetProgram } from './sonnetProgram';
+
+// src/components/visualizer/sonnet/VisualizerSonnet.tsx
+// Mounts the lazily loaded Pixi director while React retains shell and subtitle responsibilities.
+const EMPTY_SONNET_LINES: Line[] = [];
+
+const VisualizerSonnet: React.FC<VisualizerSharedProps> = (props) => {
+    const {
+        currentTime,
+        currentLineIndex,
+        lines,
+        theme,
+        audioPower,
+        audioBands,
+        showText = true,
+        lyricsFontScale = 1,
+        staticMode = false,
+        paused = false,
+        seed = 'sonnet',
+        songTitle,
+        songArtist,
+        songAlbum,
+        isPlayerChromeHidden = false,
+        hideTranslationSubtitle = false,
+        showSubtitleTranslation = true,
+        subtitleContentMode,
+        subtitleTheme,
+        subtitleFontScale,
+        subtitleOverlayOpacity,
+        subtitleOverlayBackground,
+        subtitleUpcomingLyricsBlur,
+        background,
+        sonnetTuning = DEFAULT_SONNET_TUNING,
+    } = props;
+    const transparentBackground = background?.transparent ?? false;
+    const { t } = useTranslation();
+    // Mod-driven per-frame multipliers (K3Panel etc.). Read once per render; the
+    // runtime hot-swaps them via setModulation so the Pixi context is never rebuilt.
+    // Keys are the Folium tunables declared in ./entry.tsx.
+    const modulation = useFoliumTunings('sonnet');
+    const hostRef = useRef<HTMLDivElement>(null);
+    const pausedRef = useRef(paused);
+    pausedRef.current = paused;
+    const sonnetTuningRef = useRef(sonnetTuning);
+    sonnetTuningRef.current = sonnetTuning;
+    const latestSongMetadataRef = useRef<SonnetSongMetadata>({
+        title: songTitle,
+        artist: songArtist,
+        album: songAlbum,
+    });
+    latestSongMetadataRef.current = {
+        title: songTitle,
+        artist: songArtist,
+        album: songAlbum,
+    };
+    const [runtimeFailed, setRuntimeFailed] = useState(false);
+
+    // The song actually on screen. It lags the props across a switch so the scene is never
+    // rebuilt against lyrics that have not arrived yet - see songHandover.ts.
+    const committedSong = useVisualizerSongCommit({
+        seed,
+        lines,
+        currentTime,
+        readyGraceMs: 3000,
+    });
+    const committedSeed = committedSong.seed;
+    const committedLines = committedSong.lines;
+    const isInstrumental = committedSong.isInstrumental;
+
+    const virtualLines = useMemo(() => {
+        if (!isInstrumental) return EMPTY_SONNET_LINES;
+        const generated: Line[] = [];
+        for (let i = 0; i < 60; i++) {
+            generated.push({
+                id: `virtual-staff-${i}`,
+                startTime: i * 8,
+                endTime: i * 8 + 6,
+                fullText: '♪',
+                words: [],
+                isChorus: false,
+            });
+        }
+        return generated;
+    }, [isInstrumental]);
+
+    const programLines = showText
+        ? (committedLines.length > 0 ? committedLines : virtualLines)

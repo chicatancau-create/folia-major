@@ -1,0 +1,61 @@
+        const blocked = card(page, 'card:artist:extra-cover').locator('.bravais-tile-duo');
+        await expect(blocked).toHaveAttribute('data-bravais-tone', 'fallback');
+        await expect.poll(() => style(blocked, 'background-color')).toBe(accent);
+        // 头像地址本身加载不出来：不画人像层（与任何坏封面一样露出空卡底色），名字照样放大。
+        const broken = card(page, 'card:artist:broken-cover');
+        await expect(broken).toHaveAttribute('data-bravais-form', 'portrait');
+        await expect(broken.locator('.bravais-tile-duo')).toHaveCount(0);
+    });
+
+    test('hover, keyboard focus and the playing card bring the portrait back to its own colours', async ({ mount, page }) => {
+        await mountKinds(mount, page, { mix: 'artists', current: 'card:artist:r1', tint: 'on' });
+        // 正在播放：双色调层淡出、不染色。
+        const playing = page.locator('.bravais-tile[data-bravais-current]').first();
+        await expect(playing).toHaveAttribute('data-library-card', 'card:artist:r1');
+        await expect.poll(() => duoOpacity(playing)).toBe(0);
+        await expect.poll(() => playing.locator('.lattice-poster-tint').evaluate(node => Number(getComputedStyle(node).opacity))).toBe(0);
+
+        // 悬停：恢复原色，移开后回到双色调。
+        const slot = await visibleSlot(page, '.bravais-tile[data-bravais-form="portrait"]:not([data-bravais-current])');
+        expect(slot).not.toBeNull();
+        const hovered = tileAt(page, slot!);
+        // 叠色画在双色调之上（双色调是内容层的第一层、没有 z-index；叠色 z 3）。
+        await expect.poll(() => hovered.locator('.lattice-poster-tint').evaluate(node => Number(getComputedStyle(node).opacity))).toBeGreaterThan(0);
+        expect(await hovered.locator('.bravais-tile-face').evaluate((face) => {
+            const children = [...face.children];
+            return children.indexOf(face.querySelector(':scope > .bravais-tile-duo')!) < children.indexOf(face.querySelector(':scope > .lattice-poster-tint')!);
+        })).toBe(true);
+        expect(await style(hovered.locator('.bravais-tile-duo'), 'z-index')).toBe('auto');
+        await expect.poll(() => duoOpacity(hovered)).toBe(1);
+        await hovered.locator('article').hover();
+        await expect.poll(() => duoOpacity(hovered)).toBe(0);
+        await page.mouse.move(2, 600);
+        await expect.poll(() => duoOpacity(hovered)).toBe(1);
+
+        // 键盘焦点（整面墙都是歌手，焦点落在哪张都是人像）。
+        await page.locator('.bravais-field').focus();
+        await page.keyboard.press('ArrowRight');
+        const focused = page.locator('.bravais-tile[data-bravais-focused]');
+        await expect(focused).toHaveCount(1);
+        await expect(focused).toHaveAttribute('data-bravais-form', 'portrait');
+        await expect.poll(() => duoOpacity(focused)).toBe(0);
+    });
+
+    test('lights out and the poster tint reach the page edges and keep their fixed order over the portrait', async ({ mount, page }) => {
+        await mountKinds(mount, page, { tint: 'on', current: 'none' });
+        const album = card(page, 'card:album:a0');
+        const face = album.locator('.bravais-tile-face');
+        const layers = await face.evaluate((node) => {
+            const z = (selector: string) => getComputedStyle(node.querySelector(selector)!).zIndex;
+            return { tint: z(':scope > .lattice-poster-tint'), lightsOut: z(':scope > .lattice-poster-lights-out'), badge: z(':scope > .lattice-poster-badge') };
+        });
+        expect(layers).toEqual({ tint: '3', lightsOut: '5', badge: 'auto' });
+        // 叠色：海报里的叠色层盖不到画在外侧的页边，所以叠色混进了页边的颜色——关掉叠色，页边的颜色就变回去。
+        const tinted = await settledNearPageColor(face);
+        await setLattice(page, { latticePosterTintEnabled: false });
+        await expect.poll(() => nearPageColor(face)).not.toBe(tinted);
+        const plain = await settledNearPageColor(face);
+        expect(plain).not.toBe(tinted);
+        // 熄灯：页边与整张卡一起压暗（82% 黑）。
+        await setLattice(page, { latticeLightsOn: false });
+        await expect(stage(page)).toHaveClass(/\bis-lights-out\b/);

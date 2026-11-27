@@ -1,0 +1,71 @@
+        expect(port.refreshLocalSongs).not.toHaveBeenCalled();
+        expect(notices).toEqual([{ kind: 'status', type: 'error', message: { key: 'localMusic.playlistImportNoMatches' } }]);
+    });
+
+    it('a thrown import reports the failure; a second file while one imports is busy', async () => {
+        const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const pending = deferred<never>();
+        const { port, notices } = createPort({ importPlaylistFile: vi.fn(() => pending.promise) });
+        const actions = createLibraryHomeActions(port);
+        const first = actions.importPlaylistFile(file);
+        expect(actions.getSnapshot().importingPlaylist).toBe(true);
+        expect(await actions.importPlaylistFile(file)).toEqual({ ok: false, reason: 'busy' });
+        pending.reject(new Error('bad file'));
+        expect(await first).toEqual({ ok: false, reason: 'failed' });
+        expect(notices).toEqual([{ kind: 'status', type: 'error', message: { key: 'localMusic.playlistImportFailed' } }]);
+        expect(actions.getSnapshot().importingPlaylist).toBe(false);
+        error.mockRestore();
+    });
+});
+
+describe('createLibraryHomeActions — scan progress subscription', () => {
+    it('listens while someone is subscribed and stops after the last one leaves', () => {
+        const { port, hasScanListener } = createPort();
+        const actions = createLibraryHomeActions(port);
+        expect(hasScanListener()).toBe(false);
+        const a = actions.subscribe(() => {});
+        const b = actions.subscribe(() => {});
+        expect(port.subscribeScanProgress).toHaveBeenCalledTimes(1);
+        a();
+        expect(hasScanListener()).toBe(true);
+        b();
+        expect(hasScanListener()).toBe(false);
+        actions.subscribe(() => {})();
+        expect(port.subscribeScanProgress).toHaveBeenCalledTimes(2);
+    });
+});
+
+describe('createLibraryHomeActions — opening cards', () => {
+    it('Personal FM plays from the first song and opens nothing', async () => {
+        const { port } = createPort();
+        const open = vi.fn();
+        const result = await createLibraryHomeActions(port).openOnlineCard({ id: 'personal_fm', name: 'FM', type: 'radio' }, 'p', open);
+        expect(result).toEqual({ ok: true });
+        expect(port.playPersonalFm).toHaveBeenCalledWith({ id: 'fm-1' }, [{ id: 'fm-1' }, { id: 'fm-2' }]);
+        expect(open).not.toHaveBeenCalled();
+    });
+
+    it('an empty FM plays nothing; a failing FM is logged', async () => {
+        const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const empty = createPort({ getPersonalFm: vi.fn(async () => []) });
+        await createLibraryHomeActions(empty.port).playPersonalFm();
+        expect(empty.port.playPersonalFm).not.toHaveBeenCalled();
+
+        const failing = createPort({ getPersonalFm: vi.fn(async () => { throw new Error('offline'); }) });
+        expect(await createLibraryHomeActions(failing.port).playPersonalFm()).toEqual({ ok: false, reason: 'failed' });
+        expect(error).toHaveBeenCalledTimes(1);
+        error.mockRestore();
+    });
+
+    it('other online cards open their source object with the card type, under the provider', async () => {
+        const { port } = createPort();
+        const open = vi.fn();
+        const raw = { id: 'daily_recommendations', isDailyRecommendations: true };
+        await createLibraryHomeActions(port).openOnlineCard({ id: 'daily_recommendations', name: 'Daily', type: 'daily_recommendations', raw }, 'p', open);
+        expect(port.describeOnlineCollection).toHaveBeenCalledWith({ ...raw, type: 'daily_recommendations' }, 'p');
+        expect(open).toHaveBeenCalledWith(expect.objectContaining({ source: 'online', providerId: 'p', id: 'daily_recommendations' }));
+    });
+
+    it('local groups and Navidrome cards open through the port\'s descriptor factories', () => {
+        const { port } = createPort();
+        const actions = createLibraryHomeActions(port);

@@ -1,0 +1,106 @@
+// src/library/suites/grid/transitions/morphGeometry.ts
+// 「移形换影」的共享词汇表：它搬运的矩形、各阶段交换的载荷，以及飞行背后的纯几何。
+//
+// 这个文件不碰 DOM 也不碰 store，所以可以单独单测。放在这里的原因是三处曾经各自抄了
+// 一份同样的数学：`reach`（视口对角线）在 overlay / GridView / ArtistGridView 各写一次，
+// 确定性抖动的字符串 hash 在 GridView 与 ArtistGridView 各写一次，径向飞入的错峰公式
+// 也是两份。抽到这里之后调参只有一个入口，两侧的入场才不会漂移。
+
+export interface CollectionMorphRect {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+}
+
+/**
+ * 每个形变阶段都认得的矩形集合：卡片外框、封面、标题行，以及它们的文案。
+ * `title` 只在「被点击的卡片还没有标题行」时为 null；从真实元素量出来的目标一定有标题。
+ */
+export interface CollectionMorphGeometry {
+    frame: CollectionMorphRect;
+    cover: CollectionMorphRect;
+    coverUrl: string | null;
+    title: CollectionMorphRect | null;
+    titleText: string;
+}
+
+/** 完整的目标矩形集合：标题一定存在（量自真实元素）。 */
+export type CollectionMorphTarget = CollectionMorphGeometry & { title: CollectionMorphRect };
+
+/** Navigation state captured when a click gesture began. */
+export interface CollectionMorphNavSnapshot {
+    /** Whether a collection snapshot existed when the gesture began. */
+    wasOpen: boolean;
+    /** Navigation stack depth when the gesture began. */
+    depth: number;
+}
+
+export interface CollectionMorphPending extends CollectionMorphGeometry {
+    /**
+     * Stable DOM handle of the clicked card (`grid3d:<index>` for home slider
+     * cards, `item:<id>` for detail grid cards). On back-out the home card is
+     * re-measured through it, so the reverse flight always lands on the card's
+     * CURRENT position even if the home surface re-laid-out while hidden.
+     */
+    sourceKey: string | null;
+    /**
+     * Navigation state when this click's gesture began — the pointerdown
+     * signature when one preceded the click (a click-driven open changes the
+     * nav store only AFTER the click; comparing against the gesture START
+     * covers both orderings). The overlay launches a flight only when the
+     * CURRENT navigation shows an open this gesture caused; a card click that
+     * merely plays/centers never changes the signature and never morphs.
+     */
+    navAtGestureStart: CollectionMorphNavSnapshot;
+    capturedAt: number;
+}
+
+export interface CollectionMorphHeroMeasured extends CollectionMorphTarget {
+    /**
+     * 这个测量来自哪个元素（网格卡片的 item id，或歌手页 intro 的固定标记）。
+     * 轮询用它判断「连续两次量到的是同一张卡」—— 网格恢复滚动的那一刻卡片还在滑，
+     * 只按「离中心最近」接受目标会让飞行半路改道到一张正在移动的卡上。
+     */
+    key: string;
+    /**
+     * False while the hero's cover <img> is still in flight (network/blob
+     * decode). The overlay holds its composite over the hero until the cover
+     * finished — loaded OR failed — so the reveal never uncovers an empty
+     * frame; that wait is what makes the morph a load cover.
+     */
+    coverReady: boolean;
+    /**
+     * True when this measurement came from the artist page's circular avatar
+     * (see probeArtistIntroTargets): the overlay animates its flying cover's
+     * border radius toward a circle for these landings.
+     */
+    round?: boolean;
+}
+
+/**
+ * 交给 GridView / ArtistGridView 的入场计划。它同时决定「详情页的 hero 要不要先藏起来」，
+ * 所以必须区分两种来源，而不是拿一个恒为 0 的索引当开关：
+ *
+ * - `morph`：overlay 正用合成层盖在这个 grid 的 hero 位置上（首页卡片展开、嵌套 push
+ *   落到新 grid 的 hero），hero 藏起来、等形变淡出时再揭示。
+ * - `cascade`：只有卡片级联，没有合成层盖着（从搜索/播放器 origin 进来的 push、嵌套返回
+ *   后重新挂载的上一层）。此时 hero 必须立刻可见 —— 藏 340ms 会留下一块空白。
+ */
+export interface CollectionMorphPlan {
+    kind: 'morph' | 'cascade';
+}
+
+/** A single surrounding card snapshot for the reverse flight's scatter. */
+export interface CollectionMorphSquadGhost {
+    rect: CollectionMorphRect;
+    coverUrl: string | null;
+    titleText: string;
+}
+
+/** Reverse-flight payload: hero → home card, armed right before backing out. */
+export interface CollectionMorphExit {
+    /** Live measurement of the detail hero card the overlay currently covers. */
+    from: CollectionMorphHeroMeasured;
+    /** The original home card rectangles to morph back onto; null for a nested
+     * back (album → playlist), where the hero shrinks into nothing or retargets

@@ -1,0 +1,78 @@
+        resolveDioramaUnitFill(out, primary, keyword, resolveGradientEnergy(4.9, second));
+        expect(out.getHexString()).toBe(primary.getHexString());
+    });
+
+    it('leaves a keyword colour that already works exactly as the theme set it', () => {
+        // Minimal correction: a legible, distinct keyword must survive untouched, or the feature would
+        // be quietly overriding palettes that were fine.
+        const keyword = new THREE.Color('#ff5566');
+        const resolved = resolve('花火', [{ word: '花火', color: '#ff5566' }]);
+        const color = resolved.get(0)!;
+        expect(color.getHexString()).toBe(keyword.getHexString());
+    });
+});
+
+describe('Diorama background motes', () => {
+    const frame: DioramaFrame = {
+        position: { x: 0, y: 0, z: 0 },
+        forward: { x: 0, y: 0, z: 1 },
+        right: { x: 1, y: 0, z: 0 },
+        up: { x: 0, y: 1, z: 0 },
+    };
+    const CIRC = 8;
+    const RAD = 4;
+    const DENSITY = CIRC * RAD;
+    const writeOne = (line: number, seed = 'mote-seed'): Float32Array => {
+        const out = new Float32Array(DIORAMA_MOTE_WINDOW_LINES * DENSITY * 3);
+        writeDioramaMoteLine(out, frame, line, CIRC, RAD, seed);
+        return out;
+    };
+    /** The motes one line owns, as [x,y,z] triples read back out of its ring slot. */
+    const moteOf = (buffer: Float32Array, line: number): number[][] => {
+        const start = dioramaMoteSlot(line) * DENSITY * 3;
+        const points: number[][] = [];
+        for (let p = 0; p < DENSITY; p += 1) {
+            points.push([buffer[start + p * 3], buffer[start + p * 3 + 1], buffer[start + p * 3 + 2]]);
+        }
+        return points;
+    };
+
+    it('is deterministic and keeps an elliptical clearance around the lyric rail', () => {
+        expect(Array.from(writeOne(3))).toEqual(Array.from(writeOne(3)));
+        for (const [x, y] of moteOf(writeOne(3), 3)) {
+            expect(Math.hypot(x, y / 0.64)).toBeGreaterThanOrEqual(2.4);
+        }
+    });
+
+    it('gives every line of the resident window its own ring slot', () => {
+        // If two resident lines shared a slot, one would silently overwrite the other and leave a gap in
+        // the field. Holds for any read-head, including negative lines before a song's first lyric.
+        for (const head of [0, 1, 7, 8, 40, -3]) {
+            const slots = new Set<number>();
+            for (let line = head - DIORAMA_MOTE_LINES_BEHIND; line <= head + DIORAMA_MOTE_LINES_AHEAD; line += 1) {
+                slots.add(dioramaMoteSlot(line));
+            }
+            expect(slots.size).toBe(DIORAMA_MOTE_WINDOW_LINES);
+        }
+    });
+
+    it('caps the point count however far the two density sliders are dragged', () => {
+        expect(resolveDioramaMoteCircumference(1e9) * resolveDioramaMoteRadial(1e9) * DIORAMA_MOTE_WINDOW_LINES)
+            .toBeLessThanOrEqual(DIORAMA_MOTE_MAX_POINTS);
+        expect(resolveDioramaMoteCircumference(-50)).toBeGreaterThan(0);
+        expect(resolveDioramaMoteRadial(-50)).toBeGreaterThan(0);
+        expect(resolveDioramaMoteCircumference(Number.NaN)).toBe(DEFAULT_DIORAMA_TUNING.backgroundParticleCircumference);
+        expect(resolveDioramaMoteRadial(Number.NaN)).toBe(DEFAULT_DIORAMA_TUNING.backgroundParticleRadial);
+    });
+
+    it('extends a frame in a straight line one step per line past the lyrics', () => {
+        const ahead = extendDioramaFrame(frame, 3);
+        expect(ahead.position.z).toBeCloseTo(DIORAMA_STEP_DISTANCE * 3, 6);
+        expect(ahead.forward).toEqual(frame.forward);
+        expect(extendDioramaFrame(frame, 0)).toBe(frame);
+    });
+
+    it('does not rake each line into a helix (depth stays uncorrelated with radius)', () => {
+        // Radius ramps with the point index by construction, so drawing depth from the index too would
+        // wind every line into a visible spiral. Depth comes off a radical inverse for exactly that
+        // reason - this pins the decorrelation rather than trusting the comment.

@@ -1,0 +1,46 @@
+    const throwIfAborted = () => {
+        if (!options.signal?.aborted) return;
+        const error = new Error('Tempera pool import was cancelled');
+        error.name = 'AbortError';
+        throw error;
+    };
+    try {
+        throwIfAborted();
+        for (let index = 0; index < entries.length; index += 1) {
+            // A pool-size change means an older backup can hold more entries than fit now; those
+            // are dropped rather than silently overflowing the pool. The tail is counted from the
+            // resolvable entries rather than from raw manifest rows that may already be invalid.
+            if (layerImages.length + options.existing.length >= maxImages) {
+                truncated = entries.length - index;
+                break;
+            }
+
+            throwIfAborted();
+            const entry = entries[index];
+            // A colliding generated id is minted afresh, leaving the existing record untouched.
+            const source = new File(
+                [new Uint8Array(entry.bytes) as unknown as BlobPart],
+                entry.image.name,
+                { type: entry.mimeType },
+            );
+            const prepared = await prepareTemperaLayerImage(source);
+            throwIfAborted();
+            const id = !existingIds.has(prepared.id) && !layerImages.some(image => image.id === prepared.id)
+                ? prepared.id
+                : `${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${prepared.name}`;
+            const stored: StoredTemperaLayerImage = { ...prepared, id };
+            await saveTemperaLayerImage(stored);
+            savedIds.push(id);
+            throwIfAborted();
+            layerImages.push({ ...entry.image, id, name: stored.name || entry.image.name });
+            existingIds.add(id);
+        }
+    } catch (error) {
+        // Import is all-or-nothing. A quota error or cancellation after an earlier successful
+        // write must not leave records no placement can ever reach.
+        await Promise.all(savedIds.map(id => clearTemperaLayerImage(id).catch(() => undefined)));
+        throw error;
+    }
+
+    return { layerImages, skipped, truncated };
+};

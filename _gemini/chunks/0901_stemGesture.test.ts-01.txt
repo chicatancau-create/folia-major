@@ -1,0 +1,86 @@
+import { describe, expect, it } from 'vitest';
+import {
+    envelopeOf,
+    fall,
+    findSustain,
+    incomingCurves,
+    outgoingCurves,
+    planStemHandover,
+    lastVocalMoment,
+    planVocalExit,
+    rise,
+    singsInWindow,
+    CELL_SEC,
+    REST_DB,
+} from '@/services/automix/stemGesture';
+
+// test/unit/automix/stemGesture.test.ts
+// The round-eleven handover, checked where it can be checked without ears.
+//
+// What these tests can and cannot do is worth being explicit about. Whether this gesture SOUNDS
+// good was settled by eight blind listening rounds with a planted noise control, and no assertion
+// here re-opens that. What they protect is that the port still does what the harness did: the
+// branch fires on the same evidence, the search stays free rather than snapped, and - the one that
+// would be silent and total if it broke - every outgoing curve starts at unity, which is the
+// property that lets a deck change over from its element to its stems without a step.
+
+/** A window of envelope cells at a constant level, in the shape envelopeOf returns. */
+const flat = (seconds: number, value: number): Float32Array =>
+    new Float32Array(Math.round(seconds / CELL_SEC)).fill(value);
+
+/** The same, with a quiet stretch cut into it. Also takes an envelope, so holes can be stacked. */
+const withRest = (
+    seconds: number | Float32Array, value: number, from: number, to: number, quiet: number,
+) => {
+    const out = typeof seconds === 'number' ? flat(seconds, value) : seconds;
+    for (let c = Math.round(from / CELL_SEC); c < Math.round(to / CELL_SEC); c += 1) out[c] = quiet;
+    return out;
+};
+
+/** Silence, one note held at a constant level, silence. */
+const heldTail = (seconds: number, from: number, to: number) => {
+    const out = flat(seconds, 1e-6);
+    for (let c = Math.round(from / CELL_SEC); c < Math.round(to / CELL_SEC); c += 1) out[c] = 1;
+    return out;
+};
+
+describe('envelopeOf', () => {
+    it('measures one cell per 50ms and reads back the level that went in', () => {
+        const samples = new Float32Array(44100).fill(0.5);
+        const envelope = envelopeOf([samples], 44100);
+        expect(envelope.length).toBe(Math.floor(1 / CELL_SEC));
+        for (const cell of envelope) expect(cell).toBeCloseTo(0.5, 6);
+    });
+
+    it('sums channels rather than taking one, so a panned voice is not read as a quiet one', () => {
+        // A voice hard left is exactly as present as one in the middle; reading channel 0 alone
+        // would call the same performance loud or silent depending on the mix.
+        const left = new Float32Array(4410).fill(0.8);
+        const right = new Float32Array(4410);
+        const [mono] = [envelopeOf([left, right], 44100)];
+        expect(mono[0]).toBeCloseTo(0.4, 6);
+    });
+});
+
+describe('planVocalExit', () => {
+    it('cuts inside a real rest', () => {
+        // A voice at the mix's own level, with a genuine hole in the middle of the window.
+        const exit = planVocalExit(withRest(8, 1, 3, 4, 1e-6), flat(8, 1), 6);
+        expect(exit.kind).toBe('rest');
+        expect(exit.loudDb).toBeLessThanOrEqual(REST_DB);
+        // Inside the hole, and half a second long - a cut, not a fade.
+        expect(exit.from).toBeGreaterThanOrEqual(3 - 1e-9);
+        expect(exit.to - exit.from).toBeCloseTo(0.5, 6);
+    });
+
+    it('recedes across the whole window when there is nowhere quiet to hide', () => {
+        // The failure round ten measured: a fade needs somewhere to hide, and a voice that never
+        // stops has none, so the exit becomes a long recede rather than a cut nobody can miss.
+        const exit = planVocalExit(flat(8, 1), flat(8, 1), 6);
+        expect(exit.kind).toBe('recede');
+        expect(exit.from).toBeCloseTo(0.05, 6);
+        expect(exit.to).toBeCloseTo(6, 6);
+    });
+
+    it('measures quiet against the mix, not against the vocal itself', () => {
+        // The threshold is -30dB BELOW THE MIX, so the identical vocal envelope has to give

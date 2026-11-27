@@ -1,0 +1,97 @@
+            if (kugouCatalogMetadataRequests.get(lookupId) === request) {
+                kugouCatalogMetadataRequests.delete(lookupId);
+            }
+            throw error;
+        },
+    );
+    kugouCatalogMetadataRequests.set(lookupId, request);
+    return request;
+};
+
+const hasMatchingKugouHash = (metadata: any, song: SongResult): boolean => {
+    const expectedHash = String(song.kgHash || (
+        song.sourceRef?.kind === 'online' ? song.sourceRef.providerData?.hash : ''
+    ) || '').toUpperCase();
+    if (!expectedHash) return false;
+
+    const audioInfo = metadata?.audio_info ?? metadata?.audioInfo ?? {};
+    return [
+        valueOf(audioInfo, 'hash', 'FileHash', 'fileHash'),
+        valueOf(audioInfo, 'hash_128', 'hash128'),
+    ].some(candidate => String(candidate || '').toUpperCase() === expectedHash);
+};
+
+// Hydrates canonical KuGou album/artist ids only after KRM metadata matches the song hash.
+export const resolveKugouSongCatalogRefs = async (song: UnifiedSong): Promise<UnifiedSong> => {
+    const lookupId = getKugouCatalogLookupId(song);
+    if (!lookupId) return song;
+
+    const metadata = await requestKugouCatalogMetadata(lookupId);
+    if (!metadata || !hasMatchingKugouHash(metadata, song)) return song;
+
+    const base = metadata.base ?? {};
+    const albumInfo = metadata.album_info ?? metadata.albumInfo ?? {};
+    const albumId = valueOf(albumInfo, 'album_id', 'albumId')
+        ?? valueOf(base, 'album_id', 'albumId');
+    const albumName = String(
+        valueOf(albumInfo, 'album_name', 'albumName', 'name')
+        ?? valueOf(base, 'album_name', 'albumName')
+        ?? song.album.name,
+    );
+    const albumRef = catalogRef('album', albumId);
+    const resolvedArtists = normalizeArtists(metadata);
+    const artists = resolvedArtists.length > 0 ? resolvedArtists : song.artists;
+    const coverUrl = coverOf(albumInfo) || song.album.coverUrl;
+    const resolvedAlbumId = albumId ?? song.album.id;
+
+    return {
+        ...song,
+        artists,
+        album: {
+            ...song.album,
+            id: resolvedAlbumId,
+            name: albumName,
+            coverUrl,
+            ...(albumRef ? { catalogRef: albumRef } : {}),
+        },
+    };
+};
+
+const normalizeUser = (raw: any): ProviderUser => {
+    const data = dataOf(raw);
+    const profile = data?.user_info ?? data?.userinfo ?? data?.profile ?? data;
+    return {
+        id: valueOf(profile, 'userid', 'user_id', 'id', 'uid')
+            ?? readProviderSessionValue('kugou', 'userid')
+            ?? '',
+        nickname: String(valueOf(profile, 'nickname', 'nick_name', 'username', 'name') || ''),
+        avatarUrl: coverOf(profile) || valueOf(profile, 'avatar', 'pic'),
+        backgroundUrl: valueOf(profile, 'background', 'backgroundUrl', 'bg_pic'),
+        vipType: Number(valueOf(profile, 'vip_type', 'vipType', 'is_vip') || 0),
+    };
+};
+
+// Maps the dedicated VIP response, including active product entries used by concept accounts.
+const normalizeKugouVipType = (raw: any): number => {
+    const data = dataOf(raw);
+    const directVipType = Number(valueOf(data, 'vip_type', 'vipType', 'is_vip') || 0);
+    if (directVipType > 0) return directVipType;
+
+    const businessVips = Array.isArray(data?.busi_vip) ? data.busi_vip : [];
+    return businessVips.some((entry: any) => Number(valueOf(entry, 'is_vip', 'vip_type') || 0) > 0) ? 1 : 0;
+};
+
+// Formats the claim date in KuGou's China-based calendar instead of the device's local timezone.
+const getKugouReceiveDay = (date = new Date()): string => {
+    const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone: 'Asia/Shanghai',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+    }).formatToParts(date);
+    const value = (type: Intl.DateTimeFormatPartTypes) => parts.find(part => part.type === type)?.value || '';
+    return `${value('year')}-${value('month')}-${value('day')}`;
+};
+
+const isSuccessfulKugouVipMutation = (raw: any): boolean => {
+    const data = dataOf(raw);

@@ -1,0 +1,47 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+    PLAYBACK_FAILURE_ACTION_LABEL_KEYS,
+    PLAYBACK_FAILURE_MESSAGE_KEYS,
+    PLAYBACK_FAILURE_POLICY,
+    PLAYBACK_RETRYING_MESSAGE_KEY,
+    buildPlaybackFailureStatus,
+    getPlaybackFailureMessage,
+    isPlaybackFailureStatus,
+    resolvePlaybackFailurePolicy,
+    sleepForPlaybackRetry,
+} from '@/services/playbackRecovery/playbackFailurePolicy';
+import type { PlaybackFailure, PlaybackFailurePolicy, PlaybackFailureReason } from '@/types/playbackFailure';
+
+// test/unit/playback/playbackFailurePolicy.test.ts
+// 策略表逐行锁定：只有 taken-down 会倒计时跳歌和提供替代版本，其余原因都保留队列。
+
+const failure = (reason: PlaybackFailureReason, extra: Partial<PlaybackFailure> = {}): PlaybackFailure => ({
+    reason,
+    stage: 'resolve-url',
+    ...extra,
+});
+
+const t = (key: string, options?: Record<string, unknown>) => (options ? `${key}:${JSON.stringify(options)}` : key);
+
+type Row = [PlaybackFailureReason, Pick<PlaybackFailurePolicy, 'messageKey' | 'stopPlayback' | 'autoSkip' | 'actions' | 'autoRetryDelaysMs' | 'cooldown' | 'offerReplacement'>];
+
+const TABLE: Row[] = [
+    ['not-signed-in', { messageKey: 'status.songLoginRequired', stopPlayback: true, autoSkip: 'none', actions: ['skip'], autoRetryDelaysMs: [], cooldown: null, offerReplacement: false }],
+    ['session-expired', { messageKey: 'status.loginExpired', stopPlayback: true, autoSkip: 'none', actions: ['skip'], autoRetryDelaysMs: [], cooldown: null, offerReplacement: false }],
+    ['membership-required', { messageKey: 'status.songMembershipRequired', stopPlayback: true, autoSkip: 'none', actions: ['skip'], autoRetryDelaysMs: [], cooldown: null, offerReplacement: false }],
+    ['purchase-required', { messageKey: 'status.songPurchaseRequired', stopPlayback: true, autoSkip: 'none', actions: ['skip'], autoRetryDelaysMs: [], cooldown: null, offerReplacement: false }],
+    ['entitlement-required', { messageKey: 'status.songEntitlementRequired', stopPlayback: true, autoSkip: 'none', actions: ['skip'], autoRetryDelaysMs: [], cooldown: null, offerReplacement: false }],
+    ['preview-only', { messageKey: 'status.songPreviewOnly', stopPlayback: true, autoSkip: 'none', actions: ['skip'], autoRetryDelaysMs: [], cooldown: null, offerReplacement: false }],
+    ['region-restricted', { messageKey: 'status.songRegionRestricted', stopPlayback: true, autoSkip: 'none', actions: ['skip'], autoRetryDelaysMs: [], cooldown: null, offerReplacement: false }],
+    ['taken-down', { messageKey: 'status.songUnavailable', stopPlayback: false, autoSkip: 'countdown', actions: [], autoRetryDelaysMs: [], cooldown: null, offerReplacement: true }],
+    ['network', { messageKey: 'status.songNetworkFailed', stopPlayback: true, autoSkip: 'none', actions: ['retry', 'skip'], autoRetryDelaysMs: [1000, 3000], cooldown: null, offerReplacement: false }],
+    ['timeout', { messageKey: 'status.songRequestTimedOut', stopPlayback: true, autoSkip: 'none', actions: ['retry', 'skip'], autoRetryDelaysMs: [2000], cooldown: null, offerReplacement: false }],
+    ['service-unavailable', { messageKey: 'status.songServiceUnavailable', stopPlayback: true, autoSkip: 'none', actions: ['retry', 'skip'], autoRetryDelaysMs: [], cooldown: 'retry-after', offerReplacement: false }],
+    ['rate-limited', { messageKey: 'status.songRateLimitedNoWait', stopPlayback: true, autoSkip: 'none', actions: ['retry', 'skip'], autoRetryDelaysMs: [], cooldown: 'retry-after', offerReplacement: false }],
+    ['invalid-response', { messageKey: 'status.songTemporarilyUnavailable', stopPlayback: true, autoSkip: 'none', actions: ['retry', 'skip'], autoRetryDelaysMs: [], cooldown: null, offerReplacement: false }],
+    ['unknown', { messageKey: 'status.songTemporarilyUnavailable', stopPlayback: true, autoSkip: 'none', actions: ['retry', 'skip'], autoRetryDelaysMs: [], cooldown: null, offerReplacement: false }],
+];
+
+const ALL_REASONS = TABLE.map(([reason]) => reason);
+
+describe('playback failure policy table', () => {

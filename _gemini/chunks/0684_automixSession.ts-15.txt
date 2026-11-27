@@ -1,0 +1,66 @@
+        // Only when one tempo describes the whole track, though. `beatOffset` is a phase in the whole-track
+        // grid; pairing it with a DIFFERENT period measured over the last half minute gives a grid right
+        // about spacing and wrong about position, the worse of the two errors. Where a track slowed down,
+        // the tap is the only thing that heard it.
+        const steady = plannedFrom?.bpm
+            && (plannedFrom.outroBpm === null || Math.abs((plannedFrom.outroBpm ?? 0) - plannedFrom.bpm) < 0.5);
+        const beatGrid = steady && plannedFrom?.bpm
+            ? { offset: plannedFrom.beatOffset % (60 / plannedFrom.bpm), period: 60 / plannedFrom.bpm }
+            : null;
+        const nextBeatIn = waitToGrid(beatGrid, startMedia, tailRate * applied)
+            ?? tailChain.analyser.nextBeatIn(now + alignHold);
+        const fade = planBlendShape({
+            overlap,
+            outgoingDb,
+            nextBeatIn,
+            periodSec,
+            minOverlap: plan.minOverlap,
+            maxOverlap: remaining,
+        });
+        const shape = shapeBlend({
+            style: plan.style,
+            room: overlap,
+            overlap: fade.overlap,
+            crossover: fade.crossover,
+            nextBeatIn,
+            periodSec,
+            incomingLeadIn: plannedTo?.leadIn ?? null,
+        });
+
+        // Everything above is in the outgoing track's own seconds. Everything below is on the audio
+        // clock, and the two stop being the same unit the moment that track is bent to meet the
+        // incoming tempo: eight of its seconds at 1.1x take seven and a bit to play. One division,
+        // in one place, is the whole of the conversion.
+        const hold = alignHold + shape.hold;
+        const startAt = now + hold;
+        const wall = shape.overlap / applied;
+
+        // Where each element will be when the window opens. Both sides ask the same question of
+        // the same clock, and that symmetry is the point: a stem buffer lined up against anything
+        // other than where its element ACTUALLY is drifts by exactly that error, silently while the
+        // stems play and audibly as a jump when the element takes the track back.
+        //
+        // The outgoing side is `startMedia` today, because `shape.hold` is only ever nonzero for a
+        // beatCut and stems refuse those. Written as a projection anyway rather than relying on
+        // that: the invariant lives in another file, and if it ever changes this is not a line
+        // anyone would think to come back to.
+        const outgoingAt = clocks[tailDeck].positionAt(startAt) ?? (startMedia + shape.hold * tailRate * applied);
+        const incomingAt = clocks[activeDeck].positionAt(startAt)
+            ?? ((ports.getElement(activeDeck)?.currentTime ?? plan.inStart) + hold);
+
+        // The stem gesture replaces the crossfade rather than layering on top of it: the four
+        // envelopes already say what every stem does across the window, and a master fade running
+        // underneath would take the outgoing track away a second time.
+        // Cleared per transition: this is read once, just below, and a note left over from the
+        // previous song change would print against a blend that never built anything.
+        expansionNote = null;
+        const stemmed = useStems && fromStems && toStems
+            && scheduleStemGesture({
+                context, tailChain, activeChain, fromStems, toStems,
+                startMedia: outgoingAt, inAt: incomingAt, startAt, wall,
+                outgoingBarSec: barSecOf(plannedFrom), incomingBarSec: barSecOf(plannedTo),
+                outgoingBpm: plannedFrom?.bpm ?? null,
+                outgoingDownbeat: plannedFrom?.downbeatOffset ?? null,
+                outgoingBeatsPerBar: plannedFrom?.beatsPerBar ?? null,
+                keysClash: plan.relation === 'clashing',
+                incomingSectionStart: plannedTo?.sectionStart ?? null,

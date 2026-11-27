@@ -1,0 +1,95 @@
+// src/components/visualizer/sonnet/sonnetAnimatedGraphics.ts
+// Records Graphics commands so strokes/fills can grow with the shared stagger
+// schedule during playback instead of appearing fully drawn at scene build.
+type PixiModule = typeof import('pixi.js');
+
+// Whether replaying `cmd` starts a fresh polygon: fills always lead with moveTo(0, 0), strokes only when
+// their recorded path does. Anything else continues from the previous command's end point.
+const opensOwnPath = (cmd: any) => {
+    if (cmd.type === 'fill') return true;
+    if (cmd.length <= 0) return false;
+    const first = cmd.path.find((p: any) => p.type !== 'rect_hint');
+    return first?.type === 'moveTo';
+};
+
+export class AnimatedGraphics {
+    public display: import('pixi.js').Graphics;
+
+    private commands: any[] = [];
+    private currentPath: any[] = [];
+    private currentLength = 0;
+    private lastX = 0;
+    private lastY = 0;
+    private staggerScheduled = false;
+    // What the Graphics currently shows: the clamped progress and how many commands it drew.
+    private drawnProgress = Number.NaN;
+    private drawnCommandCount = -1;
+
+    constructor(pixi: PixiModule) {
+        this.display = new pixi.Graphics();
+    }
+
+    get rotation() { return this.display.rotation; }
+    set rotation(v: number) { this.display.rotation = v; }
+
+    get mask() { return this.display.mask; }
+    set mask(v: any) { this.display.mask = v; }
+
+    moveTo(x: number, y: number) {
+        this.currentPath.push({ type: 'moveTo', x, y });
+        this.lastX = x;
+        this.lastY = y;
+        return this;
+    }
+
+    lineTo(x: number, y: number) {
+        const len = Math.hypot(x - this.lastX, y - this.lastY);
+        this.currentPath.push({ type: 'lineTo', x, y, len, lastX: this.lastX, lastY: this.lastY });
+        this.currentLength += len;
+        this.lastX = x;
+        this.lastY = y;
+        return this;
+    }
+
+    quadraticCurveTo(cx: number, cy: number, tx: number, ty: number) {
+        const len = Math.hypot(cx - this.lastX, cy - this.lastY) + Math.hypot(tx - cx, ty - cy);
+        this.currentPath.push({ type: 'quadraticCurveTo', cx, cy, tx, ty, len, lastX: this.lastX, lastY: this.lastY });
+        this.currentLength += len;
+        this.lastX = tx;
+        this.lastY = ty;
+        return this;
+    }
+
+    bezierCurveTo(c1x: number, c1y: number, c2x: number, c2y: number, tx: number, ty: number) {
+        const len = Math.hypot(c1x - this.lastX, c1y - this.lastY) + Math.hypot(c2x - c1x, c2y - c1y) + Math.hypot(tx - c2x, ty - c2y);
+        this.currentPath.push({ type: 'bezierCurveTo', c1x, c1y, c2x, c2y, tx, ty, len, lastX: this.lastX, lastY: this.lastY });
+        this.currentLength += len;
+        this.lastX = tx;
+        this.lastY = ty;
+        return this;
+    }
+
+    arc(cx: number, cy: number, r: number, start: number, end: number, anticlockwise = false) {
+        let diff = end - start;
+        if (anticlockwise && diff > 0) diff -= Math.PI * 2;
+        else if (!anticlockwise && diff < 0) diff += Math.PI * 2;
+        const len = Math.abs(diff) * r;
+        this.currentPath.push({ type: 'arc', cx, cy, r, start, end, anticlockwise, len, diff });
+        this.currentLength += len;
+        this.lastX = cx + Math.cos(end) * r;
+        this.lastY = cy + Math.sin(end) * r;
+        return this;
+    }
+
+    circle(x: number, y: number, r: number) {
+        // Randomize the start angle and direction to give organic variance (avoiding uniform "drawn from the right" look)
+        const start = Math.random() * Math.PI * 2;
+        const anticlockwise = Math.random() > 0.5;
+        const diff = anticlockwise ? -Math.PI * 2 : Math.PI * 2;
+        const len = Math.PI * 2 * r;
+        const startX = x + Math.cos(start) * r;
+        const startY = y + Math.sin(start) * r;
+
+        this.moveTo(startX, startY);
+        this.currentPath.push({ type: 'arc', cx: x, cy: y, r, start, end: start + diff, anticlockwise, len, diff });
+        this.currentLength += len;

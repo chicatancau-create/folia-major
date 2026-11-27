@@ -1,0 +1,70 @@
+ * A function rather than four lines inline, and the scope IS the point. decodeAudioData gives back
+ * the whole track as float at the model's rate - about 105MB for five minutes - and what is kept
+ * from it is thirty seconds. Inline, that buffer stays in the async frame across the await on the
+ * model below, so the renderer sat on a hundred megabytes it had finished with for the thirteen
+ * seconds the separation ran: the exact moment the sidecar is at its own peak, and the two were
+ * adding. Returning from here drops it before the expensive part starts.
+ *
+ * Decoded at the model's rate rather than the context's, because the model's rate is not negotiable
+ * and resampling twice to land back where we started would only add error.
+ */
+const cutWindow = async (bytes: ArrayBuffer, role: StemRole) => {
+    const OfflineContext = window.OfflineAudioContext;
+    if (!OfflineContext) return null;
+    let decoded: AudioBuffer;
+    try {
+        decoded = await new OfflineContext(1, 1, STEM_SAMPLE_RATE).decodeAudioData(bytes);
+    } catch (error) {
+        console.warn('[Automix] could not decode a track for separation', error);
+        return null;
+    }
+
+    const total = decoded.length;
+    const windowLength = Math.min(total, Math.round(STEM_WINDOW_SEC * STEM_SAMPLE_RATE));
+    const start = role === 'tail' ? total - windowLength : 0;
+    const left = decoded.getChannelData(0).slice(start, start + windowLength);
+    const right = decoded.numberOfChannels > 1
+        ? decoded.getChannelData(1).slice(start, start + windowLength)
+        : left.slice();
+    return { left, right, start };
+};
+
+/**
+ * Separates one window of one track if it has not been separated yet. Safe to call repeatedly.
+ *
+ * Fire and forget from the caller's point of view: nothing waits on this, and a transition that
+ * arrives before it finishes simply uses the master crossfade. That is the whole failure mode, and
+ * it is the behaviour every build before stems existed had.
+ */
+export const ensureStems = async (request: StemRequest): Promise<void> => {
+    if (!canSeparateStems()) return;
+    const key = keyOf(request.song, request.role);
+    if (inFlight.has(key)) return;
+    if (cache.has(key)) {
+        // A hit says something, and it used to say it by staying quiet. "We already have this" and
+        // "nothing ever asked for this" then read identically - and the second is a dead subsystem,
+        // so the log could not tell the two apart in the one direction that matters. It was read the
+        // wrong way the first time the cache started working.
+        //
+        // Once per stored copy rather than once per call: this function is reached from an effect
+        // with eight dependencies. `remember` clears the key, so a window that is evicted and
+        // separated again announces itself again.
+        if (!announced.has(key)) {
+            announced.add(key);
+            console.log(`[Automix] the ${request.role} of "${request.song.name}" is already separated`);
+        }
+        return;
+    }
+    inFlight.add(key);
+    // After the cache and in-flight guards, so this is once per window rather than once per render.
+    //
+    // "Asked for" and "asked for and gave up" look identical without it, and only one is a bug in this
+    // file - the exact confusion that let the gesture never run for its whole life. Every way out below
+    // says why; this line makes their absence mean something. The first track of a session having no
+    // line here at all is the case to watch.
+    console.log(`[Automix] separating the ${request.role} of "${request.song.name}"`);
+
+    // One window at a time, for profileService's reason and one of its own.
+    //
+    // Its own: the inference worker serialises anyway, so two windows in flight only means the second
+    // WAITS INSIDE its own measurement. Not a harmless cosmetic error - it is the number the whole "can

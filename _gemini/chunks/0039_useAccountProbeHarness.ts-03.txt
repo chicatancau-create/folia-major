@@ -1,0 +1,95 @@
+const LOGOUTS: Partial<Record<OnlineProviderId, () => Promise<void>>> = Object.fromEntries(
+    AUTH_PROVIDER_IDS.map(providerId => [providerId, () => logoutProbeAccount(providerId)]),
+);
+
+const INITIAL_LOCAL_STATE: HomeLocalMusicState = {
+    activeRow: 0,
+    selectedGroup: null,
+    detailStack: [],
+    detailOriginView: null,
+    focusedFolderIndex: 0,
+    focusedAlbumIndex: 0,
+    focusedArtistIndex: 0,
+    focusedPlaylistIndex: 0,
+};
+
+const EMPTY_CATALOG: LocalLibraryCatalogSnapshot = {
+    entities: [],
+    assignments: [],
+    ready: true,
+    reload: async () => {},
+};
+
+const NO_OP = () => {};
+
+const PROBE_ACCOUNT_TABLES = { refreshers: REFRESHERS, logouts: LOGOUTS, switchCleanup: probeSwitchCleanup };
+
+export type AccountProbeModel = {
+    model: HomeViewModel;
+    account: LibraryAccountController;
+    accountTabVisible: boolean;
+};
+
+/** 首页模型（交给真实的 Home）、账户 controller 与账户面板开关；同时安装 window.__accountProbe。 */
+export const useAccountProbeModel = (): AccountProbeModel => {
+    const [localMusicState, setLocalMusicState] = useState<HomeLocalMusicState>(INITIAL_LOCAL_STATE);
+    const [accountTabVisible, setAccountTabVisible] = useState(false);
+    const account = useLibraryAccountController(PROBE_ACCOUNT_TABLES);
+    const { providers, activeProviderId } = useLibraryAccountProviders(account);
+    const activeProvider = resolveActiveProviderSummary(providers, activeProviderId);
+
+    const onOpenCollection = useCallback<HomeViewModel['onOpenCollection']>(collection => {
+        useCollectionNavigationStore.getState().openRoot(collection, 'home');
+    }, []);
+    const onPushCollection = useCallback<HomeViewModel['onPushCollection']>(collection => {
+        onProbePushCollection(collection);
+    }, []);
+
+    const activeCollections = activeProvider?.collections;
+    const surfaceProps = useMemo<HomeSurfaceProps>(() => ({
+        ...PROBE_SURFACE_CALLBACKS,
+        onRefreshUser: NO_OP,
+        onRefreshLocalSongs: NO_OP,
+        user: activeProvider?.user ?? null,
+        playlists: activeCollections?.filter(collection => collection.type !== 'cloud') ?? [],
+        cloudPlaylist: activeCollections?.find(collection => collection.type === 'cloud') ?? null,
+        localSongs: [],
+        localLibraryCatalog: EMPTY_CATALOG,
+        localPlaylists: [],
+        localMusicState,
+        setLocalMusicState,
+        navidromeEnabled: false,
+        onSearchCommitted: NO_OP,
+        onOpenSettings: NO_OP,
+        theme: DEFAULT_THEME,
+    }), [activeCollections, activeProvider?.user, localMusicState]);
+
+    const model = useMemo<HomeViewModel>(() => ({
+        surfaceProps,
+        account,
+        onOpenCollection,
+        onPushCollection,
+        onPopCollectionTo: onProbePopCollectionTo,
+        onBackCollection: onProbeBackCollection,
+    }), [account, onOpenCollection, onPushCollection, surfaceProps]);
+
+    const accountRef = useRef(account);
+    accountRef.current = account;
+    useEffect(() => {
+        let switchResult: string | null = null;
+        const api: AccountProbeApi = {
+            ready: () => true,
+            providers: () => accountRef.current.getSnapshot().providers.map(provider => provider.providerId),
+            activeProvider: () => useOnlineProviderAccountStore.getState().activeProviderId,
+            accountStatus: providerId => useOnlineProviderAccountStore.getState().accounts[providerId]?.status ?? 'unknown',
+            pendingSwitch: () => accountRef.current.getSnapshot().pendingSwitch?.to ?? null,
+            requestGeneration: () => omni.getActiveRequestGeneration(),
+            calls: () => getAccountCalls(),
+            clearLog: clearAccountCalls,
+            scriptQr: scriptQrStates,
+            setQrTtl,
+            failRefresh,
+            failCreate,
+            setSelfCheck,
+            setAccount: seedAccount,
+            setActive: providerId => useOnlineProviderAccountStore.setState({ activeProviderId: providerId }),

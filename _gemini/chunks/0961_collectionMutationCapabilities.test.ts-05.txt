@@ -1,0 +1,64 @@
+            const port = options.port ?? FULL_PORT;
+            return resolveEntryRemovalKind(resolveFor(descriptor, options).branches, port);
+        };
+
+        expect(kindOf(daily)).toBe('daily-dislike');
+        expect(kindOf(daily, { dailyDate: '2024-01-01' })).toBeNull();
+        expect(kindOf(localPlaylist)).toBe('local-playlist');
+        expect(kindOf(localPlaylist, { port: {} })).toBeNull();
+        expect(kindOf(naviPlaylist)).toBe('navidrome-playlist');
+        expect(kindOf(naviPlaylist, { port: {} })).toBeNull();
+        expect(kindOf(owned)).toBe('online-playlist');
+        expect(kindOf(theirs)).toBeNull();
+        expect(kindOf(find(d => d.source === 'local' && d.id === 'f'))).toBeNull();
+    });
+});
+
+describe('collection mutation capabilities: state', () => {
+    const localPlaylist = DESCRIPTORS.find(d => d.source === 'local' && d.id === 'p')!;
+    const localFolder = DESCRIPTORS.find(d => d.source === 'local' && d.id === 'f')!;
+    const localAlbum = DESCRIPTORS.find(d => d.source === 'local' && d.id === 'al')!;
+
+    it('greys out the shared source actions while one runs, but not the dialogs', () => {
+        const state = { ...IDLE, sourceActionPending: true };
+        const pending = { supported: true, enabled: false, pending: true, reason: 'pending' };
+        expect(resolveFor(localPlaylist, { state }).capabilities).toMatchObject({
+            editCollection: pending,
+            rename: pending,
+            deleteCollection: pending,
+            exportPlaylist: pending,
+            matchSong: { supported: true, enabled: true },
+        });
+        expect(resolveFor(localFolder, { state }).capabilities).toMatchObject({
+            resyncFolder: pending,
+            organizeSongInfo: { supported: true, enabled: true, pending: false },
+        });
+        expect(resolveFor(localAlbum, { state }).capabilities.editEntity).toEqual({ supported: true, enabled: true, pending: false });
+    });
+
+    it('reports a running subscription toggle as pending', () => {
+        const album = DESCRIPTORS.find(d => d.source === 'online' && d.providerId === 'editable' && d.type === 'album')!;
+        expect(resolveFor(album).capabilities.subscribe).toEqual({ supported: true, enabled: true, pending: false });
+        expect(resolveFor(album, { state: { ...IDLE, subscribing: true } }).capabilities.subscribe)
+            .toEqual({ supported: true, enabled: false, pending: true, reason: 'pending' });
+    });
+
+    it('serializes daily and Navidrome removals, lets song-keyed removals run side by side', () => {
+        const daily = DESCRIPTORS.find(d => d.type === 'daily_recommendations')!;
+        const navi = DESCRIPTORS.find(d => d.source === 'navidrome' && d.id === 'np')!;
+        const owned = DESCRIPTORS.find(d => d.source === 'online' && d.providerId === 'editable' && d.id === 'pl')!;
+        const busy = { ...IDLE, pendingRemovalCount: 1 };
+
+        expect(resolveFor(daily, { state: busy }).capabilities.removeEntry).toEqual({ supported: true, enabled: false, pending: true, reason: 'pending' });
+        expect(resolveFor(navi, { state: busy }).capabilities.removeEntry).toEqual({ supported: true, enabled: false, pending: true, reason: 'pending' });
+        expect(resolveFor(owned, { state: busy }).capabilities.removeEntry).toEqual({ supported: true, enabled: true, pending: true });
+        expect(resolveFor(localPlaylist, { state: busy }).capabilities.removeEntry).toEqual({ supported: true, enabled: true, pending: true });
+    });
+
+    it('marks daily removal as limit-reached once upstream ran out', () => {
+        const daily = DESCRIPTORS.find(d => d.type === 'daily_recommendations')!;
+        expect(resolveFor(daily, { state: { ...IDLE, dailyLimitReached: true } }).capabilities.removeEntry)
+            .toEqual({ supported: true, enabled: false, pending: false, reason: 'limit-reached' });
+    });
+
+    it('needs a resource to switch the daily date', () => {

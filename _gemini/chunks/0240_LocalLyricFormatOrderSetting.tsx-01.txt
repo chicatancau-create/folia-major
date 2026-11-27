@@ -1,0 +1,87 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Reorder, useDragControls } from 'framer-motion';
+import { GripVertical, RefreshCw, RotateCcw } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import { useShallow } from 'zustand/react/shallow';
+import { resyncAllFolders } from '../../../services/localMusicService';
+import { useLyricSettingsStore } from '../../../stores/useLyricSettingsStore';
+import { setStatusMessage } from '../../../stores/useStatusMessageStore';
+import { DEFAULT_LOCAL_LYRIC_FORMAT_ORDER, isSameLocalLyricFormatOrder, type LocalLyricFileFormat } from '../../../utils/lyrics/localLyricFormatOrder';
+
+// src/components/modal/settings/LocalLyricFormatOrderSetting.tsx
+// Reorders the sidecar lyric formats the local import prefers when one track has several lyric files.
+
+type LocalLyricFormatOrderSettingProps = {
+    getOptionStyle: (selected: boolean) => React.CSSProperties;
+};
+
+type FormatRowProps = {
+    format: LocalLyricFileFormat;
+    rank: number;
+    style: React.CSSProperties;
+    onDragEnd: () => void;
+};
+
+// Drags only from the grip, so touch scrolling over the rest of the row still scrolls the settings panel.
+const FormatRow: React.FC<FormatRowProps> = ({ format, rank, style, onDragEnd }) => {
+    const { t } = useTranslation();
+    const dragControls = useDragControls();
+
+    return (
+        <Reorder.Item
+            value={format}
+            dragListener={false}
+            dragControls={dragControls}
+            onDragEnd={onDragEnd}
+            className="relative flex items-center gap-3 rounded-xl border px-3 py-1.5"
+            style={style}
+        >
+            <span className="w-4 text-center font-mono text-[11px] opacity-50" style={{ color: 'var(--text-secondary)' }}>
+                {rank}
+            </span>
+            <span className="flex-1 font-mono text-xs font-medium" style={{ color: 'var(--text-primary)' }}>
+                .{format}
+            </span>
+            <div
+                onPointerDown={event => dragControls.start(event)}
+                className="flex h-7 w-7 cursor-grab touch-none items-center justify-center rounded-lg transition-colors hover:bg-white/10 active:cursor-grabbing"
+                style={{ color: 'var(--text-primary)' }}
+                aria-label={t('options.localLyricFormatDragHandle', { format: `.${format}` })}
+            >
+                <GripVertical size={14} className="opacity-60" />
+            </div>
+        </Reorder.Item>
+    );
+};
+
+const LocalLyricFormatOrderSetting: React.FC<LocalLyricFormatOrderSettingProps> = ({ getOptionStyle }) => {
+    const { t } = useTranslation();
+    const { order, onOrderChange } = useLyricSettingsStore(useShallow(state => ({
+        order: state.localLyricFormatOrder,
+        onOrderChange: state.handleSetLocalLyricFormatOrder,
+    })));
+    // The drag reorders a local draft; the store (and localStorage) is written once on drop.
+    // The ref gives the drop handler the latest draft even if it closed over an earlier render.
+    const [draftOrder, setDraftOrder] = useState(order);
+    const draftOrderRef = useRef(order);
+    const updateDraftOrder = (next: LocalLyricFileFormat[]) => {
+        draftOrderRef.current = next;
+        setDraftOrder(next);
+    };
+    useEffect(() => {
+        draftOrderRef.current = order;
+        setDraftOrder(order);
+    }, [order]);
+    const isDefaultOrder = isSameLocalLyricFormatOrder(order, DEFAULT_LOCAL_LYRIC_FORMAT_ORDER);
+    // The order only applies on the next scan, so a change made here offers to rescan right away.
+    const [needsResync, setNeedsResync] = useState(false);
+    const [isResyncing, setIsResyncing] = useState(false);
+
+    const applyOrder = (next: LocalLyricFileFormat[]) => {
+        if (isSameLocalLyricFormatOrder(next, useLyricSettingsStore.getState().localLyricFormatOrder)) {
+            return;
+        }
+        onOrderChange(next);
+        setNeedsResync(true);
+    };
+

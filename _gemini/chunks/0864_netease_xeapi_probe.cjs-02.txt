@@ -1,0 +1,143 @@
+      httpsAgent: agent,
+      timeout: timeoutMs,
+      proxy: false,
+      validateStatus: () => true,
+      maxRedirects: 0,
+    });
+
+    return {
+      ok: response.status > 0 && response.status < 500,
+      label,
+      host,
+      ip,
+      durationMs: Date.now() - start,
+      status: response.status,
+      data: summarizeData(response.data),
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      label,
+      host,
+      ip,
+      durationMs: Date.now() - start,
+      error: summarizeError(error),
+    };
+  } finally {
+    if (agent) {
+      agent.destroy();
+    }
+  }
+}
+
+async function resolveHost(host) {
+  try {
+    const records = await dns.lookup(host, { all: true });
+    return records.map((record) => record.address);
+  } catch (error) {
+    console.log(`[DNS ] ${host} ${JSON.stringify(summarizeError(error))}`);
+    return [];
+  }
+}
+
+async function main() {
+  const options = parseArgs(process.argv.slice(2));
+  const deviceId = generateProbeDeviceId();
+  const ips = (await resolveHost(options.host)).slice(0, options.maxIps);
+  const compareIps = (await resolveHost(COMPARE_HOST)).slice(0, options.maxIps);
+
+  console.log('Netease xeapi key probe');
+  console.log(`time=${new Date().toISOString()}`);
+  console.log(`host=${options.host}`);
+  console.log(`compareHost=${COMPARE_HOST}`);
+  console.log(`timeoutMs=${options.timeoutMs} repeat=${options.repeat} maxIps=${options.maxIps}`);
+  console.log(`resolved=${ips.join(', ') || '(none)'}`);
+  console.log(`compareResolved=${compareIps.join(', ') || '(none)'}`);
+  console.log('');
+
+  const baseHeaders = {
+    'User-Agent': NETEASE_USER_AGENT,
+    'Content-Type': 'application/x-www-form-urlencoded',
+  };
+
+  for (let round = 1; round <= options.repeat; round += 1) {
+    if (options.repeat > 1) {
+      console.log(`--- round ${round}/${options.repeat} ---`);
+    }
+
+    const hostForm = buildXeapiKeyForm(deviceId);
+    const cases = [
+      {
+        label: 'HEAD root',
+        host: options.host,
+        method: 'HEAD',
+        timeoutMs: options.timeoutMs,
+      },
+      {
+        label: 'POST xeapi key with Cookie',
+        host: options.host,
+        method: 'POST',
+        path: XEAPI_KEY_PATH,
+        data: hostForm,
+        headers: {
+          ...baseHeaders,
+          Cookie: `deviceId=${encodeURIComponent(deviceId)}`,
+        },
+        timeoutMs: options.timeoutMs,
+      },
+      {
+        label: 'POST xeapi key without Cookie',
+        host: options.host,
+        method: 'POST',
+        path: XEAPI_KEY_PATH,
+        data: buildXeapiKeyForm(''),
+        headers: baseHeaders,
+        timeoutMs: options.timeoutMs,
+      },
+      {
+        label: 'HEAD compare root',
+        host: COMPARE_HOST,
+        method: 'HEAD',
+        timeoutMs: options.timeoutMs,
+      },
+    ];
+
+    for (const ip of ips) {
+      cases.push({
+        label: 'HEAD root pinned IP',
+        host: options.host,
+        ip,
+        method: 'HEAD',
+        timeoutMs: options.timeoutMs,
+      });
+      cases.push({
+        label: 'POST xeapi key pinned IP',
+        host: options.host,
+        ip,
+        method: 'POST',
+        path: XEAPI_KEY_PATH,
+        data: buildXeapiKeyForm(deviceId),
+        headers: {
+          ...baseHeaders,
+          Cookie: `deviceId=${encodeURIComponent(deviceId)}`,
+        },
+        timeoutMs: options.timeoutMs,
+      });
+    }
+
+    for (const testCase of cases) {
+      printResult(await runCase(testCase));
+    }
+
+    console.log('');
+  }
+}
+
+main()
+  .then(() => {
+    process.exit(0);
+  })
+  .catch((error) => {
+    console.error('[fatal]', error);
+    process.exit(1);
+  });

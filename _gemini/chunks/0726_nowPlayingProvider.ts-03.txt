@@ -1,0 +1,133 @@
+    private reconnectTimer: number | null = null;
+    private stopped = true;
+    private lastPreciseProgressMs = 0;
+    private lastPreciseProgressAtMs = 0;
+    private snapshot: NowPlayingProviderSnapshot = {
+        connectionStatus: 'disabled',
+        track: null,
+        lyric: null,
+        isPaused: true,
+        progressMs: 0,
+    };
+
+    constructor(callbacks: NowPlayingProviderCallbacks = {}, options: { wsUrl?: string } = {}) {
+        this.callbacks = callbacks;
+        this.debug = callbacks.debug === true;
+        this.wsUrl = options.wsUrl ?? NOW_PLAYING_WS_URL;
+    }
+
+    getSnapshot(): NowPlayingProviderSnapshot {
+        return this.snapshot;
+    }
+
+    start() {
+        this.stopped = false;
+        this.clearReconnectTimer();
+        this.openSocket();
+    }
+
+    stop({ reset = true }: { reset?: boolean } = {}) {
+        this.stopped = true;
+        this.clearReconnectTimer();
+
+        if (this.socket) {
+            this.socket.onopen = null;
+            this.socket.onclose = null;
+            this.socket.onerror = null;
+            this.socket.onmessage = null;
+            this.socket.close();
+            this.socket = null;
+        }
+
+        if (reset) {
+            this.snapshot = {
+                connectionStatus: 'disabled',
+                track: null,
+                lyric: null,
+                isPaused: true,
+                progressMs: 0,
+            };
+            this.lastPreciseProgressMs = 0;
+            this.lastPreciseProgressAtMs = 0;
+            this.callbacks.onTrack?.(null);
+            this.callbacks.onLyric?.(null);
+            this.callbacks.onPauseState?.(true);
+            this.callbacks.onProgress?.({ progressMs: 0, isReplay: true, quality: 'precise' });
+            this.callbacks.onConnectionStatusChange?.('disabled');
+        }
+    }
+
+    private openSocket() {
+        if (this.stopped || this.socket) {
+            return;
+        }
+
+        this.updateConnectionStatus('connecting');
+        const socket = new WebSocket(this.wsUrl);
+        this.socket = socket;
+
+        socket.onopen = () => {
+            this.updateConnectionStatus('connected');
+        };
+
+        socket.onmessage = (event) => {
+            this.handleMessage(event.data);
+        };
+
+        socket.onerror = () => {
+            this.updateConnectionStatus('error');
+        };
+
+        socket.onclose = () => {
+            this.socket = null;
+            if (this.stopped) {
+                return;
+            }
+
+            this.updateConnectionStatus('error');
+            this.scheduleReconnect();
+        };
+    }
+
+    private handleMessage(rawData: unknown) {
+        if (typeof rawData !== 'string') {
+            if (this.debug) {
+                console.log('[NowPlaying][ws] Received non-string payload:', rawData);
+            }
+            return;
+        }
+
+        let payload: NowPlayingWsEnvelope;
+        try {
+            payload = JSON.parse(rawData) as NowPlayingWsEnvelope;
+        } catch (error) {
+            console.warn('[NowPlaying] Failed to parse websocket payload', error);
+            if (this.debug) {
+                console.log('[NowPlaying][ws] Raw payload text:', rawData);
+            }
+            return;
+        }
+
+        if (this.debug) {
+            console.log('[NowPlaying][ws] Incoming event:', payload.event, payload.data);
+        }
+
+        switch (payload.event) {
+            case 'Track': {
+                const track = normalizeNowPlayingTrack(payload.data);
+                if (this.debug) {
+                    console.log('[NowPlaying][ws] Normalized track:', track);
+                }
+                if (areTracksEqual(this.snapshot.track, track)) {
+                    break;
+                }
+                this.snapshot = {
+                    ...this.snapshot,
+                    track,
+                };
+                if (track) {
+                    this.callbacks.onTrack?.(track);
+                }
+                break;
+            }
+            case 'Lyric': {

@@ -1,0 +1,94 @@
+ * 把 netease.ts 抛出的请求错误换成 OmniError：按 fetchWithCreds / getApiBase 打的标签判断，message 原样保留。
+ * 已经是 OmniError 或没有可识别标签的错误原样返回。
+ */
+export const toNeteaseRequestError = (error: unknown, stage: string): unknown => {
+    if (error instanceof OnlineProviderError) return error;
+    const tagged = asRecord(error) as TaggedRequestError | null;
+    if (!tagged) return error;
+
+    const message = typeof tagged.message === 'string' ? tagged.message : String(error);
+    if (tagged.networkFailure === true) {
+        return neteaseError('network', message, error, { stage });
+    }
+    if (tagged.code === NETEASE_API_UNAVAILABLE_CODE) {
+        return neteaseError('unavailable', message, error, { stage: 'backend' });
+    }
+    if (tagged.code === NETEASE_API_BASE_MISSING) {
+        return neteaseError('unavailable', message, error, { stage: 'config', transient: false });
+    }
+    if (typeof tagged.httpStatus === 'number') {
+        const code: ProviderErrorCode = tagged.httpStatus >= 500 ? 'service-unavailable' : 'invalid-response';
+        return neteaseError(code, message, error, { stage }, tagged.httpStatus);
+    }
+    return error;
+};
+
+/**
+ * 判定 /song/url/v1 的响应：返回 null 表示 data[0].url 可播，否则返回应当抛出的 OmniError。
+ * 绝不产出 taken-down，也不只凭 fee 或会员标签分类；证据不足一律 not-playable（播放侧为 unknown）。
+ */
+export const classifyNeteaseSongUrlResponse = (response: unknown): OnlineProviderError | null => {
+    const upstreamFailure = neteaseUpstreamNetworkError(response, 'song-url');
+    if (upstreamFailure) return upstreamFailure;
+
+    if (isNeteaseRouteMissingResponse(response)) {
+        return neteaseError('unavailable', 'NetEase API answered the song URL request with Not Found', response, { stage: 'local-api' });
+    }
+
+    const record = asRecord(response);
+    const topCode = record?.code;
+    if (topCode !== undefined && topCode !== null) {
+        const numericTopCode = Number(topCode);
+        if (NETEASE_AUTH_CODES.has(numericTopCode)) {
+            return neteaseError('auth-required', `NetEase song URL request needs a valid session: code ${numericTopCode}`, response, {
+                stage: 'song-url',
+                upstreamCode: numericTopCode,
+            });
+        }
+        if (numericTopCode !== 200) {
+            return neteaseError('not-playable', `NetEase song URL request failed: code ${String(topCode)}`, response, {
+                stage: 'song-url',
+                upstreamCode: toUpstreamCode(topCode),
+            });
+        }
+    }
+
+    const data = record?.data;
+    if (!Array.isArray(data) || data.length === 0) {
+        return neteaseError('invalid-response', 'NetEase song URL response has no data entry', response, { stage: 'song-url' });
+    }
+
+    const item = asRecord(data[0]);
+    const upstreamCode = toUpstreamCode(item?.code);
+    if (item?.url) {
+        // 30 秒试听片段：必须在交出音源之前拦下，免得进预取、媒体缓存和 ReplayGain。
+        if (item.freeTrialInfo && typeof item.freeTrialInfo === 'object') {
+            return neteaseError('preview-only', 'NetEase only returned a preview clip for this song', response, {
+                stage: 'song-url',
+                upstreamCode,
+            });
+        }
+        return null;
+    }
+
+    if (upstreamCode === NETEASE_NO_RIGHT_CODE) {
+        const fee = Number(item?.fee);
+        const code: ProviderErrorCode = fee === NETEASE_FEE_MEMBERSHIP
+            ? 'membership-required'
+            : fee === NETEASE_FEE_PURCHASE
+                ? 'purchase-required'
+                : 'entitlement-required';
+        return neteaseError(code, `NetEase refused the song URL: code ${NETEASE_NO_RIGHT_CODE}, fee ${String(item?.fee ?? 'none')}`, response, {
+            stage: 'song-url',
+            upstreamCode,
+        });
+    }
+
+    return neteaseError('not-playable', `NetEase returned no playable URL: code ${String(item?.code ?? 'none')}`, response, {
+        stage: 'song-url',
+        upstreamCode,
+    });
+};
+
+/**
+ * 网易歌曲的静态可用性：只有 st 为 -200 且没有可播档位（pl ≤ 0）、也不在云盘（cs 不为 true）才算下架；

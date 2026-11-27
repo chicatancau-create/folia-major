@@ -1,0 +1,75 @@
+                const likedTracks = await getKugouPlaylistTrackSongs(likedCollectionId, { forceRefresh });
+                const likedTrack = likedTracks.find(track => getKugouTrackHash(track) === targetHash);
+                const fileId = likedTrack?.sourceRef?.kind === 'online'
+                    ? likedTrack.sourceRef.providerData?.fileId
+                    : undefined;
+                if (typeof fileId !== 'string' && typeof fileId !== 'number') return undefined;
+                return String(fileId) === '' ? undefined : fileId;
+            };
+
+            // 缓存里没有就强制重拉一次再下结论，避免 10 秒窗口内的旧快照误判。
+            const likedFileId = await findLikedFileId(false) ?? await findLikedFileId(true);
+            if (likedFileId === undefined) {
+                // 服务端的收藏歌单里本来就没有这首歌，目标状态已经达成。抛错只会让心形永远亮着、
+                // 每点一次报一次错；直接返回，让上层把本地的陈旧点赞状态清掉。
+                console.info('[KugouProvider] unlike:already-absent', { hash: targetHash });
+                removeKugouPlaylistTrackCacheEntry(likedCollectionId, targetHash);
+                return;
+            }
+
+            await requestKugou('playlist_tracks_del', {
+                listid: String(listId),
+                fileids: String(likedFileId),
+            });
+            removeKugouPlaylistTrackCacheEntry(likedCollectionId, targetHash);
+        },
+        async updatePlaylistTracks(operation, playlist, tracks) {
+            const collection = typeof playlist === 'object' ? playlist : null;
+            const listId = String(collection?.providerData?.listId || getId(playlist));
+            if (operation === 'add') {
+                const data = tracks.map(getKugouTrackAddData).join(',');
+                await requestKugou('playlist_tracks_add', { listid: listId, data });
+                return;
+            }
+            // fileid 是歌单内的行号：只有当 tracks 就是从这个歌单的详情里取出来的时，它才是对的。
+            // 传别的歌单里的同一首歌会删掉这个歌单里碰巧同号的另一首（"我喜欢"就踩过，见 likeSong）。
+            const fileids = tracks.map(getKugouTrackFileId).join(',');
+            await requestKugou('playlist_tracks_del', { listid: listId, fileids });
+        },
+        async subscribePlaylist(playlist, subscribed) {
+            const collection = typeof playlist === 'object' ? playlist : null;
+            if (isKugouVirtualRecommendation(collection || undefined)) return;
+
+            const providerData = collection?.providerData;
+            const listId = String(providerData?.listId || getId(playlist));
+            if (!subscribed) {
+                await requestKugou('playlist_del', { listid: listId });
+                return;
+            }
+            await requestKugou('playlist_add', {
+                name: collection?.name || '',
+                type: 1,
+                source: 1,
+                list_create_userid: String(providerData?.creatorUserId || ''),
+                list_create_listid: String(providerData?.creatorListId || listId),
+                list_create_gid: String(providerData?.creatorGid || ''),
+            });
+        },
+        async subscribeAlbum(id, subscribed) {
+            const userId = getKugouUserId();
+            if (!userId) return;
+
+            if (!subscribed) {
+                const album = (await getKugouUserPlaylistItems(userId)).find(item => (
+                    getKugouUserCollectionType(item) === 'album'
+                    && String(valueOf(item, 'musiclib_id', 'musicLibId', 'album_id', 'albumId', 'list_create_listid') || '') === String(id)
+                ));
+                const listId = valueOf(album, 'listid', 'list_id');
+                if (listId === undefined || listId === null) return;
+                await requestKugou('playlist_del', { listid: String(listId) });
+                return;
+            }
+
+            const rawAlbum = await getKugouAlbumDetailRaw(id);
+            if (!rawAlbum) return;
+            const albumId = valueOf(rawAlbum, 'album_id', 'AlbumID', 'albumId') ?? id;

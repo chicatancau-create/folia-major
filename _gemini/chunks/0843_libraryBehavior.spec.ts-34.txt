@@ -1,0 +1,66 @@
+        // 中间层多于 1 层：只留紧挨当前层的那一层，其余折成「…」；点「…」展开，每一层都给它自己的位置。
+        await expect.poll(() => crumbKinds(page)).toEqual(['root0:Library', 'more:…', `layer3:${DAILY}`, `current:${PUBLIC}`]);
+        await expect(stageRoot(page).locator('[data-bravais-crumb="more"]')).toHaveAttribute('title', `${PUBLIC} › ${OWNED}`);
+        await stageRoot(page).locator('[data-bravais-crumb="more"]').click();
+        await expect.poll(() => crumbKinds(page)).toEqual([
+            'root0:Library', `layer1:${PUBLIC}`, `layer2:${OWNED}`, `layer3:${DAILY}`, `current:${PUBLIC}`,
+        ]);
+
+        // 点第 1 层的 Public：同一个集合、深度从 4 变 1——是一次返回，翻一次，层还是 Public。
+        await page.waitForTimeout(300);
+        await watchShifts(page);
+        await stageRoot(page).locator('[data-bravais-crumb="layer"][data-bravais-crumb-depth="1"]').click();
+        await expect.poll(() => stack(page)).toEqual([PUBLIC]);
+        await waitForBravaisWall(page);
+        await page.waitForTimeout(400);
+        expect(await shifts(page)).toEqual(['back']);
+        await expect(stageRoot(page)).toHaveAttribute('data-bravais-layer', publicKey);
+        await expect.poll(() => crumbKinds(page)).toEqual(['root0:Library', `current:${PUBLIC}`]);
+    });
+
+    test('with the list panel open the current crumb closes it, and a crumb jump leaves the panel behind', async ({ mount, page }) => {
+        await mountProbe(mount, page, 'bravais');
+        await openFixture(page, 'online-public');
+        await pushAndWait(page, 'online-owned', [PUBLIC, OWNED]);
+        await pushAndWait(page, 'online-daily', [PUBLIC, OWNED, DAILY]);
+
+        await openBravaisList(page);
+        await expect.poll(() => crumbKinds(page)).toEqual([
+            'root0:Library', 'more:…', `layer2:${OWNED}`, `current:${DAILY}`, 'panel:List',
+        ]);
+        // 当前层（面板开着）= 关面板，不换层。
+        await watchShifts(page);
+        await stageRoot(page).locator('[data-bravais-crumb="current"]').click();
+        await expect(page.locator('[data-bravais-list]')).toHaveCount(0);
+        expect(await stack(page)).toEqual([PUBLIC, OWNED, DAILY]);
+
+        // 再开面板，点上一层：调用方不先关面板，落地后面板不在了，翻一次。
+        await openBravaisList(page);
+        await page.waitForTimeout(300);
+        await stageRoot(page).locator('[data-bravais-crumb="layer"][data-bravais-crumb-depth="2"]').click();
+        await expect.poll(() => stack(page)).toEqual([PUBLIC, OWNED]);
+        await expect(page.locator('[data-bravais-list]')).toHaveCount(0);
+        await waitForBravaisWall(page);
+        await page.waitForTimeout(400);
+        expect(await shifts(page)).toEqual(['back']);
+    });
+
+    test('opening from the search enters the whole wall: no start tile, every tile lands from lifted', async ({ mount, page }) => {
+        await mountProbe(mount, page, 'bravais');
+        await page.evaluate(() => window.__libraryProbe!.open('online-public', 'search'));
+        await expect(stageRoot(page)).toHaveAttribute('data-bravais-shift', 'enter');
+        await expect.poll(async () => (await tileAnimations(page)).length).toBeGreaterThan(0);
+        const animations = await tileAnimations(page);
+        expect(animations.every(animation => animation.lifts && !animation.rotates && animation.fill === 'backwards')).toBe(true);
+        await expect(stageRoot(page).locator('[data-bravais-crumb="root"]')).toHaveText('Search');
+        await waitForScope(page, expectedPlayableIndexes(fixture['online-public'].rawIndexes).length);
+        await waitForBravaisWall(page);
+        // 落定后墙上是这一层的内容（入场途中到达的数据照样落回），起点没有留下。
+        await expect(stageRoot(page).locator('.bravais-tile[data-library-entry]').first()).toBeAttached();
+        expect(await page.evaluate(async () => {
+            const modulePath = '/src/library/suites/bravais/bravaisStageStore.ts';
+            const { useBravaisStageStore } = await import(/* @vite-ignore */ modulePath);
+            return useBravaisStageStore.getState().pendingOrigin as unknown;
+        })).toBeNull();
+    });
+

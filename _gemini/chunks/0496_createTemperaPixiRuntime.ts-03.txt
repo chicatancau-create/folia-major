@@ -1,0 +1,94 @@
+        runtime.install();
+        return runtime;
+    }
+
+    private install() {
+        this.resizeToHost();
+        this.app.ticker.add(this.renderFrame);
+        this.resizeObserver = new ResizeObserver(() => {
+            if (this.destroyed || !this.resizeToHost()) return;
+            if (this.options.paused) this.renderOnce();
+        });
+        this.resizeObserver.observe(this.options.host);
+        this.renderOnce();
+        if (!this.options.paused) this.app.start();
+    }
+
+    /**
+     * The resolution to render this viewport at. Falls back to the host's own size so it is
+     * still right if a tuning change arrives before the first resize pass has run.
+     */
+    private resolveRenderResolution(tuning: TemperaTuning) {
+        const width = this.lastWidth || Math.max(this.options.host.clientWidth, 320);
+        const height = this.lastHeight || Math.max(this.options.host.clientHeight, 240);
+        return snapResolutionToTexturePool(width, height, tuning.textureResolution);
+    }
+
+    private resizeToHost() {
+        if (this.destroyed) return false;
+        const width = Math.max(this.options.host.clientWidth, 320);
+        const height = Math.max(this.options.host.clientHeight, 240);
+        if (width === this.lastWidth && height === this.lastHeight) return false;
+        this.lastWidth = width;
+        this.lastHeight = height;
+        // The snap is a function of the viewport, not just the setting: a resize can move the
+        // pass across a pool boundary on its own. Passing it to `resize` keeps the surface and
+        // its resolution on one call, and the scenes are dropped below anyway.
+        this.renderResolution = this.resolveRenderResolution(this.options.tuning);
+        this.app.renderer.resize(width, height, this.renderResolution);
+        // Staged against the old viewport, so its layout no longer fits.
+        this.songSwap.dropStaged();
+        this.clearScenes();
+        this.drawCredits(width, height);
+        this.drawOverlay(width, height);
+        return true;
+    }
+
+    /** The incoming or live song's poster, against the metadata and tuning in force right now. */
+    private buildCreditsView(
+        song: TemperaSongContext,
+        scenePalette: TemperaSceneView['palette'] | undefined,
+        width: number,
+        height: number,
+    ): TemperaCreditsView | null {
+        return this.creditsLayer.build({
+            theme: song.theme,
+            coverColors: song.coverColors,
+            tuning: this.options.tuning,
+            metadata: {
+                title: this.options.songTitle,
+                artist: this.options.songArtist,
+                album: this.options.songAlbum,
+            },
+            lyricsFontScale: this.options.lyricsFontScale,
+        }, scenePalette, width, height);
+    }
+
+    private drawCredits(width: number, height: number) {
+        this.creditsLayer.adopt(
+            this.buildCreditsView(
+                this.liveSong,
+                this.sceneCache.get(Math.max(0, this.activeParagraphIndex))?.palette,
+                width,
+                height,
+            ),
+            width,
+            height,
+        );
+    }
+
+    setSongMetadata(metadata: TemperaSongMetadata) {
+        if (this.destroyed) return;
+        const changed = this.options.songTitle !== metadata.title
+            || this.options.songArtist !== metadata.artist
+            || this.options.songAlbum !== metadata.album;
+        if (!changed) return;
+
+        this.options.songTitle = metadata.title;
+        this.options.songArtist = metadata.artist;
+        this.options.songAlbum = metadata.album;
+        // Metadata lands in the same React commit as a track change, and the handover already
+        // builds the incoming poster on its own frame. Redrawing here would be a second build.
+        const swap = this.songSwap;
+        if (swap.active) {
+            // Unless it changed in the one frame between staging and the cut, in which case the

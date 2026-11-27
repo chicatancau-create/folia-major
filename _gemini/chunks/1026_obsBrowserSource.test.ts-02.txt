@@ -1,0 +1,80 @@
+            expect(buildObsBrowserSourceConfigSignature(config)).not.toBe(baseSignature);
+        });
+    });
+
+    // The signature memoises heavy nodes by identity and keeps a one-slot cache for long strings, so
+    // republishing an unchanged inlined asset never re-reads megabytes of base64. These pin the two
+    // ways that can go wrong: a stale cache hit, or a real difference being missed.
+    const buildLargeDataUrl = (fill: string) => `data:image/png;base64,${fill.repeat(5000)}`;
+
+    it('separates configs that differ only inside a large inlined asset', () => {
+        const buildPortrait = (fill: string) => ({ id: 'portrait', name: 'portrait.png', url: buildLargeDataUrl(fill) });
+
+        expect(buildObsBrowserSourceConfigSignature(buildObsConfig({ monetPortraitImage: buildPortrait('A') })))
+            .not.toBe(buildObsBrowserSourceConfigSignature(buildObsConfig({ monetPortraitImage: buildPortrait('B') })));
+    });
+
+    it('signs equal inlined assets identically across distinct objects', () => {
+        const buildPortrait = () => ({ id: 'portrait', name: 'portrait.png', url: buildLargeDataUrl('A') });
+
+        expect(buildObsBrowserSourceConfigSignature(buildObsConfig({ monetPortraitImage: buildPortrait() })))
+            .toBe(buildObsBrowserSourceConfigSignature(buildObsConfig({ monetPortraitImage: buildPortrait() })));
+    });
+
+    it('does not reuse a cached long-string signature when the cover alternates', () => {
+        const first = buildObsBrowserSourceConfigSignature(buildObsConfig({ coverUrl: buildLargeDataUrl('A') }));
+        const second = buildObsBrowserSourceConfigSignature(buildObsConfig({ coverUrl: buildLargeDataUrl('B') }));
+
+        expect(second).not.toBe(first);
+        expect(buildObsBrowserSourceConfigSignature(buildObsConfig({ coverUrl: buildLargeDataUrl('A') }))).toBe(first);
+    });
+
+    it('deduplicates pending and published configs and republishes after re-enabling OBS', () => {
+        const tracker = new ObsBrowserSourceConfigPublicationTracker();
+        const config = buildObsConfig();
+        const first = tracker.prepare(true, config);
+
+        expect(first).not.toBeNull();
+        expect(tracker.prepare(true, { ...config, updatedAt: 2 })).toBeNull();
+        tracker.markPublished(first!.signature);
+        expect(tracker.prepare(true, { ...config, updatedAt: 3 })).toBeNull();
+        expect(tracker.prepare(false, config)).toBeNull();
+        expect(tracker.prepare(true, { ...config, updatedAt: 4 })).not.toBeNull();
+    });
+
+    it('keeps the pre-registry OBS background protocol in sync with nested config', () => {
+        const customImage = {
+            id: 'background',
+            name: 'background.webp',
+            url: 'data:image/webp;base64,Zm9saWE=',
+        };
+        const legacy = buildLegacyObsBrowserSourceBackgroundConfig({
+            mode: 'sora',
+            transparent: true,
+            common: {
+                opacity: 0.6,
+                useCoverColorBg: true,
+                disableGeometricBackground: true,
+                disableVignette: true,
+            },
+            customImage,
+            monet: {
+                tuning: {
+                    backgroundSource: 'uploaded-global',
+                    backgroundLayout: 'full-overlay',
+                    backgroundBlurPx: 6,
+                    backgroundOverlayOpacity: 0.74,
+                    backgroundGrayscale: 0,
+                    backgroundSaturation: 1.05,
+                    backgroundWash: 0.34,
+                    backgroundHalfPaneOffsetX: 0,
+                    backgroundWashColorMode: 'theme',
+                    backgroundWashCustomColor: '#8fb7ff',
+                    backgroundDriftEnabled: true,
+                    backgroundDriftStrength: 0.5,
+                    backgroundStreaksEnabled: true,
+                },
+            },
+            url: {
+                items: [{ id: 'page', url: 'https://example.com', note: 'Example' }],
+                selectedId: 'page',

@@ -1,0 +1,84 @@
+     * Runs one export session to completion. Returns { ok, outputPath?, error?,
+     * cancelled?, warnings }. `onProgress` receives throttled updates.
+     */
+    const runExport = async ({ modId, spec, hostState, onProgress }) => {
+        const normalized = normalizeSpec(spec, hostState);
+        if (!normalized.ok) {
+            return { ok: false, error: normalized.errors[0] ?? 'export-invalid-spec' };
+        }
+        const renderSpec = normalized.spec;
+
+        if (activeSession) {
+            return { ok: false, error: 'export-already-running' };
+        }
+
+        const ffmpeg = await resolveFfmpeg();
+        if (!ffmpeg || !ffmpeg.available) {
+            return { ok: false, error: 'export-ffmpeg-not-found' };
+        }
+
+        const outputPath = buildDefaultOutputPath(renderSpec.songMeta, renderSpec.codec);
+        fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+
+        const totalFrames = Math.max(1, Math.ceil((renderSpec.endSec - renderSpec.startSec) * renderSpec.fps));
+        // Raw-pixel pipe instead of PNG frames: skipping per-frame PNG
+        // compression/decode removes the biggest synchronous CPU cost in the
+        // main process (the UI jank source) and speeds the whole export up.
+        // Electron getBitmap() is BGRA on Windows/Linux and RGBA on macOS.
+        const rawPixelFormat = process.platform === 'darwin' ? 'rgba' : 'bgra';
+        // Encoder selection: ProRes 4444 is an intraframe editing codec (large, universally
+        // compatible MOV); VP9 carries alpha and is ~10x smaller (WebM), but some editors
+        // don't import WebM alpha. libx265 in this ffmpeg build has no alpha layer, so HEVC
+        // is not offered.
+        const encoderArgs = renderSpec.codec === 'prores'
+            ? ['-c:v', 'prores_ks', '-profile:v', '4444', '-pix_fmt', 'yuva444p10le']
+            : ['-c:v', 'libvpx-vp9', '-pix_fmt', 'yuva420p', '-b:v', '0', '-crf', '30', '-row-mt', '1'];
+        const ffmpegArgs = [
+            '-hide_banner', '-loglevel', 'error',
+            '-y',
+            '-f', 'rawvideo',
+            '-pixel_format', rawPixelFormat,
+            '-video_size', `${renderSpec.width}x${renderSpec.height}`,
+            '-framerate', String(renderSpec.fps),
+            '-i', 'pipe:0',
+            '-frames:v', String(totalFrames),
+            ...encoderArgs,
+            outputPath,
+        ];
+        // No +faststart here: moving the moov atom to the front forces ffmpeg
+        // to rewrite the whole file at finalize. Alpha-enabled MOVs reach large
+        // sizes (especially ProRes), so that rewrite adds extra I/O after the
+        // progress bar is already at 100%. Editors read the trailing moov fine.
+
+        let ffmpegProcess = null;
+        let exportWindow = null;
+        let cancelled = false;
+        let keepOutput = false;
+
+        const session = {
+            get cancelled() { return cancelled; },
+            cancel: () => { cancelled = true; },
+        };
+        activeSession = session;
+
+        const finish = (result) => {
+            activeSession = null;
+            return result;
+        };
+
+        try {
+            ffmpegProcess = spawn(ffmpeg.path, ffmpegArgs, {
+                stdio: ['pipe', 'ignore', 'pipe'],
+                windowsHide: true,
+            });
+            // Consume stderr so the pipe buffer can never fill and stall ffmpeg.
+            ffmpegProcess.stderr.on('data', () => {});
+            const ffmpegExit = new Promise((resolve) => {
+                ffmpegProcess.on('error', (error) => resolve({ code: -1, error }));
+                ffmpegProcess.on('exit', (code, signal) => resolve({ code, signal }));
+            });
+
+            exportWindow = new BrowserWindow({
+                // A shown window keeps GPU compositing and rAF running at full
+                // speed (a `show:false` window throttles rAF and falls back to a
+                // slow software readback on capturePage). We park it off-screen

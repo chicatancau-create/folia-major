@@ -1,0 +1,106 @@
+const CRC_TABLE = Array.from({ length: 256 }, (_, index) => {
+    let value = index;
+    for (let bit = 0; bit < 8; bit += 1) value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
+    return value >>> 0;
+});
+
+const crc32 = (buffer) => {
+    let crc = 0xffffffff;
+    for (const byte of buffer) crc = CRC_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+    return (crc ^ 0xffffffff) >>> 0;
+};
+
+const pngChunk = (type, data) => {
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(data.length);
+    const body = Buffer.concat([Buffer.from(type, 'ascii'), data]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(body));
+    return Buffer.concat([length, body, crc]);
+};
+
+/** A real RGB PNG of exactly `size` square; content is a gradient, only the dimensions matter. */
+const renderedCovers = new Map();
+const renderCover = (size) => {
+    const cached = renderedCovers.get(size);
+    if (cached) return cached;
+
+    const stride = size * 3 + 1;
+    const raw = Buffer.alloc(stride * size);
+    for (let y = 0; y < size; y += 1) {
+        const row = y * stride;
+        for (let x = 0; x < size; x += 1) {
+            const pixel = row + 1 + x * 3;
+            raw[pixel] = (x * 255 / size) | 0;
+            raw[pixel + 1] = (y * 255 / size) | 0;
+            raw[pixel + 2] = ((x ^ y) & 0xff);
+        }
+    }
+    const header = Buffer.alloc(13);
+    header.writeUInt32BE(size, 0);
+    header.writeUInt32BE(size, 4);
+    header[8] = 8;
+    header[9] = 2;
+    const png = Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        pngChunk('IHDR', header),
+        pngChunk('IDAT', zlib.deflateSync(raw, { level: 6 })),
+        pngChunk('IEND', Buffer.alloc(0)),
+    ]);
+    renderedCovers.set(size, png);
+    return png;
+};
+
+/**
+ * Isolates this launch's process tree by its unique user-data-dir, so other Chromium instances on
+ * the machine are not counted.
+ */
+const createProcessSampler = (marker) => {
+    if (process.platform === 'win32') {
+        const script = `Get-CimInstance Win32_Process`
+            + ` | Where-Object { $_.CommandLine -like '*${marker}*' }`
+            + ` | ForEach-Object {`
+            + ` $m = [regex]::Match($_.CommandLine, '--type=([a-zA-Z-]+)');`
+            + ` $t = if ($m.Success) { $m.Groups[1].Value } else { 'browser' };`
+            + ` '{0}|{1}' -f $_.WorkingSetSize, $t }`;
+        return () => execFileSync('powershell', ['-NoProfile', '-Command', script], { encoding: 'utf8' });
+    }
+
+    return () => {
+        const out = execFileSync('ps', ['-eo', 'rss=,args='], { encoding: 'utf8' });
+        return out
+            .split('\n')
+            .filter(line => line.includes(marker))
+            .map(line => {
+                const rssKb = Number(line.trim().split(/\s+/)[0]);
+                const type = /--type=([a-zA-Z-]+)/.exec(line)?.[1] ?? 'browser';
+                return `${rssKb * 1024}|${type}`;
+            })
+            .join('\n');
+    };
+};
+
+const sampleByType = (readRaw) => {
+    const byType = {};
+    let total = 0;
+    for (const line of readRaw().trim().split(/\r?\n/)) {
+        if (!line) continue;
+        const [bytes, type] = line.split('|');
+        const mb = Number(bytes) / 1048576;
+        if (!Number.isFinite(mb)) continue;
+        byType[type || 'browser'] = (byType[type || 'browser'] ?? 0) + mb;
+        total += mb;
+    }
+    return { total, byType };
+};
+
+const wait = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+const options = parseArgs();
+
+// Wheel deltas the wall's own handler consumes, so browsing mounts and unmounts real posters
+// instead of the run only ever measuring the first screenful.
+const panWall = async (page) => {
+    for (const [deltaX, deltaY] of [[900, 0], [0, 700], [900, 0], [0, -700], [-1800, 0]]) {
+        await page.locator('.lattice-field').evaluate((node, [x, y]) => {
+            node.dispatchEvent(new WheelEvent('wheel', { deltaX: x, deltaY: y, bubbles: true, cancelable: true }));

@@ -1,0 +1,94 @@
+        await ensureLegacyThemeSyncRegistryMigrated();
+        const storedRecords = await getThemeRegistryEntries<unknown>();
+        const records: Record<string, ThemeSyncRegistryRecord> = {};
+        storedRecords.forEach((value) => {
+            const record = parseRegistryRecord(value);
+            if (record) {
+                records[record.fingerprint] = record;
+            }
+        });
+        return records;
+    } catch {
+        return {};
+    }
+};
+
+export const upsertThemeSyncRecords = async (records: ThemeSyncRegistryRecord[]) => {
+    const validRecords = records.filter(record => record.fingerprint && record.cacheKey);
+    if (validRecords.length === 0) {
+        return;
+    }
+
+    await ensureLegacyThemeSyncRegistryMigrated();
+    await upsertThemeRegistryEntries(validRecords);
+};
+
+export const upsertThemeSyncRecord = async (record: ThemeSyncRegistryRecord) => {
+    await upsertThemeSyncRecords([record]);
+};
+
+export const registerThemeSyncRecordForSong = async (
+    song: SongResult | null,
+    source: SyncedThemeSource,
+    updatedAt = new Date().toISOString(),
+) => {
+    const fingerprint = createSongSyncFingerprint(song);
+    if (!fingerprint || song?.id == null) {
+        return null;
+    }
+
+    const record: ThemeSyncRegistryRecord = {
+        fingerprint,
+        cacheKey: `${DUAL_THEME_CACHE_PREFIX}${getPlaybackSongKey(song)}`,
+        updatedAt,
+        source,
+    };
+    await upsertThemeSyncRecord(record);
+    return record;
+};
+
+export const registerThemeSyncRecordForSongIfMissing = async (
+    song: SongResult | null,
+    source: SyncedThemeSource,
+) => {
+    const fingerprint = createSongSyncFingerprint(song);
+    if (!fingerprint || (await readThemeSyncRegistry())[fingerprint]) {
+        return null;
+    }
+
+    return await registerThemeSyncRecordForSong(song, source);
+};
+
+export const createLegacyNeteaseThemeSyncRecord = (
+    cacheKey: string,
+    timestamp: number,
+): ThemeSyncRegistryRecord | null => {
+    const match = /^dual_theme_(\d+)$/.exec(cacheKey);
+    if (!match) {
+        return null;
+    }
+
+    const fingerprint = createNeteaseSongIdFingerprint(match[1]);
+    if (!fingerprint) {
+        return null;
+    }
+
+    return {
+        fingerprint,
+        cacheKey,
+        updatedAt: new Date(timestamp || Date.now()).toISOString(),
+        source: 'manual',
+    };
+};
+
+export const getNeteaseThemeCacheKeyFromFingerprint = (fingerprint: string) => {
+    const match = /^netease:id:(\d+)$/.exec(fingerprint);
+    return match ? `${DUAL_THEME_CACHE_PREFIX}${match[1]}` : null;
+};
+
+export const getThemeCacheKeyFromFingerprint = (fingerprint: string) => (
+    getNeteaseThemeCacheKeyFromFingerprint(fingerprint)
+    ?? `${DUAL_THEME_CACHE_PREFIX}sync_${encodeURIComponent(fingerprint)}`
+);
+
+export const getThemeSyncRegistryRecords = async () => Object.values(await readThemeSyncRegistry());

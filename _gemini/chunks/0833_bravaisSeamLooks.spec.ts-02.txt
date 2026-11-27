@@ -1,0 +1,64 @@
+    test('every preset paints the strip and the edge label, with theme ink or fixed print ink', async ({ mount, page }) => {
+        await mountKinds(mount, page, { theme: 'midnight' });
+        await expect(stage(page)).toHaveAttribute('data-bravais-seam-style', 'paper');
+        // 主题纸色：不写材质变量，背景就是主题纸色（不透明、没有图案）。
+        expect(await stage(page).evaluate(node => node.style.getPropertyValue('--bravais-seam-surface'))).toBe('');
+        const paper = await computed(seam(page), 'background-image', 'background-color', 'color');
+        expect(paper['background-image']).toBe('none');
+        expect(channels(paper['background-color'])[3]).toBe(1);
+        expect(paper.color).toBe('rgb(244, 244, 245)');
+
+        for (const style of STYLES.filter(value => value !== 'paper')) {
+            await setWallLook(page, { seamStyle: style });
+            await expect(stage(page)).toHaveAttribute('data-bravais-seam-style', style);
+            const look = await computed(seam(page), 'background-image', 'color', '--text-primary', '--text-accent');
+            // 白 / 黑印刷与磨砂、四种图案都有图案层（细线、纸纹、渐变）。
+            expect(look['background-image'], style).not.toBe('none');
+            if (style === 'white') {
+                expect(look.color).toBe('rgb(20, 20, 20)');
+                expect(look['--text-accent'].trim()).toBe('#141414');
+            } else if (style === 'black') {
+                expect(look.color).toBe('rgb(243, 241, 236)');
+                expect(look['--text-accent'].trim()).toBe('#f3f1ec');
+            } else {
+                expect(look.color, style).toBe('rgb(244, 244, 245)');
+            }
+        }
+        // 边缘标签同一种材质。
+        expect(await page.locator('.bravais-seam-tab').evaluate(node => getComputedStyle(node).backgroundImage)).not.toBe('none');
+    });
+
+    for (const theme of ['midnight', 'daylight', 'vivid'] as const) {
+        test(`every preset keeps the strip's text readable in the ${theme} theme`, async ({ mount, page }) => {
+            await mountKinds(mount, page, { theme });
+            for (const style of STYLES) {
+                await setWallLook(page, { seamStyle: style });
+                await expect(stage(page)).toHaveAttribute('data-bravais-seam-style', style);
+                const look = await computed(seam(page), 'background-color', 'color');
+                const paper = over(channels(look['background-color']), THEME_BG[theme].map(value => value / 255));
+                const ink = channels(look.color);
+                expect(contrast(ink, paper), `${theme} ${style}`).toBeGreaterThanOrEqual(4.5);
+            }
+        });
+    }
+
+    test('the presets keep the tint and lights-out layers on top', async ({ mount, page }) => {
+        await mountKinds(mount, page, { seam: 'white', tint: 'on' });
+        await expect(stage(page)).toHaveAttribute('data-bravais-seam-style', 'white');
+        // 叠色照旧：内容之上 0.35，纸上补齐到 e（0.5）。
+        await expect.poll(async () => (await pseudo(seam(page), '::after')).opacity).toBeCloseTo(0.35, 2);
+        expect((await pseudo(seam(page), '::before')).opacity).toBeCloseTo(1 - 0.5 / 0.65, 2);
+
+        await setWallLook(page, { seamStyle: 'dots' });
+        await page.evaluate(async () => {
+            const path = '/src/stores/useLatticeSettingsStore.ts';
+            const module = await import(/* @vite-ignore */ path) as { useLatticeSettingsStore: { setState: (value: Record<string, unknown>) => void } };
+            module.useLatticeSettingsStore.setState({ latticeLightsOn: false });
+        });
+        // 熄灯：整条压 60% 黑，叠色归零。
+        await expect.poll(async () => (await pseudo(seam(page), '::after')).opacity).toBeCloseTo(0.6, 2);
+        expect((await pseudo(seam(page), '::after')).background).toBe('rgb(0, 0, 0)');
+        expect((await pseudo(seam(page), '::before')).opacity).toBe(0);
+    });
+
+    test('the wall transparency does not change a preset; theme paper keeps its see-through veil', async ({ mount, page }) => {

@@ -1,0 +1,95 @@
+        const entry = { at, event, detail: { ...detail, elapsedMs: at - meta.startedAt } };
+        timeline = [...timeline, entry].slice(-QR_LOGIN_TIMELINE_LIMIT);
+        log(level, event, { providerId: meta.providerId, ...entry.detail });
+    };
+
+    // 取消是 keyed 的，只放掉自己这一把 key；全局清空会在多客户端场景下杀掉别人正在手机上确认的会话。
+    // Fire-and-forget：关窗时不该等后端回话，取消失败最多留下一个会自己过期的会话。
+    const releaseSession = (session: ActiveQrSession | null): void => {
+        if (!session) return;
+        const logCancelError = (error: unknown) => {
+            log('warn', 'cancel:error', { providerId: session.providerId, ...describeLoginError(error) });
+        };
+        try {
+            void Promise.resolve(auth.cancelQrLogin(session.providerId, session.key)).catch(logCancelError);
+        } catch (error) {
+            logCancelError(error);
+        }
+    };
+
+    // 记下后端要求的冷却；冷却结束只清这个字段，不动其余状态。新一轮开始（start）时重置。
+    const beginCooldown = (retryAfterMs: number | null): void => {
+        cooldownTimer = clearTimer(cooldownTimer);
+        if (retryAfterMs === null || retryAfterMs <= 0) return;
+        update({ retryCooldownSeconds: Math.ceil(retryAfterMs / 1000) });
+        cooldownTimer = schedule(() => {
+            cooldownTimer = null;
+            update({ retryCooldownSeconds: null });
+        }, retryAfterMs);
+    };
+
+    const stop = (): void => {
+        generation += 1;
+        checkTimer = clearTimer(checkTimer);
+        ttlTimer = clearTimer(ttlTimer);
+        releaseSession(activeSession);
+        activeSession = null;
+    };
+
+    // ─── 第 6 步：失败后的主动自检 ─────────────────────────────────────
+
+    // 结果按会话 id 认领（而不是代次）：失败后关窗、TTL 到期都会推进代次，但这一轮的结论仍属于这一轮；
+    // 只有新的 start 换了会话 id 才作废。
+    const runSelfCheck = (sessionId: number, providerId: OnlineProviderId): void => {
+        let supported = false;
+        try {
+            supported = auth.canRunQrLoginSelfCheck(providerId);
+        } catch {
+            // provider 刚被移除（例如关掉了 mod 源）：没有可检查的对象。
+        }
+        if (!supported) return;
+        update({ selfCheck: { status: 'running' } });
+        note('self-check:start');
+        const done = (async () => {
+            let selfCheck: LibraryLoginSelfCheck | null;
+            try {
+                const result = await auth.runQrLoginSelfCheck(providerId);
+                if (snapshot.sessionId !== sessionId) return;
+                if (!result) {
+                    selfCheck = null;
+                    note('self-check', { result: 'nothing to check' });
+                } else {
+                    const verdict = resolveLoginSelfCheckVerdict(result);
+                    selfCheck = { status: 'done', result, verdict };
+                    note('self-check', {
+                        verdict: verdict.kind,
+                        detail: verdict.detail ?? undefined,
+                        proxy: verdict.proxy ?? undefined,
+                        durationMs: result.durationMs,
+                    }, verdict.kind === 'network-ok' ? 'info' : 'warn');
+                }
+            } catch (error) {
+                if (snapshot.sessionId !== sessionId) return;
+                selfCheck = { status: 'failed', message: error instanceof Error ? error.message : String(error) };
+                note('self-check:error', describeLoginError(error), 'warn');
+            }
+            update({ selfCheck });
+        })();
+        pendingSelfCheck = { sessionId, done };
+    };
+
+    /** 进入失败：记下失败形态与冷却；不是用户自己在手机上取消的，自动跑一次自检。 */
+    const fail = (
+        round: RoundState,
+        phase: 'error' | 'expired',
+        failure: QrLoginFailureKind | null,
+        retryAfterMs: number | null = null,
+    ): void => {
+        checkTimer = clearTimer(checkTimer);
+        // 终态不再轮询，留着 TTL 计时器只会在界面关掉后才触发。
+        ttlTimer = clearTimer(ttlTimer);
+        update({ phase, failure });
+        beginCooldown(retryAfterMs);
+        if (failure !== null && failure !== 'canceled-on-device') runSelfCheck(round.sessionId, round.providerId);
+    };
+

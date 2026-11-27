@@ -1,0 +1,90 @@
+import type { TemperaTuning, Theme } from '../../../types';
+import { colorWithAlpha, mixColors, parseColorChannels } from '../colorMix';
+
+// src/components/visualizer/tempera/temperaPalette.ts
+// Derives Tempera's block palette from the active DualTheme side; mono mode collapses
+// every derived step to a grayscale ink↔paper ladder so hue never leaks through.
+export interface TemperaPalette {
+    paper: string;
+    ink: string;
+    blockA: string;
+    blockB: string;
+    blockC: string;
+    accent: string;
+    line: string;
+    shadow: string;
+    /** Monotonic paper -> ink brightness ladder driving hatch density and graphic shading. */
+    tone1: string;
+    tone2: string;
+    tone3: string;
+    tone4: string;
+    /**
+     * Four-colour ramp for `gradient` mode, ordered paper -> ink by luminance. Null in the
+     * flat modes; shape fills read it to build a linear gradient instead of a solid colour.
+     */
+    gradient: string[] | null;
+    /**
+     * Vivid four-colour ramp for the lyric itself in gradient mode. Unlike `gradient` this one
+     * is NOT flattened onto the paper -> ink ladder: the type is what carries the cover's
+     * colour, so hue is preserved and only a contrast floor against the paper is enforced.
+     */
+    textGradient: string[] | null;
+}
+
+/** Fixed paper -> ink mix positions; the screentone layer maps tone index to hatch density. */
+export const TEMPERA_TONE_STOPS = [0.12, 0.3, 0.52, 0.72] as const;
+
+const luminanceOf = (color: string) => {
+    const channels = parseColorChannels(color);
+    if (!channels) return 128;
+    return channels.r * 0.2126 + channels.g * 0.7152 + channels.b * 0.0722;
+};
+
+// Collapses a color to its Rec.709 luminance so mono blocks stay a true grayscale ladder.
+const toGray = (color: string, fallback: string) => {
+    const channels = parseColorChannels(color);
+    if (!channels) return fallback;
+    const luminance = Math.round(channels.r * 0.2126 + channels.g * 0.7152 + channels.b * 0.0722);
+    return `rgb(${luminance}, ${luminance}, ${luminance})`;
+};
+
+const grayLevel = (color: string) => parseColorChannels(color)?.r ?? 128;
+
+const MIN_INK_CONTRAST = 96;
+
+/**
+ * Guarantees the ink/paper pair actually contrasts. `theme.primaryColor` carries no such
+ * promise: plenty of themes pair a pale primary with a pale background, which leaves the
+ * lyric unreadable and gives the difference filter two near-identical colors to choose
+ * between. When that happens the ink is pushed to the opposite end of the paper and keeps
+ * only a whisper of the theme hue.
+ */
+const ensureInkContrast = (paper: string, ink: string) => {
+    if (Math.abs(luminanceOf(ink) - luminanceOf(paper)) >= MIN_INK_CONTRAST) return ink;
+    const target = luminanceOf(paper) < 128 ? '#f4f4f2' : '#141414';
+    const tinted = mixColors(target, ink, 0.14);
+    return Math.abs(luminanceOf(tinted) - luminanceOf(paper)) >= MIN_INK_CONTRAST ? tinted : target;
+};
+
+
+// Rescales a tinted color back onto the untinted step's luminance, so adding hue never
+// reorders the tone ladder.
+const matchLuminance = (color: string, target: string) => {
+    const channels = parseColorChannels(color);
+    if (!channels) return target;
+    const current = luminanceOf(color);
+    const wanted = luminanceOf(target);
+    if (current <= 0.5) return target;
+    const gain = wanted / current;
+    const scaled = {
+        r: Math.round(Math.min(255, channels.r * gain)),
+        g: Math.round(Math.min(255, channels.g * gain)),
+        b: Math.round(Math.min(255, channels.b * gain)),
+    };
+    // Clipping a bright channel would break the match; fall back to the neutral step.
+    if (Math.abs(luminanceOf(`rgb(${scaled.r}, ${scaled.g}, ${scaled.b})`) - wanted) > 1.5) return target;
+    return `rgb(${scaled.r}, ${scaled.g}, ${scaled.b})`;
+};
+
+// Builds the four screentone steps. Hue tints only shift chroma: each tinted step is pulled
+// back to the neutral step's luminance so the paper -> ink brightness order always holds.

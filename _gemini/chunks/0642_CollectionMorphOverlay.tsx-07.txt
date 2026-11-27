@@ -1,0 +1,103 @@
+    // having armed an exit — e.g. Escape handling — kills the overlay and its
+    // plan immediately rather than waiting for the watchdog.
+    useEffect(() => {
+        if (
+            !navSnapshot
+            && !exit
+            && (stage === 'flying' || stage === 'settling' || stage === 'fading')
+        ) {
+            finishLifecycle();
+        }
+    }, [navSnapshot, exit, stage, finishLifecycle]);
+
+    // Exit lifecycle: a single continuous gesture — fly home, crossfade back to the
+    // home artwork and title, motion-blur out and fade away, all on the same curve.
+    const handleExitComplete = useCallback(() => {
+        if (stage !== 'exiting') {
+            return;
+        }
+        // A nested back still HOLDING for its landing card: the hold animation
+        // completing is not the end — wait until the poll lands the hero or
+        // gives up before the lifecycle may finish.
+        if (
+            exitPayload?.nested
+            && exitPayload.sourceKey
+            && !nestedLanding
+            && !nestedGaveUp
+        ) {
+            return;
+        }
+        // A landing retargets the springs mid-gesture, and framer reports
+        // completion for EVERY leg — including the short hold before the landing
+        // arrives. Only a completion after the whole exit window counts,
+        // otherwise the composite is torn down right as it starts moving (the
+        // "artist exit does nothing" symptom). The watchdog still bounds the
+        // pathological case.
+        if (exitPayload && Date.now() - exitPayload.armedAt < EXIT_MIN_LIFETIME_MS) {
+            return;
+        }
+        finishLifecycle();
+    }, [finishLifecycle, stage, exitPayload, nestedLanding, nestedGaveUp]);
+
+    // Hard watchdog: the whole morph must end and consume the plan whatever
+    // happens, so the detail grid can never remain in its "hero hidden +
+    // staggered entrances" state.
+    useEffect(() => {
+        if (stage !== 'flying' && stage !== 'settling' && stage !== 'exiting') {
+            return;
+        }
+        clearWatchdog();
+        watchdogTimerRef.current = setTimeout(() => {
+            watchdogTimerRef.current = null;
+            finishLifecycle();
+        }, WATCHDOG_MS);
+        return clearWatchdog;
+    }, [stage, clearWatchdog, finishLifecycle]);
+
+    useEffect(() => {
+        return () => {
+            stopPolling();
+            stopNestedPoll();
+            clearSettleTimer();
+            clearWatchdog();
+            clearFastForwardTimer();
+        };
+    }, [clearFastForwardTimer, clearSettleTimer, clearWatchdog, stopNestedPoll, stopPolling]);
+
+    const handleFadeComplete = useCallback(() => {
+        if (stage !== 'fading') {
+            return;
+        }
+        // 封面层还在替 hero 顶着（它的封面没解码完）：外框淡完不等于整层收完，
+        // 等封面层自己的完成回调。
+        if (coverHolding) {
+            return;
+        }
+        finishLifecycle();
+    }, [coverHolding, finishLifecycle, stage]);
+
+    const handleCoverFadeComplete = useCallback(() => {
+        if (stage !== 'fading') {
+            return;
+        }
+        // 这个回调不只属于「淡出」：封面层落点那一次弹簧到位也会报它，而后者常常落在
+        // fading 之后 —— 直接收尾就会把还在替 hero 顶着的封面切掉（等于露出灰底转圈）。
+        if (coverHolding) {
+            return;
+        }
+        finishLifecycle();
+    }, [coverHolding, finishLifecycle, stage]);
+
+    // Scroll — or a click on the blockade — = fast-forward. The morph doubles as
+    // a load cover, so when the user has already moved on the flight must
+    // visibly RUSH to its landing, not flash away mid-air. Each flying element's
+    // current on-screen rect is snapshotted and the remaining distance replays
+    // on a compressed tween (260ms), then a quick fade ends the lifecycle and
+    // releases the input blockade (~400ms total).
+    const accelerate = useCallback(() => {
+        if (acceleratedRef.current) {
+            return;
+        }
+        acceleratedRef.current = true;
+        if (stage === 'exiting') {
+            // 退出本来就短：给它一点点时间收势，别一按就凭空消失。

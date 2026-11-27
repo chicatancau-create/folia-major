@@ -1,0 +1,95 @@
+import { describe, expect, it } from 'vitest';
+import type { SonnetSemanticSegment, SonnetShotKind } from '@/components/visualizer/sonnet/types';
+import type { SonnetTypographyPlacement } from '@/components/visualizer/sonnet/sonnetTypographyLayout';
+import {
+    findSonnetHeroSegmentIndex,
+    findSonnetSemiHeroSegmentIndex,
+    findSonnetSemiHeroSegmentIndices,
+    isSonnetEmphasisRole,
+    isSonnetLayoutSegment,
+    resolveSonnetTypographyLayout,
+} from '@/components/visualizer/sonnet/sonnetTypographyLayout';
+import { resolveSonnetRoleFontWeight } from '@/components/visualizer/sonnet/sonnetTypographyRoles';
+import {
+    layoutSonnetPosterBlocks,
+    type SonnetPosterBlockBox,
+} from '@/components/visualizer/sonnet/sonnetPosterBlocksLayout';
+import {
+    layoutEditorialColumn,
+    layoutQuietTableau,
+    resolveSonnetFlowGaps,
+    type SonnetFlowLayoutBox,
+} from '@/components/visualizer/sonnet/sonnetShotFlowLayouts';
+
+// test/unit/visualizer/sonnetTypographyLayout.test.ts
+// Locks the semantic hero/support hierarchy and true stacked Japanese typography.
+const segment = (text: string, isWordLike = true): SonnetSemanticSegment => ({
+    text,
+    startOffset: 0,
+    endOffset: text.length,
+    startTime: 0,
+    endTime: 1,
+    wordIndices: [],
+    graphemes: Array.from(text, (char, index) => ({
+        char,
+        startTime: index / text.length,
+        endTime: (index + 1) / text.length,
+    })),
+    isWordLike,
+});
+
+describe('Sonnet typography layout', () => {
+    const segments = [segment('明かり'), segment('に', false), segment('あなたへ')];
+
+    it('keeps designed role weights in auto mode and uses the manual global override', () => {
+        expect(resolveSonnetRoleFontWeight(undefined, 'support')).toBe(700);
+        expect(resolveSonnetRoleFontWeight(undefined, 'hero')).toBe(900);
+        expect(resolveSonnetRoleFontWeight(null, 'semi-hero')).toBe(900);
+        expect(resolveSonnetRoleFontWeight(null, 'decoration')).toBe(300);
+        expect(resolveSonnetRoleFontWeight(520, 'support')).toBe(520);
+        expect(resolveSonnetRoleFontWeight(520, 'hero')).toBe(520);
+        expect(resolveSonnetRoleFontWeight(520, 'decoration')).toBe(520);
+        expect(resolveSonnetRoleFontWeight(950, 'hero')).toBe(900);
+    });
+
+    it('chooses one semantic hero deterministically', () => {
+        expect(findSonnetHeroSegmentIndex(segments)).toBe(2);
+        expect(findSonnetHeroSegmentIndex(segments))
+            .toBe(findSonnetHeroSegmentIndex(segments));
+    });
+
+    it('adds one smaller semi-hero when a long leading block precedes the hero', () => {
+        const longSentence = [
+            segment('在'),
+            segment('漫长'),
+            segment('句子'),
+            segment('前部重点'),
+            segment('仍然'),
+            segment('不断'),
+            segment('延伸'),
+            segment('最终的核心词语'),
+        ];
+        const heroIndex = findSonnetHeroSegmentIndex(longSentence);
+        const semiHeroIndex = findSonnetSemiHeroSegmentIndex(longSentence, heroIndex);
+        const layout = resolveSonnetTypographyLayout({
+            lines: [longSentence],
+            shotKind: 'type-impact',
+            paragraphKind: 'chorus',
+            width: 1280,
+            height: 720,
+            baseFontSize: 40,
+            fontFamily: 'sans-serif',
+            fontWeight: 700,
+        }).filter(item => item.role !== 'decoration');
+        const hero = layout.find(item => item.role === 'hero')!;
+        const semiHero = layout.find(item => item.role === 'semi-hero')!;
+        const supports = layout.filter(item => item.role === 'support');
+
+        expect(heroIndex).toBe(7);
+        expect(semiHeroIndex).toBe(3);
+        expect(semiHero.segmentIndex).toBe(semiHeroIndex);
+        expect(semiHero.fontScale).toBeLessThan(hero.fontScale);
+        expect(semiHero.fontScale).toBeGreaterThan(Math.max(...supports.map(item => item.fontScale)));
+        expect(isSonnetEmphasisRole(semiHero.role)).toBe(true);
+    });
+

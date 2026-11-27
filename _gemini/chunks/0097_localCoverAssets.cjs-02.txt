@@ -1,0 +1,96 @@
+        await fsp.rename(temporaryPath, thumbnailPath).catch(async error => {
+          await fsp.rm(thumbnailPath, { force: true });
+          await fsp.rename(temporaryPath, thumbnailPath).catch(() => { throw error; });
+        });
+      } finally {
+        await fsp.rm(temporaryPath, { force: true }).catch(() => undefined);
+      }
+      const stat = await fsp.stat(thumbnailPath);
+      return { dataPath: thumbnailPath, mimeType: thumbnail.mimeType || 'image/jpeg', size: stat.size };
+    }).finally(() => thumbnailJobs.delete(jobKey));
+    thumbnailJobs.set(jobKey, job);
+    return await job;
+  };
+
+  const write = async (assetId, data, mimeType) => {
+    const parsed = parseAssetId(assetId);
+    const normalizedMimeType = normalizeMimeType(mimeType);
+    if (!parsed || !normalizedMimeType) throw new Error('Invalid local cover asset metadata');
+    const bytes = Buffer.isBuffer(data)
+      ? data
+      : data instanceof ArrayBuffer
+        ? new Uint8Array(data)
+        : ArrayBuffer.isView(data)
+          ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+          : Buffer.from(data);
+    if (bytes.byteLength === 0) throw new Error('Cannot persist an empty local cover asset');
+
+    const directory = getDirectory();
+    const paths = getAssetPaths(directory, assetId);
+    const nonce = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const temporaryDataPath = `${paths.dataPath}.${nonce}.tmp`;
+    const temporaryMetaPath = `${paths.metaPath}.${nonce}.tmp`;
+    await fsp.mkdir(directory, { recursive: true });
+    try {
+      await fsp.writeFile(temporaryDataPath, bytes);
+      await fsp.writeFile(temporaryMetaPath, JSON.stringify({
+        id: assetId,
+        mimeType: normalizedMimeType,
+        size: bytes.byteLength,
+        updatedAt: Date.now(),
+      }), 'utf8');
+      await Promise.allSettled([
+        fsp.rm(paths.dataPath, { force: true }),
+        fsp.rm(paths.metaPath, { force: true }),
+      ]);
+      await fsp.rename(temporaryDataPath, paths.dataPath);
+      await fsp.rename(temporaryMetaPath, paths.metaPath);
+    } finally {
+      await Promise.allSettled([
+        fsp.rm(temporaryDataPath, { force: true }),
+        fsp.rm(temporaryMetaPath, { force: true }),
+      ]);
+    }
+    return { mimeType: normalizedMimeType, size: bytes.byteLength };
+  };
+
+  const remove = async (assetId) => {
+    const paths = getAssetPaths(getDirectory(), assetId);
+    if (!paths) return false;
+    await Promise.allSettled([
+      fsp.rm(paths.dataPath, { force: true }),
+      fsp.rm(paths.metaPath, { force: true }),
+      ...Array.from(THUMBNAIL_SIZES, size => fsp.rm(`${paths.dataPath}.${size}.jpg`, { force: true })),
+    ]);
+    return true;
+  };
+
+  const clear = async () => {
+    await fsp.rm(getDirectory(), { recursive: true, force: true });
+    return true;
+  };
+
+  const registerProtocolHandler = (protocol, net) => {
+    protocol.handle('folia-cover', async (request) => {
+      let assetId = null;
+      let requestedSize = null;
+      try {
+        const url = new URL(request.url);
+        if (url.hostname !== 'asset') throw new Error('Invalid local cover host');
+        assetId = decodeURIComponent(url.pathname.replace(/^\//, ''));
+        requestedSize = parseThumbnailSize(url);
+      } catch {
+        return new Response('Bad request', { status: 400 });
+      }
+
+      const descriptor = await readDescriptor(assetId);
+      if (!descriptor) return new Response('Not found', { status: 404 });
+      const thumbnail = requestedSize
+        ? await getOrCreateThumbnail(descriptor, requestedSize).catch(() => null)
+        : null;
+      const responseDescriptor = thumbnail || descriptor;
+      const fileResponse = await net.fetch(pathToFileURL(responseDescriptor.dataPath).toString());
+      if (!fileResponse.ok || !fileResponse.body) return new Response('Not found', { status: 404 });
+      return new Response(fileResponse.body, {
+        status: 200,
+        headers: {

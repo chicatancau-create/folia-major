@@ -1,0 +1,103 @@
+        expect(requestMock).not.toHaveBeenCalledWith('youth_day_vip_upgrade', expect.anything());
+        expect(requestMock).toHaveBeenNthCalledWith(4, 'user_vip_detail', { userid: '123' });
+    });
+
+    it('maps quality and source metadata to the song URL request', async () => {
+        requestMock.mockResolvedValue({ data: { play_url: 'http://example.test/song.flac' } });
+        const song = normalizeKugouSong({ FileHash: 'hash', SongName: 'Song', AlbumID: 2, album_audio_id: 3 });
+        const source = await kugouProvider.playback?.getAudioSource(song, 'lossless');
+
+        expect(requestMock).toHaveBeenCalledWith('song_url', expect.objectContaining({
+            hash: 'HASH', quality: 'flac', album_id: '2', album_audio_id: '3',
+        }));
+        expect(source?.url).toBe('http://example.test/song.flac');
+    });
+
+    it('maps top-level KuGou ReplayGain fields and converts peak dB to a linear ratio', async () => {
+        requestMock.mockResolvedValue({
+            status: 1,
+            url: [
+                'https://fs.example.test/primary.flac',
+                'https://fs.example.test/backup.flac',
+            ],
+            volume: -12.1,
+            volume_peak: -0.4,
+            volume_gain: 0,
+        });
+        const song = normalizeKugouSong({ FileHash: 'hash', SongName: 'Song' });
+
+        const source = await kugouProvider.playback?.getAudioSource(song, 'lossless');
+
+        expect(source).toMatchObject({
+            url: 'https://fs.example.test/primary.flac',
+            replayGain: {
+                trackGain: -12.1,
+                trackPeak: Math.pow(10, -0.4 / 20),
+            },
+        });
+        expect(source?.replayGain).not.toHaveProperty('volumeGain');
+    });
+
+    it('maps ReplayGain fields when KuGou wraps the URL in a data array', async () => {
+        requestMock.mockResolvedValue({
+            data: [{
+                url: ['https://fs.example.test/song.flac'],
+                volume: '-6.5',
+                volume_peak: '-1.2',
+                volume_gain: 0,
+            }],
+        });
+        const song = normalizeKugouSong({ FileHash: 'hash', SongName: 'Song' });
+
+        const source = await kugouProvider.playback?.getAudioSource(song, 'high');
+
+        expect(source?.replayGain).toEqual({
+            trackGain: -6.5,
+            trackPeak: Math.pow(10, -1.2 / 20),
+        });
+    });
+
+    it('keeps ReplayGain mapping for KuGou cloud playback responses', async () => {
+        requestMock.mockResolvedValue({
+            data: {
+                url: ['https://fs.example.test/cloud.flac'],
+                volume: -4.2,
+                volume_peak: -0.8,
+            },
+        });
+        const song = {
+            ...normalizeKugouSong({ FileHash: 'hash', SongName: 'Song' }),
+            sourceRef: {
+                kind: 'online' as const,
+                providerId: 'kugou' as const,
+                mediaId: 'HASH',
+                variant: 'cloud' as const,
+                providerData: { hash: 'HASH', fileId: 'cloud-file' },
+            },
+        };
+
+        const source = await kugouProvider.playback?.getAudioSource(song, 'high');
+
+        expect(requestMock).toHaveBeenCalledWith('user_cloud_url', expect.objectContaining({ hash: 'HASH' }));
+        expect(source?.replayGain).toEqual({
+            trackGain: -4.2,
+            trackPeak: Math.pow(10, -0.8 / 20),
+        });
+    });
+
+    it('maps ReplayGain fields from a bare KuGou response array', async () => {
+        requestMock.mockResolvedValue([{
+            url: 'https://fs.example.test/array.flac',
+            volume: -2.4,
+            volume_peak: '-0.6',
+        }]);
+        const song = normalizeKugouSong({ FileHash: 'hash', SongName: 'Song' });
+
+        const source = await kugouProvider.playback?.getAudioSource(song, 'high');
+
+        expect(source?.replayGain).toEqual({
+            trackGain: -2.4,
+            trackPeak: Math.pow(10, -0.6 / 20),
+        });
+    });
+

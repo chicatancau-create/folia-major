@@ -1,0 +1,57 @@
+    const lineEnd = Math.max(previousEnd ?? line.endTime, line.startTime);
+    return `${body}${formatLrcWordTimestamp(lineEnd)}`;
+};
+
+const formatLengthTag = (durationMs: number): string => {
+    const totalSeconds = Math.round(durationMs / 1000);
+    return `${pad2(Math.floor(totalSeconds / 60))}:${pad2(totalSeconds % 60)}`;
+};
+
+// 元数据值里的 `]` 会提前闭合标签。
+const sanitizeTagValue = (value: string) => value.replace(/[\]\r\n]/g, ' ').trim();
+
+const oneLine = (text: string) => text.replace(/\s*[\r\n]+\s*/g, ' ').trim();
+
+/** 生成增强型 LRC 全文（以换行结尾）。 */
+export const serializeEnhancedLrc = (lyrics: LyricData, options: EnhancedLrcSerializeOptions = {}): string => {
+    const {
+        metadata = {},
+        includeTranslation = true,
+        includeRomanization = true,
+        wordTiming = 'auto',
+    } = options;
+    const timing = wordTiming === 'auto' ? inferLyricWordTiming(lyrics) : wordTiming;
+    const output: string[] = [];
+
+    const title = metadata.title ?? lyrics.title;
+    const artist = metadata.artist ?? lyrics.artist;
+    if (title) output.push(`[ti:${sanitizeTagValue(title)}]`);
+    if (artist) output.push(`[ar:${sanitizeTagValue(artist)}]`);
+    if (metadata.album) output.push(`[al:${sanitizeTagValue(metadata.album)}]`);
+    if (metadata.durationMs && metadata.durationMs > 0) output.push(`[length:${formatLengthTag(metadata.durationMs)}]`);
+    output.push('[re:Folia]');
+
+    let previousTagMs = Number.NEGATIVE_INFINITY;
+    for (const line of lyrics.lines) {
+        if (isInterludeLine(line)) continue;
+        const text = oneLine(line.fullText);
+        if (!text) continue;
+
+        // 行首标签只有 10ms 精度。和上一行撞上同一个标签时往后推 10ms：读回时同一标签的
+        // 连续几行会被 splitCombinedTimeline 当成「原文 + 翻译」，第二行就没了。
+        // 超出 99:59.99 的行写不出合法标签，直接停止，不把它们夹到同一个时间上连锁合并。
+        const tagMs = Math.max(Math.floor(Math.round(Math.max(line.startTime, 0) * 1000) / 10) * 10, previousTagMs + 10);
+        if (tagMs > MAX_TIMESTAMP_MS) break;
+        previousTagMs = tagMs;
+        const lineTag = formatLrcLineTimestamp(tagMs / 1000);
+        const useWordTiming = timing === 'word' && line.words.length > 0;
+        output.push(`${lineTag}${useWordTiming ? serializeWordTimedBody({ ...line, fullText: text }) : text}`);
+
+        const translation = includeTranslation && line.translation ? oneLine(line.translation) : '';
+        if (translation) output.push(`${lineTag}${translation}`);
+        const romanization = includeRomanization && line.romanization ? oneLine(line.romanization) : '';
+        if (romanization) output.push(`${lineTag}${romanization}`);
+    }
+
+    return `${output.join('\n')}\n`;
+};

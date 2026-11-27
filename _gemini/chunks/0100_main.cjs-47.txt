@@ -1,0 +1,78 @@
+  const isMaximized = useWallpaperGeometry ? false : storedMaximized;
+  // Classic-desktop wallpaper windows must be opaque (see the attach-mode note above); the
+  // window remembers what it was built as so the reconcile path can detect mismatches.
+  const useTransparentWindow = isTransparentPlayerBackgroundEnabled()
+    && !(useWindowsWallpaper && !isWindowsWallpaperTransparentSupported());
+  const enableNativeBlur = store.get('enable_player_page_native_blur') === true;
+  let win;
+  try {
+    win = new BrowserWindow({
+      ...windowBounds,
+      type: useDesktopWindowType ? 'desktop' : undefined,
+      minWidth: 350,
+      minHeight: 100,
+      frame: false,
+      transparent: useTransparentWindow,
+      hasShadow: !useTransparentWindow,
+      // Windows wallpaper mode must drop WS_THICKFRAME entirely: with it, Windows treats the
+      // window as frame-bearing and the geometry work leaves frame-width gaps at the screen
+      // edges (and the pre-attach bounds get adjusted off the requested display rect).
+      thickFrame: process.platform === 'win32' ? !useTransparentWindow && !useWindowsWallpaper : undefined,
+      backgroundColor: (useTransparentWindow || enableNativeBlur) ? '#00000000' : '#09090b',
+      vibrancy: (!useTransparentWindow && enableNativeBlur) && process.platform === 'darwin' ? 'fullscreen-ui' : undefined,
+      backgroundMaterial: (!useTransparentWindow && enableNativeBlur) && process.platform === 'win32' ? 'acrylic' : undefined,
+      autoHideMenuBar: true,
+      icon: APP_ICON_PATH,
+      skipTaskbar: mainWindowSkipTaskbarEnabled,
+      // Desktop windows already live below every normal window; alwaysOnTop is meaningless here.
+      alwaysOnTop: useWallpaperGeometry ? false : mainWindowAlwaysOnTop,
+      // A wallpaper window must not be user-resizable; the helper owns the geometry.
+      // NOTE: the key must be omitted entirely in normal mode — passing `resizable: undefined`
+      // makes Electron treat the option as false and create a non-resizable window.
+      ...(useWindowsWallpaper ? { resizable: false } : {}),
+      // Same for dragging: moving a wallpaper window out of the desktop geometry (e.g. out of the
+      // WorkerW hierarchy on Windows) breaks the wallpaper. Key omitted in normal mode, same
+      // undefined-option caveat as `resizable` above.
+      ...(useWallpaperGeometry ? { movable: false } : {}),
+      show: showImmediately && !deferShowForDesktopSizing,
+      webPreferences: {
+        preload: path.join(__dirname, 'preload.cjs'),
+        nodeIntegration: false,
+        contextIsolation: true,
+        webSecurity: true, // Disable for local app
+        backgroundThrottling: false
+      }
+    });
+  } catch (error) {
+    // Watchdog trigger point 1: failing to build the window means the wallpaper session
+    // never connected to the compositor; recover instead of leaving the app dead.
+    console.error('[Wallpaper] Failed to create main window', error);
+    wallpaperWatchdog.handleWindowBuildFailure();
+    throw error;
+  }
+  win.__wallpaperWindowTransparent = useTransparentWindow;
+  win.__wallpaperGeometry = useWallpaperGeometry;
+  win.__transparentFullscreen = false;
+
+  if (process.platform === 'win32' && useTransparentWindow) {
+    win.webContents.on('before-input-event', (event, input) => {
+      if (input.type !== 'keyDown' || input.key !== 'F11' || input.isAutoRepeat) {
+        return;
+      }
+      event.preventDefault();
+      if (!isWallpaperModeEnabled()) {
+        setMainWindowFullscreen(win, !isMainWindowFullscreen(win));
+      }
+    });
+  }
+
+  if (useDesktopWindowType) {
+    x11WallpaperWindows.add(win);
+  }
+
+  // Watchdog trigger point 1: a crashed renderer breaks the wallpaper connection.
+  win.webContents.on('render-process-gone', (_event, details) => {
+    wallpaperWatchdog.handleRendererGone(details);
+    if (win === mainWindow && shouldReloadMainRenderer(win, details)) {
+      win.__rendererCrashReloads.push(Date.now());
+      win.webContents.reload();

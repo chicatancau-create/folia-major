@@ -1,0 +1,85 @@
+            description: '香港摇滚乐队。',
+            trackCount: 810,
+            albumCount: 31,
+            providerData: { singerMid: '0025NhlN2yWrP4' },
+        });
+        // 详情不需要曲目，所以只取一首把响应压到最小；page 与 getArtistSongs 一样是从 1 起算。
+        expect(requestMock).toHaveBeenCalledWith('artist_songs', { singermid: '0025NhlN2yWrP4', limit: 1, page: 1 });
+
+        // 没有 mid 就没有可以向后端查询的对象。
+        requestMock.mockClear();
+        await expect(qqProvider.catalog!.getArtistDetail!('')).resolves.toBeNull();
+        expect(requestMock).not.toHaveBeenCalled();
+    });
+
+    // 人工验收时专辑页与歌手页都是空的：请求发的是 `albummid=88971` / `singermid=4286`，
+    // 那是数字 album id 与 singer id。搜索复用的歌词搜索接口只带出数字 id，mid 在那一层就丢了，
+    // 所以点击时必须先补一次 `/getSongInfo` 才拿得到 mid。
+    describe('catalog id resolution', () => {
+        // 真实 `searchQQLyrics` 的产出形状：数字 id 齐全，一个 mid 都没有。
+        const SEARCH_RESULT_WITHOUT_MIDS = {
+            id: 5105918,
+            name: '海阔天空',
+            artists: [{ id: 4286, name: 'Beyond' }],
+            album: { id: 88971, name: '乐与怒' },
+            durationMs: 326_000,
+            qqMid: '003rJSwm3TechU',
+        };
+
+        const trackInfoResponse = {
+            response: { songinfo: { data: { track_info: SEARCH_ITEM } } },
+        };
+
+        it('trades the numeric album and singer ids for mids before navigation', async () => {
+            requestMock.mockResolvedValue(trackInfoResponse);
+
+            const song = normalizeQqSong(SEARCH_RESULT_WITHOUT_MIDS);
+            // 正规化救不回丢掉的 mid，只能保证数字 id 不会被当成可导航的身份。
+            expect(song.album.catalogRef).toBeUndefined();
+            expect(song.artists[0]?.catalogRef).toBeUndefined();
+
+            const resolved = await qqProvider.catalog!.resolveSongCatalogRefs!(song);
+
+            expect(requestMock).toHaveBeenCalledWith('song_info', { songmid: '003rJSwm3TechU' });
+            expect(resolved.album).toMatchObject({
+                id: '0016l2F430zMux',
+                catalogRef: { providerId: 'qq', kind: 'album', id: '0016l2F430zMux' },
+            });
+            expect(resolved.artists).toEqual([{
+                id: '0025NhlN2yWrP4',
+                name: 'Beyond',
+                catalogRef: { providerId: 'qq', kind: 'artist', id: '0025NhlN2yWrP4' },
+            }]);
+            // 数字 id 一个都不许留在身份位上——它们正是 1101 para error 的来源。
+            expect(resolved.album.id).not.toBe(88971);
+            expect(resolved.artists[0]?.id).not.toBe(4286);
+        });
+
+        it('sends the mid, never the numeric id, to every catalog endpoint', async () => {
+            requestMock.mockResolvedValue(trackInfoResponse);
+            const resolved = await qqProvider.catalog!.resolveSongCatalogRefs!(
+                normalizeQqSong(SEARCH_RESULT_WITHOUT_MIDS),
+            );
+            const albumId = resolved.album.catalogRef!.id;
+            const artistId = resolved.artists[0]!.catalogRef!.id;
+
+            requestMock.mockReset();
+            requestMock.mockResolvedValue({
+                response: {
+                    code: 0,
+                    data: { mid: '0016l2F430zMux', name: '乐与怒', list: [] },
+                    singer: { data: { songlist: [], albumList: [], singer_info: SINGER_INFO_BLOCK } },
+                },
+            });
+
+            await qqProvider.catalog!.getAlbumDetail!(albumId);
+            await qqProvider.catalog!.getAlbumTracks!(albumId, 10, 0);
+            await qqProvider.catalog!.getArtistDetail!(artistId);
+            await qqProvider.catalog!.getArtistSongs!(artistId, 20, 0);
+            await qqProvider.catalog!.getArtistAlbums!(artistId, 20, 0);
+
+            expect(requestMock.mock.calls).toEqual([
+                ['album_info', { albummid: '0016l2F430zMux' }],
+                ['album_info', { albummid: '0016l2F430zMux' }],
+                ['artist_songs', { singermid: '0025NhlN2yWrP4', limit: 1, page: 1 }],
+                ['artist_songs', { singermid: '0025NhlN2yWrP4', limit: 20, page: 1 }],

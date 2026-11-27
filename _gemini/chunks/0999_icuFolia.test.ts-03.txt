@@ -1,0 +1,85 @@
+    it('does not count the icu-folia split as a user override', () => {
+        expect(hasWordSegmentationOverride(line('故事的结局', { autoWordSegments: ['故事的', '结局'] }))).toBe(false);
+    });
+
+    it('marks whitespace and punctuation pieces of the baked split as not word-like', () => {
+        const baked = line('Baby 我想你，', { autoWordSegments: segmentIcuFolia('Baby 我想你，')! });
+        const flags = segmentLyricWords(baked).map(part => [part.segment, part.isWordLike]);
+        expect(flags).toContainEqual([' ', false]);
+        expect(flags).toContainEqual(['，', false]);
+        expect(flags).toContainEqual(['Baby', true]);
+    });
+});
+
+describe('cache keys and the lyric signature see the icu-folia split', () => {
+    it('keys a baked split, and keeps it apart from a saved split of the same shape', () => {
+        const auto = line('故事的结局', { autoWordSegments: ['故事的', '结局'] });
+        const saved = line('故事的结局', { wordSegments: ['故事的', '结局'] });
+        expect(getWordSegmentationKey(line('故事的结局'))).toBe('');
+        expect(getWordSegmentationKey(auto)).not.toBe('');
+        expect(getWordSegmentationKey(auto)).not.toBe(getWordSegmentationKey(saved));
+    });
+
+    it('changes the lyric signature when the split is baked onto lyrics already on screen', () => {
+        const plain = [line('故事的结局'), line('你好')];
+        const baked = plain.map(source => ({ ...source, autoWordSegments: segmentIcuFolia(source.fullText)! }));
+        expect(getLyricsSignature(baked)).not.toBe(getLyricsSignature(plain));
+    });
+});
+
+describe('applyAutoWordSegmentation', () => {
+    const lyrics = (): LyricData => ({ lines: [line('故事的结局'), line(''), line('Hello')] });
+
+    it('bakes the split onto every line with text', () => {
+        const baked = applyAutoWordSegmentation(lyrics())!;
+        expect(baked.lines[0].autoWordSegments).toEqual(segmentIcuFolia('故事的结局'));
+        expect(baked.lines[1].autoWordSegments).toBeUndefined();
+        expect(baked.lines[2].autoWordSegments).toEqual(['Hello']);
+    });
+
+    it('returns the same object when applied again, so a late re-bake replaces nothing', () => {
+        const baked = applyAutoWordSegmentation(lyrics());
+        expect(applyAutoWordSegmentation(baked)).toBe(baked);
+    });
+
+    it('keeps the user’s saved split on the line next to the baked one', () => {
+        const source: LyricData = { lines: [line('故事的结局', { wordSegments: ['故事', '的结局'] })] };
+        const baked = applyAutoWordSegmentation(source)!;
+        expect(baked.lines[0].wordSegments).toEqual(['故事', '的结局']);
+        expect(segmentLyricWords(baked.lines[0]).map(part => part.segment)).toEqual(['故事', '的结局']);
+    });
+
+    it('passes null through', () => {
+        expect(applyAutoWordSegmentation(null)).toBeNull();
+    });
+});
+
+describe('before the engines load', () => {
+    it('leaves lyrics untouched and has no live split, then catches up once loaded', async () => {
+        resetIcuFoliaForTests();
+        expect(isIcuFoliaReady()).toBe(false);
+        const source: LyricData = { lines: [line('故事的结局')] };
+        expect(applyAutoWordSegmentation(source)).toBe(source);
+        expect(segmentIcuFolia('故事的结局')).toBeNull();
+
+        expect(await loadIcuFolia()).toBe(true);
+        expect(applyAutoWordSegmentation(source)).not.toBe(source);
+    });
+
+    it('reports failure and stays on ICU when the engines cannot load', async () => {
+        resetIcuFoliaForTests();
+        const warn = console.warn;
+        console.warn = () => {};
+        try {
+            expect(await loadIcuFolia(() => Promise.reject(new Error('offline')))).toBe(false);
+        } finally {
+            console.warn = warn;
+        }
+        expect(isIcuFoliaReady()).toBe(false);
+        resetIcuFoliaForTests();
+        expect(await loadIcuFolia()).toBe(true);
+    });
+});
+
+describe('consumers of the baked split', () => {
+    /** Parser words the way karaoke lyrics time them: one per character, spaces as their own word. */

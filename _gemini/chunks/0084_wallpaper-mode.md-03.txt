@@ -1,0 +1,39 @@
+- **透明背景 × 壁纸模式**：透明窗口（`WS_EX_LAYERED`）只有在 raised（Win11 24H2+）桌面能活过 `SetParent` 持续呈现；classic（Win10/早期 Win11）下重挂即黑屏。主进程持久化 `attached.mode`（`wallpaper_windows_attach_mode`，classic 为默认）：classic 下壁纸窗口一律按不透明构建、`setMainWindowTransparentMode(true)` 直接拒绝（`wallpaper-transparent-refused` 事件 + 渲染端 toast）。
+- **退出清理**：`before-quit` 与窗口重建路径对 helper 走 `detach()` 而非 `killHelper()`——挂载状态下销毁窗口会在桌面残留最后一帧。helper detach 时 `InvalidateRect` WorkerW 兜底，最后一步 `refresh_desktop_wallpaper` 重刷壁纸：classic 的 0x052C WorkerW 层在窗口离开后不再绘制壁纸、只剩灰色空表面，必须显式触发 Explorer 重绘（个别 MSIX 环境可能让 Explorer 重建层级，此时已无挂载窗口、重建无害，故放清理顺序最后）。退出壁纸模式路径等 helper 的 `detached` 事件（500ms 兜底超时）再销毁旧 hwnd。降级闩锁等无优雅 detach 可走的路径由主进程 best-effort spawn 一次性 `refresh` 子命令兜底。
+- 鼠标注入（`electron/windowsWallpaperMouse.cjs`）：helper 坐标是物理屏幕像素，主进程先用 `screen.screenToDipPoint` 转成 Chromium 的 DIP 空间再减窗口内容原点——两端都出自 Chromium 自己的映射，混合 DPI 下不再依赖「helper 虚拟化空间 == Electron DIP 空间」这个在异缩放多屏下不成立的假设。move/wheel 越界丢弃；mousedown 同样越界丢弃（壁纸只覆盖一块屏，点其它屏的桌面不该注入点击），mouseup 一律放行以免按住态卡死；clickCount 由主进程按 DIP 合成；拖拽期间为 move 附加 `leftbuttondown` modifier；滚轮 ~100px/notch，垂直轴直传。DPI：壁纸窗口必须 `thickFrame:false`（WS_THICKFRAME 会把客户区内缩一个边框宽）；helper 进程级 PMv2（`main.rs`），`reassert_geometry` 另有一次线程级重申。
+
+### 4. 渲染端 / 构建
+
+- 设置卡片 Linux/Windows 同样式（单开关）；命令面板 `desktop-toggle-wallpaper-mode`（platform `'win'`）；三语文案。
+- `npm run build:wallpaper-helper` → `build/folia-wallpaper-helper.exe`（非 Windows no-op）；electron-builder `win.extraResources` 单独打包；CI windows-latest 装 Rust + cargo 缓存。
+- 前端构建必须在 `ELECTRON=true` 下运行（base 变 `./`），否则 file:// 加载 404。
+
+### 5. 已知局限
+
+1. 键盘/IME、右/中/侧键不转发。
+2. z 序只能「最后调整者在上」，与 WE 的竞争靠低频守卫兜底。
+3. 只创建一块壁纸窗口：壁纸只铺在目标屏上，其它显示器保持系统壁纸，点它们的桌面不转发给 Folia（属预期）。
+4. 目标屏只在**进入壁纸模式时**确定（壁纸窗口 `movable:false`，不可拖动，也没有运行时迁移入口）：要换屏需先退出壁纸模式、把窗口拖到目标屏再重新开启。设置卡有一行文案说明该行为。
+5. 目标屏判定依赖 Electron 的显示器几何，落地依赖 helper 选中该屏的 WorkerW 宿主；宿主匹配失败时回退到「唯一的 WorkerW + 窗口所在屏」，多屏异缩放布局下可能落到相邻屏（壁纸与窗口实际所在屏一致，属可接受偏差）。
+6. 安全桌面/RDP 会话切换期间壁纸不可见属预期。
+
+### 6. 参考来源
+
+- **Seelen UI**（AGPL-3.0）@`b4708a1c1f`：attach 双探测、0x052C 陷阱修复、样式规范化。
+- **Lively Wallpaper**（GPL-3.0）@`c1036feb`：前台过滤、输入转发行为基准、TaskbarCreated+PID 恢复。
+- **electron-as-wallpaper**（MIT）@`4d76f1bf`：Raw Input Rust 骨架（已裁剪键盘/中侧键；滚轮转发为 Folia 自研补充）。
+
+## 三、Linux 壁纸模式
+
+- **显示层**：Wayland 经 `windowtolayer` 进程把 Electron 窗口放到 `wlr-layer-shell` bottom 层；X11 用 `_NET_WM_WINDOW_TYPE_DESKTOP` 桌面窗口覆盖主显示器。Folia 本身只负责渲染内容与处理设置；两套共享壁纸模式设置，窗口创建/尺寸/交互限制各自适配。
+- **启动与切换**：启动先读壁纸模式与会话类型再决定是否起包装进程；跳板进程只在包装进程成功创建后才退出。包装缺失或启动失败时清除壁纸模式、以普通窗口启动。运行中切换写入持久化配置、短暂合并连续操作，等渲染端返回播放快照后 relaunch（环境标记 + 清理一次性 Wayland socket 与包装标记）；快照以短 TTL 临时持久化，重启后恢复歌曲、队列、进度与播放状态。
+- **故障恢复**（`electron/wallpaperWatchdog.cjs`）：包装状态下监视父进程存活，同时处理窗口创建失败与 renderer 崩溃；以固定父进程身份 + 存在性检查识别包装退出，恢复幂等、避免多故障事件重复拉起。连续启动失败达阈值自动关闭壁纸模式；正常启动或稳定运行后清计数。Wayland 进程模型：跳板 spawn `windowtolayer`（wtl），wtl 再 spawn 真正的包装 Folia（`WAYLAND_SOCKET=<fd>`）；包装子进程的父进程是 wtl，wtl 一死 socketpair EOF、Chromium 通常毫秒级崩溃、watchdog 来不及响应——watchdog 的价值在于 wtl 非致命退出时的恢复与崩溃循环 breaker。计数键 `wallpaper_wrapped_crash_count`。
+- **X11 特殊处理**：桌面窗口取主显示器完整 bounds 且在首次映射前完成尺寸设置（防显示缩放导致的工作区裁剪）；不参与普通窗口尺寸记忆（防止退出壁纸模式后把全屏桌面尺寸带回普通窗口）；无背景合成层、透明区域显示为黑；不用 watchdog，异常靠下次启动自愈。
+- **打包**：`windowtolayer` 用固定上游提交 + 仓库补丁构建（`packaging/linux/build-windowtolayer.mjs` + `packaging/linux/patches/`），补丁无法应用直接失败；产物及许可证随 Linux 包放 `resources`。联调：`npm run build:windowtolayer` → `build/windowtolayer`（或 `npm run dev:electron:wallpaper`，`dev:electron*` 注入 `FOLIA_WINDOWTOLAYER_PATH=build/windowtolayer`）；二进制缺失时开关自动回退关闭。
+
+## 四、macOS 壁纸模式
+
+> 无边框 Electron 主窗口原地沉到「Finder 图标层之下、系统壁纸之上」，视觉上充当壁纸；桌面图标保持可见。交互通过 **listen-only CGEventTap 全局鼠标监听 + 桌面点过滤 + `webContents.sendInputEvent` 注入** 实现。不新建 helper 子进程、不 relaunch（与 Windows/Linux 的既有路径并列，互不干扰）；通常不重建窗口，仅当窗口曾被 Electron `setAlwaysOnTop` 碰过（见 §2 开关路径「开」）时，进入前重建一次。
+
+### 1. 依赖与模块
+

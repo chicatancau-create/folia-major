@@ -1,0 +1,84 @@
+import { LocalSong, LyricData, LocalLibrarySnapshot, LocalLibrarySnapshotFile, LocalLibrarySnapshotNode, type SongResult } from '../types';
+import { saveLocalSong, saveLocalSongs, deleteLocalSong as dbDeleteLocalSong, deleteLocalSongs as dbDeleteLocalSongs, saveDirHandles, getDirHandles, deleteDirHandle, getLocalSongs, getLocalLibrarySnapshot, saveLocalLibrarySnapshot, deleteLocalLibrarySnapshot } from './db';
+import { getLocalPlaylists, saveLocalPlaylists } from './localPlaylistService';
+import { parseEmbeddedMetadataAsync, type EmbeddedMetadataResult } from '../utils/localMetadataWorkerClient';
+import { autoMatchBestLyric } from '../utils/lyrics/autoMatchBestLyric';
+import { normalizeLyricMatchText } from '../utils/lyrics/matchScore';
+import { createSafeObjectUrl } from '../utils/blobGuards';
+import { repairFlacMetadata } from '../utils/flacMetadataRepair';
+import { resolveExplicitFileTimedLyricFormat, type ExplicitFileTimedLyricFormat } from '../utils/lyrics/formatDetection';
+import { applyMatchedMetadata } from './localLibraryCatalogService';
+import { buildLyricSearchQuery } from '../utils/lyrics/searchQuery';
+import { buildLocalSongLyricMatchContext, shouldRefreshLocalSongLyricsFromMetadata } from '../utils/lyrics/localSongMatchContext';
+import { buildImportedMetadataSnapshot } from '../utils/localSongMetadata';
+import { getLocalLibraryCatalogSnapshot } from './localLibraryEntityRepository';
+import { resolveLocalSongMetadata } from './playbackAdapters';
+import { removeCachedCover } from './coverCache';
+import { getOnlineMusicProvider } from './onlineMusic/providerRegistry';
+import { getProviderSongMetadata } from './onlineMusic/songMetadata';
+import { normalizeLyricMatchMetadataCandidate } from './onlineMetadataSearchService';
+import {
+    prepareLocalCoverBlob,
+    stageLocalCoverAsset,
+    type PreparedLocalCoverBlob,
+} from './localCoverAssetService';
+import { hasLocalCoverBinary } from './localCoverBinaryStore';
+import { hasLocalSongCover } from '../utils/localSongCover';
+import { createFoliaIgnoreMatcher, isIgnoredByFoliaMatchers, type FoliaIgnoreMatcher } from '../utils/foliaIgnore';
+import { getLocalLibraryAvailability } from './localLibraryAvailability';
+import { useLyricSettingsStore } from '../stores/useLyricSettingsStore';
+import { getLocalLyricFilePriority, isSameLocalLyricFormatOrder, normalizeLocalLyricFormatOrder, type LocalLyricFileFormat } from '../utils/lyrics/localLyricFormatOrder';
+import { readLyricFile } from '../utils/lyrics/lyricFileDecoding';
+import { isLocalFolderIgnored, normalizeLocalFolderPath, runLocalFolderMutation, setLocalFolderIgnored } from './localLibraryFolderIgnore';
+
+
+type EmbeddedMetadata = EmbeddedMetadataResult;
+
+export const EMBEDDED_METADATA_VERSION = 7;
+
+interface ImportPreparationMetrics {
+    getFileMs: number;
+    lyricReadMs: number;
+    coverReadMs: number;
+    parseMetadataMs: number;
+    durationFallbackMs: number;
+    usedDurationFallback: boolean;
+}
+
+interface FileEntryForImport {
+    handle: FileSystemFileHandle;
+    file: File;
+    folderName: string;
+    relativePath: string;
+    // A sidecar lyric file of this track was added or modified on disk since the last scan.
+    sidecarLyricFilesChanged?: boolean;
+}
+
+interface LocalLyricFileCandidate {
+    file: File;
+    format?: ExplicitFileTimedLyricFormat;
+}
+
+interface SnapshotTraversalResult {
+    tree: LocalLibrarySnapshotNode;
+    relevantFileCount: number;
+    filesByPath: Map<string, SnapshotTraversalFile>;
+}
+
+interface SnapshotTraversalFile {
+    handle: FileSystemFileHandle;
+    file: File;
+}
+
+interface ImportDiffPlan {
+    changedEntries: FileEntryForImport[];
+    reusedSongs: LocalSong[];
+    removedSongs: LocalSong[];
+    totalAudioFiles: number;
+    relevantFileCount: number;
+    lrcMap: Map<string, LocalLyricFileCandidate>;
+    tlrcMap: Map<string, File>;
+    coverMap: Map<string, File>;
+    snapshot: LocalLibrarySnapshot;
+}
+

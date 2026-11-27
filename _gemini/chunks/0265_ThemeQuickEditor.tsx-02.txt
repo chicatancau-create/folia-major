@@ -1,0 +1,121 @@
+    };
+
+    useEffect(() => {
+        setDraftTheme(normalizedInitialTheme);
+        setThemeNames({
+            light: normalizedInitialTheme.light.name || '',
+            dark: normalizedInitialTheme.dark.name || '',
+        });
+        setMode(isDaylight ? 'light' : 'dark');
+        setActiveKey('accentColor');
+    }, [isDaylight, normalizedInitialTheme]);
+
+    useEffect(() => {
+        let cancelled = false;
+        if (!coverUrl) {
+            setCoverColors([]);
+            return undefined;
+        }
+
+        extractColors(coverUrl, 8)
+            .then(colors => {
+                if (!cancelled) {
+                    setCoverColors(colors);
+                }
+            })
+            .catch(() => {
+                if (!cancelled) {
+                    setCoverColors([]);
+                }
+            });
+
+        return () => {
+            cancelled = true;
+        };
+    }, [coverUrl]);
+
+    // 组件内调色板产生的必定是合法 Hex，直接跳过 sanitizeDualTheme 以节约性能
+    const activeTheme = draftTheme[mode];
+    const activeColor = activeTheme[activeKey];
+    const recommendedColors = useMemo(
+        () => buildRecommendedColors(normalizedInitialTheme, coverColors),
+        [coverColors, normalizedInitialTheme],
+    );
+
+    const throttleTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+    const latestColorRef = useRef<string>(activeColor);
+
+    const updateColorThrottled = (color: string) => {
+        latestColorRef.current = color;
+        if (!throttleTimeoutRef.current) {
+            throttleTimeoutRef.current = setTimeout(() => {
+                throttleTimeoutRef.current = null;
+                setDraftTheme(previous => ({
+                    ...previous,
+                    [mode]: {
+                        ...previous[mode],
+                        [activeKey]: latestColorRef.current,
+                    },
+                }));
+            }, 33); // ~30fps 刷新率
+        }
+    };
+
+    // 当用户直接点击推荐颜色等需要立即响应时，清除节流并直接更新
+    const updateColorInstant = (color: string) => {
+        if (throttleTimeoutRef.current) {
+            clearTimeout(throttleTimeoutRef.current);
+            throttleTimeoutRef.current = null;
+        }
+        setDraftTheme(previous => ({
+            ...previous,
+            [mode]: {
+                ...previous[mode],
+                [activeKey]: color,
+            },
+        }));
+    };
+
+    // Flushes any pending color-picker update and returns a safe, named dual theme for saving or copying.
+    const buildFinalTheme = () => {
+        const finalLightName = themeNames.light.trim();
+        const finalDarkName = themeNames.dark.trim();
+        const updatedDraft = {
+            ...draftTheme,
+            light: { ...draftTheme.light, name: finalLightName },
+            dark: { ...draftTheme.dark, name: finalDarkName },
+        };
+
+        if (throttleTimeoutRef.current) {
+            clearTimeout(throttleTimeoutRef.current);
+            throttleTimeoutRef.current = null;
+            updatedDraft[mode] = {
+                ...updatedDraft[mode],
+                [activeKey]: latestColorRef.current,
+            };
+        }
+
+        return sanitizeDualTheme(updatedDraft, normalizedInitialTheme);
+    };
+
+    const handleSave = () => {
+        if (!isNameValid) return;
+        onSave(buildFinalTheme());
+    };
+
+    const handleCopyThemeJson = async () => {
+        try {
+            await navigator.clipboard.writeText(JSON.stringify(buildFinalTheme(), null, 2));
+            setIsJsonCopied(true);
+            window.setTimeout(() => setIsJsonCopied(false), 2000);
+        } catch (error) {
+            console.error('Failed to copy theme JSON:', error);
+        }
+    };
+
+    const handleCopyPrompt = async () => {
+        try {
+            const finalPrompt = THEME_GENERATION_PROMPT_PREFIX + '\n\n' + buildThemeSourcePrompt(promptSourceText || '', isPureMusic, songTitle);
+            await navigator.clipboard.writeText(finalPrompt);
+            setIsCopied(true);
+            setTimeout(() => setIsCopied(false), 2000);

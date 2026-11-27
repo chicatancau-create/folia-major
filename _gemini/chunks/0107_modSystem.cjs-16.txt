@@ -1,0 +1,67 @@
+    // or broken mods disappear from the protocol on the next loadAll pass.
+    const resolveModDirectory = (modId) => {
+        const runtime = mods.get(modId);
+        return runtime && runtime.status === 'loaded' && runtime.dirPath ? runtime.dirPath : null;
+    };
+    attachModProtocolHandler(protocol, resolveModDirectory, (token) => pickedFiles.get(token) ?? null);
+
+    pruneStagingDirectory();
+
+    const registerIpc = () => {
+        const handle = (channel, handler) => {
+            try {
+                ipcMain.removeHandler(channel);
+            } catch {
+                // First registration has nothing to remove.
+            }
+            ipcMain.handle(channel, async (event, ...args) => {
+                try {
+                    return await handler(event, ...args);
+                } catch (error) {
+                    return { ok: false, error: serializeError(error) };
+                }
+            });
+        };
+
+        handle(IPC.list, () => ({ mods: listMods(), ffmpeg: ffmpegStatus, directories: getModsDirectories() }));
+        handle(IPC.setEnabled, (_event, modId, enabled) => setModEnabled(modId, enabled));
+        handle(IPC.reload, () => ({ mods: loadAll() }));
+        handle(IPC.exportCancel, () => ({ ok: exportService.cancelActiveExport() }));
+        handle(IPC.rpc, (_event, modId, name, args) => invokeModRpc(modId, name, args));
+        handle(IPC.storage, (_event, modId, operation, key, value) => invokeModStorage(modId, operation, key, value));
+        handle(IPC.netFetch, (_event, modId, url, init) => invokeModNetFetch(modId, url, init));
+        handle(IPC.pickFile, (_event, modId, accept, persist) => invokeModPickFile(modId, accept, persist));
+        handle(IPC.restoreFile, (_event, modId, grantId) => invokeModRestoreFile(modId, grantId));
+        handle(IPC.releaseFile, (_event, modId, grantId) => invokeModReleaseFile(modId, grantId));
+        handle(IPC.pushRuntimeSnapshot, (_event, snapshot) => {
+            if (snapshot && typeof snapshot === 'object') {
+                runtimeSnapshot = snapshot;
+            }
+            return { ok: true };
+        });
+        handle(IPC.ffmpegStatus, async () => ({ ffmpeg: await probeFfmpeg() }));
+        handle(IPC.openDirectory, () => openModsDirectory());
+        handle(IPC.installZip, (_event, zipPath) => installModFromZip(zipPath));
+    };
+
+    const dispose = () => {
+        exportService.cancelActiveExport();
+        // Mods get their deactivate pass on the way out too, so anything they
+        // hold (timers, handles, child processes) is released before quit.
+        unloadAll();
+        mods.clear();
+    };
+
+    return {
+        loadAll,
+        listMods,
+        listClientDescriptors,
+        setModEnabled,
+        probeFfmpeg,
+        registerIpc,
+        dispose,
+        IPC,
+    };
+};
+
+module.exports = { createModSystem, INSTALL_LIMITS, IPC };

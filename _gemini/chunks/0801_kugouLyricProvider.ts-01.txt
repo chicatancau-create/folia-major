@@ -1,0 +1,125 @@
+// src/utils/lyrics/providers/kugouLyricProvider.ts
+
+/**
+ * Kugou lyrics provider module.
+ * Provides search and download/decryption capabilities for Kugou lyrics.
+ */
+
+import md5 from 'blueimp-md5';
+import { SongResult } from '../../../types';
+import { parseLyricsByFormat } from '../parserCore';
+import { detectNonTtmlTimedLyricFormat } from '../formatDetection';
+import { krcDecrypt } from './krcDecrypt';
+import { applyDetectedChorusEffects, applyNeteaseChorusByTime } from '../chorusEffects';
+import type { NeteaseChorusRange } from '../chorusEffects';
+import { buildKugouLyricSearchQuery } from '../searchQuery';
+
+const isElectron = typeof window !== 'undefined' && (window as any).electron;
+type KugouLyricFormat = 'lrc' | 'enhanced-lrc' | 'vtt' | 'krc';
+
+function hasKrcHeader(bytes: Uint8Array): boolean {
+  return bytes.length >= 4 && bytes[0] === 107 && bytes[1] === 114 && bytes[2] === 99 && bytes[3] === 49;
+}
+
+function decodeUtf8(bytes: Uint8Array): string {
+  return new TextDecoder('utf-8').decode(bytes).replace(/^\uFEFF/, '');
+}
+
+function looksLikeTimedLyric(text: string): boolean {
+  return /\[\d{1,2}:\d{2}(?:[.:]\d{1,3})?\]/.test(text)
+    || /<\d{1,2}:\d{2}(?:[.:]\d{1,3})?>/.test(text)
+    || text.trimStart().startsWith('WEBVTT');
+}
+
+// Decodes Kugou download responses that may be encrypted KRC or plain timed lyric text.
+export async function decodeKugouDownloadedLyric(
+  bytes: Uint8Array,
+  contentType: unknown
+): Promise<{ lyricText: string; format: KugouLyricFormat; }> {
+  const isPlainTextContent = String(contentType) === '2';
+
+  if (isPlainTextContent || !hasKrcHeader(bytes)) {
+    const lyricText = decodeUtf8(bytes);
+    return {
+      lyricText,
+      format: detectNonTtmlTimedLyricFormat(lyricText),
+    };
+  }
+
+  try {
+    return {
+      lyricText: await krcDecrypt(bytes),
+      format: 'krc',
+    };
+  } catch (error) {
+    const fallbackText = decodeUtf8(bytes);
+    if (looksLikeTimedLyric(fallbackText)) {
+      console.warn('[Kugou] KRC decrypt failed; using plain lyric fallback:', error);
+      return {
+        lyricText: fallbackText,
+        format: detectNonTtmlTimedLyricFormat(fallbackText),
+      };
+    }
+    throw error;
+  }
+}
+
+/**
+ * Calculates parameters signature.
+ */
+function signParams(params: Record<string, any>): string {
+  const sortedKeys = Object.keys(params).sort();
+  let str = 'LnT6xpN3khm36zse0QzvmgTZ3waWdRSA';
+  for (const key of sortedKeys) {
+    str += `${key}=${params[key]}`;
+  }
+  str += 'LnT6xpN3khm36zse0QzvmgTZ3waWdRSA';
+  return md5(str);
+}
+
+/**
+ * Sends a request to Kugou API via proxy or directly.
+ */
+async function requestKugou(url: string, params: Record<string, any>, module: string, headers: Record<string, string> = {}): Promise<any> {
+  const clientTimeMs = Date.now();
+  const clientTimeSec = Math.floor(clientTimeMs / 1000);
+  const mid = md5(String(clientTimeMs));
+
+  const finalParams: Record<string, any> = {
+    ...params,
+  };
+
+  if (module !== 'Lyric') {
+    finalParams.userid = '0';
+    finalParams.appid = '3116';
+    finalParams.token = '';
+    finalParams.clienttime = clientTimeSec;
+    finalParams.iscorrection = '1';
+    finalParams.uuid = '-';
+    finalParams.mid = mid;
+    finalParams.dfid = '-';
+    finalParams.clientver = '11070';
+    finalParams.platform = 'AndroidFilter';
+  } else {
+    finalParams.appid = '3116';
+    finalParams.clientver = '11070';
+  }
+
+  // Calculate signature
+  const signature = signParams(finalParams);
+  finalParams.signature = signature;
+
+  const urlObj = new URL(url);
+  Object.keys(finalParams).forEach(key => {
+    urlObj.searchParams.set(key, String(finalParams[key]));
+  });
+
+  const finalUrl = urlObj.toString();
+  const requestUrl = isElectron ? finalUrl : `/api/lyric-proxy?url=${encodeURIComponent(finalUrl)}`;
+
+  const finalHeaders = {
+    'User-Agent': `Android14-1070-11070-201-0-${module}-wifi`,
+    'Connection': 'Keep-Alive',
+    'Accept-Encoding': 'gzip, deflate',
+    'KG-Rec': '1',
+    'KG-RC': '1',

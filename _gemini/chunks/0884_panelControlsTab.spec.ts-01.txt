@@ -1,0 +1,85 @@
+import { expect, test } from '@playwright/test';
+import { APP_VERSION, GUIDE_VERSION_STORAGE_KEY, waitForAppMounted } from '../helpers/appState';
+
+// test/ui/panelControlsTab.spec.ts
+// 覆盖播放面板控制页的模式取景器：箭头步进、完整列表入口，以及步进经过商籁时不再被拦截。
+
+const readVisualizerMode = (page: import('@playwright/test').Page) => page.evaluate(async () => {
+    const storeModulePath = '/src/stores/useVisualizerSettingsStore.ts';
+    const { useVisualizerSettingsStore } = await import(storeModulePath);
+    return useVisualizerSettingsStore.getState().visualizerMode as string;
+});
+
+const openPlayerPage = async (page: import('@playwright/test').Page, bottomBarOffset = 32) => {
+    await page.addInitScript(({ version, guideKey, offset }: {
+        version: string;
+        guideKey: string;
+        offset: number;
+    }) => {
+        localStorage.clear();
+        localStorage.setItem('library_suite_prompt_seen', 'true');
+        localStorage.setItem('i18nextLng', 'zh-CN');
+        localStorage.setItem('open_player_on_launch', 'true');
+        localStorage.setItem('visualizer_mode', 'classic');
+        localStorage.setItem('static_mode', 'true');
+        localStorage.setItem('player_bottom_bar_offset', String(offset));
+        localStorage.setItem(guideKey, version);
+    }, {
+        version: APP_VERSION,
+        guideKey: GUIDE_VERSION_STORAGE_KEY,
+        offset: bottomBarOffset,
+    });
+    await page.route('**/__mock_netease__/**', async (route) => {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
+    });
+
+    await page.goto('/');
+    await waitForAppMounted(page);
+    await page.waitForTimeout(2000);
+};
+
+const openControlsTab = async (page: import('@playwright/test').Page) => {
+    await openPlayerPage(page);
+    await page.getByTestId('panel-toggle').locator('button').last().click();
+    await page.waitForTimeout(500);
+    await page.getByTitle('控制', { exact: true }).click();
+    await page.waitForTimeout(600);
+};
+
+const openOnlineLyricsTab = async (page: import('@playwright/test').Page) => {
+    await openPlayerPage(page);
+    await page.evaluate(async () => {
+        const i18nModulePath = '/src/i18n/config.ts';
+        const storeModulePath = '/src/stores/usePlaybackStore.ts';
+        const { default: i18n } = await import(i18nModulePath);
+        const { usePlaybackStore } = await import(storeModulePath);
+        await i18n.changeLanguage('en');
+        const song = {
+            id: 397,
+            name: 'Timeline Offset Fixture',
+            artists: [{ id: 10, name: 'Alpha' }],
+            album: { id: 20, name: 'Shared Album' },
+            durationMs: 180_000,
+            sourceRef: { kind: 'online', providerId: 'netease', mediaId: '397' },
+        };
+        usePlaybackStore.getState().setCurrentSong(song);
+        usePlaybackStore.getState().setPlayQueue([song]);
+    });
+
+    const panelToggleButton = page.getByTestId('panel-toggle').getByRole('button');
+    await expect(panelToggleButton).toBeVisible();
+    await panelToggleButton.click();
+    await page.getByTitle('Lyrics', { exact: true }).click();
+    await expect(page.getByRole('spinbutton', { name: 'Timeline Offset' })).toBeVisible();
+};
+
+const openQueueWithFixture = async (page: import('@playwright/test').Page) => {
+    await openPlayerPage(page);
+    const queue = [
+        { id: 1, name: 'Current', artists: [{ id: 10, name: 'Alpha' }], album: { id: 20, name: 'Shared Album' }, durationMs: 180_000 },
+        { id: 2, name: 'Same Artist', artists: [{ id: 10, name: 'Alpha' }], album: { id: 21, name: 'Other Album' }, durationMs: 180_000 },
+        { id: 3, name: 'Same Album', artists: [{ id: 11, name: 'Beta' }], album: { id: 20, name: 'Shared Album' }, durationMs: 180_000 },
+        { id: 4, name: 'Other', artists: [{ id: 12, name: 'Gamma' }], album: { id: 22, name: 'Third Album' }, durationMs: 180_000 },
+    ];
+    await page.evaluate(async (songs) => {
+        const dbModulePath = '/src/services/db.ts';

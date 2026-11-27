@@ -1,0 +1,87 @@
+import type { Locator, Page } from '@playwright/test';
+import { expect, test } from './fixtures';
+import type { ProbeCallKind } from '../../dev/probes/libraryBehavior/probeLog';
+import type { ArtistFixtureId } from '../../dev/probes/libraryBehavior/fixtureRules';
+import type { ProbeFault } from '../../dev/probes/libraryBehavior/fakeProviders';
+import {
+    ARTIST_ALBUM_PAGE_SIZE,
+    artistAlbumIds,
+    artistAlbumIdsMatching,
+    artistAlbumName,
+    isProbeUnavailable,
+    LOCAL_ALBUM_NAMES,
+    LOCAL_ARTIST_NAME,
+    localSongId,
+    NAVIDROME_ALBUM_TRACKS,
+    NAVIDROME_ARTIST_ALBUMS,
+    NAVIDROME_HOME_ARTISTS,
+    ONLINE_ARTISTS,
+    onlineArtistTarget,
+    onlinePlaybackKey,
+    onlineSongId,
+    PROBE_ALBUM,
+    PROBE_PROVIDER_A,
+    range,
+} from '../../dev/probes/libraryBehavior/fixtureRules';
+import '../../dev/probes/libraryBehavior/probeApi';
+
+// test/component/artistBehavior.spec.ts
+// 歌手页与它的嵌套入口的行为基线（P4.0 建立；P4.1 把歌手数据挪进宿主按 collectionKey 持有的 core 歌手资源，
+// 这批用例就是验收）。
+//
+// 用的是 libraryBehavior 探针页（同一个假宿主、假 provider、Navidrome 垫片、本地 fixture），驱动接口是
+// window.__libraryProbe 上的歌手页部分：openArtist / artist() / openArtistAlbum / openArtistPanel / reloadArtist /
+// artistSurface / runArtistSurface，以及故障、延迟、按住应答。artist() 读在场歌手页 surface（任何一套 suite）收到的
+// 歌手资源的快照与浏览会话里的筛选词（见 dev/probes/libraryBehavior/artistProbeView.ts），断言只用它给出的语义字段。
+//
+// P4.3 起 TUI 也实现了歌手页：与渲染形态无关的场景在 `for (const suite of SUITES)` 里对 grid / tui 各跑一遍
+// （点卡片 / 行上的链接、Enter 播放这类入口按 suite 换成各自的 DOM 或按键）；只属于网格的 DOM（卡片上的按钮、
+// 专辑侧栏与信息面板）标 [grid-only]，只属于 TUI 的按键标 [tui-only]；[switch] 是两套之间切换
+// （筛选与焦点保留、零新请求——歌手资源由宿主持有）。
+// P4.5 起「返回按钮 = 完成（清会话与每套 suite 的布局记录）、Escape / 浏览器后退 = 离开但保留」由宿主统一，两套都跑。
+// B8 起 bravais 也在参数化的列表里（[bravais]）：它的画面在常驻的 stage 里（surface 只是不可见的锚点），墙是虚拟化的
+// 无限拼贴，所以热门歌曲经列表面板定位、聚焦卡上的按钮与链接操作；「加入热门歌曲」的条数提示显示在缝底（不走 toast）。
+// P4.0 记下的三个缺陷（Navidrome 晚到写回、本地 catalog 未就绪闪空态、加载失败无错误态）P4.1 已转正。
+//
+// 资源复用（P4.1）：离开的在线 / Navidrome 歌手留在一个有界的 LRU 里，详情已到、没有失败就直接复用——
+// 从专辑返回歌手页不重新请求详情与热门歌曲，被暂停的专辑分页从停下的 offset 续上；首屏没加载完就离开的
+// 不复用（重开时从头加载）。
+//
+// 探针页开着 StrictMode：同一个请求理论上可能出现多次，分页断言看「去重后的 offset 序列」。
+
+const SUITES = ['grid', 'tui', 'bravais'] as const;
+type Suite = typeof SUITES[number];
+
+const main = ONLINE_ARTISTS['artist-main'];
+const guest = ONLINE_ARTISTS['artist-guest'];
+const mainTarget = onlineArtistTarget(main);
+/** 以根层打开的在线歌手页的浏览会话键（= 导航栈那一层的 collectionKey）。 */
+const mainSessionKey = `online:${main.providerId}:artist:${main.artistId}`;
+const guestTarget = onlineArtistTarget(guest);
+
+const topKeys = (rule: typeof main, playableOnly = false) => rule.topSongIndexes
+    .filter(index => !playableOnly || !isProbeUnavailable(index))
+    .map(index => onlinePlaybackKey(rule.providerId, onlineSongId(rule.topSongPrefix, index)));
+const naviKey = (songId: string) => `navidrome:${songId}`;
+const naviTopKeys = (artistId: string) => NAVIDROME_ARTIST_ALBUMS[artistId]
+    .slice(0, 5)
+    .flatMap(albumId => NAVIDROME_ALBUM_TRACKS[albumId])
+    .slice(0, 10)
+    .map(naviKey);
+const localKey = (index: number) => `local:${localSongId(index)}`;
+
+const mountProbe = async (mount: (id: string) => Promise<unknown>, page: Page, suite: Suite = 'grid') => {
+    await mount('libraryBehavior');
+    await expect.poll(() => page.evaluate(() => window.__libraryProbe?.ready() ?? false)).toBe(true);
+    if (suite !== 'grid') {
+        await page.evaluate(id => window.__libraryProbe!.setSuite(id), suite);
+    }
+};
+
+const openArtist = async (page: Page, id: ArtistFixtureId) => {
+    expect(await page.evaluate(fixtureId => window.__libraryProbe!.openArtist(fixtureId), id)).toBe(true);
+};
+const artist = (page: Page) => page.evaluate(() => window.__libraryProbe!.artist());
+const back = (page: Page) => page.evaluate(() => window.__libraryProbe!.back());
+const stack = (page: Page) => page.evaluate(() => window.__libraryProbe!.stack());
+const topDescriptor = async (page: Page) => (await page.evaluate(() => window.__libraryProbe!.stackDescriptors())).at(-1);

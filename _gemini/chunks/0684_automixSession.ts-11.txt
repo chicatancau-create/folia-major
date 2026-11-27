@@ -1,0 +1,65 @@
+        phase = 'idle';
+        plan = null;
+        plannedNextKey = null;
+        plannedFromKey = null;
+        plannedFrom = null;
+        plannedTo = null;
+        ports.onTailSrcChange(null, { harvest: options.harvest ?? true });
+        // Last, and unconditional: this is the only settle, so it is the only place that
+        // can tell the screen a blend is over when the blend was cut short rather than
+        // finished. A cue with a length is not enough on its own - a skipped track would
+        // leave the animation running against a song nobody is transitioning out of.
+        announceTransition(null);
+    };
+
+    /**
+     * Plans the change and, only if the answer is a blend, starts the next track early.
+     *
+     * Doing nothing is the other half of the feature: for a clean cut we let the track end on its
+     * own, so the queue advances exactly as it does today and the listener hears no difference.
+     */
+    const requestTransition = (request: AutomixTransitionRequest): TransitionPlan | null => {
+        if (phase !== 'idle') return null;
+
+        // The deck still playing is the one whose tempo sets the length: at this point it is the
+        // active one, and the only track with any audio behind it to measure.
+        const outgoingTempo = ports.getChain(activeDeck)?.analyser.tempo() ?? null;
+        // Where the outgoing track actually stops singing, if its tail has been separated by now.
+        //
+        // Read through `request.fromKey` for the same reason the gesture does: it is the identity the
+        // session PINS, and the ref tracking "the current song" is already the incoming track by the time
+        // anything downstream runs. Asked here rather than inside the planner because transitionStrategy
+        // importing stems would close a real cycle - see the note in stems.ts.
+        //
+        // Absent on the web build, and on the first transition after a cold start when the model has not
+        // finished. Both fall back to the lyric file, which every build before this used unconditionally.
+        const outgoingStems = ports.getStems?.(request.fromKey, 'tail') ?? null;
+        // The incoming track's head stems, by the key pinned at arm.
+        const incomingStems = ports.getStems?.(request.nextKey, 'head') ?? null;
+        // An extent each, and only when BOTH ends have one - the `&&` is the point rather than a tidiness.
+        // `scheduleStemGesture` refuses unless it has the pair, so a plan that lifted the vocal ceiling on
+        // the strength of one window would hand a master crossfade a length only the gesture could carry.
+        // "May this blend be long" and "will the gesture run" have to be answered off the same evidence, in
+        // one place, or they are two facts again.
+        const extent = (stems: TrackStems | null) => (
+            outgoingStems && incomingStems && stems
+                ? { from: stems.from, to: stems.from + stems.duration }
+                : null
+        );
+        const outgoing: TransitionTrack = {
+            ...request.from,
+            separated: extent(outgoingStems),
+            ...(outgoingStems?.vocalEnd == null
+                ? {}
+                : { vocalEnd: outgoingStems.from + outgoingStems.vocalEnd }),
+        };
+        const nextPlan = planForMode(
+            request.settings,
+            outgoing,
+            { ...request.to, separated: extent(incomingStems) },
+            // The offline profile measured the whole file; the live tap only heard the last few
+            // seconds. Prefer the profile, fall back to the tap for anything never analysed.
+            request.from.profile?.bpm ?? outgoingTempo?.bpm ?? null,
+            // Where the track actually is. This function is not called on a schedule - it is
+            // called when nothing else is blocking it, and the previous blend blocks it for its
+            // whole length - so the first look at a track can land after its own handover point.

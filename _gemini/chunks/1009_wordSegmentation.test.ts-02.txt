@@ -1,0 +1,84 @@
+            fullText: "It's unbelievable",
+            wordSegments: ["It's ", 'unbelievable'],
+        });
+
+        expect(segments.map(part => part.segment)).toEqual(["It's", ' ', 'unbelievable']);
+        expect(segments.map(part => part.isWordLike)).toEqual([true, false, true]);
+        expect(segments.map(part => part.index)).toEqual([0, 4, 5]);
+    });
+
+    it('lifts leading whitespace out into a segment of its own', () => {
+        const segments = segmentLyricWords({
+            fullText: "It's unbelievable",
+            wordSegments: ["It's", ' unbelievable'],
+        });
+
+        expect(segments.map(part => part.segment)).toEqual(["It's", ' ', 'unbelievable']);
+        expect(segments.map(part => part.index)).toEqual([0, 4, 5]);
+    });
+
+    it('keeps whitespace inside a segment, which is the one thing Intl.Segmenter cannot express', () => {
+        const segments = segmentLyricWords({ fullText: 'New York City', wordSegments: ['New York', ' City'] });
+        expect(segments.map(part => part.segment)).toEqual(['New York', ' ', 'City']);
+    });
+
+    it('leaves a whitespace-only boundary alone', () => {
+        const segments = segmentLyricWords({ fullText: '把 你', wordSegments: ['把', ' ', '你'] });
+        expect(segments.map(part => part.segment)).toEqual(['把', ' ', '你']);
+    });
+
+    it('keeps offsets slicing the original text back out after the split', () => {
+        const fullText = '把回忆 拼好给你';
+        const segments = segmentLyricWords({ fullText, wordSegments: ['把', '回忆 ', '拼好', '给', '你'] });
+
+        expect(segments.map(part => part.segment).join('')).toBe(fullText);
+        segments.forEach(part => {
+            expect(fullText.slice(part.index, part.index + part.segment.length)).toBe(part.segment);
+        });
+    });
+});
+
+describe('getWordSegmentationKey', () => {
+    it('is empty for a line on the default split, so adding it to a key changes nothing', () => {
+        expect(getWordSegmentationKey({})).toBe('');
+        expect(getWordSegmentationKey({ wordSegments: undefined })).toBe('');
+    });
+
+    it('separates splits that differ only in where a boundary falls', () => {
+        expect(getWordSegmentationKey({ wordSegments: ['把', '回忆拼', '好'] }))
+            .not.toBe(getWordSegmentationKey({ wordSegments: ['把', '回忆', '拼好'] }));
+    });
+
+    it('is stable for the same split', () => {
+        expect(getWordSegmentationKey({ wordSegments: ['把', '回忆'] }))
+            .toBe(getWordSegmentationKey({ wordSegments: ['把', '回忆'] }));
+    });
+});
+
+describe('cjkSemanticLayout with a saved segmentation', () => {
+    it('groups parser words along the saved boundaries', () => {
+        const words = [word('我', 0, 1), word('想', 1, 2), word('要', 2, 3), word('说', 3, 4)];
+        const units = buildPostLyricLayoutUnits(
+            { fullText: '我想要说', words, wordSegments: ['我想', '要说'] },
+            { semantic: true, sticky: true },
+        );
+
+        expect(units.map(unit => unit.text)).toEqual(['我想', '要说']);
+        expect(units.every(unit => unit.isSemantic)).toBe(true);
+        // Semantic units keep their original words, so per-character timing survives.
+        expect(buildDisplayWordsFromLayoutUnits(units).map(item => item.text)).toEqual(['我', '想', '要', '说']);
+    });
+
+    it('applies a saved segmentation to Latin text, which the CJK gate would otherwise skip', () => {
+        const words = [word('New', 0, 1), word(' ', 1, 1), word('York', 1, 2)];
+        const units = buildPostLyricLayoutUnits(
+            { fullText: 'New York', words, wordSegments: ['New York'] },
+            { semantic: true, sticky: true },
+        );
+
+        expect(units.map(unit => unit.text)).toEqual(['New York']);
+    });
+
+    it('aligns a CJK line whose saved segmentation carries the line’s space inside a word', () => {
+        // The model attaches the space to 「回忆」. Parser words never contain whitespace, so before
+        // the edge split this failed to align and dropped the whole line to one unit per word -

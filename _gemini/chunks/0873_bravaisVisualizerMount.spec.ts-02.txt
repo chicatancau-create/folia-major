@@ -1,0 +1,72 @@
+    expect(await page.evaluate(() => [localStorage.getItem('library_wall_look'), localStorage.getItem('library_wall_seam_clear')])).toEqual([null, null]);
+});
+
+test('with only the info strip made solid, the default solid wall unmounts the visualizer', async ({ page }) => {
+    await bootHome(page, 'bravais', null);
+    await expect(page.locator('[data-library-stage="bravais"]')).toHaveAttribute('data-bravais-look', 'solid');
+    await expect.poll(() => visualizerMounted(page)).toBe(false);
+    await expect(surface(page).locator('canvas')).toHaveCount(0);
+});
+
+test('the solid bravais home unmounts the visualizer; see-through looks and the player bring it back, settings do not', async ({ page }) => {
+    await bootHome(page, 'bravais', 'solid');
+    await expect(page.locator('[data-library-stage="bravais"]')).toHaveAttribute('data-bravais-look', 'solid');
+    await expect.poll(() => visualizerMounted(page)).toBe(false);
+    await expect(surface(page).locator('canvas')).toHaveCount(0);
+
+    // 部分透明：窗里要看得到 visualizer，立即重挂。
+    await setWallLook(page, 'partial');
+    await expect(page.locator('[data-library-stage="bravais"]')).toHaveAttribute('data-bravais-look', 'partial');
+    await expect.poll(() => visualizerMounted(page)).toBe(true);
+
+    // 回到实色：首页完全显示且 stage 报遮挡后再卸载。
+    await setWallLook(page, 'solid');
+    await expect.poll(() => visualizerMounted(page)).toBe(false);
+
+    // 从实色首页去播放页：立即挂上。
+    await setView(page, 'player');
+    await expect.poll(() => visualizerMounted(page)).toBe(true);
+    await setView(page, 'home');
+    await expect(page.locator('[data-library-stage="bravais"]')).toHaveAttribute('data-bravais-look', 'solid');
+    await expect.poll(() => visualizerMounted(page)).toBe(false);
+
+    // 设置弹窗盖住首页：首页照常显示在遮罩下面，透出的是实色墙，visualizer 不重新挂上。
+    await page.evaluate(async () => {
+        const path = '/src/stores/useSettingsModalStore.ts';
+        const { useSettingsModalStore } = await import(path);
+        useSettingsModalStore.getState().openSettings('options');
+    });
+    await expect(page.locator('[data-ponder-page-scope="settings-page"]')).toBeVisible();
+    await expect(page.locator('[data-library-stage="bravais"]')).toBeVisible();
+    await page.waitForTimeout(600);
+    expect(await visualizerMounted(page)).toBe(false);
+    // 设置里换到部分透明：窗里要看得到 visualizer，设置开着也立即挂上。
+    await setWallLook(page, 'partial');
+    await expect.poll(() => visualizerMounted(page)).toBe(true);
+});
+
+test('the grid home keeps the visualizer mounted whatever the bravais look preference says', async ({ page }) => {
+    await bootHome(page, 'grid', 'solid');
+    await expect(page.getByRole('button', { name: 'Playlists', exact: true })).toBeVisible();
+    await expect(page.locator('[data-library-stage="bravais"]')).toHaveCount(0);
+    await page.waitForTimeout(600);
+    expect(await visualizerMounted(page)).toBe(true);
+});
+
+// 用户实测「首页点左上角返回回到黑屏」：那是没有歌时的空播放页（visualizer 照常挂上，只是没有可画的东西），不是挂载链路的问题。
+// 现在首页根层没有歌时不画这颗按钮；有歌时它回到播放页，实色档卸载过的 visualizer 立即重新挂上。
+test('the bravais back button at the home root only shows with a song and brings the visualizer back on the player', async ({ page }) => {
+    await bootHome(page, 'bravais', 'solid');
+    const stage = page.locator('[data-library-stage="bravais"]');
+    await expect(stage).toHaveAttribute('data-bravais-look', 'solid');
+    await expect(stage).not.toHaveAttribute('data-bravais-settling', /.*/, { timeout: 15_000 });
+    await expect.poll(() => visualizerMounted(page)).toBe(false);
+    const back = stage.locator('.lattice-back');
+    await expect(back).toHaveCount(0);
+
+    await page.evaluate(async () => {
+        const path = '/src/stores/usePlaybackStore.ts';
+        const { usePlaybackStore } = await import(/* @vite-ignore */ path);
+        const song = { id: 5001, name: 'Back Seed', artists: [{ id: 1, name: 'Seed Artist' }], album: { id: 1, name: 'Seed Album' }, durationMs: 180_000 };
+        usePlaybackStore.setState({ playQueue: [song], currentSong: song });
+    });

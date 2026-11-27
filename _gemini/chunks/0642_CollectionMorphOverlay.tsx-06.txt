@@ -1,0 +1,85 @@
+    //    mounts (the fly-in animates the inner motion.div), so once the wrapper
+    //    holds still for two polls the hero is sent to the card's box — the
+    //    frame lands exactly, with no visible wait;
+    // 2. the cover/title insets are only final after that inner animation
+    //    finishes, so the poll keeps refining and updates the landing once they
+    //    hold still — the springs absorb the small retarget instead of the
+    //    whole composite standing still for up to a second.
+    //
+    // No trustworthy card by the deadline → give up and fall back to the
+    // in-place shrink.
+    useEffect(() => {
+        if (stage !== 'exiting' || !exitPayload?.nested || !exitPayload.sourceKey) {
+            return;
+        }
+        // Only a detail-grid card (`item:`) can reappear inside the remounted
+        // grid; a home-slider handle has nothing to look for here.
+        if (!exitPayload.sourceKey.startsWith('item:')) {
+            return;
+        }
+        const startedAt = Date.now();
+        const deadline = startedAt + 1800;
+        let lastWrapperRect: CollectionMorphRect | null = null;
+        let lastCoverRect: CollectionMorphRect | null = null;
+        let landedAt: number | null = null;
+        nestedPollRef.current = setInterval(() => {
+            // 只在当前这一层网格里找：正在退出的那一页（例如歌手页）可能带着同一个
+            // item id，文档级查询会先命中它，落点就飞到一张正在消失的卡上。
+            const el = findMorphCard(exitPayload.sourceKey, 'active-grid');
+            const wrapRect = el ? rectOfElement(el) : null;
+            if (!el || !wrapRect || wrapRect.width < 1) {
+                if (Date.now() > deadline) {
+                    stopNestedPoll();
+                    setNestedGaveUp(true);
+                }
+                return;
+            }
+            const now = Date.now();
+            const coverEl = el.querySelector<HTMLImageElement>('img');
+            const coverRect = rectOfElement(coverEl);
+            const titleEl = el.querySelector<HTMLElement>('h3, [data-folia-card-title], [class*="font-bold"]');
+            const titleRect = rectOfElement(titleEl);
+            const wrapperSettled = isMorphTargetSettled(
+                lastWrapperRect && { key: 'wrapper', frame: lastWrapperRect, cover: lastWrapperRect, title: lastWrapperRect },
+                { key: 'wrapper', frame: wrapRect, cover: wrapRect, title: wrapRect },
+                HERO_STABLE_TOLERANCE_PX,
+            );
+            const coverSettled = coverRect && isMorphTargetSettled(
+                lastCoverRect && { key: 'cover', frame: lastCoverRect, cover: lastCoverRect, title: lastCoverRect },
+                { key: 'cover', frame: coverRect, cover: coverRect, title: coverRect },
+                HERO_STABLE_TOLERANCE_PX,
+            );
+            lastWrapperRect = wrapRect;
+            lastCoverRect = coverRect;
+
+            const geometry = (cover: CollectionMorphRect, title: CollectionMorphRect) => ({
+                frame: wrapRect,
+                cover,
+                coverUrl: coverEl?.getAttribute('src') ?? null,
+                title,
+                titleText: (titleEl?.textContent ?? '').trim(),
+            });
+
+            if (landedAt === null) {
+                if (!wrapperSettled) {
+                    return;
+                }
+                // 第一落点只用外框：此刻封面/标题可能还在屏外飞，量到的位置不能当落点。
+                landedAt = now;
+                setNestedLanding(geometry(wrapRect, wrapRect));
+                return;
+            }
+            // 细化：内层落定之后再更新一次封面与标题的位置。
+            if (coverSettled) {
+                stopNestedPoll();
+                setNestedLanding(geometry(coverRect ?? wrapRect, titleRect ?? wrapRect));
+                return;
+            }
+            if (now > landedAt + MORPH_NESTED_LANDING_DETAIL_MS) {
+                stopNestedPoll();
+            }
+        }, HERO_POLL_INTERVAL_MS);
+        return stopNestedPoll;
+    }, [stage, exitPayload, stopNestedPoll]);
+
+    // Leaving the detail view mid-forward-morph (back to home) without the host

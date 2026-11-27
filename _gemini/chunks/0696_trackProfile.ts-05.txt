@@ -1,0 +1,90 @@
+ * confidence is reported so a caller can decline rather than trust a coin flip.
+ */
+export const keyFromChroma = (chroma: readonly number[]): KeyEstimate => {
+    let best = { key: -1, major: true, score: -Infinity };
+    let runnerUp = -Infinity;
+
+    for (let rotation = 0; rotation < 12; rotation += 1) {
+        const rotated = chroma.map((_, index) => chroma[(index + rotation) % 12]);
+        for (const major of [true, false]) {
+            const score = correlate(rotated, major ? MAJOR_PROFILE : MINOR_PROFILE);
+            if (score > best.score) {
+                runnerUp = best.score;
+                best = { key: rotation, major, score };
+            } else if (score > runnerUp) {
+                runnerUp = score;
+            }
+        }
+    }
+
+    if (best.key < 0 || !Number.isFinite(best.score) || best.score <= 0) {
+        return { key: -1, major: true, confidence: 0 };
+    }
+    const margin = Number.isFinite(runnerUp) ? Math.max(0, best.score - runnerUp) : 0;
+    return {
+        key: best.key,
+        major: best.major,
+        // Both halves matter: a strong fit that a dozen other keys fit equally well says nothing.
+        confidence: Math.min(1, Math.max(0, best.score) * Math.min(1, margin / 0.15)),
+    };
+};
+
+/** Boxcar smoothing, off a prefix sum. The curve below is a ratio of noisy sums and holds no
+ *  threshold raw - a voice reads as a hundred frames straddling it rather than a run above it. */
+const smooth = (values: readonly number[], window: number): number[] => {
+    const half = Math.max(0, Math.floor(window / 2));
+    if (!half) return [...values];
+    const prefix = new Float64Array(values.length + 1);
+    for (let index = 0; index < values.length; index += 1) prefix[index + 1] = prefix[index] + values[index];
+    return values.map((_, index) => {
+        const from = Math.max(0, index - half);
+        const to = Math.min(values.length, index + half + 1);
+        return (prefix[to] - prefix[from]) / (to - from);
+    });
+};
+
+/**
+ * Where a voice first arrives, from a per-frame "how centred is this track right now" curve.
+ *
+ * The curve is a RATIO - centred energy against total energy in the vocal band - and that is the whole
+ * of why it works. Measuring centred energy on its own tracks the track's volume, so a loud
+ * instrumental section reads as more centred than a quiet sung one and the answer is whatever the
+ * arrangement is doing rather than where the voice is.
+ *
+ * Thresholded halfway up the track's own range for the same reason the silence floor is relative:
+ * mastering width varies more than the thing being measured. The sustain requirement separates a voice
+ * from the other things that sit in the middle of a mix - a snare, a stab - there for a frame or two
+ * and gone.
+ */
+const firstSustained = (centre: readonly number[], hopSec: number): number | null => {
+    if (!centre.length) return null;
+    const curve = smooth(centre, Math.round(VOCAL_SMOOTH_SEC / hopSec));
+
+    let low = Infinity;
+    let high = -Infinity;
+    for (const value of curve) {
+        if (value < low) low = value;
+        if (value > high) high = value;
+    }
+    // A mix whose centre-ness never moves has no arrival in it to find.
+    if (!(high - low > 0.02)) return null;
+
+    const threshold = low + (high - low) * VOCAL_RISE;
+    const needed = Math.max(1, Math.round(VOCAL_MIN_SEC / hopSec));
+    let run = 0;
+    for (let index = 0; index < curve.length; index += 1) {
+        if (curve[index] <= threshold) {
+            run = 0;
+            continue;
+        }
+        run += 1;
+        if (run >= needed) return (index - run + 1) * hopSec;
+    }
+    return null;
+};
+
+/**
+ * First structural boundary, by Foote novelty over a self-similarity matrix.
+ *
+ * Every bin is compared with every other (cosine distance between their chroma), making a matrix whose
+ * block structure IS the song's structure - a section looks like a bright square, and the corner where

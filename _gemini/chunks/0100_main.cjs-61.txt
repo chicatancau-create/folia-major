@@ -1,0 +1,120 @@
+    throw new Error('Untrusted renderer attempted to publish remote control state.');
+  }
+
+  latestRemoteControlSnapshot = snapshot
+    ? {
+      ...(latestRemoteControlSnapshot && !Object.prototype.hasOwnProperty.call(snapshot, 'lyrics')
+        ? { lyrics: latestRemoteControlSnapshot.lyrics }
+        : {}),
+      ...snapshot,
+      mainWindowClickThroughEnabled,
+      mainWindowAlwaysOnTop,
+    }
+    : null;
+  if (latestRemoteControlSnapshot) {
+    sendRemoteControlSnapshot(latestRemoteControlSnapshot);
+  }
+  return true;
+});
+
+ipcMain.handle('remote-control-get-snapshot', (event) => {
+  if (!isTrustedRemoteControlContents(event.sender) && !isTrustedMainWindowContents(event.sender)) {
+    throw new Error('Untrusted renderer attempted to read remote control state.');
+  }
+
+  return latestRemoteControlSnapshot;
+});
+
+ipcMain.handle('remote-control-send-command', (event, command) => {
+  if (!isTrustedRemoteControlContents(event.sender)) {
+    throw new Error('Untrusted renderer attempted to send a remote control command.');
+  }
+
+  if (command?.type === 'set-main-window-click-through') {
+    return setMainWindowClickThroughEnabled(Boolean(command.enabled));
+  }
+
+  if (command?.type === 'set-main-window-always-on-top') {
+    return setMainWindowAlwaysOnTop(Boolean(command.enabled));
+  }
+
+  if (command?.type === 'set-transparent-mode-enabled') {
+    const nextEnabled = Boolean(command.enabled);
+    return setMainWindowTransparentModeFromRemote(nextEnabled);
+  }
+
+  if (command?.type === 'disable-transparent-mode') {
+    return setMainWindowTransparentModeFromRemote(false);
+  }
+
+  if (command?.type === 'resize-main-window') {
+    const exportSize = sanitizeVideoExportSize(command);
+    if (!mainWindow || mainWindow.isDestroyed() || !exportSize) {
+      return false;
+    }
+
+    if (isMainWindowFullscreen(mainWindow)) {
+      setMainWindowFullscreen(mainWindow, false);
+    }
+
+    if (mainWindow.isMaximized()) {
+      mainWindow.unmaximize();
+    }
+
+    const fit = fitMainWindowBoundsToExportSize(exportSize);
+    if (!fit) {
+      return false;
+    }
+    mainWindow.focus();
+    return true;
+  }
+
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return false;
+  }
+
+  mainWindow.webContents.send('remote-control-command', command);
+  return true;
+});
+
+ipcMain.handle('video-export-choose-path', async (event, defaultName, extension, displayName) => {
+  if (!isTrustedMainWindowContents(event.sender)) {
+    throw new Error('Untrusted renderer attempted to choose a video export path.');
+  }
+
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return { canceled: true, filePath: null };
+  }
+
+  const safeExtension = extension === 'mp4' ? 'mp4' : 'webm';
+  const safeDisplayName = typeof displayName === 'string' && displayName.trim()
+    ? displayName.trim()
+    : (safeExtension === 'mp4' ? 'MP4 Video' : 'WebM Video');
+  const safeDefaultName = typeof defaultName === 'string' && defaultName.trim()
+    ? defaultName.replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')
+    : `folia-export.${safeExtension}`;
+  const defaultFileName = safeDefaultName.endsWith(`.${safeExtension}`)
+    ? safeDefaultName
+    : `${safeDefaultName.replace(/\.[^.]+$/, '')}.${safeExtension}`;
+  const result = await dialog.showSaveDialog(mainWindow, {
+    title: 'Save video export',
+    defaultPath: path.join(app.getPath('videos'), defaultFileName),
+    filters: [{ name: safeDisplayName, extensions: [safeExtension] }],
+  });
+
+  return {
+    canceled: result.canceled || !result.filePath,
+    filePath: result.filePath || null,
+  };
+});
+
+ipcMain.handle('video-export-get-main-window-source', async (event) => {
+  if (!isTrustedMainWindowContents(event.sender)) {
+    throw new Error('Untrusted renderer attempted to read the main window capture source.');
+  }
+
+  return getMainWindowCaptureSource();
+});
+
+ipcMain.handle('video-export-prepare-window', (event, size) => {
+  if (!isTrustedMainWindowContents(event.sender)) {

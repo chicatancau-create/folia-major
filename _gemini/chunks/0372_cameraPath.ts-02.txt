@@ -1,0 +1,87 @@
+/** If the camera falls this far behind its pose (a seek jumps the read-head many lines), snap instead
+ * of flying across the whole song to catch up. */
+export const DIORAMA_SNAP_DISTANCE = 24;
+/** Per-line lyric text transform bounds (see getDioramaTextPlacement): lateral/vertical offset off the
+ * path centerline, in-plane roll, slight yaw, and the off-centre compositional look offset. */
+export const DIORAMA_TEXT_OFFSET_R = 1.8;
+export const DIORAMA_TEXT_OFFSET_U = 1.2;
+export const DIORAMA_TEXT_ROLL = 0.2;
+export const DIORAMA_TEXT_YAW = 0.16;
+export const DIORAMA_TEXT_LOOK = 1.1;
+/** Shape lifecycle distances (world units from the camera): born out of the haze between FADE_IN_END ->
+ * FADE_IN_START, and dissolved between DISSOLVE_START -> DISSOLVE_END as the camera closes in, so a
+ * near pass never shows a mesh clipping through the lens. */
+export const DIORAMA_SHAPE_FADE_IN_START = 20;
+export const DIORAMA_SHAPE_FADE_IN_END = 27;
+export const DIORAMA_SHAPE_DISSOLVE_START = 3.0;
+export const DIORAMA_SHAPE_DISSOLVE_END = 1.2;
+
+const DEG_TO_RAD = Math.PI / 180;
+const clamp01 = (value: number): number => Math.min(1, Math.max(0, value));
+const clamp = (value: number, min: number, max: number): number => Math.min(max, Math.max(min, value));
+
+export interface DioramaVec {
+    x: number;
+    y: number;
+    z: number;
+}
+/** Kept as an alias so existing "waypoint" call sites read naturally - it is just a 3D point. */
+export type DioramaWaypoint = DioramaVec;
+
+const vsub = (a: DioramaVec, b: DioramaVec): DioramaVec => ({ x: a.x - b.x, y: a.y - b.y, z: a.z - b.z });
+const vcross = (a: DioramaVec, b: DioramaVec): DioramaVec => ({
+    x: a.y * b.z - a.z * b.y,
+    y: a.z * b.x - a.x * b.z,
+    z: a.x * b.y - a.y * b.x,
+});
+const vnorm = (a: DioramaVec): DioramaVec => {
+    const len = Math.hypot(a.x, a.y, a.z) || 1;
+    return { x: a.x / len, y: a.y / len, z: a.z / len };
+};
+const vadd = (a: DioramaVec, b: DioramaVec): DioramaVec => ({ x: a.x + b.x, y: a.y + b.y, z: a.z + b.z });
+
+// Deterministic pseudo-random in [0, 1) so a line index always maps to the same value - seeking never
+// re-randomizes the corridor, the shots or the formations.
+export const seededUnit = (seed: number): number => {
+    const x = Math.sin(seed * 12.9898) * 43758.5453;
+    return x - Math.floor(x);
+};
+
+export const hashSeed = (seed: string | number | undefined): number => {
+    if (typeof seed === 'number') return seed;
+    if (!seed) return 1;
+    let hash = 0;
+    for (let i = 0; i < seed.length; i += 1) {
+        hash = (hash * 31 + seed.charCodeAt(i)) % 100000;
+    }
+    return hash || 1;
+};
+
+/**
+ * Unity-style critically-damped SmoothDamp for one scalar. Unlike plain exponential lerp (which is
+ * fastest the instant the target moves and only ever decelerates - "snap then coast"), this carries
+ * velocity and eases both in and out, so a stepped target (the read-head jumping to the next line) is
+ * followed as a smooth accelerate-then-settle move with no kink. The caller owns the per-axis velocity.
+ */
+export const smoothDamp = (
+    current: number,
+    target: number,
+    velocity: number,
+    smoothTime: number,
+    deltaSeconds: number
+): { value: number; velocity: number } => {
+    const t = Math.max(0.0001, smoothTime);
+    const omega = 2 / t;
+    const x = omega * deltaSeconds;
+    const exp = 1 / (1 + x + 0.48 * x * x + 0.235 * x * x * x);
+    const change = current - target;
+    const temp = (velocity + omega * change) * deltaSeconds;
+    const newVelocity = (velocity - omega * temp) * exp;
+    const value = target + (change + temp) * exp;
+    return { value, velocity: newVelocity };
+};
+
+/** World half-width visible at `distance` from a perspective camera (three.js `fov` is VERTICAL). */
+export const frameHalfWidth = (distance: number, verticalFovDeg: number, aspect: number): number =>
+    distance * Math.tan((verticalFovDeg * DEG_TO_RAD) / 2) * aspect;
+

@@ -1,0 +1,67 @@
+    await expect.poll(async () => (await historyState(page)).stack).toEqual(['All Songs', 'Fixture Album']);
+    await expect(grid(page).getByText('Midnight Train').first()).toBeVisible();
+    await page.waitForTimeout(1500);
+
+    // 退场层只存在几百毫秒：用 MutationObserver 记下它出现过。
+    await page.evaluate(() => {
+        const flag = window as unknown as { __exitSeen?: boolean };
+        flag.__exitSeen = false;
+        new MutationObserver(() => {
+            if (document.querySelector('[data-folia-collection-morph="exit-backdrop"]')) flag.__exitSeen = true;
+        }).observe(document.body, { childList: true, subtree: true });
+    });
+    await page.goBack();
+    await expect.poll(async () => (await historyState(page)).stack).toEqual(['All Songs']);
+    await expect.poll(() => page.evaluate(() => Boolean((window as unknown as { __exitSeen?: boolean }).__exitSeen))).toBe(true);
+    await expect(page.locator('[data-folia-collection-morph="exit-backdrop"]')).toHaveCount(0, { timeout: 5_000 });
+    await expect(grid(page).getByText('Midnight Train').first()).toBeVisible();
+});
+
+// N1（折叠紧邻往返）：在歌手页和专辑页之间来回点，栈和浏览器历史都不再变长——要进入的歌手正好是上一层时当作一次
+// 应用内返回（history.back()），栈深保持 2–3。返回（应用内或浏览器后退）落到上一个不同的集合，网格的反向转场每次
+// 返回只跑一次（折回也算一次返回）。要打开歌单展开转场才有反向转场可数。
+test('[grid] bouncing between an artist and an album keeps the depth at 2–3, and each back reverses once', async ({ page }) => {
+    await openLocalHome(page, { collectionMorph: true });
+    await page.getByRole('heading', { name: 'All Songs' }).first().click();
+    await expect(grid(page)).toHaveCount(1);
+    await expect(grid(page).getByText('Midnight Train').first()).toBeVisible();
+
+    // 转场期间退场的那一层还在 DOM 里：只看当前那一层（网格给它或它的卡片容器打 data-folia-active-grid）。
+    const active = (surface: 'artist' | 'collection') => page.locator(
+        `[data-library-renderer="grid"][data-library-surface="${surface}"]:is([data-folia-active-grid], :has([data-folia-active-grid]))`,
+    );
+    const openArtist = async () => {
+        // 曲目卡片上的歌手名（专辑页头的歌手名不是链接）。
+        await active('collection').locator('[data-folia-grid-item-id]').getByText('Test Artist', { exact: true }).first().dispatchEvent('click');
+        await expect(active('artist')).toHaveCount(1);
+        await expect(active('artist').getByRole('heading', { name: 'Test Artist' })).toBeVisible();
+    };
+    const openAlbum = async () => {
+        await active('artist').getByText('Fixture Album', { exact: true }).first().dispatchEvent('click');
+        await expect(active('collection')).toHaveCount(1);
+        await expect(active('collection').getByText('Midnight Train').first()).toBeVisible();
+    };
+    const historyLength = () => page.evaluate(() => window.history.length);
+    // 反向转场的次数：网格的 beforeBack 每次都经转场 store 的 armExit / armNestedExit 武装，包一层计数。
+    const reverseRuns = () => page.evaluate(() => (window as unknown as { __reverseRuns?: number }).__reverseRuns ?? 0);
+    await page.evaluate(async () => {
+        const modulePath = '/src/library/suites/grid/transitions/collectionMorphStore.ts';
+        const { useCollectionMorphStore } = await import(/* @vite-ignore */ modulePath);
+        const flag = window as unknown as { __reverseRuns?: number };
+        flag.__reverseRuns = 0;
+        const { armExit, armNestedExit } = useCollectionMorphStore.getState();
+        useCollectionMorphStore.setState({
+            armExit: (...args: unknown[]) => { flag.__reverseRuns! += 1; return armExit(...args); },
+            armNestedExit: (...args: unknown[]) => { flag.__reverseRuns! += 1; return armNestedExit(...args); },
+        });
+    });
+
+    await openArtist();
+    await openAlbum();
+    expect(await historyState(page)).toMatchObject({ stack: ['All Songs', 'Test Artist', 'Fixture Album'] });
+    const deepestLength = await historyLength();
+
+    for (let round = 1; round <= 4; round += 1) {
+        await page.waitForTimeout(600);
+        await openArtist();
+        await expect.poll(async () => (await historyState(page)).stack).toEqual(['All Songs', 'Test Artist']);

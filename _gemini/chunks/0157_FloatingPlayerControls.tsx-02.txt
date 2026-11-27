@@ -1,0 +1,87 @@
+    isDaylight,
+    isHidden = false,
+    hideControlBar = false,
+    controlsDisabled = false,
+    trackNavigation = null,
+    slotPrimary,
+    slotSecondary,
+    slotContext,
+    onCommitBottomBarOffset,
+}) => {
+    const { t } = useTranslation();
+    // const isDaylight = theme?.name === 'Daylight Default'; // Deprecated, passed as prop
+    const glassBgExpanded = isDaylight ? 'bg-white/60 border border-white/20 shadow-xl' : 'bg-black/40 border border-white/5';
+    const glassBgCollapsed = isDaylight ? 'bg-white/40 border border-white/20 shadow-lg hover:bg-white/50' : 'bg-black/20 border border-white/5 hover:bg-black/30';
+    const trackColor = isDaylight ? 'rgba(0,0,0,0.05)' : 'rgba(255,255,255,0.1)';
+    // Button bg logic
+    const buttonBg = isDaylight ? { backgroundColor: primaryColor, color: 'var(--bg-color)' } : { backgroundColor: primaryColor, color: 'var(--bg-color)' }; // Keep primary for play button, looks good
+
+    // Other buttons hover
+    const iconBtnExpandedClass = isDaylight ? 'hover:bg-black/5' : 'bg-white/20'; // Wait, loop button has logic
+    const iconBtnClass = isDaylight ? 'hover:bg-black/5 text-black/60' : 'hover:bg-white/10 opacity-40 hover:opacity-100';
+
+    const [isHovered, setIsHovered] = useState(false);
+    const [isTimelineOpen, setIsTimelineOpen] = useState(false);
+    const expandTimeoutRef = useRef<number | null>(null);
+    const collapseTimeoutRef = useRef<number | null>(null);
+
+    const bottomBarBottomPx = usePlayerBottomBarBottomPx();
+    const isPositioning = usePlayerBottomBarLayoutStore(state => state.isPositioning);
+    const commitPositioning = usePlayerBottomBarLayoutStore(state => state.commitPositioning);
+    const cancelPositioning = usePlayerBottomBarLayoutStore(state => state.cancelPositioning);
+    // 拖动起点：按下时的指针 Y 和当时的偏移量。位移是相对的，靠这两个值换算成绝对偏移量。
+    const dragOriginRef = useRef<{ pointerY: number; offset: number; } | null>(null);
+    const [maxOffsetPx, setMaxOffsetPx] = useState(() => (
+        typeof window === 'undefined'
+            ? PLAYER_BOTTOM_BAR_BASE_OFFSET_PX
+            : resolvePlayerBottomBarMaxOffset(window.innerHeight)
+    ));
+
+    const canAutoExpand = canTogglePlay && duration > 0;
+    // 定位模式强制展开：用户要看到的是最终形态的胶囊，而不是一条细进度条。
+    const showExpanded = isPositioning || isHovered || (canAutoExpand && playerState !== PlayerState.PLAYING && currentView !== 'home');
+
+    // 上限依赖视口高度，窗口变矮时要跟着收，否则虚线框会画到屏幕外。
+    useEffect(() => {
+        if (!isPositioning) {
+            return;
+        }
+
+        const syncMax = () => setMaxOffsetPx(resolvePlayerBottomBarMaxOffset(window.innerHeight));
+        syncMax();
+        window.addEventListener('resize', syncMax);
+        return () => window.removeEventListener('resize', syncMax);
+    }, [isPositioning]);
+
+    const handlePositionDragStart = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+        if (!isPositioning) {
+            return;
+        }
+        dragOriginRef.current = { pointerY: e.clientY, offset: playerBottomBarLiveOffset.get() };
+        e.currentTarget.setPointerCapture(e.pointerId);
+    }, [isPositioning]);
+
+    const handlePositionDragMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+        const origin = dragOriginRef.current;
+        if (!origin) {
+            return;
+        }
+        // 只写 MotionValue，不进 React 更新路径：这是 pointer move 级别的高频回调。
+        // 指针往上走 clientY 变小，偏移量要变大，所以是 origin.pointerY - e.clientY。
+        playerBottomBarLiveOffset.set(clampPlayerBottomBarOffset(
+            origin.offset + (origin.pointerY - e.clientY),
+            window.innerHeight,
+        ));
+    }, []);
+
+    const handlePositionDragEnd = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+        if (!dragOriginRef.current) {
+            return;
+        }
+        dragOriginRef.current = null;
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+            e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+    }, []);
+
+    // 定位模式只在播放页的控制条上成立。离开播放页或把控制条整条隐藏后，

@@ -1,0 +1,91 @@
+import { describe, expect, it } from 'vitest';
+import { TEMPERA_ENTER_STYLES } from '@/components/visualizer/tempera/temperaEnterStyles';
+import {
+    easeTemperaEnter,
+    easeTemperaInOut,
+    easeTemperaSoftBack,
+    resolveCubicBezier,
+    resolveShotPacedDuration,
+    resolveTemperaGlyphMotion,
+    type TemperaGlyphMotionInput,
+} from '@/components/visualizer/tempera/temperaMotion';
+
+// test/unit/visualizer/temperaMotion.test.ts
+// Locks the easing contract and the absolute-time glyph solver: a seek must produce exactly
+// the frame continuous playback would, and a muted motion setting must pin glyphs in place.
+const glyph = (overrides: Partial<TemperaGlyphMotionInput> = {}): TemperaGlyphMotionInput => ({
+    startTime: 10,
+    settleTime: 10.8,
+    endTime: 10.4,
+    enterX: 40,
+    enterY: -25,
+    enterRotation: 0.3,
+    enterScale: 0.7,
+    rotation: 0.05,
+    enterStyle: 'slide',
+    releaseTime: 12.8,
+    trackingX: 300,
+    trackingY: -120,
+    ...overrides,
+});
+
+describe('Tempera easing', () => {
+    it('pins the cubic bezier endpoints and stays monotonic', () => {
+        expect(resolveCubicBezier(0.22, 1, 0.36, 1, 0)).toBe(0);
+        expect(resolveCubicBezier(0.22, 1, 0.36, 1, 1)).toBe(1);
+        let previous = -1;
+        for (let step = 0; step <= 20; step += 1) {
+            const value = easeTemperaEnter(step / 20);
+            expect(value).toBeGreaterThanOrEqual(previous);
+            previous = value;
+        }
+        expect(easeTemperaInOut(0)).toBe(0);
+        expect(easeTemperaInOut(1)).toBe(1);
+    });
+
+    it('front-loads the enter curve so glyphs decelerate into place', () => {
+        // Half the visual travel is done well before half the time has passed. Softening this
+        // was tried and read as sluggish, so the punchy opening is deliberate.
+        expect(easeTemperaEnter(0.25)).toBeGreaterThan(0.5);
+        expect(easeTemperaEnter(0.9)).toBeLessThan(1);
+    });
+
+    it('overshoots slightly on the soft-back curve then lands on 1', () => {
+        expect(easeTemperaSoftBack(0)).toBeCloseTo(0, 6);
+        expect(easeTemperaSoftBack(1)).toBeCloseTo(1, 6);
+        const peak = Math.max(...Array.from({ length: 40 }, (_, i) => easeTemperaSoftBack(i / 39)));
+        expect(peak).toBeGreaterThan(1);
+        expect(peak).toBeLessThan(1.15);
+    });
+});
+
+describe('Tempera glyph motion', () => {
+    it('hides a glyph before its start time', () => {
+        const frame = resolveTemperaGlyphMotion(glyph(), 9.5, 1);
+        expect(frame.visible).toBe(false);
+        expect(frame.alpha).toBe(0);
+    });
+
+    it('lands on the layout position and full scale once settled', () => {
+        const frame = resolveTemperaGlyphMotion(glyph(), 10.8, 1);
+        expect(frame.alpha).toBeCloseTo(1, 6);
+        expect(Math.hypot(frame.x, frame.y)).toBeLessThan(0.5);
+        expect(frame.scaleX).toBeCloseTo(1, 2);
+        expect(frame.scaleY).toBeCloseTo(1, 2);
+        expect(frame.rotation).toBeCloseTo(0.05, 3);
+    });
+
+    it('emphasises the glyph being sung with a small scale swell, never a backing block', () => {
+        const singing = resolveTemperaGlyphMotion(glyph({ enterScale: 1 }), 10.2, 1);
+        const after = resolveTemperaGlyphMotion(glyph({ enterScale: 1 }), 12, 1);
+        expect(singing.scaleX).toBeGreaterThan(after.scaleX);
+        // The swell must stay subtle enough to read as weight, not as a pop.
+        expect(singing.scaleX).toBeLessThan(1.06);
+        // Afterwards it is back to normal size, minus the slight recede of the release drift.
+        expect(after.scaleX).toBeGreaterThan(0.96);
+        expect(after.scaleX).toBeLessThanOrEqual(1);
+    });
+
+    it('tracks the sung window rather than counting down from the start', () => {
+        // Rises over a short attack, holds while the glyph is sung, decays after it ends.
+        const during = resolveTemperaGlyphMotion(glyph({ enterScale: 1 }), 10.3, 1).scaleX;

@@ -1,0 +1,125 @@
+        expect(fade.fadeOutThen(second)).toBe(true);
+        advance(D);
+
+        expect(first).toHaveBeenCalledTimes(1);
+        expect(second).not.toHaveBeenCalled();
+    });
+
+    it('still restores unity when the pause itself throws', () => {
+        const fade = makeController();
+        fade.fadeOutThen(() => { throw new Error('pause failed'); });
+
+        expect(() => advance(D + 0.02)).toThrow('pause failed');
+        expect(fade.isFadingOut()).toBe(false);
+        advance(DRAIN_AND_RESTORE);
+        expect(gain()).toBe(1);
+    });
+});
+
+describe('cancelPendingPause (resume during fade-out)', () => {
+    it('turns around from the current gain without a step and never pauses', () => {
+        const fade = makeController();
+        const pause = vi.fn();
+        fade.fadeOutThen(pause);
+
+        advance(D * 0.6);
+        const before = gain();
+        expect(before).toBeCloseTo(0.4, 5);
+
+        expect(fade.cancelPendingPause()).toBe(true);
+        // Same instant: continuous with where the fade-out had got to.
+        expect(gain()).toBeCloseTo(before, 5);
+
+        advance(D / 2);
+        expect(gain()).toBeGreaterThan(before);
+        expect(gain()).toBeLessThan(1);
+
+        advance(D);
+        expect(gain()).toBeCloseTo(1, 5);
+        expect(pause).not.toHaveBeenCalled();
+        expect(fade.isFadingOut()).toBe(false);
+    });
+
+    it('reports false when no pause is pending, so the caller presses play itself', () => {
+        expect(makeController().cancelPendingPause()).toBe(false);
+    });
+
+    it('survives rapid pause / resume / pause / resume with exactly the last intent applied', () => {
+        const fade = makeController();
+        const firstPause = vi.fn();
+        const secondPause = vi.fn();
+
+        fade.fadeOutThen(firstPause);
+        advance(0.05);
+        fade.cancelPendingPause();
+        advance(0.03);
+        fade.fadeOutThen(secondPause);
+        advance(0.06);
+        fade.cancelPendingPause();
+        advance(1);
+
+        expect(firstPause).not.toHaveBeenCalled();
+        expect(secondPause).not.toHaveBeenCalled();
+        expect(gain()).toBeCloseTo(1, 5);
+    });
+
+    it('lets the second pause land when it is the last thing pressed', () => {
+        const fade = makeController();
+        const firstPause = vi.fn();
+        const secondPause = vi.fn();
+
+        fade.fadeOutThen(firstPause);
+        advance(0.05);
+        fade.cancelPendingPause();
+        advance(0.03);
+        fade.fadeOutThen(secondPause);
+        advance(D + 0.05);
+
+        expect(firstPause).not.toHaveBeenCalled();
+        expect(secondPause).toHaveBeenCalledTimes(1);
+        advance(DRAIN_AND_RESTORE);
+        expect(gain()).toBe(1);
+    });
+});
+
+describe('fade-in', () => {
+    it('mutes before play() and ramps up afterwards', () => {
+        const fade = makeController();
+
+        const token = fade.prepareFadeIn();
+        expect(token).not.toBeNull();
+        expect(gain()).toBe(0);
+
+        // play() takes a while to resolve: the ramp must not have started yet.
+        advance(0.3);
+        expect(gain()).toBe(0);
+
+        fade.runFadeIn(token);
+        advance(D / 2);
+        expect(gain()).toBeCloseTo(0.5, 5);
+        advance(D / 2);
+        expect(gain()).toBeCloseTo(1, 5);
+    });
+
+    it('returns no token, and touches nothing, when the feature is off or there is no graph', () => {
+        enabled = false;
+        const off = makeController();
+        expect(off.prepareFadeIn()).toBeNull();
+        off.runFadeIn(null);
+
+        enabled = true;
+        hasGraph = false;
+        expect(makeController().prepareFadeIn()).toBeNull();
+        expect(gain()).toBe(1);
+    });
+
+    it('turns a pause pressed mid fade-in around from the current gain', () => {
+        const fade = makeController();
+        const pause = vi.fn();
+        fade.runFadeIn(fade.prepareFadeIn());
+
+        advance(D / 2);
+        const before = gain();
+        expect(before).toBeCloseTo(0.5, 5);
+
+        fade.fadeOutThen(pause);

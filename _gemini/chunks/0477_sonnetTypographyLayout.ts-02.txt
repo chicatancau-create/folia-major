@@ -1,0 +1,85 @@
+export const resolveSonnetTypographyLayout = ({
+    lines,
+    shotKind,
+    paragraphKind,
+    width,
+    height,
+    baseFontSize,
+    fontFamily,
+    fontWeight,
+}: SonnetTypographyLayoutOptions): SonnetTypographyPlacement[] => {
+    const segments = lines.flat();
+    
+    let offset = 0;
+    const heroIndices: number[] = [];
+    const semiHeroIndices: number[] = [];
+    lines.forEach(lineSegs => {
+        const localHero = findSonnetHeroSegmentIndex(lineSegs);
+        const globalHero = offset + localHero;
+        const localSemiHeroes = findSonnetSemiHeroSegmentIndices(lineSegs, localHero);
+        heroIndices.push(globalHero);
+        localSemiHeroes.forEach(localSemiHero => semiHeroIndices.push(offset + localSemiHero));
+        offset += lineSegs.length;
+    });
+
+    const heroIndex = findSonnetHeroSegmentIndex(segments);
+    const midpoints = segments.map(segment => (segment.startTime + segment.endTime) / 2);
+    const timelineStart = Math.min(...midpoints);
+    const timelineEnd = Math.max(...midpoints);
+    const timelineDuration = timelineEnd - timelineStart;
+    const phases = midpoints.map((midpoint, index) => (
+        timelineDuration > 0.001
+            ? (midpoint - timelineStart) / timelineDuration
+            : index / Math.max(1, segments.length - 1)
+    ));
+    const heroPhase = phases[heroIndex] ?? 0.5;
+
+    // Deterministic pseudo-randomness for layout variations
+    const layoutVariantSeed = segments.reduce((acc, seg) => acc + (seg.text.trim().length || 1), 0) + segments.length;
+    const posterLayoutSeed = hashSonnetSeed(segments.map(segment => segment.text).join('\u241f'));
+    let editorialVariant = layoutVariantSeed % 5; // Expanded to 5 variants (0-4, including Logo Badge)
+    const ribbonVariant = layoutVariantSeed % 3;
+    const tableauVariant = layoutVariantSeed % 4; // Expanded to 4 variants (0-3, including horizontal cards)
+    const collageVariant = layoutVariantSeed % 3; // Expanded to 3 ring/spiral collage variants
+
+    let secondaryHeroIndex = -1;
+    if (editorialVariant === 3 && segments.length > 2) {
+        let bestScore = -Infinity;
+        segments.forEach((segment, index) => {
+            if (index === heroIndex || !segment.isWordLike || getSonnetVisibleSegmentLength(segment) === 0) return;
+            const distanceBonus = Math.abs(index - heroIndex) > 1 ? 50 : 0; 
+            const score = scoreSonnetHeroSegment(segment) + distanceBonus;
+            if (score > bestScore) {
+                bestScore = score;
+                secondaryHeroIndex = index;
+            }
+        });
+        if (secondaryHeroIndex === -1) editorialVariant = 0;
+    } else if (editorialVariant === 3) {
+        editorialVariant = 0;
+    } else if (editorialVariant === 4 && segments.length < 2) {
+        editorialVariant = 2; // Fallback to Magazine Header if sentence is too short for Logo Badge
+    }
+
+    // 1. Assign styles and measure boxes
+    const boxes = segments.map((segment, index) => {
+        const isHero = heroIndices.includes(index) || (index === secondaryHeroIndex && shotKind === 'editorial-column' && editorialVariant === 3);
+        const isSemiHero = semiHeroIndices.includes(index) && !isHero;
+        const isEmphasized = isHero || isSemiHero;
+        let heroFontScale = 1.0;
+        let supportFontScale = 1.0;
+        let vertical = false;
+        let rotation = 0;
+
+        switch (shotKind) {
+            case 'editorial-column':
+                if (editorialVariant === 3) {
+                    heroFontScale = 3.8;
+                    supportFontScale = 1.3;
+                    vertical = false;
+                } else if (editorialVariant === 4) {
+                    // Logo Badge: Hero giant vertical pillar on the left/right, support text multiline horizontal block on the other side
+                    heroFontScale = 4.2;
+                    supportFontScale = 1.25;
+                    vertical = isEmphasized;
+                } else {

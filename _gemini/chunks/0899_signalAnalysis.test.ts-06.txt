@@ -1,0 +1,75 @@
+     * whole number of frames, then ask where the bar line it implies actually lands at the far end
+     * of the track - which is where a handover happens and the only place the answer matters.
+     */
+    it('holds a bar line across a whole track at a tempo between two analysis frames', () => {
+        for (const bpm of [88.4, 96, 110.5, 118, 123, 127.3, 134, 140.2, 165.7]) {
+            const { flux, low, periodSec } = realTrack(bpm);
+            const tempo = estimateTempo(flux, HOP);
+            expect(tempo, `${bpm} BPM`).not.toBeNull();
+
+            // Quarter of a percent. Whole frames alone cannot do better than about one percent
+            // here, and one percent is what costs the grid.
+            expect(Math.abs(tempo!.bpm - bpm) / bpm, `${bpm} BPM measured ${tempo!.bpm}`)
+                .toBeLessThan(0.0025);
+
+            const lastBeat = (flux.length - 1 - tempo!.beatOffsetHops) * HOP;
+            const offset = ((lastBeat % tempo!.periodSec) + tempo!.periodSec) % tempo!.periodSec;
+            const downbeat = estimateDownbeat(low, HOP, tempo!.periodSec, offset, 4);
+            expect(downbeat, `${bpm} BPM found no bar line`).not.toBeNull();
+
+            // Where the grid says a bar starts, against where one actually does, at the end of the
+            // track. A fifth of a beat is 100ms at this tempo - inside the window a handover has to
+            // land in, and two orders of magnitude better than the five beats it used to be out by.
+            const modelledBar = tempo!.periodSec * 4;
+            const near = 230;
+            const modelled = downbeat! + Math.round((near - downbeat!) / modelledBar) * modelledBar;
+            const truth = Math.round(near / (periodSec * 4)) * (periodSec * 4);
+            expect(Math.abs(modelled - truth) / periodSec, `${bpm} BPM grid at ${near}s`)
+                .toBeLessThan(0.2);
+        }
+    });
+});
+
+describe('toneTilt', () => {
+    it('bends a bright track towards a dull one, and the other way round', () => {
+        const dull = [0.4, 0.55, 0.05];
+        const bright = [0.3, 0.45, 0.25];
+        // A bright track arriving after a dull one is pulled down at the top on the way in.
+        expect(toneTilt(dull, bright)[1]).toBeLessThan(0);
+        expect(toneTilt(bright, dull)[1]).toBeGreaterThan(0);
+    });
+
+    it('never bends further than a tone match should', () => {
+        const [mid, high] = toneTilt([0.9, 0.099, 0.001], [0.001, 0.099, 0.9]);
+        expect(Math.abs(mid)).toBeLessThanOrEqual(MAX_TILT_DB);
+        expect(Math.abs(high)).toBeLessThanOrEqual(MAX_TILT_DB);
+    });
+
+    it('does nothing without both tones', () => {
+        expect(toneTilt(null, [0.3, 0.4, 0.3])).toEqual([0, 0]);
+        expect(toneTilt([0.3, 0.4, 0.3], undefined)).toEqual([0, 0]);
+        // A band with no energy in it is not a measurement of zero brightness.
+        expect(toneTilt([0.5, 0.5, 0], [0.3, 0.4, 0.3])[1]).toBe(0);
+    });
+});
+
+describe('buildBandCurves', () => {
+    const base = { crossover: 0.5, swapBass: true, sweepOut: true, tiltDb: [0, 0] as const };
+
+    it('gives the low end to one deck at a time rather than to both a bit', () => {
+        // The one thing two overlapping tracks cannot share. The two sides are exact mirrors, so
+        // there is a single crossing rather than two fades that happen to meet, and the crossing
+        // is brief - a handover, not a shared middle.
+        const { out, in: incoming } = buildBandCurves({ ...base });
+        const points = out[0].length;
+
+        expect(out[0][0]).toBeCloseTo(0, 5);
+        expect(incoming[0].at(-1)).toBeCloseTo(0, 5);
+        expect(out[0].at(-1)!).toBeLessThan(-20);
+        expect(incoming[0][0]).toBeLessThan(-20);
+
+        let shared = 0;
+        for (let index = 0; index < points; index += 1) {
+            expect(out[0][index] + incoming[0][index]).toBeCloseTo(out[0].at(-1)!, 4);
+            if (out[0][index] < -3 && incoming[0][index] < -3) shared += 1;
+        }

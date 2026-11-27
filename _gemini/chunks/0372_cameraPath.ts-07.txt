@@ -1,0 +1,83 @@
+// The shot archetype for a line: the weighted pick, but if it matches EITHER of the previous two lines'
+// picks, bump to a different archetype - so the same few moves never cluster and the full vocabulary
+// gets used. The dedupe only peeks at basePickShot(prev) - it never recurses into getDioramaShot - so it
+// stays O(1). `subMode` (from the theme intensity) biases which archetypes the pick draws from.
+export const getDioramaShot = (
+    lineIndex: number,
+    lines: Line[],
+    seed?: string | number,
+    subMode: DioramaSubMode = 'normal'
+): DioramaShotKind => {
+    const pick = basePickShot(lineIndex, lines, seed, subMode);
+    const prev1 = lineIndex > 0 ? basePickShot(lineIndex - 1, lines, seed, subMode) : null;
+    const prev2 = lineIndex > 1 ? basePickShot(lineIndex - 2, lines, seed, subMode) : null;
+    if (pick === prev1 || pick === prev2) {
+        const others = SHOT_KINDS.filter((k) => k !== pick && k !== prev1 && k !== prev2);
+        const pool = others.length > 0 ? others : SHOT_KINDS.filter((k) => k !== pick);
+        const alt = seededUnit(hashSeed(seed) + lineIndex * 53 + 19);
+        return pool[Math.floor(clamp01(alt) * pool.length) % pool.length];
+    }
+    return pick;
+};
+
+export interface DioramaShotOffset {
+    /** Camera offset along the frame's right / up (world scale). */
+    right: number;
+    up: number;
+    /** How far the camera trails the read-head, along -forward (the hero framing distance, modulated). */
+    back: number;
+}
+
+export interface DioramaShotContext {
+    /** 0..1 time-progress through the line (0 at its start, 1 once fully sung / held in a gap). */
+    progress: number;
+    /** 0..1 sung-word reveal fraction - used by the tracking shot for its lateral lean. */
+    wordProgress: number;
+    hero: number;
+    lift: number;
+    seed?: string | number;
+    lineIndex: number;
+    /** Scales the move's excursion away from the neutral trailing pose (sub-modes / motion slider). */
+    moveScale: number;
+}
+
+// Map a shot archetype + its progress to a camera offset in the line's LOCAL frame (right / up / back).
+// The CameraRig composes it with the frame vectors, so a move like "orbit" swings through the path's
+// actual local horizontal plane. The excursion away from the neutral trailing pose scales with
+// moveScale, so sub-modes make the same shot language gentler or bolder without changing its grammar.
+export const resolveShotOffset = (kind: DioramaShotKind, ctx: DioramaShotContext): DioramaShotOffset => {
+    const { hero, lift, seed, lineIndex } = ctx;
+    const e = easeInOut(ctx.progress);
+    const dir = getShotDir(lineIndex, seed);
+
+    let right = 0;
+    let up = lift;
+    let back = hero;
+
+    switch (kind) {
+        case 'pushIn':
+            // Close the distance over the line so the text grows and fills the frame - intimacy / climax.
+            back = hero * (1.5 - 0.8 * e);
+            up = lift * (1.2 - 0.5 * e) + 0.15;
+            break;
+        case 'pullBack':
+            // Retreat and rise, opening the surrounding formation into view - a reveal / section breath.
+            back = hero * (0.85 + 1.15 * e);
+            up = lift + 1.7 * e;
+            break;
+        case 'orbit': {
+            // Arc around the line at a near-constant distance so the ring formation sweeps across behind
+            // the centered text - the clearest "camera moving through a 3D world" move.
+            const theta = dir * 0.55 * (2 * e - 1);
+            right = hero * Math.sin(theta);
+            back = hero * Math.cos(theta);
+            up = lift + 0.4;
+            break;
+        }
+        case 'track':
+            // Slide with the sung word (the read-head already trucks with it) while leaning out to a
+            // slight profile angle mid-line, so the colonnade streaks past - a dolly tracking shot.
+            right = dir * hero * 0.34 * Math.sin(Math.PI * clamp01(ctx.wordProgress));
+            back = hero * 1.06;
+            up = lift + 0.12;
+            break;

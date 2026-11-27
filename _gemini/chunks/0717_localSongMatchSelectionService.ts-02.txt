@@ -1,0 +1,73 @@
+    patch.lyricsSource = undefined;
+    patch.hasManualLyricSelection = false;
+  }
+  if (input.setPureMusicMark === true) {
+    // 纯音乐标记复用已有的「在线判定为纯音乐」：播放时歌词为空、isPureMusic、导出跳过、自动匹配跳过都现成。
+    // lyricsSource 钉在 online，否则按优先级会改用本地 / 内嵌歌词；hasManualLyricSelection 防止旧记录刷新逻辑重新匹配。
+    patch.markedPureMusic = true;
+    patch.matchedIsPureMusic = true;
+    patch.matchedLyrics = undefined;
+    patch.matchedLyricsSongId = undefined;
+    patch.matchedLyricsSource = undefined;
+    patch.matchedLyricsProviderPlatform = undefined;
+    patch.lyricsSource = 'online';
+    patch.hasManualLyricSelection = true;
+  } else if (input.setPureMusicMark === false) {
+    // 取消标记回到自动：没有在线歌词也没有纯音乐判定，下次播放会照常自动匹配。
+    patch.markedPureMusic = undefined;
+    patch.matchedIsPureMusic = undefined;
+    patch.lyricsSource = undefined;
+    patch.hasManualLyricSelection = false;
+  }
+  return patch;
+};
+
+export const applyLocalSongMatchSelection = async (
+  input: ApplyLocalSongMatchSelectionInput,
+): Promise<ApplyLocalSongMatchSelectionResult> => {
+  const candidateMetadata = input.candidate ? {
+    source: input.candidate.source,
+    songId: input.candidate.songId,
+    title: input.candidate.title,
+    artists: input.candidate.artists.length > 0 ? input.candidate.artists : undefined,
+    album: input.candidate.album,
+    coverUrl: input.candidate.coverUrl,
+  } : {};
+  const songPatch = buildSongPatch(input);
+
+  if (input.metadata === 'online' && input.candidate) {
+    await applyMatchedMetadata(input.songId, candidateMetadata, {
+      songPatch,
+      assignmentOrigin: input.matchMode === 'automatic' ? 'auto-match' : 'manual-match',
+      protectOrigins: input.protectOrigins,
+    });
+  } else if (input.metadata === 'imported') {
+    await restoreImportedMetadata(input.songId, songPatch);
+  } else {
+    await applyMatchedMetadata(input.songId, candidateMetadata, { lyricsOnly: true, songPatch });
+  }
+
+  const coverAttempted = input.cover === 'online' && Boolean(input.candidate?.coverUrl);
+  const coverCached = coverAttempted && input.candidate?.coverUrl
+    ? await cacheLocalSongOnlineCover(input.songId, input.candidate.coverUrl)
+    : false;
+  if (input.cover === 'embedded') await removeCachedCover(`cover_local_${input.songId}`);
+
+  return {
+    coverAttempted,
+    coverCached,
+    lyricsApplied: input.lyrics !== 'online' || Boolean(input.onlineLyrics) || input.setPureMusicMark === true,
+    partialLyricsFailure: Boolean(input.lyricsFailed && !input.onlineLyrics),
+  };
+};
+
+// 两个歌词匹配窗口与命令面板共用：只改纯音乐标记，元数据、封面和其他歌词选择都不动。
+export const setLocalSongPureMusicMark = async (songId: string, marked: boolean): Promise<void> => {
+  await applyLocalSongMatchSelection({
+    songId,
+    metadata: 'keep',
+    cover: 'keep',
+    lyrics: 'keep',
+    setPureMusicMark: marked,
+  });
+};

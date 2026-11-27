@@ -1,0 +1,126 @@
+// Pure geometry for the poster wall: an infinite lattice of repeated cells, plus the
+// anchored expansion reflow that pushes neighbours aside.
+
+import {
+    BLOCK_COLS,
+    BLOCK_ROWS,
+    SLOTS_PER_BLOCK,
+    getBlockReflow,
+    getBlockTemplate,
+    type BlockSlot,
+} from './blockTemplates';
+
+export type TileSpan = { cols: number; rows: number };
+
+export type WallMetrics = { cellSize: number; gap: number };
+
+export type Bounds = {
+    left: number;
+    right: number;
+    top: number;
+    bottom: number;
+};
+
+export type ReflowTile = {
+    instanceId: string;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+};
+
+/**
+ * One drawn poster. The queue is de-duplicated at the data layer, but the wall repeats, so a
+ * song owns many instances: `cellSlot` is its seat inside one lattice cell and `repeatX/Y`
+ * says which copy of the cell this is.
+ */
+export type QueueInstance = {
+    instanceId: string;
+    queueIndex: number;
+    cellSlot: number;
+    repeatX: number;
+    repeatY: number;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+};
+
+/** The repeating unit: a rectangle of blocks holding one pass over the queue. */
+export type LatticeGeometry = {
+    blocksPerRow: number;
+    blockRows: number;
+    cellSlots: number;
+    cellWidth: number;
+    cellHeight: number;
+    blockWidth: number;
+    blockHeight: number;
+};
+
+export const overlaps = (first: Bounds, second: Bounds) => (
+    first.left < second.right
+    && first.right > second.left
+    && first.top < second.bottom
+    && first.bottom > second.top
+);
+
+export const toBounds = (tile: Omit<ReflowTile, 'instanceId'>): Bounds => ({
+    left: tile.x,
+    right: tile.x + tile.width,
+    top: tile.y,
+    bottom: tile.y + tile.height,
+});
+
+// Aspect of the repeating cell. Below 1 the queue would recur vertically far sooner than
+// horizontally, which reads as stripes; a mild landscape bias keeps the recurrence even.
+const FIELD_ASPECT = 2.2;
+
+// Ceiling on posters built for one viewport, so an extreme zoom-out cannot stall a frame.
+export const MAX_RENDERED_INSTANCES = 400;
+
+export const getPitch = (metrics: WallMetrics) => metrics.cellSize + metrics.gap;
+
+export const getLatticeGeometry = (totalEntries: number, metrics: WallMetrics): LatticeGeometry => {
+    const pitch = getPitch(metrics);
+    const blockWidth = BLOCK_COLS * pitch;
+    const blockHeight = BLOCK_ROWS * pitch;
+    const blocks = Math.max(1, Math.ceil(Math.max(0, totalEntries) / SLOTS_PER_BLOCK));
+    const blocksPerRow = blocks <= 1
+        ? 1
+        : Math.max(1, Math.round(Math.sqrt(FIELD_ASPECT * blocks * BLOCK_ROWS / BLOCK_COLS)));
+    const blockRows = Math.ceil(blocks / blocksPerRow);
+
+    return {
+        blocksPerRow,
+        blockRows,
+        cellSlots: blocksPerRow * blockRows * SLOTS_PER_BLOCK,
+        cellWidth: blocksPerRow * blockWidth,
+        cellHeight: blockRows * blockHeight,
+        blockWidth,
+        blockHeight,
+    };
+};
+
+/**
+ * Builds the poster sitting in one slot of one block, addressed by unbounded block coordinates.
+ * The template is chosen from the block's position **inside** its cell, which is what makes the
+ * lattice periodic; the cell index only contributes a translation.
+ */
+const buildInstance = (
+    geometry: LatticeGeometry,
+    totalEntries: number,
+    absoluteColumn: number,
+    absoluteRow: number,
+    slotIndex: number,
+    metrics: WallMetrics,
+): QueueInstance => {
+    const repeatX = Math.floor(absoluteColumn / geometry.blocksPerRow);
+    const repeatY = Math.floor(absoluteRow / geometry.blockRows);
+    const localColumn = absoluteColumn - repeatX * geometry.blocksPerRow;
+    const localRow = absoluteRow - repeatY * geometry.blockRows;
+    const cellSlot = (localRow * geometry.blocksPerRow + localColumn) * SLOTS_PER_BLOCK + slotIndex;
+    const slot: BlockSlot = getBlockTemplate(localColumn, localRow)[slotIndex];
+    const pitch = getPitch(metrics);
+
+    return {
+        instanceId: `${cellSlot}:${repeatX}:${repeatY}`,

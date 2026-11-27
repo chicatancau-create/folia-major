@@ -1,0 +1,75 @@
+                        gridPoint: { x: rootRect.left + camera.x, y: rootRect.top + camera.y },
+                    },
+                });
+            });
+        }, Math.max(seamMs, veilMs));
+        return () => {
+            clearTimeout(timer);
+            if (frame !== null) cancelAnimationFrame(frame);
+        };
+    }, [flip, focusedRef, frameRef, phase, reducedMotion, role, rootRef, seeThrough, sessionId]);
+
+    // 回资料库墙 · waiting：一挂上就报有没有窗（visualizer 早一点装上）；画好了（层不在加载，或等够了）报准备好。
+    useEffect(() => {
+        if (role !== 'in' || phase !== 'waiting' || sessionId === null) return;
+        useWallHandoffStore.getState().reportSeeThrough(sessionId, seeThrough);
+    }, [phase, role, seeThrough, sessionId]);
+    const mountedAtRef = useRef(typeof performance !== 'undefined' ? performance.now() : 0);
+    const viewReady = Boolean(display);
+    const loading = Boolean(display?.layer.wall?.loading);
+    useEffect(() => {
+        if (role !== 'in' || phase !== 'waiting' || sessionId === null || !viewReady) return undefined;
+        let frame: number | null = null;
+        const report = () => {
+            // 再等一帧：这一次提交里挂上的磁贴先画出来（藏着），开翻时才排得到它们。
+            frame = requestAnimationFrame(() => {
+                frame = null;
+                useWallHandoffStore.getState().markHomeReady(sessionId, {
+                    seeThrough: latestRef.current.seeThrough,
+                    reduced: latestRef.current.reducedTransitions,
+                });
+            });
+        };
+        const now = performance.now();
+        const waitMs = Math.max(
+            loading ? mountedAtRef.current + LOADING_GRACE_MS - now : 0,
+            latestRef.current.seeThrough ? mountedAtRef.current + SEE_THROUGH_SETTLE_MS - now : 0,
+            0,
+        );
+        const timer = setTimeout(report, waitMs);
+        return () => {
+            clearTimeout(timer);
+            if (frame !== null) cancelAnimationFrame(frame);
+        };
+    }, [loading, phase, role, sessionId, viewReady]);
+
+    // flipping：给视口里的磁贴排半圈翻牌（离开时翻出、进来时等同一位置上 Lattice 翻出之后再翻进）。
+    useLayoutEffect(() => {
+        if (!session || !flip || session.phase !== 'flipping' || role === null) return;
+        const root = rootRef.current;
+        const { view } = frameRef.current;
+        const { origin, startedAt } = session;
+        if (!root || !view || !origin || startedAt === null) return;
+        cancelAnimations();
+        const pitchPx = getWallHandoffPitchPx(BRAVAIS_METRICS, view.scale);
+        const now = performance.now();
+        const animations: Animation[] = [];
+        for (const { face, rect } of visibleTiles(root)) {
+            const spot = getWallHandoffSpot(rect, origin, pitchPx);
+            animations.push(role === 'out'
+                ? face.animate(
+                    [{ transform: rotation(0) }, { transform: rotation(90 * spot.direction) }],
+                    { duration: WALL_HANDOFF_FLIP_OUT_MS, delay: Math.max(0, startedAt + spot.outAt - now), easing: OUT_EASE, fill: 'forwards' },
+                )
+                : face.animate(
+                    [{ transform: rotation(-90 * spot.direction) }, { transform: rotation(0) }],
+                    { duration: WALL_HANDOFF_FLIP_IN_MS, delay: Math.max(0, startedAt + spot.inAt - now), easing: IN_EASE, fill: 'backwards' },
+                ));
+        }
+        animationsRef.current = animations;
+    // 只在进入 flipping 的那一次排（会话对象的其他字段不变）。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [flip, phase, role, sessionId]);
+
+    useLayoutEffect(() => () => cancelAnimations(), []);
+};

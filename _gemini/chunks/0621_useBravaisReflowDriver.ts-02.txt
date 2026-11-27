@@ -1,0 +1,94 @@
+    plates.left.find(block => block.key === blockKey) ?? plates.right.find(block => block.key === blockKey)
+);
+
+export const useBravaisReflowDriver = ({
+    reflow,
+    enabled,
+    fieldRef,
+    platesRef,
+}: {
+    /** 聚焦卡所在块的让位矩形（slot key → 落定矩形）；空表示没有聚焦卡。 */
+    reflow: BravaisReflowRects;
+    /** false = 降低动态效果：不动，直接落定。 */
+    enabled: boolean;
+    fieldRef: RefObject<HTMLElement | null>;
+    /** 此刻渲染的块底板（每次渲染更新）；实色档为空。 */
+    platesRef: MutableRefObject<PlateBlockSet>;
+}) => {
+    const previousRef = useRef(reflow);
+    const tracksRef = useRef<Map<string, ReflowTrack>>(new Map());
+    /** 上一帧逐帧重画过的块（这一帧没有动的了就写回落定路径）。 */
+    const liveBlocksRef = useRef<Set<string>>(new Set());
+    const rafRef = useRef(0);
+
+    const draw = (now: number) => {
+        const field = fieldRef.current;
+        const tracks = tracksRef.current;
+        if (!field) return;
+        const live = new Map<string, Map<string, PlateRect>>();
+        const touched = new Set(liveBlocksRef.current);
+        for (const [key, track] of [...tracks]) {
+            const done = isTrackDone(track, now);
+            const rect = sampleReflowTrack(track, now);
+            const tile = field.querySelector<HTMLElement>(`[data-bravais-slot="${key}"]`);
+            if (tile) {
+                writeTileRect(tile, rect);
+                if (done) tile.removeAttribute(BRAVAIS_REFLOWING_ATTRIBUTE);
+                else tile.setAttribute(BRAVAIS_REFLOWING_ATTRIBUTE, '');
+            }
+            const blockKey = blockKeyOf(key);
+            touched.add(blockKey);
+            if (done) {
+                tracks.delete(key);
+            } else {
+                const rects = live.get(blockKey) ?? new Map<string, PlateRect>();
+                rects.set(key, rect);
+                live.set(blockKey, rects);
+            }
+        }
+        // 底板：还有在动的块按磁贴此刻的矩形挖洞，放完的块写回落定路径（与 React 渲染的那份是同一个字符串）。
+        const plates = platesRef.current;
+        for (const blockKey of touched) {
+            const plate = findPlate(plates, blockKey);
+            const svg = field.querySelector<SVGSVGElement>(`[data-bravais-plate-block="${blockKey}"]`);
+            const path = svg?.querySelector('path');
+            if (!plate || !svg || !path) continue;
+            const rects = live.get(blockKey);
+            const d = rects ? buildPlatePath(plate, plate.holes.map(hole => rects.get(hole.key) ?? hole.rect)) : plate.d;
+            if (path.getAttribute('d') !== d) path.setAttribute('d', d);
+            if (rects) svg.setAttribute(PLATE_LIVE_ATTRIBUTE, '');
+            else svg.removeAttribute(PLATE_LIVE_ATTRIBUTE);
+        }
+        liveBlocksRef.current = new Set(live.keys());
+    };
+
+    const tick = (now: number) => {
+        rafRef.current = 0;
+        draw(now);
+        if (tracksRef.current.size > 0) rafRef.current = requestAnimationFrame(tick);
+    };
+
+    useLayoutEffect(() => {
+        const previous = previousRef.current;
+        previousRef.current = reflow;
+        if (previous === reflow) return;
+        const now = performance.now();
+        if (!enabled) {
+            // 落定：还在动的写到终点（React 已渲染终点，这里只摘内联样式的中间值与标记）。
+            for (const track of tracksRef.current.values()) track.start = now - BRAVAIS_REFLOW_MS;
+            draw(now);
+            return;
+        }
+        tracksRef.current = planReflowTracks(tracksRef.current, previous, reflow, now);
+        // React 刚把外框写成终点：绘制前拉回起点。
+        draw(now);
+        if (tracksRef.current.size > 0 && rafRef.current === 0) rafRef.current = requestAnimationFrame(tick);
+    // tick / draw 只读 ref。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [enabled, reflow]);
+
+    useLayoutEffect(() => () => {
+        if (rafRef.current) cancelAnimationFrame(rafRef.current);
+        rafRef.current = 0;
+    }, []);
+};

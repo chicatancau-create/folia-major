@@ -1,0 +1,90 @@
+    isFmMode: boolean;
+    queueLength: number;
+}): 'home' | 'player' | 'lattice' => {
+    if (!openPlayerOnLaunch) return 'home';
+    if (queueLength <= 0) return 'player';
+    return resolvePlayerCapsuleNavigationTarget('home', playbackEntryView, isFmMode) ?? 'player';
+};
+
+/** Whether a launch wanted Lattice but had to start on the player because the queue was not restored yet. */
+export const isStartupLatticeDeferred = ({
+    openPlayerOnLaunch,
+    playbackEntryView,
+    isFmMode,
+}: {
+    openPlayerOnLaunch: boolean;
+    playbackEntryView: PlaybackEntryView;
+    isFmMode: boolean;
+}): boolean => openPlayerOnLaunch && playbackEntryView === 'lattice' && !isFmMode;
+
+// The last session is restored asynchronously (IndexedDB), so the queue is still empty when the
+// startup view is chosen; a deferred Lattice launch waits at most this long for it.
+const STARTUP_LATTICE_RESTORE_WINDOW_MS = 10000;
+
+const getStartupView = (): ViewState => resolveStartupView({
+    openPlayerOnLaunch: localStorage.getItem(OPEN_PLAYER_ON_LAUNCH_KEY) === 'true',
+    playbackEntryView: usePlaybackEntryViewStore.getState().playbackEntryView,
+    isFmMode: usePlaybackStore.getState().isFmMode,
+    queueLength: usePlaybackStore.getState().playQueue.length,
+});
+
+const LOCAL_MUSIC_LAST_ROW_KEY = 'folia_local_music_last_row';
+
+// 折叠往返（history.back()）与面包屑跳层（history.go(-k)）是异步的：popstate 到来之前 store 还是退回前的栈，这时
+// 再点一次会按旧栈再算一遍、多退几步。等 popstate 期间新的压栈 / 跳层都忽略；popstate 一直不来（理论上不会）时
+// 最多等这么久。应用内返回不受它限制（连按返回本来就该一层层退）。
+const COLLECTION_TRAVERSAL_TIMEOUT_MS = 1000;
+
+export const blockLatticeNavigationInFm = (): boolean => {
+    if (!usePlaybackStore.getState().isFmMode) return false;
+    setStatusMessage({ type: 'info', text: i18n.t('status.latticeUnavailableInFm') });
+    return true;
+};
+
+export function useAppNavigation() {
+    // The view itself lives in useAppViewStore so that consumers far from here can read it
+    // without being handed it; this hook stays the only writer.
+    const currentView = useAppViewStore(state => state.view);
+    const setCurrentView = useAppViewStore(state => state.setView);
+    const isFmMode = usePlaybackStore(state => state.isFmMode);
+    const [focusedPlaylistIndex, setFocusedPlaylistIndex] = useState(0);
+    // 应用历史记录的内存日志（N1）：面包屑跳层（popCollectionTo）据此算出要后退几步。寿命与这个 hook 相同（App 只挂一份）。
+    const [historyJournal] = useState(createNavigationHistoryJournal);
+    const pendingTraversalRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const [navidromeFocusedAlbumIndex, setNavidromeFocusedAlbumIndex] = useState(0);
+    const [localMusicState, setLocalMusicState] = useState<LocalMusicNavigationState>(() => {
+        let savedRow = 0;
+        try {
+            const saved = localStorage.getItem(LOCAL_MUSIC_LAST_ROW_KEY);
+            if (saved !== null) {
+                const parsed = parseInt(saved, 10);
+                if (!isNaN(parsed) && parsed >= 0 && parsed <= 3) {
+                    savedRow = parsed;
+                }
+            }
+        } catch (e) {
+            console.warn('[useAppNavigation] Failed to restore local music last row:', e);
+        }
+        return {
+            activeRow: savedRow as LocalMusicNavigationState['activeRow'],
+            selectedGroup: null,
+            detailStack: [],
+            detailOriginView: null,
+            focusedFolderIndex: 0,
+            focusedAlbumIndex: 0,
+            focusedArtistIndex: 0,
+            focusedPlaylistIndex: 0,
+        };
+    });
+
+    useEffect(() => {
+        try {
+            localStorage.setItem(LOCAL_MUSIC_LAST_ROW_KEY, localMusicState.activeRow.toString());
+        } catch (e) {
+            console.warn('[useAppNavigation] Failed to save local music last row:', e);
+        }
+    }, [localMusicState.activeRow]);
+
+    /** 折叠往返 / 跳层的历史后退已经落地（popstate）或等不来了：放开压栈与跳层。 */
+    const finishCollectionTraversal = useCallback(() => {
+        if (pendingTraversalRef.current !== null) clearTimeout(pendingTraversalRef.current);

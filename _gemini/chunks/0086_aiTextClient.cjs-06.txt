@@ -1,0 +1,103 @@
+        && Object.keys(params).some((key) => rejectsOpenAICompatibleParameter(result.status, result.errorText, key))) {
+        console.log(`[ai] ${described} rejected by the endpoint, trying the next option`);
+        continue;
+      }
+      throw new Error(result.errorText);
+    }
+
+    console.log(`[ai] ${apiUrl} answered in ${Date.now() - startedAt}ms`);
+
+    if (result.content) {
+      reasoningAttemptCache.set(cacheKey, index);
+      return result.content;
+    }
+
+    lastEmpty = result;
+    if (!isLastAttempt && exhaustedByReasoning(result.choice, result.usage)) {
+      console.log(`[ai] ${described} did not stop the model reasoning, trying the next option`);
+      continue;
+    }
+    break;
+  }
+
+  throw new Error(describeEmptyCompletion(
+    lastEmpty && lastEmpty.choice,
+    lastEmpty && lastEmpty.usage,
+    model,
+  ));
+}
+
+/**
+ * Raw JSON text from Gemini. The model name is fixed here, matching the existing theme path: the
+ * settings UI only exposes an API key for this provider, not a model field.
+ */
+async function runGeminiCompletion({ store, systemPrompt, sourcePrompt, responseSchema, generationConfig, customFetch, timeoutMs = DEFAULT_AI_TIMEOUT_MS, maxTokens }) {
+  const apiKey = store.get('GEMINI_API_KEY');
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY is not configured in settings');
+  }
+
+  console.log('[ai] POST gemini-3-flash-preview');
+  const startedAt = Date.now();
+
+  let response;
+  try {
+    response = await customFetch(GEMINI_ENDPOINT, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey,
+      },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents: [{ parts: [{ text: sourcePrompt }] }],
+        // A caller with tuned settings (a thinking budget, a schema) passes the whole config;
+        // otherwise it is assembled from the individual options.
+        generationConfig: generationConfig ?? {
+          responseMimeType: 'application/json',
+          ...(responseSchema ? { responseSchema } : {}),
+          ...(maxTokens ? { maxOutputTokens: maxTokens } : {}),
+        },
+      }),
+      signal: timeoutSignal(timeoutMs),
+    });
+  } catch (error) {
+    throw describeFetchFailure(error, timeoutMs, 'Request to Gemini');
+  }
+  console.log(`[ai] gemini headers ${response.status} in ${Date.now() - startedAt}ms, reading body…`);
+
+  if (!response.ok) {
+    const errText = await response.text();
+    throw new Error(`Gemini API error: ${response.status} ${response.statusText}${errText ? ` - ${errText}` : ''}`);
+  }
+
+  let data;
+  try {
+    data = await response.json();
+  } catch (error) {
+    throw describeFetchFailure(error, timeoutMs, 'Reading the response from Gemini');
+  }
+  console.log(`[ai] gemini body complete in ${Date.now() - startedAt}ms total`);
+
+  const parts = data && data.candidates && data.candidates[0] && data.candidates[0].content
+    ? data.candidates[0].content.parts
+    : null;
+  const jsonText = Array.isArray(parts)
+    ? (parts.find((part) => part && typeof part.text === 'string') || {}).text
+    : null;
+  if (!jsonText) {
+    throw new Error('Model returned an empty response');
+  }
+
+  return jsonText;
+}
+
+/**
+ * Runs one prompt through whichever provider the user configured and returns the raw JSON text.
+ * Parsing is left to the caller so each feature can validate against its own contract.
+ */
+async function runAiJsonCompletion({ store, systemPrompt, sourcePrompt, schema, schemaName, geminiResponseSchema, geminiGenerationConfig, customFetch, timeoutMs, maxTokens, disableReasoning }) {
+  const provider = store.get('AI_PROVIDER') || 'gemini';
+
+  return provider === 'openai'
+    ? runOpenAICompatibleCompletion({ store, systemPrompt, sourcePrompt, schema, schemaName, customFetch, timeoutMs, maxTokens, disableReasoning })

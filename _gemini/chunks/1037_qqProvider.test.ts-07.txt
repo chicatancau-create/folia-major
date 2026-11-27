@@ -1,0 +1,71 @@
+        ['network', 'login_status failed: QQMusicApi login_status failed: HTTP 502'],
+        ['signed-in', 'signed in (user id present, nickname present)'],
+    ] as const)('records the account check result %s', async (outcome, expected) => {
+        if (outcome === 'anonymous') requestMock.mockResolvedValueOnce({ code: 200, data: {} });
+        else if (outcome === 'signed-in') requestMock.mockResolvedValueOnce({ code: 200, data: { profile: { musicid: 42, info: { nick: 'Lia' } } } });
+        else if (outcome === 'auth-required') requestMock.mockRejectedValueOnce(new OnlineProviderError('auth-required', 'QQMusicApi login required', 'qq', undefined, 401));
+        else requestMock.mockRejectedValueOnce(new OnlineProviderError('network', 'QQMusicApi login_status failed: HTTP 502', 'qq', undefined, 502));
+
+        const info = vi.spyOn(console, 'info').mockImplementation(() => { });
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => { });
+        await qqProvider.auth!.getLoginStatus().catch(() => undefined);
+        info.mockRestore();
+        warn.mockRestore();
+
+        expect((await qqProvider.auth!.getQrLoginDiagnostics!())[3]).toContain(expected);
+    });
+
+    it('cancels one QR session by key and never lets the failure reach the caller', async () => {
+        requestMock.mockResolvedValueOnce({ code: 200 });
+        await expect(qqProvider.auth!.cancelQr!('qr-key')).resolves.toBeUndefined();
+        expect(requestMock).toHaveBeenCalledExactlyOnceWith('login_qr_cancel', { key: 'qr-key' });
+
+        // 调用方在关窗时 fire-and-forget，抛出去只会让 UI 卡在一个用户无从处理的错误上。
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => { });
+        requestMock.mockRejectedValueOnce(new OnlineProviderError('network', 'QQMusicApi request failed: 503', 'qq'));
+        await expect(qqProvider.auth!.cancelQr!('qr-key')).resolves.toBeUndefined();
+        expect(warn).toHaveBeenCalledOnce();
+        warn.mockRestore();
+    });
+
+    it('pages the unpaginated user playlist response locally', async () => {
+        const playlist = [PLAYLIST_ITEM, { tid: 8, dirName: '收藏歌单' }, { tid: 9, dirName: '试听列表' }];
+        requestMock.mockResolvedValue({ code: 200, playlist, total: 3, more: false });
+
+        const firstPage = await qqProvider.library!.getUserPlaylists(123, 2, 0);
+        expect(requestMock).toHaveBeenCalledWith('user_playlist', {});
+        expect(firstPage.items.map(item => item.name)).toEqual(['我喜欢', '收藏歌单']);
+        expect(firstPage).toMatchObject({ total: 3, hasMore: true, nextOffset: 2 });
+
+        const secondPage = await qqProvider.library!.getUserPlaylists(123, 2, 2);
+        expect(secondPage.items.map(item => item.id)).toEqual([9]);
+        expect(secondPage).toMatchObject({ total: 3, hasMore: false, nextOffset: 3 });
+
+        const pastEnd = await qqProvider.library!.getUserPlaylists(123, 2, 4);
+        expect(pastEnd).toMatchObject({ items: [], hasMore: false, nextOffset: 4 });
+    });
+
+    // 条目形状取自 2026-08-08 对真实账号的实测：收藏专辑走的是 profile-asset CGI，
+    // 字段名与 `/getAlbumInfo` 那条不同（pic / songnum / pubtime 都是这条独有的拼写）。
+    const FAVORITE_ALBUM = {
+        albumid: 88971,
+        albummid: '000MkMni19ClKG',
+        albumname: '范特西',
+        pic: 'https://y.qq.com/music/photo_new/T002R300x300M000000MkMni19ClKG.jpg',
+        songnum: 12,
+        pubtime: 1419609600,
+        ordertime: 1754600000,
+        singerid: 4286,
+        singermid: '0025NhlN2yWrP4',
+        singername: '周杰伦',
+        singer: [{ mid: '0025NhlN2yWrP4', name: '周杰伦' }],
+        status: 0,
+    };
+
+    it('maps a favourite album onto the collection shape without inventing an id', async () => {
+        requestMock.mockResolvedValue({ code: 200, albums: [FAVORITE_ALBUM], total: 1, more: false });
+
+        const page = await qqProvider.library!.getUserAlbums!(123, 20, 0);
+
+        expect(requestMock).toHaveBeenCalledWith('user_albums', { offset: 0, limit: 20 });
+        // 身份一律用 mid：数字 albumid 传给上游只会换来 1101，页面表现成一片空白。

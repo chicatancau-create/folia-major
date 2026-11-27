@@ -1,0 +1,93 @@
+const setQuery = (page: Page, query: string) => page.evaluate(value => window.__libraryProbe!.setQuery(value), query);
+const getQuery = (page: Page) => page.evaluate(() => window.__libraryProbe!.getQuery());
+const clearLog = (page: Page) => page.evaluate(() => window.__libraryProbe!.clearLog());
+const calls = (page: Page, kind: ProbeCallKind) => (
+    page.evaluate(callKind => window.__libraryProbe!.calls().filter(call => call.kind === callKind), kind)
+);
+const lastCall = async (page: Page, kind: ProbeCallKind) => (await calls(page, kind)).at(-1);
+const requests = (page: Page, op: string, target?: string) => page.evaluate(([requestOp, requestTarget]) => (
+    window.__libraryProbe!.requests().filter(request => (
+        request.op === requestOp && (requestTarget === undefined || request.target === requestTarget)
+    ))
+), [op, target] as const);
+const distinctOffsets = async (page: Page, target: string) => (
+    [...new Set((await requests(page, 'playlistTracks', target)).map(request => `${request.offset}+${request.limit}`))]
+);
+
+/** 等某个集合加载完成：surface 里的可播放数量到达期望值。 */
+const waitForScope = (page: Page, count: number, timeout = 15_000) => (
+    expect.poll(() => scopeCount(page), { timeout }).toBe(count)
+);
+
+/** 读当前 play-filtered 会交给播放器的歌（通过真实 surface 动作）。 */
+const playFilteredIds = async (page: Page) => {
+    expect(await runSurface(page, 'play-filtered')).toBe(true);
+    return (await lastCall(page, 'playAll'))?.ids ?? [];
+};
+
+/**
+ * 返回并等上一层真正卸载。AnimatePresence 退场期间如果同一个 key 再次进场，会直接复用那个正在
+ * 退场的实例（不重新挂载、不重新加载），所以「退出再进」的场景必须等它走完。
+ */
+const backAndSettle = async (page: Page) => {
+    await back(page);
+    await expect(page.locator('[data-library-renderer]')).toHaveCount(0);
+};
+
+/**
+ * 等筛选真正提交到网格上。surface 读到的可能是还没提交的那次（可打断的）渲染：这时按键会落在旧网格上，
+ * 随后「筛选变化回到第一张」又把焦点拉回去。以一张不在筛选结果里的卡消失为准。
+ */
+const waitForFilteredGrid = async (page: Page, hiddenKey: string) => {
+    await expect(page.locator(entrySelector(hiddenKey))).toHaveCount(0);
+    await page.waitForTimeout(300);
+};
+
+/** 键盘事件要落在 body 上：网格的键盘处理会忽略按钮、输入框里的按键。 */
+const pressOnGrid = async (page: Page, key: string) => {
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    await page.keyboard.press(key);
+};
+
+/**
+ * 播放键盘焦点所在的那一首。网格与 TUI 按一次 Enter；bravais 的歌曲磁贴第一次 Enter 展开成聚焦卡、第二次才播放
+ * （已经展开着就只按一次）。
+ */
+const playFocused = async (page: Page, renderer: Renderer) => {
+    if (renderer !== 'bravais') {
+        await pressOnGrid(page, 'Enter');
+        return;
+    }
+    const focused = page.locator('.bravais-tile[data-bravais-focused]');
+    await expect(focused).toHaveCount(1);
+    if (!(await focused.getAttribute('data-bravais-expanded'))) {
+        await pressOnGrid(page, 'Enter');
+        await expect(page.locator('.bravais-tile[data-bravais-focused][data-bravais-expanded]')).toHaveCount(1);
+    }
+    await pressOnGrid(page, 'Enter');
+};
+
+/** bravais：打开缝里当前这一层的列表面板（已经开着就不动；换层时上一层的面板可能还在翻走，不算）。 */
+const openBravaisList = async (page: Page) => {
+    const layerKey = await page.locator('[data-library-stage="bravais"]').getAttribute('data-bravais-layer');
+    const panel = page.locator(`[data-bravais-list="${layerKey}"]`);
+    if (await panel.count() === 0) await page.locator('[data-bravais-seam-action="list"]').click();
+    await expect(panel).toBeVisible();
+};
+
+/** bravais：等墙上的翻牌放完（移除的两段、过滤、数据到达）——翻牌期间聚焦卡会被收起。 */
+const waitForBravaisWall = (page: Page) => (
+    expect(page.locator('[data-library-stage="bravais"][data-bravais-settling]')).toHaveCount(0)
+);
+
+/** bravais：经列表面板定位一个条目（相机飞到离缝最近的一份并展开聚焦卡），返回那张聚焦卡所在的磁贴。 */
+const focusBravaisEntry = async (page: Page, itemKey: string, occurrence = 0) => {
+    await openBravaisList(page);
+    await waitForBravaisWall(page);
+    const entryKey = `${itemKey}-${occurrence}`;
+    await page.locator(`[data-bravais-list-row="${entryKey}"]`).click();
+    const card = page.locator(`.bravais-tile[data-bravais-expanded][data-library-entry="${entryKey}"]`);
+    await expect(card).toBeVisible();
+    return card;
+};
+

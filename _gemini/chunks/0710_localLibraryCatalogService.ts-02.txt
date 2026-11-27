@@ -1,0 +1,101 @@
+        const albumName = hasAlbumMetadata ? cleanLocalLibraryName(metadata.album?.name) : undefined;
+        const albumId = albumName
+          ? resolveEntityNames(entities, 'album', [albumName], current?.albumEntityId ? [current.albumEntityId] : [])[0]
+          : current?.albumEntityId;
+        if (metadata.title?.trim()) {
+          updatedSong.title = metadata.title.trim();
+          updatedSong.titleOrigin = assignmentOrigin;
+        }
+        await Promise.all([
+          appDatabase.local_library_entities.bulkPut(entities),
+          appDatabase.local_library_assignments.put({
+            songId,
+            artistEntityIds: artistIds,
+            artistOrigin: hasArtistMetadata ? assignmentOrigin : current?.artistOrigin || 'import',
+            albumEntityId: albumId,
+            albumOrigin: hasAlbumMetadata ? assignmentOrigin : current?.albumOrigin || 'import',
+            updatedAt: Date.now(),
+          }),
+        ]);
+      }
+      await appDatabase.local_music.put(sanitizeLocalSongForStorage(updatedSong));
+      return updatedSong;
+    },
+  );
+};
+
+export const applyManualMetadata = async (
+  songId: string,
+  artistNames: string[],
+  albumName?: string,
+): Promise<LocalSong | undefined> => {
+  return await appDatabase.transaction(
+    'rw',
+    [appDatabase.local_music, appDatabase.local_library_entities, appDatabase.local_library_assignments],
+    async () => {
+      const song = await appDatabase.local_music.get(songId);
+      if (!song) return undefined;
+      const entities = await appDatabase.local_library_entities.toArray();
+      const current = await appDatabase.local_library_assignments.get(songId);
+      const cleanedArtists = artistNames.flatMap(splitLocalLibraryArtistNames);
+      const cleanedAlbum = cleanLocalLibraryName(albumName);
+      const artistIds = resolveEntityNames(entities, 'artist', cleanedArtists, current?.artistEntityIds);
+      const albumId = cleanedAlbum
+        ? resolveEntityNames(entities, 'album', [cleanedAlbum], current?.albumEntityId ? [current.albumEntityId] : [])[0]
+        : undefined;
+      await Promise.all([
+        appDatabase.local_library_entities.bulkPut(entities),
+        appDatabase.local_library_assignments.put(createLocalLibraryAssignment(songId, artistIds, albumId, 'manual')),
+      ]);
+      return song;
+    },
+  );
+};
+
+export const restoreImportedMetadata = async (
+  songId: string,
+  songPatch: Partial<LocalSong> = {},
+): Promise<LocalSong | undefined> => appDatabase.transaction(
+  'rw',
+  [appDatabase.local_music, appDatabase.local_library_entities, appDatabase.local_library_assignments],
+  async () => {
+    const song = await appDatabase.local_music.get(songId);
+    if (!song) return undefined;
+    const restored: LocalSong = {
+      ...song,
+      ...songPatch,
+      title: song.importedMetadata.title,
+      titleOrigin: 'import',
+    };
+    const entities = await appDatabase.local_library_entities.toArray();
+    const current = await appDatabase.local_library_assignments.get(songId);
+    const artistEntityIds = resolveEntityNames(
+      entities,
+      'artist',
+      getImportedArtistNames(restored),
+      current?.artistEntityIds,
+    );
+    const albumName = getImportedAlbumName(restored);
+    const albumEntityId = albumName
+      ? resolveEntityNames(entities, 'album', [albumName], current?.albumEntityId ? [current.albumEntityId] : [])[0]
+      : undefined;
+    await Promise.all([
+      appDatabase.local_music.put(sanitizeLocalSongForStorage(restored)),
+      appDatabase.local_library_entities.bulkPut(entities),
+      appDatabase.local_library_assignments.put(createLocalLibraryAssignment(
+        songId,
+        artistEntityIds,
+        albumEntityId,
+        'import',
+      )),
+    ]);
+    return restored;
+  },
+);
+
+const getAssignmentEntityIds = (assignment: LocalLibraryAssignment): string[] => [
+  ...assignment.artistEntityIds,
+  ...(assignment.albumEntityId ? [assignment.albumEntityId] : []),
+];
+
+const collectOrphanedEntityIds = (

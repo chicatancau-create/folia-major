@@ -1,0 +1,96 @@
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext('2d');
+  if (!context) {
+    return null;
+  }
+  context.drawImage(image, 0, 0, width, height);
+  return canvas.toDataURL(mimeType, quality);
+};
+
+// Peek at the source blob so we can branch on MIME (raw-GIF passthrough vs canvas). Returns null on
+// fetch / decode failure so callers can silently fall through to the canvas path.
+const readSourceBlob = async (sourceUrl: string): Promise<Blob | null> => {
+  try {
+    const res = await fetch(sourceUrl);
+    if (!res.ok) return null;
+    return await res.blob();
+  } catch (err) {
+    console.warn('OBS CSS: failed to read source blob, falling back.', err);
+    return null;
+  }
+};
+
+// Chunked binary -> base64. Uploaded assets can be several MB, and String.fromCharCode(...bytes) on
+// the whole array blows the call stack past a few hundred KB.
+const encodeBlobAsBase64DataUrl = async (blob: Blob, mimeType: string): Promise<string> => {
+  const buffer = await blob.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let index = 0; index < bytes.length; index += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + chunkSize));
+  }
+  return `data:${mimeType};base64,${btoa(binary)}`;
+};
+
+// Encoded asset with just enough context to be re-encoded down to a canvas snapshot later, in case
+// the total-budget pass in buildObsCustomCss decides to drop this raw GIF frame.
+interface EncodedAsset {
+  dataUrl: string;
+  // True while we hold the raw GIF; buildObsCustomCss can downgrade it to canvas to fit the total.
+  isRawGif: boolean;
+  // Downgrade recipe. Preserved even for canvas-first assets so the shape stays uniform.
+  sourceUrl: string;
+  canvasMaxSize: number;
+  canvasMime: 'image/jpeg' | 'image/png';
+  canvasQuality?: number;
+}
+
+// Prefer raw-GIF passthrough for animated inputs (portrait / Cappella packs) when the file fits its
+// per-item budget; otherwise fall back to the canvas snapshot path. rawBudget=0 disables raw entirely
+// (backgrounds always stay canvas). A corrupt file / stale blob URL is isolated here so one asset
+// cannot take down the whole copy operation.
+const safeEncodeAssetDataUrl = async (
+  sourceUrl: string,
+  canvasMaxSize: number,
+  canvasMime: 'image/jpeg' | 'image/png',
+  rawBudget: number,
+  canvasQuality?: number,
+): Promise<EncodedAsset | null> => {
+  try {
+    if (rawBudget > 0) {
+      const blob = await readSourceBlob(sourceUrl);
+      if (blob && blob.type === GIF_MIME && blob.size <= rawBudget) {
+        const dataUrl = await encodeBlobAsBase64DataUrl(blob, GIF_MIME);
+        return { dataUrl, isRawGif: true, sourceUrl, canvasMaxSize, canvasMime, canvasQuality };
+      }
+    }
+    const canvasUrl = await encodeBoundedDataUrl(sourceUrl, canvasMaxSize, canvasMime, canvasQuality);
+    return canvasUrl
+      ? { dataUrl: canvasUrl, isRawGif: false, sourceUrl, canvasMaxSize, canvasMime, canvasQuality }
+      : null;
+  } catch (err) {
+    console.warn('OBS CSS: failed to encode asset, skipping.', err);
+    return null;
+  }
+};
+
+// UTF-8-safe base64, chunked so a large pack never overflows the call stack. A JSON list of data URLs
+// carries characters ("/;,) and non-ASCII emoji names that are awkward to escape inside a raw CSS
+// string, so packing it as base64 keeps the custom-property value a single CSS-safe token.
+const encodeBase64Utf8 = (value: string): string => {
+  const bytes = new TextEncoder().encode(value);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let index = 0; index < bytes.length; index += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + chunkSize));
+  }
+  return btoa(binary);
+};
+
+const decodeBase64Utf8 = (value: string): string => {
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {

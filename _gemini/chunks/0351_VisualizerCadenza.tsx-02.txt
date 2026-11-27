@@ -1,0 +1,114 @@
+    const tuning = cadenzaTuning;
+    const emptyFontSize = `clamp(${(1.5 * lyricsFontScale).toFixed(3)}rem, ${(3.5 * lyricsFontScale).toFixed(3)}vw, ${(2.25 * lyricsFontScale).toFixed(3)}rem)`;
+    const { translationFontSize, upcomingFontSize } = resolveSubtitleFontSizes(lyricsFontScale);
+
+    const preparedStateContext = useMemo<PreparedStateCacheContext>(() => ({
+        showText,
+        viewport,
+        theme,
+        tuning: {
+            fontScale: tuning.fontScale,
+            widthRatio: tuning.widthRatio,
+        },
+    }), [showText, theme, tuning.fontScale, tuning.widthRatio, viewport]);
+
+    const preparedStateContextKey = useMemo(() => {
+        const wordColorSignature = (theme.wordColors ?? [])
+            .map(entry => `${typeof entry?.word === 'string' ? entry.word : ''}:${typeof entry?.color === 'string' ? entry.color : ''}`)
+            .join('||');
+
+        // Prepared line state caches per-word highlight colors derived from the active theme.
+        // Include accentColor so daylight/default resets invalidate already-seen lyric lines immediately.
+        return [
+            showText ? '1' : '0',
+            viewport.width,
+            viewport.height,
+            theme.fontStyle,
+            theme.fontFamily ?? '',
+            theme.fontFamilyStack?.join(',') ?? '',
+            theme.fontWeight ?? 'auto',
+            theme.animationIntensity,
+            theme.accentColor,
+            tuning.fontScale,
+            tuning.widthRatio,
+            wordColorSignature,
+        ].join('|');
+    }, [
+        theme.accentColor,
+        showText,
+        theme.animationIntensity,
+        theme.fontFamily,
+        theme.fontFamilyStack,
+        theme.fontWeight,
+        theme.fontStyle,
+        theme.wordColors,
+        tuning.fontScale,
+        tuning.widthRatio,
+        viewport.height,
+        viewport.width,
+    ]);
+
+    if (preparedStateCacheContextKeyRef.current !== preparedStateContextKey) {
+        preparedStateCacheRef.current.clear();
+        preparedStateCacheContextKeyRef.current = preparedStateContextKey;
+    }
+
+    const getPreparedStateCacheKey = (line: Line) => [
+        line.startTime,
+        line.endTime,
+        line.fullText,
+        line.words.length,
+    ].join('|');
+
+    useEffect(() => {
+        const element = containerRef.current;
+        if (!element) return;
+
+        const observer = new ResizeObserver(entries => {
+            const entry = entries[0];
+            if (!entry) return;
+            setViewport({
+                width: entry.contentRect.width,
+                height: entry.contentRect.height,
+            });
+        });
+
+        observer.observe(element);
+        return () => observer.disconnect();
+    }, []);
+
+    const preparedState = useMemo<PreparedState | null>(() => {
+        const getOrPrepareState = (line: Line | null | undefined) => {
+            if (!line) {
+                return null;
+            }
+
+            const cacheKey = getPreparedStateCacheKey(line);
+            const cached = preparedStateCacheRef.current.get(cacheKey);
+            if (cached) {
+                return cached;
+            }
+
+            const nextState = buildPreparedState(line, preparedStateContext);
+            if (nextState) {
+                preparedStateCacheRef.current.set(cacheKey, nextState);
+            }
+            return nextState;
+        };
+
+        if (!showText || viewport.width <= 0 || viewport.height <= 0) {
+            getOrPrepareState(upcomingLine);
+            return null;
+        }
+
+        return prepareActiveAndUpcoming({
+            activeLine,
+            upcomingLine,
+            prepareLine: getOrPrepareState,
+        });
+    }, [activeLine, preparedStateContext, upcomingLine, showText, viewport.height, viewport.width]);
+
+    useEffect(() => {
+        const textCanvas = textCanvasRef.current;
+        const lineLayer = lineLayerRef.current;
+        const overlay = overlayRef.current;

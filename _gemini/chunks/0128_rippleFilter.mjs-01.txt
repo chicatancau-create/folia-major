@@ -1,0 +1,105 @@
+// mods/visualizer52hz/rippleFilter.mjs
+// The ring field, one full-screen pass. Nothing per ring is stored: a ring
+// now at distance d from the glyphs was born `d / speed` seconds ago, so the
+// shader reads two history strips at that moment: how loud the music was, and
+// how far it was from the nearest beat. A growth line is drawn where the birth
+// time sits on a beat, so rings come out on the rhythm; loud beats give thicker,
+// brighter rings — a tree-ring record of the song spreading outward along the
+// shape of the lyric.
+//
+// Up to SLOT_COUNT lines can be on screen at once: each slot holds one lyric
+// line's distance field and the song-time window during which it emitted, so
+// rings born under an earlier line keep that line's shape as they travel on.
+
+export const SLOT_COUNT = 4;
+export const HISTORY_SIZE = 1024;
+export const HISTORY_RATE = 60;
+
+// Pixi compiles a program as GLSL ES 3.00 only when the source says so; without
+// the directive it treats it as WebGL1 and texelFetch / textureSize fail.
+const vertex = `#version 300 es
+in vec2 aPosition;
+out vec2 vTextureCoord;
+
+uniform vec4 uInputSize;
+uniform vec4 uOutputFrame;
+uniform vec4 uOutputTexture;
+
+void main(void) {
+    vec2 position = aPosition * uOutputFrame.zw + uOutputFrame.xy;
+    position.x = position.x * (2.0 / uOutputTexture.x) - 1.0;
+    position.y = position.y * (2.0 * uOutputTexture.z / uOutputTexture.y) - uOutputTexture.z;
+    gl_Position = vec4(position, 0.0, 1.0);
+    vTextureCoord = aPosition * (uOutputFrame.zw * uInputSize.zw);
+}
+`;
+
+const fragment = `#version 300 es
+in vec2 vTextureCoord;
+out vec4 finalColor;
+
+uniform highp vec4 uInputSize;
+uniform highp vec4 uOutputFrame;
+
+uniform sampler2D uField0;
+uniform sampler2D uField1;
+uniform sampler2D uField2;
+uniform sampler2D uField3;
+uniform sampler2D uHistory;
+uniform sampler2D uBeats;   // seconds from each sample to the nearest ring birth (beat)
+
+uniform vec2 uScreen;       // CSS px
+uniform float uCell;        // CSS px per field cell
+uniform vec2 uWindow0;      // song-time [start, end] each slot emitted rings
+uniform vec2 uWindow1;
+uniform vec2 uWindow2;
+uniform vec2 uWindow3;
+uniform float uTime;        // song time, s
+uniform float uHistoryStart;
+uniform float uSpeed;       // CSS px per second
+uniform float uFadeDistance; // CSS px at which a ring has faded out (the screen edge)
+uniform float uOpacity;
+uniform vec3 uColorNear;
+uniform vec3 uColorFar;
+
+const float HISTORY_SIZE = ${HISTORY_SIZE}.0;
+const float HISTORY_RATE = ${HISTORY_RATE}.0;
+
+// r32float is not filterable everywhere, so the fields are NEAREST and
+// interpolated here.
+float fieldAt(sampler2D field, vec2 cell) {
+    ivec2 size = textureSize(field, 0);
+    vec2 p = clamp(cell - 0.5, vec2(0.0), vec2(size - 1));
+    ivec2 i0 = ivec2(floor(p));
+    ivec2 i1 = min(i0 + 1, size - 1);
+    vec2 f = fract(p);
+    float a = texelFetch(field, i0, 0).r;
+    float b = texelFetch(field, ivec2(i1.x, i0.y), 0).r;
+    float c = texelFetch(field, ivec2(i0.x, i1.y), 0).r;
+    float d = texelFetch(field, i1, 0).r;
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float stripAt(sampler2D strip, float birth) {
+    float index = birth * HISTORY_RATE;
+    float i0 = floor(index);
+    float w = index - i0;
+    float a = texelFetch(strip, ivec2(int(mod(i0, HISTORY_SIZE)), 0), 0).r;
+    float b = texelFetch(strip, ivec2(int(mod(i0 + 1.0, HISTORY_SIZE)), 0), 0).r;
+    return mix(a, b, w);
+}
+
+float hash(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+
+float valueNoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x),
+               mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+
+// Rings from one slot at this pixel; also reports the nearest ring distance for coloring.
+float rings(sampler2D field, vec2 window, vec2 cell, float grain, inout float nearestOut) {

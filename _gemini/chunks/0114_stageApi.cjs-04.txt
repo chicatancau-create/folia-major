@@ -1,0 +1,113 @@
+    const canEditQueue = context === 'normal-playback';
+
+    return {
+      append: Boolean(provided.append ?? canEditQueue),
+      insertNext: Boolean(provided.insertNext ?? canEditQueue),
+      remove: Boolean(provided.remove ?? canEditQueue),
+      move: Boolean(provided.move ?? canEditQueue),
+      select: Boolean(provided.select ?? canEditQueue),
+      clear: Boolean(provided.clear ?? canEditQueue),
+    };
+  };
+
+  const normalizeStagePlayerCurrent = (value) => {
+    if (!value || typeof value !== 'object') {
+      return null;
+    }
+
+    const id = normalizeStageText(value.id);
+    const title = normalizeStageText(value.title);
+    if (!id && !title) {
+      return null;
+    }
+
+    return {
+      id: id || title,
+      source: normalizeStageText(value.source) || 'unknown',
+      title: title || 'Unknown Song',
+      artist: normalizeStageText(value.artist) || '',
+      album: normalizeStageText(value.album) || '',
+      durationMs: Math.max(0, normalizeStageInteger(value.durationMs, 0)),
+      coverUrl: normalizeStageText(value.coverUrl) || null,
+    };
+  };
+
+  const normalizeStagePlayerQueueItem = (item, index) => {
+    if (!item || typeof item !== 'object') {
+      return null;
+    }
+
+    const current = normalizeStagePlayerCurrent(item.current || item);
+    if (!current) {
+      return null;
+    }
+
+    return {
+      queueItemId: normalizeStageText(item.queueItemId) || `${current.source}:${current.id}:${index}`,
+      ...current,
+    };
+  };
+
+  const normalizeStagePlayerQueue = (queue) => {
+    const items = Array.isArray(queue?.items)
+      ? queue.items.map(normalizeStagePlayerQueueItem).filter(Boolean)
+      : [];
+    const currentIndex = normalizeStageInteger(queue?.currentIndex, -1);
+
+    return {
+      items,
+      currentIndex: currentIndex >= 0 && currentIndex < items.length ? currentIndex : -1,
+      length: items.length,
+    };
+  };
+
+  const normalizeStagePlayerSnapshot = (snapshot) => {
+    const source = snapshot && typeof snapshot === 'object' ? snapshot : {};
+    const playbackContext = normalizeStagePlayerContext(source.playbackContext);
+    const current = normalizeStagePlayerCurrent(source.current);
+    const queue = normalizeStagePlayerQueue(source.queue);
+    const durationMs = Math.max(0, normalizeStageInteger(source.durationMs ?? current?.durationMs, 0));
+    const positionMs = Math.max(0, normalizeStageInteger(source.positionMs, 0));
+    const sampledAtMs = Math.max(0, normalizeStageInteger(source.sampledAtMs, Date.now()));
+
+    return {
+      playbackContext,
+      current,
+      playerState: normalizeStagePlayerState(source.playerState),
+      positionMs: durationMs > 0 ? Math.min(positionMs, durationMs) : positionMs,
+      durationMs,
+      sampledAtMs,
+      updatedAt: Math.max(0, normalizeStageInteger(source.updatedAt, Date.now())),
+      controlCapabilities: buildStagePlayerControlCapabilities(playbackContext, current, source.controlCapabilities),
+      queueCapabilities: buildStagePlayerQueueCapabilities(playbackContext, source.queueCapabilities),
+      queue,
+    };
+  };
+
+  const getFallbackStagePlayerSnapshot = () => normalizeStagePlayerSnapshot({
+    playbackContext: 'normal-playback',
+    current: null,
+    playerState: 'IDLE',
+    positionMs: 0,
+    durationMs: 0,
+    sampledAtMs: Date.now(),
+    updatedAt: Date.now(),
+    queue: {
+      items: [],
+      currentIndex: -1,
+    },
+  });
+
+  const resolveStagePlayerSnapshotTime = (snapshot) => {
+    const source = snapshot || getFallbackStagePlayerSnapshot();
+    const sampledAtMs = Date.now();
+    let positionMs = source.positionMs;
+
+    if (source.playerState === 'PLAYING' && Number.isFinite(source.sampledAtMs)) {
+      positionMs += Math.max(0, sampledAtMs - source.sampledAtMs);
+    }
+
+    const durationMs = Math.max(0, normalizeStageInteger(source.durationMs, 0));
+    return {
+      positionMs: durationMs > 0 ? Math.min(Math.max(0, Math.floor(positionMs)), durationMs) : Math.max(0, Math.floor(positionMs)),
+      durationMs,

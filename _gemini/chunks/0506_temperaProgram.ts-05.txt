@@ -1,0 +1,77 @@
+        fragments: sparse ? buildDecorFragments(fragmentPool, 3 + Math.floor(temperaHash01(seed, 3, 101) * 3), seed) : [],
+        watermark: buildDecorWatermark(watermarkPool, seed, resolveTemperaShotProfile(shotKind).mood !== 'loud'),
+    };
+};
+
+// Vertical is Tempera's home axis: the compositions hand off by sliding past each other, and
+// a mostly-vertical flow is what makes that read as diving through a scene rather than as a
+// horizontal slide show. Each shot turns a little and is pulled back toward the axis.
+const resolveFlowAngle = (previous: number | null, seed: number) => {
+    if (previous === null) {
+        const sign = temperaHash01(seed, 6, 71) > 0.5 ? 1 : -1;
+        return sign * Math.PI / 2 + (temperaHash01(seed, 8, 79) - 0.5) * 0.4;
+    }
+    const axis = (Math.sin(previous) >= 0 ? 1 : -1) * Math.PI / 2;
+    return previous + (axis - previous) * 0.3 + (temperaHash01(seed, 7, 73) - 0.5) * 0.5;
+};
+
+const buildShots = (
+    lines: TemperaCompiledLine[],
+    songLines: TemperaCompiledLine[],
+    kind: TemperaParagraphKind,
+    paragraphIndex: number,
+    seed: string,
+    previousKind: TemperaShotKind | null,
+    previousMotif: TemperaDecorMotif | null,
+    previousFlow: number | null,
+    wholeLineLyrics: boolean,
+): TemperaShot[] => {
+    let lastKind = previousKind;
+    let lastMotif = previousMotif;
+    let lastFlow = previousFlow;
+    const paragraphEnd = lines.at(-1)?.renderEndTime ?? 0;
+    const chunks = buildShotChunks(lines, seed, paragraphIndex, wholeLineLyrics);
+    const byIndex = new Map(lines.map(line => [line.sourceIndex, line]));
+
+    return chunks.map((chunk, shotIndex) => {
+        const line = byIndex.get(chunk.lineIndex);
+        const sliceSegments = line?.segments.slice(chunk.segmentStart, chunk.segmentEnd) ?? [];
+        const sliceText = sliceSegments.map(segment => segment.text).join('');
+        const wordCount = sliceSegments.filter(segment => segment.isWordLike).length;
+        // Breathing paragraphs read as sparse compositions; a chorus never whispers.
+        const sparse = kind === 'breath' || (kind !== 'chorus' && wordCount <= 2);
+        const moods = sparse
+            ? (['quiet'] as const)
+            : kind === 'chorus'
+                ? (['neutral', 'loud'] as const)
+                : (['quiet', 'neutral', 'loud'] as const);
+        const shotKind = chooseWithoutRepeat(
+            resolveTemperaShotCandidates(moods),
+            `${seed}:${paragraphIndex}:${shotIndex}:${sliceText}`,
+            lastKind,
+        );
+        lastKind = shotKind;
+
+        const cameraSeed = hashTemperaSeed(`${seed}:${paragraphIndex}:${shotIndex}:camera`);
+        const flowAngle = resolveFlowAngle(lastFlow, cameraSeed);
+        lastFlow = flowAngle;
+        const { start, end } = buildCameraKeys(shotKind, cameraSeed, flowAngle);
+
+        // Margin fragments and the watermark come from the rest of the paragraph, never from the
+        // words this shot is already showing. A one-line paragraph whose shot covers the entire
+        // line - the normal case in whole-line mode - leaves nothing over, so it borrows from the
+        // rest of the song instead of echoing the glyphs on screen. If even that is empty the
+        // pools stay empty and the decor simply drops its fragments and watermark.
+        const outsideSlice = lines.flatMap(item => (item.sourceIndex === chunk.lineIndex
+            ? item.segments.filter((_, index) => index < chunk.segmentStart || index >= chunk.segmentEnd)
+            : item.segments));
+        const decorPool = outsideSlice.length > 0
+            ? outsideSlice
+            : songLines.flatMap(item => (item.sourceIndex === chunk.lineIndex ? [] : item.segments));
+        const fragmentPool = decorPool.map(segment => segment.text).join('');
+        const watermarkPool = decorPool
+            .filter(segment => segment.isWordLike)
+            .map(segment => segment.text);
+        const decor = buildDecorSpec(
+            kind,
+            shotKind,

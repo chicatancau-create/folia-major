@@ -1,0 +1,80 @@
+    if (isAudioSoundPresetId(value) || isAudioEqualizerCustomSlotId(value)) {
+        return value;
+    }
+
+    // The former single custom slot and the retired built-ins all land in the first custom slot.
+    if (value === 'custom' || isRetiredPresetId(value)) {
+        return 'custom1';
+    }
+
+    return (Object.entries(AUDIO_SOUND_PRESETS) as Array<[AudioEqualizerPresetId, typeof AUDIO_SOUND_PRESETS[AudioEqualizerPresetId]]>)
+        .find(([, preset]) => (
+            preset.gains.every((gain, index) => gain === gains[index])
+            && areAudioEffectsEqual(preset.effects, effects)
+        ))?.[0]
+        ?? 'custom1';
+};
+
+// Rebuilds both custom slots, folding the older single-slot and retired-preset layouts into them.
+const resolveCustomSlots = (
+    candidate: Partial<AudioEqualizerSettings> & LegacyCustomFields,
+    gains: number[],
+    effects: AudioEffectSettings,
+    mode: AudioEqualizerModeId,
+): AudioEqualizerCustomSlot[] => {
+    const storedSlots = Array.isArray(candidate.customSlots) ? candidate.customSlots : null;
+    const hasLegacyCustom = Array.isArray(candidate.customGains)
+        || Boolean(candidate.customEffects && typeof candidate.customEffects === 'object');
+
+    const slots = storedSlots
+        ? AUDIO_EQUALIZER_CUSTOM_SLOT_IDS.map((_, index) => normalizeCustomSlot(storedSlots[index]))
+        : [
+            hasLegacyCustom
+                ? normalizeCustomSlot({ gains: candidate.customGains, effects: candidate.customEffects })
+                : createEmptyCustomSlot(),
+            createEmptyCustomSlot(),
+        ];
+
+    // A sound saved under a retired built-in keeps playing as the first custom slot, and whatever the
+    // older single custom slot held moves into the second one so neither of them is lost.
+    if (isRetiredPresetId(candidate.preset)) {
+        slots[1] = slots[0];
+        slots[0] = { gains: [...gains], effects: { ...effects } };
+        return slots;
+    }
+
+    if (isAudioEqualizerCustomSlotId(mode) && !storedSlots && !hasLegacyCustom) {
+        slots[getAudioEqualizerCustomSlotIndex(mode)] = { gains: [...gains], effects: { ...effects } };
+    }
+
+    return slots;
+};
+
+// Normalizes untrusted persisted or imported data into ten safe gain values plus a complete effect chain.
+export const resolveAudioEqualizerSettings = (value: unknown): AudioEqualizerSettings => {
+    if (!value || typeof value !== 'object') {
+        return {
+            enabled: DEFAULT_AUDIO_EQUALIZER_SETTINGS.enabled,
+            gains: [...DEFAULT_AUDIO_EQUALIZER_SETTINGS.gains],
+            preset: DEFAULT_AUDIO_EQUALIZER_SETTINGS.preset,
+            effects: createNeutralAudioEffects(),
+            customSlots: createEmptyCustomSlots(),
+        };
+    }
+
+    const candidate = value as Partial<AudioEqualizerSettings> & LegacyCustomFields;
+    const gains = normalizeGains(candidate.gains);
+    const hasStoredEffects = Boolean(candidate.effects) && typeof candidate.effects === 'object';
+    const storedEffects = hasStoredEffects ? normalizeAudioEffects(candidate.effects) : createNeutralAudioEffects();
+    const preset = resolveModeId(candidate.preset, gains, storedEffects);
+    // Settings written before the effect chain existed keep a NEUTRAL chain, even when the preset
+    // id they carry is one that now has effects attached to it.
+    //
+    // Upstream adopts the preset's effects here, on the reading that the id names a character and
+    // the character now includes them. The stored value is a record of what someone chose, though,
+    // and what they chose in that build was a tone curve: "Lo-Fi" meant a shape, not vinyl crackle
+    // and bit crush. Honouring the name changes what their music sounds like during an update,
+    // with no notice and no consent - reported here as "severe noise" by someone who never asked
+    // for any.
+    //
+    // The two mistakes are not the same size. Adding an effect costs the listener noticing it,

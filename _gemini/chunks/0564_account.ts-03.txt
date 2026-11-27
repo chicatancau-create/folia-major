@@ -1,0 +1,82 @@
+    | { status: 'rejected'; reason: LibraryLoginRejectReason };
+
+export type LibraryLoginCloseResult =
+    | { status: 'closed'; sessionId: number }
+    | { status: 'no-session' };
+
+/** 重启登录后端：恢复运行后自动要码（resumed 带新的会话代次）；仍未运行则 still-down。 */
+export type LibraryBackendRestartResult =
+    | { status: 'resumed'; sessionId: number }
+    | { status: 'still-down' }
+    | { status: 'no-session' }
+    | { status: 'rejected'; reason: 'not-restartable' };
+
+/** 诊断报告（格式与现在的 formatQrLoginDiagnosticReport 相同）；从没开始过登录时 no-session。 */
+export type LibraryLoginDiagnosticResult =
+    | { status: 'ok'; report: string }
+    | { status: 'no-session' };
+
+/**
+ * 登出被拒的原因（core/model/accountRules 的 resolveLogoutEligibility）：只有当前且已登录的平台可以登出。
+ */
+export type LibraryLogoutRejectReason = 'unknown-provider' | 'not-active' | 'not-authenticated';
+
+export type LibraryLogoutResult =
+    | { status: 'logged-out'; providerId: OnlineProviderId }
+    | { status: 'rejected'; providerId: OnlineProviderId; reason: LibraryLogoutRejectReason }
+    | { status: 'busy'; providerId: OnlineProviderId }
+    | { status: 'failed'; providerId: OnlineProviderId; message: string };
+
+// ─── controller ─────────────────────────────────────────────────────────
+
+/**
+ * 在线账户的 controller：宿主创建（寿命与首页外壳相同，换 suite 不重建），suite 经 props 拿到它。
+ * 快照对象在没有变化时保持身份（useSyncExternalStore 友好）；所有动作返回判别式结果，UI 自己翻译。
+ */
+export interface LibraryAccountController {
+    getSnapshot(): LibraryAccountSnapshot;
+    subscribe(listener: () => void): () => void;
+    /** 现 Grid3D 的选平台规则：未配置 → unavailable；能直接切（已登录 / 无账户）→ requestSwitch；否则 startLogin。 */
+    selectProvider(providerId: OnlineProviderId): Promise<LibrarySelectProviderResult>;
+    /** 同平台直接 switched；否则生成 pendingSwitch 等 UI 确认（已有的待确认请求按 declined / superseded 结算）。 */
+    requestSwitch(providerId: OnlineProviderId): Promise<LibrarySwitchResult>;
+    /** 确认：切换清理端口 → 作废在途请求 → 写当前平台 → 刷新新账户（请求是 switch 时）。 */
+    confirmSwitch(requestId: number): Promise<LibrarySwitchConfirmResult>;
+    cancelSwitch(requestId: number): LibrarySwitchCancelResult;
+    /** 解析登录方式（带竞态代次）；单方式直接要码，多方式停在 choosing-method。旧会话先 keyed 取消。 */
+    startLogin(providerId: OnlineProviderId): Promise<LibraryStartLoginResult>;
+    selectLoginMethod(methodId: string): Promise<LibraryLoginRequestResult>;
+    /** 保留已选的登录方式重新要码。 */
+    retryLogin(): Promise<LibraryLoginRequestResult>;
+    /** 停轮询、keyed 取消会话、清快照。 */
+    closeLogin(): LibraryLoginCloseResult;
+    /** 只在 backend.canRestart 时；恢复运行后自动要码。 */
+    restartLoginBackend(): Promise<LibraryBackendRestartResult>;
+    buildLoginDiagnosticReport(): Promise<LibraryLoginDiagnosticResult>;
+    /** 只对当前且已登录的平台；走宿主注入的 per-provider logout。 */
+    logout(providerId: OnlineProviderId): Promise<LibraryLogoutResult>;
+    /** 宿主卸载：关闭登录会话（keyed 取消），待确认切换按 declined / disposed 结算。 */
+    dispose(): void;
+}
+
+// ─── 端口（默认装配见 A3 的 core/services/providerAccountDeps） ──────────
+
+/**
+ * 扫码登录的 auth 端口：签名与 omni 的同名方法一致（默认装配直接转给 omni）。
+ * getProviderCapabilities 只用到 auth（现 hook 只看它决定能不能扫码），omni 返回的完整能力可以直接传。
+ */
+export type LibraryAccountAuthPort = {
+    /** 没有 auth 的 provider 回空数组。 */
+    resolveQrLoginMethods(providerId: OnlineProviderId): Promise<QrLoginMethod[]>;
+    createQrLogin(providerId: OnlineProviderId, methodId?: string): Promise<{ key: string; imageUrl: string }>;
+    checkQrLogin(providerId: OnlineProviderId, key: string): Promise<QrLoginState>;
+    /** 只释放这一把 key，幂等；调用方 fire-and-forget。 */
+    cancelQrLogin(providerId: OnlineProviderId, key: string): Promise<void>;
+    /** 声明了二维码寿命才由前端计时；null 表示只认后端报的过期。 */
+    getQrTtlMs(providerId: OnlineProviderId): number | null;
+    /** 自己不会失败（omni 把 provider 的错误写成一行）。 */
+    getQrLoginDiagnostics(providerId: OnlineProviderId): Promise<string[]>;
+    /** 此刻能不能主动自检（同步回答，界面据此决定要不要显示「正在检查」）。 */
+    canRunQrLoginSelfCheck(providerId: OnlineProviderId): boolean;
+    /** 主动自检；没有可检查的对象时 resolve null，自检本身出错时 reject。 */
+    runQrLoginSelfCheck(providerId: OnlineProviderId): Promise<LoginSelfCheckResult | null>;

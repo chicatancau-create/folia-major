@@ -1,0 +1,95 @@
+import { describe, expect, it, vi } from 'vitest';
+import { createLyricsSetter } from '@/components/app/playback/createLyricsSetter';
+import type { LyricData, SongResult } from '@/types';
+import type { MutableRefObject } from 'react';
+
+// test/unit/lyrics/createLyricsSetter.test.ts
+
+describe('createLyricsSetter', () => {
+    it('runs the user filter first and the staff policy on what survives', () => {
+        const setLyricsStateMock = vi.fn();
+        const setter = createLyricsSetter(setLyricsStateMock, '^赞助', undefined, {
+            policy: 'smart',
+            minDwellSeconds: 1.5,
+        });
+
+        const lyrics: LyricData = {
+            lines: [
+                { fullText: '赞助商：某某', startTime: 0, endTime: 0.2, words: [] },
+                { fullText: '作词 : A', startTime: 0.2, endTime: 0.4, words: [] },
+                { fullText: '作曲 : B', startTime: 0.4, endTime: 0.6, words: [] },
+                { fullText: '第一句歌词', startTime: 2, endTime: 4, words: [] },
+            ],
+        };
+
+        setter(lyrics);
+
+        const result = setLyricsStateMock.mock.calls[0][0] as LyricData;
+        expect(result.lines.map(line => line.fullText).filter(text => text !== '......')).toEqual(['第一句歌词']);
+    });
+
+    it('applies text-based chorus detection if no chorus lines exist', () => {
+        const setLyricsStateMock = vi.fn();
+        const lyricFilterPattern = '';
+        const setter = createLyricsSetter(setLyricsStateMock, lyricFilterPattern);
+
+        const lyrics: LyricData = {
+            lines: [
+                { fullText: '副歌部分重复了', startTime: 0, endTime: 1000, words: [] },
+                { fullText: '普通主歌歌词', startTime: 1000, endTime: 2000, words: [] },
+                { fullText: '副歌部分重复了', startTime: 2000, endTime: 3000, words: [] },
+            ],
+        };
+
+        setter(lyrics);
+
+        expect(setLyricsStateMock).toHaveBeenCalled();
+        const result = setLyricsStateMock.mock.calls[0][0] as LyricData;
+        expect(result.lines[0].isChorus).toBe(true);
+        expect(result.lines[1].isChorus).toBeUndefined();
+        expect(result.lines[2].isChorus).toBe(true);
+    });
+
+    it('does not overwrite existing chorus lines', () => {
+        const setLyricsStateMock = vi.fn();
+        const lyricFilterPattern = '';
+        const setter = createLyricsSetter(setLyricsStateMock, lyricFilterPattern);
+
+        const lyrics: LyricData = {
+            lines: [
+                { fullText: '副歌部分重复了', startTime: 0, endTime: 1000, words: [], isChorus: true, chorusEffect: 'beams' },
+                { fullText: '普通主歌歌词', startTime: 1000, endTime: 2000, words: [] },
+                { fullText: '副歌部分重复了', startTime: 2000, endTime: 3000, words: [] },
+            ],
+        };
+
+        setter(lyrics);
+
+        expect(setLyricsStateMock).toHaveBeenCalled();
+        const result = setLyricsStateMock.mock.calls[0][0] as LyricData;
+        expect(result.lines[0].isChorus).toBe(true);
+        expect(result.lines[0].chorusEffect).toBe('beams');
+        expect(result.lines[2].isChorus).toBeUndefined();
+    });
+
+    it('preserves and applies NetEase chorus ranges when switching lyric sources for the same song', () => {
+        const setLyricsStateMock = vi.fn();
+        const currentSong: SongResult = {
+            id: 12345,
+            name: 'Test Song',
+            artists: [],
+            album: { id: 1, name: 'Test Album' },
+            durationMs: 180000,
+        };
+        const currentSongFullRef: MutableRefObject<SongResult | null> = { current: currentSong };
+        const setter = createLyricsSetter(setLyricsStateMock, '', currentSongFullRef);
+
+        // 1. Initial NetEase lyrics set with chorus
+        const neteaseLyrics: LyricData = {
+            lines: [
+                { fullText: '主歌', startTime: 0, endTime: 10000, words: [] },
+                { fullText: '副歌部分', startTime: 10000, endTime: 30000, words: [], isChorus: true, chorusEffect: 'bars' },
+            ],
+        };
+        setter(neteaseLyrics);
+

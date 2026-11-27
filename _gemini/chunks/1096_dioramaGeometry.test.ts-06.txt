@@ -1,0 +1,74 @@
+        expect(first.waves.length).toBe(first.pointCount * 2);
+        expect(Array.from(first.anchors.slice(0, 3))).toEqual([4, 0, 0]);
+        expect(randomCallCount).toBe(0);
+    });
+
+    it('keeps every surface normal unit length for localized audio displacement', () => {
+        const clusters = [makeCluster('box', 0), makeCluster('sphere', 1), makeCluster('cone', 2), makeCluster('torus', 3)];
+        const data = buildDioramaCloudGeometryData(clusters, DIORAMA_PARTICLE_DENSITY_MAX);
+
+        expect(data.normals.length).toBe(data.positions.length);
+        for (let i = 0; i < data.pointCount; i += 1) {
+            const offset = i * 3;
+            const length = Math.hypot(data.normals[offset], data.normals[offset + 1], data.normals[offset + 2]);
+            expect(length).toBeCloseTo(1, 4);
+        }
+    });
+
+    it('bakes each primitive its own local radius so displacement stays proportional to its size', () => {
+        const data = buildDioramaCloudGeometryData(
+            [makeCluster('box', 0), makeCluster('sphere', 1, 20), makeCluster('cone', 2, 40), makeCluster('torus', 3, 60)],
+            96,
+        );
+
+        expect(data.scales.length).toBe(data.pointCount * 3);
+        for (let i = 0; i < data.pointCount; i += 1) {
+            // The lattice's own mean distance from centre. The shader throws a FRACTION of this, which is
+            // what keeps a 0.7-unit cloud readable under the same amplitude that swells a 7.4-unit tunnel.
+            const localRadius = data.scales[i * 3 + 2];
+            expect(localRadius).toBeGreaterThan(0.2);
+            expect(localRadius).toBeLessThan(1.5);
+        }
+    });
+
+    it('tessellates each cluster identically regardless of how many are mounted', () => {
+        const one = buildDioramaCloudGeometryData([makeCluster('box', 0)], DIORAMA_PARTICLE_DENSITY_MAX);
+        const many = buildDioramaCloudGeometryData(
+            Array.from({ length: 40 }, (_, index) => makeCluster('sphere', index, index * 3)),
+            DIORAMA_PARTICLE_DENSITY_MAX,
+        );
+
+        // The fix for the abrupt re-tessellation on line advance: per-cluster point count is count-
+        // independent, so the overlapping window is identical frame to frame (no jump/deform).
+        expect(one.pointsPerUnit).toBe(many.pointsPerUnit);
+        expect(one.pointsPerUnit).toBeLessThanOrEqual(DIORAMA_PARTICLE_DENSITY_MAX);
+        // A realistic mounted window still fits the global OBS-friendly point budget.
+        expect(many.pointCount).toBeLessThanOrEqual(DIORAMA_MAX_PARTICLE_POINTS);
+    });
+});
+
+/**
+ * Wave detail is capped by the LATTICE, not by taste. Under ~4 samples per wavelength, neighbouring points
+ * land on opposite phases and a crest stops reading as a surface - it becomes the "random scatter" we are
+ * required not to produce. Deriving the ceiling from the real spacing is what makes the density slider a
+ * genuine detail budget instead of a number that only happens to hold at one density.
+ */
+describe('Diorama wave detail ceiling', () => {
+    it('reports a lattice spacing that tightens as density rises', () => {
+        const sparse = buildDioramaStructuredSurface('box', 200, 1);
+        const dense = buildDioramaStructuredSurface('box', 2000, 1);
+
+        expect(dense.spacing).toBeLessThan(sparse.spacing);
+        expect(resolveWaveNumberMax(dense.spacing)).toBeGreaterThan(resolveWaveNumberMax(sparse.spacing));
+    });
+
+    it('keeps at least four samples per wavelength at the ceiling', () => {
+        for (const budget of [128, 512, 2048]) {
+            const surface = buildDioramaStructuredSurface('box', budget, 1);
+            const wavelength = (Math.PI * 2) / resolveWaveNumberMax(surface.spacing);
+            expect(wavelength / surface.spacing).toBeCloseTo(4, 5);
+        }
+    });
+
+    it('caps the clouds buffer against the COARSEST primitive it draws', () => {
+        const kinds: Array<DioramaParticleClusterAnchor['kind']> = ['box', 'sphere', 'cone', 'torus'];

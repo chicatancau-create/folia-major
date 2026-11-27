@@ -1,0 +1,71 @@
+import { expect, test, type Page } from '@playwright/test';
+import { installBaseState, localImportFixture, mockNeteaseApi, openApp } from './helpers/appFixtures';
+import { APP_VERSION, GUIDE_VERSION_STORAGE_KEY, waitForAppMounted } from '../helpers/appState';
+
+// test/ui/playbackEntryStay.spec.ts
+// 实测反馈 fb3 在真实应用里的接缝（组件探针只记账，到不了这一层：真实的 playSong → navigateToPlaybackView、history、
+// 离开首页后 stage 卸载再挂载）：
+// - bravais：从墙上播放 → 播放页 → 返回，那首歌的聚焦卡是展开的；正在播放的卡上「进入」按设置去 Lattice / 播放页
+//   （留在原处时去播放页）；「留在原处」下立即播放不跳转、卡片保持展开、播放键变成暂停 / 继续。
+// - 网格：「留在原处」下点卡片播放不跳转，那张卡的播放键变成暂停 / 继续。
+// - 设置页「播放后进入的视图」的第三个选项与命令面板的对应命令。
+// 数据是导入的本地曲库（一首「Test Artist - Midnight Train」）。假音频放不出声，播放状态停在非播放（卡片画「继续」）；
+// 用例需要「在播」时直接写播放 store。
+
+type EntryView = 'player' | 'lattice' | 'stay';
+
+const rendererSwitch = (page: Page) => page.getByTestId('dev-library-renderer-switch');
+const bravaisCollection = (page: Page) => page.locator('[data-library-surface="collection"][data-library-renderer="bravais"]');
+const stage = (page: Page) => page.locator('[data-library-stage="bravais"]');
+const settled = (page: Page) => expect(stage(page)).not.toHaveAttribute('data-bravais-settling', /.*/, { timeout: 10_000 });
+const expanded = (page: Page) => page.locator('[data-bravais-expanded]');
+const appView = (page: Page) => page.evaluate(async () => {
+    const modulePath = '/src/stores/useAppViewStore.ts';
+    const { useAppViewStore } = await import(/* @vite-ignore */ modulePath);
+    return useAppViewStore.getState().view as string;
+});
+const currentSongName = (page: Page) => page.evaluate(async () => {
+    const modulePath = '/src/stores/usePlaybackStore.ts';
+    const { usePlaybackStore } = await import(/* @vite-ignore */ modulePath);
+    return (usePlaybackStore.getState().currentSong?.name ?? null) as string | null;
+});
+const setPlaying = (page: Page) => page.evaluate(async () => {
+    const storePath = '/src/stores/usePlaybackStore.ts';
+    const typesPath = '/src/types.ts';
+    const { usePlaybackStore } = await import(/* @vite-ignore */ storePath);
+    const { PlayerState } = await import(/* @vite-ignore */ typesPath);
+    usePlaybackStore.getState().setPlayerState(PlayerState.PLAYING);
+});
+
+/** 导入本地曲库、停在网格首页；「播放后进入的视图」按给定值预置（并当作已回答过首启提问）。 */
+const openLocalLibrary = async (page: Page, entryView: EntryView) => {
+    await installBaseState(page, { neteaseMode: 'guest', localImportFixture });
+    await page.addInitScript(view => {
+        localStorage.setItem('playback_entry_view', view);
+        localStorage.setItem('playback_entry_view_chosen', 'true');
+    }, entryView);
+    await mockNeteaseApi(page, 'guest');
+    await openApp(page);
+    await page.getByRole('button', { name: 'Folder' }).last().click();
+    await page.getByRole('button', { name: 'Import Folder' }).last().click();
+    await expect(page.getByText('All Songs').first()).toBeVisible();
+};
+
+/** 打开「全部歌曲」，再用开发浮层把打开着的集合换到 bravais。 */
+const openAllSongsInBravais = async (page: Page, entryView: EntryView) => {
+    await openLocalLibrary(page, entryView);
+    await page.getByRole('heading', { name: 'All Songs' }).first().click();
+    await expect(page.getByText('Midnight Train').first()).toBeVisible();
+    await rendererSwitch(page).locator('[data-renderer="bravais"]').click();
+    await expect(bravaisCollection(page)).toHaveCount(1);
+    await expect(page.locator('.bravais-tile[data-library-entry]').first()).toBeAttached();
+    await settled(page);
+};
+
+/** 点开一张屏幕中部的歌曲磁贴（没被缝盖住），返回它的条目 key。 */
+const expandMiddleSong = async (page: Page) => {
+    const slot = await page.evaluate(() => {
+        const seamRect = document.querySelector('[data-bravais-seam]')?.getBoundingClientRect();
+        const fits = (rect: DOMRect) => rect.left > 200 && rect.top > 120
+            && rect.right < window.innerWidth - 200 && rect.bottom < window.innerHeight - 200
+            && (!seamRect || seamRect.width < 1 || rect.right < seamRect.left - 4 || rect.left > seamRect.right + 4);

@@ -1,0 +1,79 @@
+            //             currentTime: audioElement.currentTime,
+            //             bufferedEnd,
+            //             duration: audioElement.duration,
+            //             bufferedPercent,
+            //         });
+            //     }
+            // }}
+            onEnded={(e) => {
+                // A track finishing in the background has already handed the queue over.
+                if (!automix.isActiveDeck(e.currentTarget)) {
+                    automix.handleTailEnded();
+                    return;
+                }
+
+                // Cache if playing fully
+                if (audioSrc && !audioSrc.startsWith('blob:') && currentSong && !isStagePlaybackSong(currentSong)) {
+                    cacheSongAssets();
+                }
+
+                // The track ran out while a pause was still fading: finish that pause instead of
+                // advancing, or the next song starts under a player the listener just paused.
+                if (playbackFade.isFadingOut()) {
+                    playbackFade.flush();
+                    return;
+                }
+
+                // If single loop is active, native loop handles it.
+                // If not, we handle queue logic.
+                if (effectiveLoopMode !== 'one') {
+                    void handleNextTrack({ allowStopOnMissing: true, shouldNavigateToPlayer: false });
+                }
+            }}
+            onLoadedMetadata={(e) => {
+                const audioElement = e.currentTarget;
+                if (!automix.isActiveDeck(audioElement)) return;
+                setDuration(audioElement.duration);
+                // While the picture is held, this deck is the track ARRIVING: its length and its
+                // position belong to a song the listener cannot see yet, and writing either here
+                // would snap the bar to zero mid-blend. `duration` above is still set because the
+                // transition planner needs it; only the visible clock is left alone.
+                if (isShowingTail) return;
+
+                const pendingResumeTime = pendingResumeTimeRef.current;
+                if (pendingResumeTime !== null) {
+                    const safeDuration = Number.isFinite(audioElement.duration) && audioElement.duration > 0
+                        ? Math.max(audioElement.duration - 0.25, 0)
+                        : pendingResumeTime;
+                    const nextTime = Math.min(pendingResumeTime, safeDuration);
+                    audioElement.currentTime = nextTime;
+                    currentTime.set(nextTime);
+                    pendingResumeTimeRef.current = null;
+                    return;
+                }
+
+                currentTime.set(0); // Ensure currentTime is reset when new audio loads
+            }}
+            onError={(e) => {
+                const audioElement = e.currentTarget;
+                const isActiveDeck = automix.isActiveDeck(audioElement);
+                const reportedDuration = Number.isFinite(audioElement.duration) && audioElement.duration > 0
+                    ? audioElement.duration
+                    : duration;
+                const isLocalTailDecodeError = Boolean(
+                    isActiveDeck &&
+                    audioElement.error?.code === MediaError.MEDIA_ERR_DECODE &&
+                    isLocalPlaybackSong(currentSong) &&
+                    Number.isFinite(reportedDuration) &&
+                    reportedDuration > 0 &&
+                    audioElement.currentTime > 0 &&
+                    reportedDuration - audioElement.currentTime <= LOCAL_TAIL_DECODE_ERROR_TOLERANCE_SEC
+                );
+
+                if (isLocalTailDecodeError) {
+                    currentTime.set(Math.max(audioElement.currentTime, reportedDuration));
+                    setPlayerState(PlayerState.IDLE);
+
+                    if (effectiveLoopMode === 'one') {
+                        audioElement.currentTime = 0;
+                        audioElement.load();

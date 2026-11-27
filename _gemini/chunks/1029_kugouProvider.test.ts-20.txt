@@ -1,0 +1,82 @@
+        requestMock
+            .mockResolvedValueOnce({
+                data: {
+                    info: [{ type: 1, source: 2, musiclib_id: '164446399', listid: 9 }],
+                },
+            })
+            .mockResolvedValueOnce({});
+
+        await kugouProvider.mutations?.subscribeAlbum?.('164446399', false);
+
+        expect(requestMock).toHaveBeenNthCalledWith(1, 'user_playlist', {
+            userid: 'web-session-user', page: 1, pagesize: 100,
+        });
+        expect(requestMock).toHaveBeenNthCalledWith(2, 'playlist_del', { listid: '9' });
+    });
+
+    it('fails instead of silently saving a truncated liked playlist', async () => {
+        const fullPage = Array.from({ length: 100 }, (_, index) => ({ hash: `guard-${index}`, name: `Song ${index}` }));
+        requestMock.mockImplementation(async (endpoint: string) => (
+            endpoint === 'user_playlist'
+                ? { data: { info: [{ type: 0, source: 1, listid: 2, name: '我喜欢', global_collection_id: 'collection_3_guard' }] } }
+                : { data: { count: 10_000_000, songs: fullPage } }
+        ));
+
+        await expect(kugouProvider.library?.getLikedSongs?.('user')).rejects.toMatchObject({
+            code: 'invalid-response',
+        });
+    });
+
+    it('stops reusing the liked playlist reference after a logout', async () => {
+        const song = normalizeKugouSong({ hash: 'abc123', name: 'Song 1', album_id: 12, mixsongid: 34 });
+        requestMock
+            .mockResolvedValueOnce({
+                data: { info: [{ type: 0, source: 1, listid: 2, name: '我喜欢', global_collection_id: 'collection_3_logout' }] },
+            })
+            .mockResolvedValueOnce({});
+        await kugouProvider.mutations?.likeSong?.(song, false, { likedFileId: 987 });
+        expect(requestMock).toHaveBeenNthCalledWith(1, 'user_playlist', expect.anything());
+
+        // 第二次取消收藏直接吃缓存，不再拉歌单列表——先证明缓存确实在用。
+        requestMock.mockReset();
+        requestMock.mockResolvedValueOnce({});
+        await kugouProvider.mutations?.likeSong?.(song, false, { likedFileId: 987 });
+        expect(requestMock).toHaveBeenCalledTimes(1);
+        expect(requestMock).toHaveBeenNthCalledWith(1, 'playlist_tracks_del', expect.anything());
+
+        requestMock.mockReset();
+        requestMock.mockResolvedValue(undefined);
+        await kugouProvider.auth?.logout?.();
+
+        requestMock.mockReset();
+        requestMock
+            .mockResolvedValueOnce({
+                data: { info: [{ type: 0, source: 1, listid: 9, name: '我喜欢', global_collection_id: 'collection_3_after_logout' }] },
+            })
+            .mockResolvedValueOnce({});
+        await kugouProvider.mutations?.likeSong?.(song, false, { likedFileId: 654 });
+
+        expect(requestMock).toHaveBeenNthCalledWith(1, 'user_playlist', expect.anything());
+        expect(requestMock).toHaveBeenNthCalledWith(2, 'playlist_tracks_del', { listid: '9', fileids: '654' });
+    });
+
+    it('stops reusing the liked playlist reference when the session user changes', async () => {
+        const song = normalizeKugouSong({ hash: 'abc123', name: 'Song 1', album_id: 12, mixsongid: 34 });
+        requestMock
+            .mockResolvedValueOnce({
+                data: { info: [{ type: 0, source: 1, listid: 2, name: '我喜欢', global_collection_id: 'collection_3_user_a' }] },
+            })
+            .mockResolvedValueOnce({});
+        await kugouProvider.mutations?.likeSong?.(song, false, { likedFileId: 987 });
+
+        requestMock.mockReset();
+        requestMock.mockResolvedValueOnce({});
+        await kugouProvider.mutations?.likeSong?.(song, false, { likedFileId: 987 });
+        expect(requestMock).toHaveBeenCalledTimes(1);
+
+        sessionState.userId = 'second-session-user';
+        requestMock.mockReset();
+        requestMock
+            .mockResolvedValueOnce({
+                data: { info: [{ type: 0, source: 1, listid: 7, name: '我喜欢', global_collection_id: 'collection_3_user_b' }] },
+            })

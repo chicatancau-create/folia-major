@@ -1,0 +1,90 @@
+                ? locale.signatureInvalid(signature.reason ?? 'invalid')
+                : locale.signatureUnsigned;
+        const permissions = Array.isArray(runtime.manifest.permissions) ? runtime.manifest.permissions : [];
+        const { client, experimental = [], embedOrigins = [], folia } = runtime.manifest;
+        const detail = [
+            signature.status === 'verified' ? locale.verifiedRisk : locale.risk,
+            '',
+            signatureLine,
+            permissions.length > 0 ? `${locale.permissions}${permissions.join(', ')}` : locale.noPermissions,
+            client ? `${locale.client}${client}` : locale.noClient,
+            ...(experimental.length > 0 ? [`${locale.experimental}${experimental.join(', ')}`] : []),
+            ...(embedOrigins.length > 0 ? [`${locale.embedOrigins}${embedOrigins.join(', ')}`] : []),
+            ...(folia ? [`${locale.internals}${folia}`] : []),
+            `${locale.location}${runtime.dirPath ?? '-'}`,
+            `${locale.fingerprint}${shortDigest(digest)}`,
+            '',
+            isDevSourceMod(runtime.dirPath) ? locale.devSource : locale.rebind,
+        ].join('\n');
+        const options = {
+            type: 'warning',
+            title: locale.title,
+            message: locale.message(runtime.manifest.name, runtime.manifest.id),
+            detail,
+            buttons: [locale.cancel, locale.enable],
+            // Cancel is the default so an accidental Enter never enables a mod.
+            defaultId: 0,
+            cancelId: 0,
+            noLink: true,
+        };
+        const win = getMainWindowSafe();
+        const result = win && !win.isDestroyed()
+            ? await dialog.showMessageBox(win, options)
+            : await dialog.showMessageBox(options);
+        return result.response === 1;
+    };
+
+    const setModEnabled = async (modId, enabled) => {
+        if (!isModSystemEnabled()) {
+            return { ok: false, error: 'mod-system-disabled', mods: [] };
+        }
+        let runtime = mods.get(modId);
+        if (!runtime) {
+            loadAll();
+            runtime = mods.get(modId);
+        }
+        if (!runtime) {
+            return { ok: false, error: 'mod-not-found', mods: listMods() };
+        }
+        if (!enabled) {
+            writeTrust(modId, false, null);
+            return { ok: true, mods: loadAll() };
+        }
+        // Re-hash right before asking: the confirmation must describe, and bind
+        // to, exactly the bytes on disk at this moment.
+        const digest = computeModDigest(runtime.dirPath);
+        if (!digest) {
+            return { ok: false, error: 'mod-content-unverifiable', mods: listMods() };
+        }
+        // Same moment as the digest: the label must describe the bytes being approved.
+        const signature = verifyModSignature(runtime.dirPath, runtime.manifest);
+        const confirmed = await confirmEnableMod(runtime, digest, signature);
+        if (!confirmed) {
+            return { ok: false, error: 'enable-declined', mods: listMods() };
+        }
+        writeTrust(modId, true, digest);
+        return { ok: true, mods: loadAll() };
+    };
+
+    const requireLoadedMod = (modId) => {
+        const runtime = mods.get(modId);
+        if (!runtime) {
+            throw new Error('mod-not-found');
+        }
+        if (runtime.status !== 'loaded') {
+            throw new Error('mod-not-loaded');
+        }
+        return runtime;
+    };
+
+    // client → main call routed to the handler the mod registered with api.rpc.handle.
+    const invokeModRpc = async (modId, name, args) => {
+        const runtime = requireLoadedMod(modId);
+        const handler = runtime.getRpcHandler(name);
+        if (!handler) {
+            return { ok: false, error: `rpc-not-found:${name}` };
+        }
+        try {
+            const result = await handler(...(Array.isArray(args) ? args : []));
+            return { ok: true, result: result === undefined ? null : cloneJson(result) };
+        } catch (error) {

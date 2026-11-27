@@ -1,0 +1,62 @@
+    // forms a continuous closed loop in one unbroken space (same scene, theme, cover), never a jump.
+    if (isNewSong) {
+        let placementOrigin: DioramaVec = { x: 0, y: 0, z: 0 };
+        if (outgoingSeg) {
+            const anchor = getFrame(outgoingSeg.frames, outgoingLocal).position;
+            const off = pickTransitionOffset(gatedSeed ?? 'diorama', transitionEpochRef.current + 1);
+            placementOrigin = { x: anchor.x + off.x, y: anchor.y + off.y, z: anchor.z + off.z };
+        }
+        appendSegment(seq, { seed: gatedSeed ?? 'diorama', lines: effectiveLines, round: 0, placementOrigin });
+    } else if (lyricsChanged) {
+        // In place: same corridor, same spot, same globalStart - only the lyric geometry catches up. The
+        // camera is not moved and no flight/snap is triggered (this is the slow-load hard-cut fix).
+        updateActiveSegmentLines(seq, effectiveLines);
+    }
+
+    const activeSeg = activeSegment(seq)!;
+    const keyChanged = activeSeg.key !== lastActiveKeyRef.current;
+    const hadPrevious = lastActiveKeyRef.current !== null;
+    if (keyChanged) {
+        lastActiveKeyRef.current = activeSeg.key;
+        lastLocalIndexRef.current = 0;
+        hasEverActiveRef.current = false;
+    }
+    if (isLoopRestart) {
+        // Send the framing back to the top of THIS corridor; the flight below carries the camera there.
+        lastLocalIndexRef.current = 0;
+        hasEverActiveRef.current = false;
+    }
+    // Start a camera flight on a song change (across to the new offset corridor) OR a loop (back to this
+    // corridor's start). Both fly from the captured outgoing pose; neither ever hard-cuts.
+    const startingTransition = (keyChanged && hadPrevious) || isLoopRestart;
+    if (startingTransition) {
+        transitionEpochRef.current += 1;
+        // One line per flight, saying WHICH of the two reasons started it. An automix blend should
+        // print exactly one "new song" when the hold releases. A "loop restart" at the moment a
+        // blend arms is the failure this is here to make visible: it means something reset the
+        // lyric read-head under the outgoing song, and the camera is about to fly a round trip to
+        // nowhere before the real change even happens.
+        console.log(
+            `[Diorama] camera flight #${transitionEpochRef.current}:`
+            + ` ${isNewSong ? 'new song' : 'loop restart'}, seed ${String(gatedSeed ?? 'none')},`
+            + ` leaving line ${outgoingGlobal}`,
+        );
+        setTransition({ epoch: transitionEpochRef.current, outgoingIndex: outgoingGlobal });
+    }
+    if (effectiveLineIndex >= 0) {
+        lastLocalIndexRef.current = effectiveLineIndex;
+        hasEverActiveRef.current = true;
+    }
+    // Clamp to the ACTIVE segment's real line count. On a song change there is a frame where the parent
+    // still reports the previous song's (larger) currentLineIndex before the bridge updates it; feeding
+    // that through unclamped would resolve to no line -> the camera would fall back to the origin default
+    // frame for one frame and snap (the occasional "sudden swivel then correct"). Clamping keeps the
+    // resolved index always valid.
+    const rawLocalIndex = effectiveLineIndex >= 0 ? effectiveLineIndex : lastLocalIndexRef.current;
+    const localPositionIndex = Math.min(Math.max(rawLocalIndex, 0), Math.max(activeSeg.span - 1, 0));
+    const globalIndex = activeSeg.globalStart + localPositionIndex;
+    // Drop corridors the camera has long since flown past - but keep the outgoing one alive for the whole
+    // flight (so it can recede on-screen instead of vanishing). When a flight STARTS this render, use the
+    // outgoing index just handed to setTransition: the `transition` STATE is still stale here (it updates
+    // next render), and pruning against the far NEW globalIndex would delete the very segment the flight
+    // needs to show receding (it reads as "long since flown past").

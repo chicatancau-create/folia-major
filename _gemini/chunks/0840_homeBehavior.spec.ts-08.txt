@@ -1,0 +1,70 @@
+        expect(playlists[1].trackCount).toBe(NAVIDROME_STARRED_SONGS.length);
+
+        expect([...new Set((await requests(page, 'getAlbumList2')).map(request => `${request.target}:${request.offset}+${request.limit}`))])
+            .toEqual(['alphabeticalByName:0+500', 'newest:0+500', 'recent:0+500']);
+        for (const op of ['getPlaylists', 'getArtists', 'getRandomSongs', 'getStarred2']) {
+            expect((await requests(page, op)).length, op).toBeGreaterThan(0);
+        }
+    });
+
+    test('opening Navidrome entries resolves album, random, favorites, playlist and artist descriptors', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        await showList(page, 'navidrome');
+        const openAndClose = async (id: string, key: string) => {
+            expect(await open(page, id)).toBe(true);
+            await expect.poll(async () => (await lastOpened(page))?.key).toBe(key);
+            await closeCollection(page);
+        };
+        await openAndClose('navi-al-1', 'navidrome:album:navi-al-1');
+        await showList(page, 'navidrome', 'playlists');
+        await openAndClose('__navi_random__', 'navidrome:random:__navi_random__');
+        await openAndClose('__navi_favorites__', 'navidrome:favorites:__navi_favorites__');
+        await openAndClose('navi-pl-1', 'navidrome:playlist:navi-pl-1');
+        expect(await lastOpened(page)).toMatchObject({ editable: true });
+        await showList(page, 'navidrome', 'artists');
+        await openAndClose('navi-ar-1', 'navidrome:artist:navi-ar-1');
+    });
+
+    test('the last section is remembered under folia_navidrome_last_section across remounts', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        await showList(page, 'navidrome', 'playlists');
+        expect(await page.evaluate(() => localStorage.getItem('folia_navidrome_last_section'))).toBe('playlists');
+
+        await page.evaluate(() => window.__homeProbe!.remount());
+        await expect.poll(() => activeSection(page)).toBe('playlists');
+        await expect.poll(() => itemIds(page)).toContain('__navi_random__');
+    });
+});
+
+test.describe(`[${suite}] directory filter`, () => {
+    test('the query filters the map by name or path; every term has to match; empty shows all', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        await showList(page, 'local');
+        await showMap(page);
+        expect(await mapIds(page)).toEqual(HOME_LOCAL_FOLDER_IDS);
+        // 虚拟的「全部歌曲」不是文件夹：地图上没有路径（不按路径匹配、不进目录树的路径规则）。
+        const allSongs = (await mapItems(page)).find(item => item.id === HOME_ALL_SONGS_ID);
+        expect(allSongs?.isVirtual).toBe(true);
+        expect(allSongs?.path).toBeUndefined();
+        // 可见文字不变：描述行仍是名称「All Songs」，不是「Folder」（local-library 截图基线锁着它）。
+        expect(allSongs?.description).toBe('All Songs');
+
+        expect(await setQuery(page, 'alpha')).toBe(true);
+        await expect.poll(() => mapIds(page)).toEqual([homeFolderId('Music/Alpha'), homeFolderId('Music/Alpha/Live')]);
+        expect(await setQuery(page, 'music live')).toBe(true);
+        await expect.poll(() => mapIds(page)).toEqual([homeFolderId('Music/Alpha/Live')]);
+        expect(await setQuery(page, 'nothing-matches')).toBe(true);
+        await expect.poll(() => mapIds(page)).toEqual([]);
+        expect(await setQuery(page, '')).toBe(true);
+        await expect.poll(() => mapIds(page)).toEqual(HOME_LOCAL_FOLDER_IDS);
+        // 筛选只作用于地图：滑条上的列表不变。
+        expect(await visibleIds(page)).toEqual(HOME_LOCAL_FOLDER_IDS);
+    });
+
+    test('closing the map drops the query; reopening starts unfiltered', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        if (suite === 'bravais') {
+            // 每面墙都注册了当前页过滤（设计稿 §7.6）：在线页签上也能过滤，过滤词是目录会话的 query；关闭目录丢掉它。
+            expect(await setQuery(page, 'owned')).toBe(true);
+            await expect.poll(() => mapIds(page)).toEqual(['owned']);
+            await hideMap(page);

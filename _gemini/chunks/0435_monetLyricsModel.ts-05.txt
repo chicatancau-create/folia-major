@@ -1,0 +1,126 @@
+            text: word.text,
+            startTime: word.startTime,
+            endTime: word.endTime,
+            key: `${line.startTime}-${index}-${word.startTime}`,
+            timed: true,
+            startOffset: matchIndex,
+            endOffset,
+            graphemeTimings: buildWordGraphemeTimings(word),
+        });
+
+        cursor = endOffset;
+    });
+
+    if (cursor < line.fullText.length) {
+        tokens.push({
+            text: line.fullText.slice(cursor),
+            startTime: null,
+            endTime: null,
+            key: `${line.startTime}-tail-${cursor}`,
+            timed: false,
+            startOffset: cursor,
+            endOffset: line.fullText.length,
+            graphemeTimings: [],
+        });
+    }
+
+    return tokens.length > 0
+        ? tokens
+        : [{
+            text: line.fullText,
+            startTime: line.startTime,
+            endTime: getLineRenderEndTime(line),
+            key: `${line.startTime}-fallback-full`,
+            timed: true,
+            startOffset: 0,
+            endOffset: line.fullText.length,
+            graphemeTimings: buildLineGraphemeTimeline(line),
+        }];
+};
+
+export const resolveMonetLyricContext = (
+    lines: Line[],
+    currentLineIndex: number,
+    activeLine: Line | null,
+    recentCompletedLine: Line | null,
+    nextLine: Line | null,
+): MonetLyricContext => {
+    if (!activeLine) {
+        return {
+            previousLine: recentCompletedLine,
+            activeLine: null,
+            nextLine,
+        };
+    }
+
+    return {
+        previousLine: currentLineIndex > 0 ? lines[currentLineIndex - 1] ?? null : null,
+        activeLine,
+        nextLine: lines[currentLineIndex + 1] ?? nextLine,
+    };
+};
+
+const findLineIndex = (lines: Line[], target: Line | null): number => {
+    if (!target) {
+        return -1;
+    }
+    const directIndex = lines.indexOf(target);
+    if (directIndex >= 0) {
+        return directIndex;
+    }
+    return lines.findIndex(line => line.startTime === target.startTime && line.fullText === target.fullText);
+};
+
+/** Selects a small lyric window and assigns the explicit waiting/active/passed state for each rail item. */
+export const buildMonetVisibleLineEntries = ({
+    lines,
+    currentLineIndex,
+    activeLine,
+    recentCompletedLine,
+    upcomingLine,
+    currentTime,
+    before = 2,
+    after = 2,
+}: BuildMonetVisibleLineEntriesOptions): MonetVisibleLineEntry[] => {
+    if (lines.length === 0) {
+        return [];
+    }
+
+    const activeIndex = activeLine
+        ? (currentLineIndex >= 0 ? currentLineIndex : findLineIndex(lines, activeLine))
+        : -1;
+    const upcomingIndex = findLineIndex(lines, upcomingLine);
+    const recentIndex = findLineIndex(lines, recentCompletedLine);
+    const anchorIndex = activeIndex >= 0
+        ? activeIndex
+        : upcomingIndex >= 0
+            ? upcomingIndex
+            : recentIndex;
+
+    if (anchorIndex < 0) {
+        return [];
+    }
+
+    const startIndex = Math.max(0, anchorIndex - before);
+    const endIndex = Math.min(lines.length - 1, anchorIndex + after);
+    const entries: MonetVisibleLineEntry[] = [];
+
+    for (let index = startIndex; index <= endIndex; index += 1) {
+        const line = lines[index];
+        entries.push({
+            key: `${index}-${line.startTime}-${line.fullText}`,
+            line,
+            index,
+            offset: index - anchorIndex,
+            status: resolveMonetLineStatus(line, index, activeIndex, currentTime),
+        });
+    }
+
+    return entries;
+};
+
+// Pure marker/separator strings ("//", "●●●", dashes) are timing placeholders, never display text; a row
+// is only shown if it holds at least one letter or digit in any script. Mirrors the shared subtitle overlay.
+const isReadableSubtitleText = (text: string): boolean => /[\p{L}\p{N}]/u.test(text);
+
+/** Ordered subtitle rows Monet shows under the active lyric: romanization first, translation second, placeholders dropped. */

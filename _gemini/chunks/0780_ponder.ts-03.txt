@@ -1,0 +1,137 @@
+     * 骨架框的圆角，原样交给 CSS。
+     *
+     * dom 锚点是从真实元素上量的，synthetic 锚点没有可量的对象 —— 底部控制条是一条胶囊，
+     * 不写出来就会被画成一个圆角矩形。
+     */
+    radius?: string;
+};
+
+export type PonderAnchorSource = PonderAnchorCommon & (
+    | { kind: 'dom'; selector: string; fallback?: PonderViewportRect }
+    | { kind: 'synthetic'; rect: PonderViewportRect }
+    | {
+          kind: 'relative';
+          from: string;
+          /** 以来源矩形为 0..1 坐标系；页面 surface 内的真实区域都用它标注。 */
+          rect: PonderRelativeRect;
+      }
+    | {
+          kind: 'derived';
+          from: string;
+          /** 四边各自外扩的 px，可为负。 */
+          expand?: { left?: number; right?: number; top?: number; bottom?: number };
+          /** 给了 at + size 就只取 from 上的一个点，再按 size 画框。 */
+          at?: PonderAnchorPoint;
+          size?: { width: number; height: number };
+      }
+);
+
+type PonderStepBase = {
+    id: string;
+    /** true = 与上一步同时开始，而不是接在它后面。字幕配动作全靠它。 */
+    withPrevious?: boolean;
+    /** true = 这一步的起点是一个关键帧，进度条上画刻度，←/→ 跳到它。 */
+    keyframe?: boolean;
+};
+
+/**
+ * 场景原语。
+ *
+ * `drag` 和 `highlight` 是在 caption / cursor / keypress / pausePoint 四个之外加的：
+ * 面板滑动和底栏拖高两个场景的主体就是拖，而 `highlight` 是「这个框现在重要」的唯一表达方式 ——
+ * 骨架框本身是静态的，没有它就只有光标在动、看不出在动谁。
+ */
+export type PonderStep =
+    | (PonderStepBase & {
+          kind: 'caption';
+          textKey: string;
+          at: PonderAnchorPoint | 'bottom';
+          durationMs: number;
+          /**
+           * 从字幕引一条线指向这个点，并在终点画一个小圈。
+           * 原版 Ponder 的说明文字总是连着它在讲的那个东西 —— 没有这条线，
+           * 一段居中的字幕和画面上五个框之间就没有任何对应关系。
+           */
+          pointTo?: PonderAnchorPoint;
+      })
+    | (PonderStepBase & {
+          kind: 'cursor';
+          to: PonderAnchorPoint;
+          from?: PonderAnchorPoint;
+          durationMs: number;
+          ease?: string;
+          press?: 'down' | 'up' | 'tap';
+      })
+    | (PonderStepBase & { kind: 'drag'; from: PonderAnchorPoint; to: PonderAnchorPoint; durationMs: number; ease?: string })
+    | (PonderStepBase & { kind: 'keypress'; keys: string[]; at: PonderAnchorPoint | 'bottom'; durationMs: number })
+    | (PonderStepBase & { kind: 'highlight'; anchor: string; intensity?: [number, number]; durationMs: number })
+    /**
+     * 把一个 startsHidden 的框放出来。
+     *
+     * 和 surfaceState 是一对：surfaceState 换的是某个 surface **内部**的那一屏，
+     * reveal 管的是这个框本身在不在场。按下 S 之后命令面板才长出来，靠的是它。
+     */
+    | (PonderStepBase & {
+          kind: 'reveal';
+          anchor: string;
+          durationMs: number;
+          transition?: 'fade' | 'slide-up' | 'zoom';
+      })
+    /**
+     * 把 synthetic surface 切到一次操作之后的结果层。
+     *
+     * 页面教程不能只演「光标按了哪里」；打开集合、展开海报、唤出工具面板这些结果
+     * 才是操作的含义。结果层预先渲染，时间线只写 opacity/transform，不触发 React render。
+     */
+    | (PonderStepBase & {
+          kind: 'surfaceState';
+          anchor: string;
+          state: string;
+          durationMs: number;
+          transition?: 'fade' | 'slide-up' | 'zoom';
+      })
+    /** pausePoint：短暂停留后自动继续。必然是关键帧，不需要显式写 keyframe。 */
+    | (PonderStepBase & { kind: 'pause'; dwellMs?: number });
+
+/** pausePoint 的默认停留时长。留给读字幕，短了会逼着人倒回去重看。 */
+export const PONDER_DEFAULT_DWELL_MS = 1400;
+
+/** 一段场景跑完后、显示「下一章」卡片之前的停顿。 */
+export const PONDER_DEFAULT_LOOP_DELAY_MS = 600;
+
+/**
+ * 一章播完之后自动进入下一章的读条时长。
+ *
+ * 教程是连着看的，每章结束都要伸手点一下「下一章」，连贯感就断在每一章的末尾。
+ * 读条是明示的：条走完之前暂停、把指针移到那颗按钮上、或者按任意键，都会把它取消，
+ * 所以「自动」不会把正在读字幕的人推走。
+ */
+export const PONDER_AUTO_ADVANCE_MS = 2000;
+
+/**
+ * 高亮填充的最大不透明度。
+ *
+ * DSL 里的 intensity 是 0..1 的「有多亮」，落到画面上要乘这个系数：直接用 1.0 画主题色
+ * 会得到一整块纯色，骨架就不再是骨架了。
+ */
+export const PONDER_HIGHLIGHT_MAX_OPACITY = 0.3;
+
+/**
+ * 一章可以附带的「直接去那儿」入口。
+ *
+ * 教程讲完某个设置藏在哪之后，让人自己再翻一遍设置面板是没必要的损耗 ——
+ * 尤其这些设置本来就以难找著称，正是它们被收进教程的原因。
+ *
+ * anchorId 故意只声明成 string：types 层不该反向依赖 components 层的
+ * settingsAnchorModel。写错了由 ponderSceneAction 的单测挡住，它会去核对
+ * SETTINGS_ANCHOR_DEFINITIONS 里确实有这个锚点。
+ */
+export type PonderSceneAction =
+    | {
+          kind: 'openSettings';
+          anchorId: string;
+          labelKey: string;
+      }
+    /**
+     * 打开歌词动画调参台并停在某一页。
+     *

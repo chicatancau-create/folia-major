@@ -1,0 +1,100 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { motion } from 'framer-motion';
+import { UnifiedSong, ReplayGainMode } from '../../types';
+import { FileAudio, RefreshCw, FileText, TriangleAlert } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import LyricTimelineOffsetControl from './LyricTimelineOffsetControl';
+import LyricFileButton from './LyricFileButton';
+import { getLyricProviderLabel } from '../../utils/lyrics/lyricSourceLabels';
+import { detectLyricFileIssues } from '../../utils/lyrics/lyricFileIssues';
+import { getLocalSongs } from '../../services/db';
+import type { LocalSong } from '../../types';
+import { isLocalPlaybackSong } from '../../utils/appPlaybackGuards';
+import ReplayGainControl from './ReplayGainControl';
+import { usePlaybackStore } from '../../stores/usePlaybackStore';
+import { readLyricFile } from '../../utils/lyrics/lyricFileDecoding';
+
+interface LocalTabProps {
+    currentSong: UnifiedSong;
+    onMatchOnline: () => void;
+    onUpdateLocalLyrics: (content: string, isTranslation: boolean, fileName?: string) => void;
+    onChangeLyricsSource: (source: 'local' | 'embedded' | 'online') => void;
+    replayGainMode: ReplayGainMode;
+    onChangeReplayGainMode: (mode: ReplayGainMode) => void;
+    lyricTimelineOffsetMs: number;
+    onLyricTimelineOffsetChange: (offsetMs: number) => void;
+    isDaylight: boolean;
+}
+
+const formatBytes = (bytes: number) => {
+    if (bytes === 0) return '0 B';
+    const k = 1024;
+    const sizes = ['B', 'KB', 'MB', 'GB'];
+    const i = Math.floor(Math.log(bytes) / Math.log(k));
+    return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+};
+
+const LocalTab: React.FC<LocalTabProps> = ({
+    currentSong,
+    onMatchOnline,
+    onUpdateLocalLyrics,
+    onChangeLyricsSource,
+    replayGainMode,
+    onChangeReplayGainMode,
+    lyricTimelineOffsetMs,
+    onLyricTimelineOffsetChange,
+    isDaylight
+}) => {
+    const { t } = useTranslation();
+    const activeSource = usePlaybackStore(state => state.activeLocalLyricsSource);
+
+    const [loadedLocalData, setLoadedLocalData] = useState<{
+        songId: string;
+        data: LocalSong | null;
+    } | null>(null);
+    const localSongId = currentSong.localRef?.songId;
+    const isLocalSong = isLocalPlaybackSong(currentSong);
+    const isLocalDataLoading = Boolean(localSongId && loadedLocalData?.songId !== localSongId);
+    const localData = loadedLocalData && loadedLocalData.songId === localSongId
+        ? loadedLocalData.data
+        : null;
+
+    useEffect(() => {
+        let active = true;
+        if (!localSongId) {
+            return;
+        }
+        void getLocalSongs().then(songs => {
+            if (active) {
+                setLoadedLocalData({
+                    songId: localSongId,
+                    data: songs.find(song => song.id === localSongId) || null,
+                });
+            }
+        });
+        return () => { active = false; };
+    // Source changes keep the same local song id, but the controller refreshes the current-song
+    // snapshot after persisting them. Re-read the record so this panel does not keep stale source UI.
+    }, [localSongId, currentSong]);
+
+    const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>, isTranslation: boolean) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+
+        void readLyricFile(file).then((content) => {
+            if (content) {
+                onUpdateLocalLyrics(content, isTranslation, file.name);
+            }
+        }).catch((error) => {
+            console.error(`[LocalTab] Failed to read lyric file ${file.name}`, error);
+        });
+
+        // Reset input
+        e.target.value = '';
+    };
+
+    // Compute available lyrics sources
+    const availableSources = useMemo(() => {
+        const sources: { key: 'local' | 'embedded' | 'online'; label: string }[] = [];
+        if (!localData) return sources;
+        if (localData.hasLocalLyrics) {

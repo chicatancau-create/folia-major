@@ -1,0 +1,71 @@
+| `app/useLibraryAccountController.ts` / `createLibraryAccountPort.ts` | App 的 per-provider 账户刷新与登出；切换清理时的播放 store、播放器句柄、歌词、prefetch / track profile 运行态、搜索与集合导航 store |
+
+`core/services/providerAccountController.ts` 与 `providerLoginSession.ts` 本身只经端口工作（auth、账户读写、刷新 / 登出、切换清理、网易后端、时钟、诊断环境），不 import Omni、store、`core/state` 或 React，分层测试检查这一点；单测注入假端口与手动时钟。账户真源仍是 `useOnlineProviderAccountStore`，controller 不建第二份账户状态。
+
+## 兼容接口与迁移结束点
+
+P5 收尾后，首页、集合与歌手业务的真源统一为 core 资源、会话与 controller。旧 libraryUi 目录和无消费者的业务转出已移除；新增 suite 不再从旧组件位置获取业务实现，也不增加第二套加载或缓存流程。
+
+以下接口仍有应用消费者，保留在适配边界：
+
+- `components/app/home/gridViewCollectionAdapters.ts` 将现有应用输入转换成 core 描述，并解析本地曲目、封面和排序；来源通用适配及 `GridView*` 类型别名继续供导航、搜索与播放器入口使用。
+- `homeSurfaceTypes.ts` 的契约别名、grid 的 collection / artist surface 展示适配、命令面板的 Grid 命令 ID 映射继续使用；业务能力和操作范围仍由 core 判定。
+- 收藏专辑刷新事件、旧浏览恢复记录的读取 / 单向迁移、隐藏歌单的存储 key 和格式保留。布局记录属于各 suite，显式完成页面时由宿主统一清除。刷新后恢复打开的集合仍不在本次范围内。
+
+资源 registry 有界保留已释放资源并回收孤立实例；suite resolver 按实际解析的 suite、surface 与回退状态共享结果，未知或当前构建禁用的 ID 不再扩张缓存。未知 ID 仍沿用默认 suite 的现有解析标记；已注册 suite 缺少某 surface 时 `isFallback` 为 true。
+
+在线曲目缓存沿用 main 的 schema 7，保留原始 `nextOffset`、`hasMore` 与 `total`。混合分页的可见歌曲数可能少于上游位置，不能按行数恢复；旧快照缺少安全游标时重新读取，已完成快照也不按集合估计总数继续补页。日推卡片由首页 feed 的 provider 能力决定，空结果与不支持分别表达。
+
+## 一次「打开歌单并删一首歌」是怎么走的
+
+1. 用户在首页点开一个歌单。首页只调用 `onOpenGridView(歌单描述)`，导航 store 记下「现在打开的是它」。
+2. 宿主看到导航变化：为这个歌单拿到一份**资源**（负责加载曲目）和一个**变更控制器**（负责删歌、订阅等）。宿主自己不订阅它们。
+3. 宿主问 registry：「`collection` 页面，用户选的是 tui，该用谁？」registry 返回 TUI 的集合组件，以及 TUI 声明的动作清单。
+4. TUI 组件订阅资源，拿到曲目，画成列表。
+5. 用户按 Delete。TUI 调 `mutations.removeEntry({ entryKey, track })`。
+6. 控制器先问 core 的规则「这个歌单能删歌吗」，再调上游接口；上游确认后，更新资源。
+7. 资源一更新，**所有订阅它的 UI 同时看到**。如果这时切回网格，网格拿到的是同一份资源：不重新请求，筛选词和焦点也还在（它们在浏览会话里，不在组件里）。
+
+网格删歌时有 460ms 的卡片退出动画。动画是网格自己的事：它在展示层「按住」旧的一帧，动画放完再显示已提交的数据。core 不等动画，TUI 也不受影响。bravais 同理：它比较前后两份条目认出移除，先把被删的那一格翻成空、按住旧帧，再让后面的条目依次前移一格（两段翻牌），也不需要 core 通知。
+
+## 能力是怎么定义的
+
+core 把能力分成两级：
+
+- **surface（页面）**：`home`（首页与目录）、`collection`（集合详情）、`artist`（歌手页），以及叠在首页之上的 `account`（登录框与切换确认，见「账户」一节）。
+- **动作**：每个 surface 上的语义动作，例如集合页的 `play-scope`（播放当前筛选范围）、`remove-entry`（删掉一个条目）。
+
+一个动作最终出现在 UI 和命令面板里，要同时满足两条：
+
+| 条件 | 谁说了算 | 例子 |
+| --- | --- | --- |
+| core 判定「这个对象此刻能做」 | core 的规则（`core/model/*Capabilities`、`*Surface`） | 别人的歌单不能删歌；加载中不能重新拉取 |
+| suite 声明「我的 UI 做这件事」 | suite 的 `entry.ts` | TUI 没有歌单选择器，所以不声明 `add-to-playlist` |
+
+**没实现的 surface 会回退到默认 suite（grid）**：某套 suite 没有歌手页，打开歌手时就由网格渲染，用户照样能用。**没声明的动作**则既不出现在这套 UI 上，也不出现在命令面板里，避免「面板里有、界面上却做不到」。
+
+core 之外，suite 还有两类自己的操作：
+
+- **局部动作**（`extraActions`）：挂在某个 surface 上、只属于这套 UI 的动作，例如网格集合页的「开关信息面板」「开关曲目侧栏」「编辑模式」。
+- **外观动作**（manifest 的 `chromeActions`）：不挂在任何 surface 上的呈现操作，只出现在命令面板里，例如 bravais 的缝等级、打开列表、透光档位。见「外观动作（suite-chrome）」一节。
+
+## 宿主交给每个页面的东西
+
+不管是哪套 suite，同一个页面拿到的输入完全一样（类型在 `core/contracts/suite.ts`）：
+
+| 页面 | 主要输入 |
+| --- | --- |
+| collection | `collection`（描述）、`resource`（曲目资源）、`mutations`（变更控制器）、`playback`（播放端口）、导航（`onBack` / `onDone` / `onOpenAlbum` / `onOpenArtist` / `onPopTo`）、`declaredActions`、`isInteractive` |
+| artist | `collection`、`resource`（歌手资源：详情、热门歌曲、专辑）、`playback`、导航（同上）、`onEditEntity`、`declaredActions`、`isInteractive` |
+| home | 首页数据（歌单、本地曲库……）、`account`（在线账户 controller：provider 列表、当前平台、选平台、登出）、可选的 `accountLayerRef`（账户层挂载点）、`homeResources`（收藏专辑、电台 feed、首页动作、Navidrome 概览、文件夹树）、`directoryActions`（目录批量动作）、`onOpenGridView`、`declaredActions`、`isInteractive` |
+| account | `account`（同一个 controller）、`layer`（首页 surface 交上来的账户层）、`theme`、`isDaylight`、`declaredActions`（账户动作）、`isInteractive`（首页外壳层的值） |
+| stage（可选，见「常驻舞台」） | `isInteractive`、`theme`、`isDaylight`、`navigation`（导航快照：`depth` / `origin` / `activeType` / `trail`）、`reportPlayerOcclusion`、`reportPlayerBackdrop`、`onBackToPlayer?`、`onTogglePlayback?`、`onEnterPlaybackView?`、`onOpenLattice?` |
+
+`isInteractive` 为 false 时（例如另一层盖在上面、或正在退场），页面不要接键盘、不要往命令面板注册。
+
+## 导航栈：压栈、返回与跳层
+
+集合与歌手页是一个导航栈（`src/stores/useCollectionNavigationStore.ts`），执行都在宿主（`src/library/app/GridViewOverlayHost.tsx`）与 `src/hooks/useAppNavigation.ts`，suite 只按手势选一个回调。
+
+### 压栈：只折叠紧邻往返
+

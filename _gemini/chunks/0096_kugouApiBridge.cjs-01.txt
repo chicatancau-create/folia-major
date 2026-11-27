@@ -1,0 +1,105 @@
+const crypto = require('crypto');
+
+// electron/kugouApiBridge.cjs
+
+const LEGACY_SESSION_KEY = 'KUGOU_API_SESSION_V1';
+const SESSION_KEY = 'KUGOU_API_SESSION_V2';
+const SESSION_ENVELOPE_VERSION = 2;
+const AUTH_COOKIE_KEYS = new Set(['token', 'userid', 'user_id', 'dfid']);
+const OPERATION_MODULES = {
+  register_dev: ['register_dev'],
+  login_qr_key: ['login_qr_key'],
+  login_qr_create: ['login_qr_create'],
+  login_qr_check: ['login_qr_check'],
+  logout: [],
+  user_detail: ['user_detail'],
+  user_vip_detail: ['user_vip_detail'],
+  youth_union_vip: ['youth_union_vip'],
+  youth_day_vip: ['youth_day_vip'],
+  youth_day_vip_upgrade: ['youth_day_vip_upgrade'],
+  user_playlist: ['user_playlist'],
+  user_cloud: ['user_cloud'],
+  user_cloud_url: ['user_cloud_url'],
+  search: ['search'],
+  audio: ['audio'],
+  krm_audio: ['krm_audio'],
+  song_url: ['song_url'],
+  song_climax: ['song_climax'],
+  search_lyric: ['search_lyric'],
+  lyric: ['lyric'],
+  playlist_track_all: ['playlist_track_all', 'playlist_track_all_new'],
+  playlist_detail: ['playlist_detail'],
+  album_detail: ['album_detail'],
+  album_songs: ['album_songs'],
+  artist_detail: ['artist_detail'],
+  artist_albums: ['artist_albums'],
+  artist_audios: ['artist_audios'],
+  everyday_recommend: ['everyday_recommend'],
+  everyday_history: ['everyday_history'],
+  personal_fm: ['personal_fm'],
+  top_card_youth: ['top_card_youth'],
+  playlist_add: ['playlist_add'],
+  playlist_del: ['playlist_del'],
+  playlist_tracks_add: ['playlist_tracks_add'],
+  playlist_tracks_del: ['playlist_tracks_del'],
+};
+
+const randomUpperHex = (bytes) => crypto.randomBytes(bytes).toString('hex').toUpperCase();
+
+const isRecord = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+/**
+ * Electron may expose Linux's `basic_text` password backend as available even though it only
+ * obfuscates data. Refusing it keeps KuGou account tokens out of Folia's plaintext config file.
+ */
+function assertEncryptionAvailable(safeStorage, platform) {
+  if (!safeStorage || typeof safeStorage.isEncryptionAvailable !== 'function') {
+    throw new Error('Electron safeStorage is unavailable');
+  }
+  if (!safeStorage.isEncryptionAvailable()) {
+    throw new Error('Electron safeStorage encryption is unavailable');
+  }
+  const backend = platform === 'linux' && typeof safeStorage.getSelectedStorageBackend === 'function'
+    ? safeStorage.getSelectedStorageBackend()
+    : null;
+  if (backend === 'basic_text') {
+    throw new Error('Electron safeStorage selected the unencrypted basic_text backend');
+  }
+}
+
+/**
+ * Stores one encrypted cookie map. Failures deliberately degrade to the bridge's in-memory copy:
+ * login keeps working for the current run, but no credential is written without OS encryption.
+ */
+function createSessionPersistence({ store, safeStorage, platform, warn }) {
+  const remove = key => {
+    if (typeof store.delete === 'function') store.delete(key);
+    else store.set(key, undefined);
+  };
+  const report = (event, error) => warn(`[KuGouSession] ${event}`, {
+    name: error instanceof Error ? error.name : 'Error',
+  });
+
+  return {
+    load() {
+      const encoded = store.get(SESSION_KEY);
+      if (typeof encoded === 'string' && encoded.length > 0) {
+        try {
+          assertEncryptionAvailable(safeStorage, platform);
+          const plaintext = safeStorage.decryptString(Buffer.from(encoded, 'base64'));
+          const envelope = JSON.parse(plaintext);
+          if (
+            !isRecord(envelope) ||
+            envelope.version !== SESSION_ENVELOPE_VERSION ||
+            !isRecord(envelope.cookies)
+          ) {
+            throw new Error('Stored KuGou session envelope is invalid');
+          }
+          return { ...envelope.cookies };
+        } catch (error) {
+          report('load-failed', error);
+        }
+      }
+
+      const legacy = store.get(LEGACY_SESSION_KEY);
+      if (!isRecord(legacy)) return null;

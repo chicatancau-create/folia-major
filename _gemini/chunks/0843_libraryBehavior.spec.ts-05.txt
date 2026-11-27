@@ -1,0 +1,75 @@
+        const played = await lastCall(page, 'playSong');
+        expect(played?.ids).toEqual([bigKeys('cedar')[0]]);
+        expect(played?.queueIds).toEqual(bigKeys('cedar'));
+    });
+
+    test('a side-panel row plays with the unfiltered playable list as the queue', async ({ mount, page }) => {
+        test.skip(renderer !== 'grid', 'only the grid has a track side panel');
+        await mountProbe(mount, page, renderer);
+        await open(page, 'online-big');
+        await waitForScope(page, bigKeys().length);
+        await setQuery(page, 'cedar');
+        await waitForScope(page, bigKeys('cedar').length);
+
+        expect(await runSurface(page, 'toggle-track-list')).toBe(true);
+        const panel = page.locator('[data-testid="side-panel-list"]');
+        await panel.getByText('Track 7 Cedar', { exact: true }).click();
+        const played = await lastCall(page, 'playSong');
+        expect(played?.ids).toEqual([onlinePlaybackKey(PROBE_PROVIDER_A, 'big-7')]);
+        // 现状：侧栏忽略筛选，队列是整张歌单的可播放曲目。
+        expect(played?.queueIds).toEqual(bigKeys());
+    });
+
+    test('queueing the focused song routes online, local and Navidrome songs to their own enqueue path', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        // 网格点卡片上的入队按钮；TUI 对焦点行按 Shift+Enter；bravais 经列表面板聚焦它、点聚焦卡上的「加入队列」。
+        // 都落到同一个播放端口。
+        const enqueueFocused = async (entryKey: string) => {
+            if (renderer === 'grid') {
+                await page.locator(cardSelector(entryKey)).getByTitle('Add to Queue').click();
+            } else if (renderer === 'bravais') {
+                const card = await focusBravaisEntry(page, entryKey);
+                await card.locator('[data-bravais-action="enqueue"]').click();
+            } else {
+                await expect(page.locator(entrySelector(entryKey))).toHaveAttribute('aria-selected', 'true');
+                await pressOnGrid(page, 'Shift+Enter');
+            }
+        };
+
+        await open(page, 'online-big');
+        await waitForScope(page, bigKeys().length);
+        const onlineKey = onlinePlaybackKey(PROBE_PROVIDER_A, 'big-0');
+        await enqueueFocused(onlineKey);
+        await expect.poll(async () => (await lastCall(page, 'addSongToQueue'))?.ids).toEqual([onlineKey]);
+
+        await backAndSettle(page);
+        await open(page, 'local-all');
+        await waitForScope(page, 8);
+        await enqueueFocused(localKey(1));
+        await expect.poll(async () => (await lastCall(page, 'addLocalSongToQueue'))?.ids).toEqual([localSongId(1)]);
+
+        await backAndSettle(page);
+        await open(page, 'navi-album');
+        await waitForScope(page, 6);
+        await enqueueFocused('navidrome:navi-song-1');
+        await expect.poll(async () => (await lastCall(page, 'addNavidromeSongsToQueue'))?.ids).toEqual(['navi-song-1']);
+    });
+
+    test('local All Songs sorting changes the play order and persists the choice', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await open(page, 'local-all');
+        await waitForScope(page, 8);
+        const order = (indexes: readonly number[]) => indexes.map(localKey);
+
+        expect(await playFilteredIds(page)).toEqual(order(LOCAL_SORT_ORDERS.fileNameAsc));
+        await runSurface(page, 'sort-modified-date');
+        await expect.poll(() => playFilteredIds(page)).toEqual(order(LOCAL_SORT_ORDERS.modifiedAsc));
+        await runSurface(page, 'sort-toggle-direction');
+        await expect.poll(() => playFilteredIds(page)).toEqual(order(LOCAL_SORT_ORDERS.modifiedDesc));
+        await runSurface(page, 'sort-album-track');
+        await expect.poll(() => playFilteredIds(page)).toEqual(order(LOCAL_SORT_ORDERS.albumTrackDesc));
+        await runSurface(page, 'sort-toggle-direction');
+        await expect.poll(() => playFilteredIds(page)).toEqual(order(LOCAL_SORT_ORDERS.albumTrackAsc));
+
+        expect(await page.evaluate(() => [
+            localStorage.getItem('local_track_sort_field'),

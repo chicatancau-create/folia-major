@@ -1,0 +1,77 @@
+            await page.setViewportSize({ width: 1280, height });
+            await mountProbe(mount, page);
+            await probe(page, api => api.setHelpLines(14));
+            await openPanel(page);
+            await panel(page).getByRole('menuitem', { name: 'Operation guide' }).click();
+            await expect(panel(page).locator('.lattice-tools-help')).toBeVisible();
+            await page.waitForTimeout(400);
+            const islandBox = (await island(page).boundingBox())!;
+            const panelBox = (await panel(page).boundingBox())!;
+            // 顶上让出 Electron 标题栏（32px）+ 间距。
+            expect(islandBox.y).toBeGreaterThanOrEqual(48 - 0.5);
+            expect(islandBox.height).toBeGreaterThanOrEqual(112 - 0.5);
+            expect(panelBox.y + panelBox.height).toBeLessThanOrEqual(height);
+            expect(islandBox.y + islandBox.height).toBeLessThanOrEqual(panelBox.y);
+        }
+    });
+
+    test('Escape peels one layer at a time; clicks inside the island keep the panel', async ({ mount, page }) => {
+        await mountProbe(mount, page);
+        await probe(page, api => api.seed({ count: 30, local: true }));
+        await openPanel(page);
+
+        // 点浮岛（空白头部、行）不收面板。
+        await island(page).locator('.lattice-tools-island-heading').click();
+        await expect(panel(page)).toBeVisible();
+
+        // 内联输入：Esc 只撤输入。
+        await island(page).locator('[data-queue-island-action="save"]').click();
+        await expect(island(page).getByRole('textbox')).toBeFocused();
+        await page.keyboard.press('Escape');
+        await expect(island(page).getByRole('textbox')).toHaveCount(0);
+        await expect(panel(page)).toBeVisible();
+
+        // 清空待确认：Esc 只撤确认。
+        const clear = island(page).locator('[data-queue-island-action="clear"]');
+        await clear.click();
+        await expect(clear).toHaveAccessibleName('Click again to clear the queue');
+        await page.keyboard.press('Escape');
+        await expect(clear).toHaveAccessibleName('Clear the queue');
+        await expect(panel(page)).toBeVisible();
+
+        // 没有可撤的了：Esc 收起面板与浮岛，偏好不变。
+        await page.keyboard.press('Escape');
+        await expect(panel(page)).toHaveCount(0);
+        await expect(island(page)).toHaveCount(0);
+        expect(await probe(page, api => api.islandPreference())).toBe(true);
+
+        // 点外面也一起收起。
+        await openPanel(page);
+        await expect(island(page)).toBeVisible();
+        await page.locator('[data-probe-outside]').click();
+        await expect(panel(page)).toHaveCount(0);
+        await expect(island(page)).toHaveCount(0);
+    });
+
+    test('dark and daylight screenshots', async ({ mount, page }) => {
+        await mountProbe(mount, page);
+        await probe(page, api => api.seed({ currentIndex: 6 }));
+        await openPanel(page);
+        await row(page, 5).hover();
+        await page.waitForTimeout(300);
+        const root = page.locator('.lattice-tools');
+        const box = (await island(page).boundingBox())!;
+        const clip = { x: box.x - 24, y: box.y - 24, width: box.width + 48, height: page.viewportSize()!.height - box.y + 24 };
+        await page.screenshot({ path: 'test-results/wall-tools-island-dark.png', clip });
+        await probe(page, api => api.setDaylight(true));
+        await expect(root).toHaveClass(/\bis-daylight\b/);
+        await page.waitForTimeout(300);
+        await page.screenshot({ path: 'test-results/wall-tools-island-daylight.png', clip });
+
+        // 浮岛与下面的面板同宽、左右对齐（宽屏与窄屏都是）。
+        const edges = async () => {
+            const [a, b] = [(await island(page).boundingBox())!, (await panel(page).boundingBox())!];
+            return [Math.round(a.x), Math.round(a.width), Math.round(b.x), Math.round(b.width)];
+        };
+        await expect.poll(async () => { const [ix, iw, px, pw] = await edges(); return ix === px && iw === pw; }).toBe(true);
+        await page.setViewportSize({ width: 390, height: 760 });

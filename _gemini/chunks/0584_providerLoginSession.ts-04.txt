@@ -1,0 +1,87 @@
+    // ─── 第 5 步：确认 ─────────────────────────────────────────────────
+
+    const confirm = async (round: RoundState): Promise<void> => {
+        checkTimer = clearTimer(checkTimer);
+        ttlTimer = clearTimer(ttlTimer);
+        // 会话已经换成登录凭据，不该再取消：后端要让在途的轮询继续读到 803。
+        activeSession = null;
+        const completed = onConfirmed
+            ? await onConfirmed({ sessionId: round.sessionId, providerId: round.providerId, methodId: round.methodId ?? null })
+            : undefined;
+        if (!isCurrent(round)) return;
+        note('complete', { completed: completed !== false }, completed === false ? 'warn' : 'info');
+        if (completed === false) fail(round, 'error', 'account-refresh-failed');
+    };
+
+    // ─── 第 4 步：轮询 ─────────────────────────────────────────────────
+
+    const scheduleNextPoll = (round: RoundState, key: string): void => {
+        checkTimer = schedule(() => { void poll(round, key); }, PROVIDER_LOGIN_POLL_INTERVAL_MS);
+    };
+
+    const handlePollResult = async (round: RoundState, key: string, result: QrLoginState): Promise<void> => {
+        if (result.state === 'error' && result.transient && round.transientFailures < PROVIDER_LOGIN_TRANSIENT_POLL_LIMIT) {
+            // 没拿到上游的回应，二维码在服务端仍然有效：界面保持原样，接着轮询。
+            round.transientFailures += 1;
+            note('poll:retry', { polls: round.polls, attempt: round.transientFailures, ...describeErrorState(result) }, 'warn');
+            scheduleNextPoll(round, key);
+            return;
+        }
+        round.transientFailures = 0;
+        if (result.state === 'scanned') round.scanned = true;
+        if (lastLoggedPhase !== result.state) {
+            lastLoggedPhase = result.state;
+            note('state', {
+                state: result.state,
+                polls: round.polls,
+                ...(result.state === 'error' ? describeErrorState(result) : {}),
+            }, result.state === 'error' ? 'warn' : 'info');
+        }
+
+        switch (result.state) {
+            case 'waiting':
+            case 'scanned':
+                update({ phase: result.state });
+                scheduleNextPoll(round, key);
+                return;
+            case 'confirmed':
+                update({ phase: 'confirmed' });
+                await confirm(round);
+                return;
+            case 'expired':
+                // 扫过码之后才过期，多半是手机端的确认被拒了，要当失败处理。
+                fail(round, 'expired', round.scanned ? 'expired-after-scan' : null);
+                return;
+            case 'error':
+                // 已知的结构化原因本身就是失败形态；没有或不认识时按普通的轮询失败。
+                fail(round, 'error', knownQrLoginErrorReason(result.reason) ?? 'check-error', result.retryAfterMs ?? null);
+                return;
+        }
+    };
+
+    // 串行轮询：上一个 check 结算之后才排下一次，不会重叠。确认回调在这里面 await，它抛错同样记为 check-error。
+    const poll = async (round: RoundState, key: string): Promise<void> => {
+        if (!isCurrent(round)) return;
+        try {
+            round.polls += 1;
+            const result = await auth.checkQrLogin(round.providerId, key);
+            if (!isCurrent(round)) return;
+            await handlePollResult(round, key, result);
+        } catch (error) {
+            if (!isCurrent(round)) return;
+            note('check:error', { polls: round.polls, scanned: round.scanned, ...describeLoginError(error) }, 'warn');
+            fail(round, 'error', qrLoginErrorReasonOf(error) ?? 'check-error', retryAfterMsOf(error));
+        }
+    };
+
+    // ─── 第 3 步：就绪 ─────────────────────────────────────────────────
+
+    // 只有声明了二维码寿命的 provider 才由前端计时；其余仍旧等后端把过期报上来。
+    const armTtl = (round: RoundState): void => {
+        const ttlMs = auth.getQrTtlMs(round.providerId);
+        if (ttlMs === null) return;
+        ttlTimer = schedule(() => {
+            note('state', { state: 'expired', source: 'ttl', scanned: round.scanned, polls: round.polls });
+            // 先停轮询并取消会话，再报「已过期」——此时界面的重试已经可用。
+            stop();
+            fail(round, 'expired', round.scanned ? 'expired-after-scan' : null);

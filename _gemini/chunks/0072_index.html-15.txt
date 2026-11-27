@@ -1,0 +1,81 @@
+    return [...allArtists.filter(a => matches(a, q)), ...allPlaylists.filter(p => matches(p, q)), ...allAlbums.filter(a => matches(a, q)),
+        ...allTracks.filter(t => matches(t, q))];
+}
+function searchLayer(q) {
+    return withSeam({ kind: 'search', mode: 'finite', items: searchItems(q), query: q, crumb: '搜索', forceFull: true }, SEAM_WIDE);
+}
+function queueLayer() {
+    return withSeam({ kind: 'queue', mode: 'infinite', items: state.queue, crumb: '队列' }, 0);
+}
+const layerItems = layer => layer.mode === 'finite' && layer.kind !== 'search' && layer.query
+    ? layer.items.filter(it => matches(it, layer.query)) : layer.items;
+
+// 被缝遮挡的世界带宽（只有遮挡模式下才会吃掉 slot）
+const hiddenHalfBand = (w, layer) => useSplit(layer) ? 0 : (w / 2) / state.scale + GAP;
+
+// 有限层的 slot 优先级：离缝（锚点竖线）越近、面积越大越优先；跨缝的 slot 不参与
+// axis 模式下内容被限制在一屏宽度内，只向纵向延展（相机不横移）
+// 有起点磁贴（push 时被点的那张）时：它固定为 rank 0，其余按离它的距离向外展开；否则以缝为中心
+function computeOrder(anchor, need, seamW, layer) {
+    const band = hiddenHalfBand(seamW, layer);
+    const from = (layer && layer.rankFrom) || anchor;
+    const abx = Math.floor(from.x / BW), aby = Math.floor(from.y / BH);
+    const axis = couplingFor(layer) === 'axis';
+    const s = state.scale, line = seamLineX(), split = opts.seamCut === 'split';
+    const xMin = anchor.x - (split ? line - seamW / 2 : line) / s + GAP;
+    const xMax = anchor.x + (split ? state.vw - line - seamW / 2 : state.vw - line) / s - GAP;
+    for (let r = 2; ; r++) {
+        const slots = [];
+        const rx = axis ? Math.ceil(state.vw / s / BW) + 1 : r, ry = axis ? r * 2 : r;
+        for (let bx = abx - rx; bx <= abx + rx; bx++) for (let by = aby - ry + 1; by <= aby + ry - 1; by++) {
+            for (const slot of getBlock(bx, by)) {
+                const crosses = !squeezing(layer) && slot.x < anchor.x + band && slot.x + slot.w > anchor.x - band;
+                const outside = axis && (slot.cx < xMin || slot.cx > xMax);
+                if (!crosses && !outside) slots.push(slot);
+            }
+        }
+        if (slots.length >= need * 1.6 || r >= 12) {
+            const score = s => Math.abs(s.cx - from.x) + Math.abs(s.cy - from.y) * .9 - Math.sqrt(s.area) * P * .35;
+            const order = slots.map(s => [score(s), s]).sort((a, b) => a[0] - b[0]).map(e => e[1]);
+            if (layer && layer.startKey) {
+                const i = order.findIndex(sl => sl.key === layer.startKey);
+                if (i > 0) order.unshift(...order.splice(i, 1));
+            }
+            return order;
+        }
+    }
+}
+// 把（过滤后的）条目按 rank 分进 slot；粘滞模式下仍匹配的条目尽量留在原位置
+function assignFinite(layer) {
+    const items = layerItems(layer);
+    const N = Math.min(items.length, layer.order.length);
+    const positions = new Array(N).fill(null);
+    if (opts.stability === 'sticky' && layer.positions) {
+        const prev = new Map(layer.positions.map((it, i) => [it && it.key, i]));
+        const rest = [];
+        for (const it of items.slice(0, N)) {
+            const p = prev.get(it.key);
+            if (p !== undefined && p < N && !positions[p]) positions[p] = it; else rest.push(it);
+        }
+        let j = 0;
+        for (let i = 0; i < N; i++) if (!positions[i]) positions[i] = rest[j++];
+    } else {
+        for (let i = 0; i < N; i++) positions[i] = items[i];
+    }
+    layer.positions = positions;
+    layer.assign = new Map();
+    layer.rankOfSlot = new Map();
+    layer.order.forEach((slot, i) => {
+        layer.rankOfSlot.set(slot.key, i);
+        if (i < N) layer.assign.set(slot.key, positions[i]);
+    });
+    const used = layer.order.slice(0, N);
+    layer.bbox = used.length ? {
+        x0: Math.min(...used.map(s => s.x)), x1: Math.max(...used.map(s => s.x + s.w)),
+        y0: Math.min(...used.map(s => s.y)), y1: Math.max(...used.map(s => s.y + s.h)),
+    } : null;
+    layer.count = items.length;
+}
+function prepareFinite(layer, anchor, startSlot) {
+    layer.anchor = anchor;
+    layer.startKey = startSlot ? startSlot.key : null;

@@ -1,0 +1,91 @@
+import { useEffect, useMemo, useState } from 'react';
+import { Check, ChevronDown, ChevronRight, ChevronsLeft, ChevronsRight, CircleDot, ListPlus, Minus, Play, Plus, RefreshCw, Trash2, X } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import { List as VirtualList, type RowComponentProps } from 'react-window';
+import { createPortal } from 'react-dom';
+import ConfirmDialog from '../../../../components/shared/ConfirmDialog';
+import TextInputDialog from '../../../../components/shared/TextInputDialog';
+import GridMapBatchItemList from './GridMapBatchItemList';
+import type { GridMapBatchConfig, GridMapBatchContext, GridMapItem } from './GridMap';
+import type { LibraryDirectoryBatchActionId, LibraryDirectoryNode } from '../../../core/contracts/directory';
+import { compactDirectoryTrees, filterDirectoryTreesByItems, flattenExpandedDirectoryNodes, resolveDirectoryNodeSelection, resolveNextDirectoryNodeSelectionTarget } from '../../../core/model/directoryBatch';
+import { useLibraryDirectoryActions } from '../../../core/bindings/useLibraryDirectoryActions';
+
+// src/library/suites/grid/directory/GridMapBatchPanel.tsx
+// GridMap 的批量面板：全选、目录树 / 条目清单的勾选、批量按钮与确认框。选择按 id 存在目录会话里，
+// 动作经 core 的批量控制器（useLibraryDirectoryActions）：按钮可用与否、哪一行在转圈都读它的能力与 pending。
+
+interface GridMapBatchPanelProps {
+    title: string;
+    context: GridMapBatchContext;
+    totalItemCount: number;
+    searchQuery: string;
+    displayItems: GridMapItem[];
+    /** 选中的条目 id（目录会话里的批选）。 */
+    selectedItemIds: ReadonlySet<string>;
+    config: GridMapBatchConfig;
+    isDaylight: boolean;
+    onToggleSelectAll: (selected: boolean) => void;
+    onSetItemsSelected: (itemIds: string[], selected: boolean) => void;
+    /** 「从曲库删除」的确认框是否打开（由 GridMap 持有，命令面板的删除命令也只是打开它）。 */
+    isRemoveConfirmOpen: boolean;
+    onRemoveConfirmOpenChange: (open: boolean) => void;
+}
+
+interface DirectoryRowProps {
+    nodes: LibraryDirectoryNode[];
+    expandedIds: Set<string>;
+    busyRootPath: string | null;
+    displayItems: GridMapItem[];
+    selectedItemIds: ReadonlySet<string>;
+    onToggleExpanded: (id: string) => void;
+    onSetItemsSelected: GridMapBatchPanelProps['onSetItemsSelected'];
+    onRescanRoot?: (rootPath: string) => void;
+    onClearFolderIgnore?: (folderPath: string) => void;
+    onRequestRemoveRoot?: (path: string) => void;
+}
+
+const DirectoryRow = ({
+    index,
+    style,
+    ariaAttributes,
+    nodes,
+    expandedIds,
+    busyRootPath,
+    displayItems,
+    selectedItemIds,
+    onToggleExpanded,
+    onSetItemsSelected,
+    onRescanRoot,
+    onClearFolderIgnore,
+    onRequestRemoveRoot,
+}: RowComponentProps<DirectoryRowProps>) => {
+    const { t } = useTranslation();
+    const node = nodes[index];
+    const hasChildren = node.children.length > 0;
+    const isRoot = node.depth === 0;
+    const isBusy = busyRootPath === node.rootPath;
+    const selection = resolveDirectoryNodeSelection(node.path, displayItems, selectedItemIds);
+    const isSelectionDisabled = selection.itemIds.length === 0;
+    const nextSelectionTarget = resolveNextDirectoryNodeSelectionTarget(selection);
+
+    const cycleSelection = () => {
+        if (nextSelectionTarget === 'none') {
+            onSetItemsSelected(selection.itemIds, false);
+            return;
+        }
+        if (nextSelectionTarget === 'direct') {
+            onSetItemsSelected(selection.directItemIds, true);
+            return;
+        }
+        onSetItemsSelected(selection.itemIds, true);
+    };
+
+    return (
+        <div {...ariaAttributes} style={style} className="px-1 py-0.5">
+            <div className="flex h-full items-center gap-1 rounded-xl px-1.5 hover:bg-black/5 dark:hover:bg-white/5">
+                <button
+                    type="button"
+                    onClick={() => hasChildren && onToggleExpanded(node.id)}
+                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg opacity-55"
+                    style={{ marginLeft: Math.min(node.depth, 4) * 12 }}

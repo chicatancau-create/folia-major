@@ -1,0 +1,73 @@
+        await page.waitForTimeout(300);
+        expect(await requests(page, 'updatePlaylistTracks:del')).toHaveLength(1);
+    });
+
+    // 改名经变更控制器；宿主的集合描述（导航栈里那份）不再被就地改写，标题来自控制器记下的新名字。
+    // 网格在信息面板的编辑模式里改，TUI 用状态栏的 [rename] 打开行内提示。
+    test('renaming a Navidrome playlist goes upstream once and shows the new title', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await open(page, 'navi-playlist');
+        await waitForScope(page, 5);
+        let input;
+        if (renderer === 'grid') {
+            expect(await runSurface(page, 'toggle-info-panel')).toBe(true);
+            await expect.poll(async () => (await surface(page))?.availableActions.includes('toggle-edit-mode')).toBe(true);
+            expect(await runSurface(page, 'toggle-edit-mode')).toBe(true);
+            input = page.locator('.theme-glass-panel input');
+        } else if (renderer === 'bravais') {
+            // bravais：缝的「⋯ 更多 → 改名」，缝原地翻成表单态。
+            await page.locator('[data-bravais-seam-action="more"]').click();
+            await page.locator('[data-bravais-seam-menu] [data-bravais-seam-action="rename"]').click();
+            input = page.locator('[data-bravais-form="rename"] input');
+        } else {
+            await page.locator('[data-tui-action="rename"]').click();
+            input = page.locator('[data-tui-prompt="rename"] input');
+        }
+        await clearLog(page);
+
+        await expect(input).toHaveValue('Navi Playlist');
+        await input.fill('Renamed Navi');
+        await input.press('Enter');
+        await expect.poll(() => requests(page, 'updatePlaylist')).toHaveLength(1);
+        if (renderer === 'grid') {
+            await expect.poll(async () => (await surface(page))?.isEditMode).toBe(false);
+            await expect(page.locator('h2', { hasText: 'Renamed Navi' })).toBeVisible();
+        } else if (renderer === 'bravais') {
+            await expect(page.locator('[data-bravais-form]')).toHaveCount(0);
+            await expect(page.locator('[data-bravais-seam-title]')).toHaveText('Renamed Navi');
+        } else {
+            await expect(page.locator('[data-tui-prompt]')).toHaveCount(0);
+            await expect(page.locator('[data-tui-title]')).toHaveText('Renamed Navi');
+        }
+        expect(await stack(page)).toEqual(['Navi Playlist']);
+    });
+
+    test('deleting a Navidrome playlist goes upstream once and leaves the collection', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await open(page, 'navi-playlist');
+        await waitForScope(page, 5);
+        await clearLog(page);
+        if (renderer === 'grid') {
+            expect(await runSurface(page, 'toggle-info-panel')).toBe(true);
+            // 探针视口里 DEV 的 suite 切换浮层压在信息面板底部的按钮上，直接派发点击。
+            await page.getByRole('button', { name: 'Delete Playlist' }).dispatchEvent('click');
+        } else if (renderer === 'bravais') {
+            // bravais：「⋯ 更多 → 删除」，缝翻成确认态，确认按钮拿到焦点（Enter 确认）。
+            await page.locator('[data-bravais-seam-action="more"]').click();
+            await page.locator('[data-bravais-seam-menu] [data-bravais-seam-action="delete-collection"]').click();
+            await expect(page.locator('[data-bravais-form="confirm-delete"] [data-bravais-form-action="confirm"]')).toBeFocused();
+            await page.keyboard.press('Enter');
+        } else {
+            await page.locator('[data-tui-action="delete-collection"]').click();
+            // TUI 先确认（行内提示，Enter 确认）。
+            await expect(page.locator('[data-tui-prompt="confirm-delete"]')).toBeFocused();
+            await page.keyboard.press('Enter');
+        }
+
+        await expect.poll(() => stack(page)).toEqual([]);
+        expect(await requests(page, 'deletePlaylist', 'navi-pl-1')).toHaveLength(1);
+    });
+
+    test('disliking a daily recommendation replaces it in place', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await open(page, 'online-daily');

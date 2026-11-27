@@ -1,0 +1,74 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { LocalLibraryGroup, SongResult } from '@/types';
+import type { LibraryHomeNotice, LibraryHomePort, LibraryHomeScanProgress } from '@/library/core/contracts/homeModel';
+import type { LibraryCollectionDescriptor } from '@/library/core/contracts/collection';
+import { createLibraryHomeActions } from '@/library/core/services/libraryHomeActions';
+
+// test/unit/library/core/libraryHomeActions.test.ts
+// 首页动作层（原 Grid3D 的导入、私人 FM、打开卡片）：三个导入共用的「忙」、本地不可用时的提示、有新歌才刷新、
+// 失败的提示、歌单文件导入的三种结果、扫描进度的订阅生命周期、私人 FM 直接播放、其余卡片交给宿主打开。
+
+const deferred = <T>() => {
+    let resolve!: (value: T) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+    });
+    return { promise, resolve, reject };
+};
+
+const createPort = (patch: Partial<LibraryHomePort> = {}) => {
+    const notices: LibraryHomeNotice[] = [];
+    let scanListener: ((progress: LibraryHomeScanProgress | null) => void) | null = null;
+    const port: LibraryHomePort = {
+        localAvailability: () => ({ supported: true, reason: null }),
+        importFolder: vi.fn(async () => 2),
+        resyncAllFolders: vi.fn(async () => 1),
+        importPlaylistFile: vi.fn(async () => ({ playlistName: 'List', matchedCount: 3, skippedCount: 0 })),
+        refreshLocalSongs: vi.fn(),
+        subscribeScanProgress: vi.fn((listener) => {
+            scanListener = listener;
+            return vi.fn(() => {
+                scanListener = null;
+            });
+        }),
+        getPersonalFm: vi.fn(async () => [{ id: 'fm-1' }, { id: 'fm-2' }] as unknown as SongResult[]),
+        playPersonalFm: vi.fn(),
+        describeOnlineCollection: vi.fn((collection, providerId) => ({ ...collection, source: 'online', providerId }) as unknown as LibraryCollectionDescriptor),
+        describeLocalGroup: vi.fn(group => ({ source: 'local', id: group.id }) as unknown as LibraryCollectionDescriptor),
+        describeNavidromeCard: vi.fn((card, type) => ({ source: 'navidrome', id: String(card.id), type }) as unknown as LibraryCollectionDescriptor),
+        notify: vi.fn(notice => {
+            notices.push(notice);
+        }),
+        ...patch,
+    };
+    return { port, notices, emitScan: (progress: LibraryHomeScanProgress | null) => scanListener?.(progress), hasScanListener: () => scanListener !== null };
+};
+
+const file = new File(['#EXTM3U'], 'list.m3u');
+
+describe('createLibraryHomeActions — local imports', () => {
+    it('imports a folder and refreshes the library only when songs came in', async () => {
+        const { port } = createPort();
+        const actions = createLibraryHomeActions(port);
+        expect(await actions.importFolder()).toEqual({ ok: true });
+        expect(port.refreshLocalSongs).toHaveBeenCalledTimes(1);
+
+        (port.importFolder as ReturnType<typeof vi.fn>).mockResolvedValueOnce(0);
+        expect(await actions.importFolder()).toEqual({ ok: true });
+        expect(port.refreshLocalSongs).toHaveBeenCalledTimes(1);
+    });
+
+    it('alerts and does nothing when the local library is unavailable', async () => {
+        const { port, notices } = createPort({ localAvailability: () => ({ supported: false, reason: 'insecure-http' }) });
+        const actions = createLibraryHomeActions(port);
+        expect(await actions.importFolder()).toEqual({ ok: false, reason: 'unsupported' });
+        expect(port.importFolder).not.toHaveBeenCalled();
+        expect(notices).toEqual([{ kind: 'alert', message: { key: 'localMusic.insecureHttpDisabled' } }]);
+    });
+
+    it('a failed folder import alerts that importing is not supported', async () => {
+        const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const { port, notices } = createPort({ importFolder: vi.fn(async () => { throw new Error('denied'); }) });
+        const actions = createLibraryHomeActions(port);

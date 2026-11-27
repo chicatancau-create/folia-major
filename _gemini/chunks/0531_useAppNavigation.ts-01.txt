@@ -1,0 +1,111 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { LocalLibraryGroup } from '../types';
+import {
+    type SearchReturnView,
+    type SearchSource,
+    useSearchNavigationStore,
+} from '../stores/useSearchNavigationStore';
+import {
+    type CollectionNavigationOrigin,
+    type CollectionNavigationSnapshot,
+    notifyCollectionPop,
+    useCollectionNavigationStore,
+} from '../stores/useCollectionNavigationStore';
+import type { GridViewCollectionDescriptor } from '../library/core/contracts/collection';
+import { collectionHashPath } from '../library/core/model/collectionIdentity';
+import { resolveCollectionPopTo } from '../library/core/model/collectionNavigation';
+import {
+    APP_HISTORY_SESSION,
+    createNavigationHistoryJournal,
+    findCollectionTraversal,
+    findLayerBaseIndex,
+    type NavigationHistoryState,
+} from './navigationHistoryJournal';
+import { useAppViewStore } from '../stores/useAppViewStore';
+import type { AppView } from '../stores/useAppViewStore';
+import { usePlaybackStore } from '../stores/usePlaybackStore';
+import { resolvePlaybackSurface, usePlaybackEntryViewStore, type PlaybackEntryView } from '../stores/usePlaybackEntryViewStore';
+import { setStatusMessage } from '../stores/useStatusMessageStore';
+import i18n from '../i18n/config';
+
+// src/hooks/useAppNavigation.ts
+
+type ViewState = AppView;
+
+type LocalMusicNavigationState = {
+    activeRow: 0 | 1 | 2 | 3;
+    selectedGroup: LocalLibraryGroup | null;
+    detailStack: LocalLibraryGroup[];
+    detailOriginView: 'home' | 'player' | null;
+    focusedFolderIndex: number;
+    focusedAlbumIndex: number;
+    focusedArtistIndex: number;
+    focusedPlaylistIndex: number;
+};
+
+export type { NavigationHistoryState };
+
+const LAST_APP_VIEW_KEY = 'last_app_view';
+const OPEN_PLAYER_ON_LAUNCH_KEY = 'open_player_on_launch';
+
+const buildHistoryState = (
+    view: ViewState,
+    search: NavigationHistoryState['search'] = null,
+    collection: NavigationHistoryState['collection'] = null,
+    appHistoryIndex = 0,
+): NavigationHistoryState => ({
+    view,
+    search,
+    collection,
+    appHistoryIndex,
+    appHistorySession: APP_HISTORY_SESSION,
+});
+
+const getAppHistoryIndex = (state: unknown): number => {
+    if (!state || typeof state !== 'object') return 0;
+    const index = (state as Partial<NavigationHistoryState>).appHistoryIndex;
+    return typeof index === 'number' && Number.isFinite(index) && index >= 0 ? index : 0;
+};
+
+export const shouldNavigatePlayerBackThroughHistory = (
+    state: NavigationHistoryState | null,
+): boolean => state?.view === 'player' && getAppHistoryIndex(state) > 0;
+
+export const shouldReplacePlayerNavigation = (
+    state: NavigationHistoryState | null,
+): boolean => state?.view === 'player';
+
+export const resolvePlayerCapsuleNavigationTarget = (
+    view: ViewState,
+    playbackEntryView: PlaybackEntryView,
+    isFmMode: boolean,
+): 'player' | 'lattice' | null => {
+    if (view === 'lattice') return null;
+    // fb3：「留在原处」没有自己的视图，显式要求进入播放视图（胶囊、启动、bravais 的「进入」）时去播放页。
+    return resolvePlaybackSurface(playbackEntryView) === 'lattice' && !isFmMode ? 'lattice' : 'player';
+};
+
+const getSearchHistorySnapshot = (): NavigationHistoryState['search'] => {
+    const searchState = useSearchNavigationStore.getState();
+    return searchState.isSearchOpen
+        ? {
+            query: searchState.searchQuery,
+            sourceTab: searchState.searchSourceTab,
+            returnView: searchState.searchReturnView,
+        }
+        : null;
+};
+
+/**
+ * Which view a launch lands on. "Open player on launch" means "open the playback surface", so it
+ * follows the stored playback entry preference and reuses the capsule's Lattice rule: Lattice only
+ * when it can actually show something (non-empty queue, not FM), otherwise the player.
+ */
+export const resolveStartupView = ({
+    openPlayerOnLaunch,
+    playbackEntryView,
+    isFmMode,
+    queueLength,
+}: {
+    openPlayerOnLaunch: boolean;
+    playbackEntryView: PlaybackEntryView;

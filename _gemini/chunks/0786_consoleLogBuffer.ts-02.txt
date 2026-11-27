@@ -1,0 +1,79 @@
+ * Where lines go besides this buffer, or null for nowhere.
+ *
+ * A registered sink rather than an import, so this file keeps depending on nothing: it is installed
+ * before anything else in the app and a dependency here is a dependency in every startup path. The
+ * debug module registers itself once the app is running - see services/debug/runtimeLogSink.ts.
+ */
+let sink: ((entry: ConsoleLogEntry) => void) | null = null;
+
+export const setConsoleLogSink = (next: ((entry: ConsoleLogEntry) => void) | null) => {
+    sink = next;
+};
+
+const push = (level: ConsoleLevel, args: unknown[]) => {
+    // Before the formatting, not after: turning capture off has to stop the work, not just the
+    // storing. Serialising every console argument is the expensive half.
+    if (!capturing) return;
+    const text = args.map(format).join(' ');
+    // A new array rather than a mutated one: useSyncExternalStore compares snapshots by identity,
+    // and a buffer changed in place would leave the panel rendering a list it thinks is current.
+    entries = entries.concat({
+        id: nextId += 1,
+        at: Date.now(),
+        level,
+        text,
+        scope: readScope(text),
+    });
+    if (entries.length > LIMIT) entries = entries.slice(entries.length - LIMIT);
+    // After the buffer, and never allowed to throw back into it: a sink that fails is a log that is
+    // not written, not a console call that raises inside whatever was being logged about.
+    if (sink) {
+        try { sink(entries[entries.length - 1]); } catch { /* the sink's problem, not the caller's */ }
+    }
+    listeners.forEach(listener => listener());
+};
+
+export const getConsoleLogEntries = () => entries;
+
+export const subscribeToConsoleLog = (listener: () => void) => {
+    listeners.add(listener);
+    return () => { listeners.delete(listener); };
+};
+
+export const clearConsoleLog = () => {
+    entries = [];
+    listeners.forEach(listener => listener());
+};
+
+/**
+ * Lines as plain text, which is the form they are useful in outside the app.
+ *
+ * Takes a list rather than always using the whole buffer: the reason to copy a log is to hand it
+ * to someone, and a thousand lines is not a handover. What is worth pasting is the handful around
+ * the problem, so the panel passes in whatever the reader has narrowed the view down to.
+ */
+export const formatConsoleLog = (list: readonly ConsoleLogEntry[] = entries) => list
+    .map(entry => `${new Date(entry.at).toLocaleTimeString()} [${entry.level}] ${entry.text}`)
+    .join('\n');
+
+let installed = false;
+
+/** Call once, as early as possible - anything logged before this is not recorded. */
+export const installConsoleLogCapture = () => {
+    if (installed) return;
+    installed = true;
+
+    (['log', 'info', 'warn', 'error', 'debug'] as const).forEach(level => {
+        const original = console[level].bind(console);
+        console[level] = (...args: unknown[]) => {
+            push(level, args);
+            original(...args);
+        };
+    });
+
+    // Out of console's reach: an exception nobody caught is printed by the browser itself, not
+    // through console, so patching console alone would leave the panel blank for exactly the
+    // failure worth reading.
+    window.addEventListener('error', event => push('error', [event.error ?? event.message]));
+    window.addEventListener('unhandledrejection', event => push('error', ['Unhandled rejection:', event.reason]));
+};

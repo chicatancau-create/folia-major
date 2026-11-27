@@ -1,0 +1,82 @@
+        const target = path.join(dir, model.file);
+
+        // An archive is unpacked straight out of where the listener already has it. Copying it in
+        // first would mean holding two copies of a 60MB zip to produce a directory that needs
+        // neither, and `unpack` puts the result behind the same staged rename either way.
+        if (model.unpack) {
+            const home = path.join(dir, model.unpack);
+            try {
+                await unpack(source, home);
+            } catch (error) {
+                return { ok: false, reason: error?.message || String(error) };
+            }
+            onChanged?.();
+            return { ok: true, path: home };
+        }
+
+        if (path.resolve(source) === path.resolve(target)) {
+            onChanged?.();
+            return { ok: true, path: target };
+        }
+
+        // Through a `.part` file and a rename, for the same reason the download is: a copy
+        // interrupted half way must not be discoverable under the real name.
+        const part = `${target}.part`;
+        try {
+            await fsp.copyFile(source, part);
+            await fsp.rename(part, target);
+        } catch (error) {
+            await fsp.rm(part, { force: true }).catch(() => { });
+            return { ok: false, reason: error?.message || String(error) };
+        }
+        onChanged?.();
+        return { ok: true, path: target };
+    };
+
+    /**
+     * Deletes every copy of every model this app can reach, and says what it could not.
+     *
+     * Deliberately deletes the RESOLVED path rather than only the download directory. A listener who
+     * points the models directory somewhere, fills it, then points it elsewhere expects "delete all" to
+     * mean the ones the page is currently reporting as installed - which is what resolveModelFile answers.
+     * Deleting only one directory would leave the page still saying 已安装 off a copy somewhere else, a
+     * button that visibly did nothing.
+     *
+     * A copy inside the installer's own resources cannot always be removed - Program Files is read-only
+     * for a normal user - so a failure there is reported rather than swallowed. That case is honest either
+     * way: the page re-resolves afterwards and goes on saying installed, because it still is.
+     *
+     * `.part` files go too. They are ours, worth up to 166MB each, and nothing else will ever clean them up.
+     */
+    const removeAll = async () => {
+        const searched = dirs();
+        const removed = [];
+        const failed = [];
+        let freed = 0;
+
+        for (const model of ENTRIES) {
+            const target = installedPath(model);
+            if (target) {
+                try {
+                    // The runtime is 1400 files, so this is a tree walk rather than a stat - and
+                    // it is what makes the freed figure honest for the biggest item on the page.
+                    const size = await sizeOf(target);
+                    await fsp.rm(target, { recursive: true, force: true });
+                    freed += size;
+                    removed.push(model.name);
+                } catch (error) {
+                    failed.push({ name: model.name, reason: error?.message || String(error) });
+                }
+            }
+            // Any half-finished copy of the same thing, wherever it was being written. The runtime
+            // leaves both kinds behind: a partial archive, and a partial extraction directory.
+            for (const dir of searched) {
+                if (model.file) await fsp.rm(path.join(dir, `${model.file}.part`), { force: true }).catch(() => { });
+                if (model.unpack) {
+                    await fsp.rm(path.join(dir, `${model.unpack}.part`), { recursive: true, force: true }).catch(() => { });
+                    await fsp.rm(path.join(dir, model.file), { force: true }).catch(() => { });
+                }
+            }
+        }
+
+        console.log(

@@ -1,0 +1,104 @@
+describe('watchdog trigger point 1 — renderer crash', () => {
+  it('recovers on a wrapped renderer crash', () => {
+    const { watchdog, spawnCalls } = createHarness({
+      env: { FOLIA_WRAPPED_BY_WINDOWTOLAYER: '1' },
+    });
+
+    expect(watchdog.handleRendererGone({ reason: 'crashed' })).toBe(true);
+    expect(spawnCalls).toHaveLength(1);
+  });
+
+  it('ignores non-crash renderer terminations', () => {
+    const { watchdog, spawnCalls } = createHarness({
+      env: { FOLIA_WRAPPED_BY_WINDOWTOLAYER: '1' },
+    });
+
+    expect(watchdog.handleRendererGone({ reason: 'oom' })).toBe(false);
+    expect(watchdog.handleRendererGone({ reason: 'killed' })).toBe(false);
+    expect(watchdog.handleRendererGone({ reason: 'launch-failed' })).toBe(false);
+    expect(spawnCalls).toHaveLength(0);
+  });
+
+  it('ignores a renderer crash when not wrapped', () => {
+    const { watchdog, spawnCalls } = createHarness({ env: {} });
+
+    expect(watchdog.handleRendererGone({ reason: 'crashed' })).toBe(false);
+    expect(spawnCalls).toHaveLength(0);
+  });
+});
+
+describe('relaunchSelfNormal', () => {
+  it('spawns with the relaunch marker and the wrapper env stripped, unrelated vars preserved', () => {
+    const { watchdog, spawnCalls } = createHarness({
+      env: { FOLIA_WRAPPED_BY_WINDOWTOLAYER: '1', WAYLAND_SOCKET: '9', HOME: '/home/u' },
+    });
+
+    watchdog.relaunchSelfNormal();
+    expect(spawnCalls).toHaveLength(1);
+    const { cmd, args, opts } = spawnCalls[0];
+    expect(cmd).toBe('/usr/bin/folia');
+    expect(args).toEqual(['--flag']);
+    expect(opts.env.FOLIA_RELAUNCH).toBe('1');
+    expect(opts.env.WAYLAND_SOCKET).toBeUndefined();
+    expect(opts.env.FOLIA_WRAPPED_BY_WINDOWTOLAYER).toBeUndefined();
+    expect(opts.env.HOME).toBe('/home/u');
+    expect(opts.detached).toBe(true);
+    expect(opts.stdio).toBe('ignore');
+  });
+
+  it('does not mutate the process environment it was given', () => {
+    const env: Env = { FOLIA_WRAPPED_BY_WINDOWTOLAYER: '1', WAYLAND_SOCKET: '9' };
+    const { watchdog } = createHarness({ env });
+
+    watchdog.relaunchSelfNormal();
+    expect(env.FOLIA_WRAPPED_BY_WINDOWTOLAYER).toBe('1');
+    expect(env.WAYLAND_SOCKET).toBe('9');
+  });
+
+  it('stays running when the relaunch child fails to spawn', () => {
+    // The module binds console.error at watchdog creation, so the spy must be installed first.
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { watchdog, exits, child } = createHarness({ env: {} });
+
+    watchdog.relaunchSelfNormal();
+    child.emit('error', new Error('ENOENT'));
+    expect(exits).toHaveLength(0);
+    expect(errorSpy).toHaveBeenCalled();
+    errorSpy.mockRestore();
+  });
+
+  it('exits the current process once the relaunch child has spawned', () => {
+    const { watchdog, exits, child } = createHarness({ env: {} });
+
+    watchdog.relaunchSelfNormal();
+    child.emit('spawn');
+    expect(exits).toEqual([0]);
+  });
+});
+
+describe('recoverToNormalWindow', () => {
+  it('clears the stored mode before relaunching', () => {
+    const { watchdog, store, spawnCalls } = createHarness({ env: {} });
+    const order: string[] = [];
+    const originalSet = store.set.bind(store);
+    store.set = (key, value) => { order.push(`set:${key}`); originalSet(key, value); };
+
+    watchdog.recoverToNormalWindow();
+    expect(order[0]).toBe(`set:${WALLPAPER_MODE_SETTING_KEY}`);
+    expect(spawnCalls).toHaveLength(1);
+  });
+
+  it('is idempotent when multiple watchdog triggers arrive together', () => {
+    const { watchdog, spawnCalls } = createHarness({
+      env: { FOLIA_WRAPPED_BY_WINDOWTOLAYER: '1' },
+    });
+
+    expect(watchdog.handleRendererGone({ reason: 'crashed' })).toBe(true);
+    expect(watchdog.handleWindowBuildFailure()).toBe(false);
+    expect(spawnCalls).toHaveLength(1);
+  });
+});
+
+describe('parent liveness probe (trigger point 2)', () => {
+  const clockFns = (clock: ReturnType<typeof createFakeClock>) => ({
+    setIntervalFn: clock.setIntervalFn,

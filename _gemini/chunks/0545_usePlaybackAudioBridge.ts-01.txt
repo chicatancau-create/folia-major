@@ -1,0 +1,80 @@
+import { useCallback, useEffect, useRef } from 'react';
+import type { MutableRefObject, RefObject } from 'react';
+import { PlayerState } from '../types';
+import type { ReplayGainInfo, ReplayGainMode, SongResult, StatusMessage } from '../types';
+import type { LocalSong } from '../types';
+import { resolveNavidromePlaybackCarrier } from '../utils/appPlaybackGuards';
+import { calculateReplayGain } from '../utils/replayGain';
+import { applyAudioEqualizerSettings } from '../services/audioEqualizerGraph';
+import { type AudioEffectChain } from '../services/audioEffects/effectChain';
+import { buildPlaybackGraph } from '../services/playbackGraph';
+import { cachePlayedTrackAssets } from '../services/playedTrackCache';
+import { registerPlaybackFadeGraph } from '../services/playbackFade';
+import { rampGain, type AutomixDeckChain } from '../services/automix/crossfadeGraph';
+import { setStatusMessage as setStatusMsg } from '../stores/useStatusMessageStore';
+import { isPlaybackFailureStatus } from '../services/playbackRecovery/playbackFailurePolicy';
+import { useAudioSettingsStore } from '../stores/useAudioSettingsStore';
+import { setPlayerState } from '../stores/usePlaybackStore';
+import { useTranslation } from 'react-i18next';
+import { usePlaybackStore } from '../stores/usePlaybackStore';
+import { useAppViewStore } from '../stores/useAppViewStore';
+
+// src/hooks/usePlaybackAudioBridge.ts
+
+type UsePlaybackAudioBridgeParams = {
+
+    audioRef: RefObject<HTMLAudioElement | null>;
+    localSongs: LocalSong[];
+    isLyricsLoading: boolean;
+    shouldAutoPlayRef: MutableRefObject<boolean>;
+    audioContextRef: MutableRefObject<AudioContext | null>;
+    analyserRef: MutableRefObject<AnalyserNode | null>;
+    gainNodeRef: MutableRefObject<GainNode | null>;
+    /** Wires both automix decks into the shared mix point. Returns false if a deck is missing. */
+    connectDecks: (context: AudioContext, output: AudioNode) => boolean;
+    /** The deck the app is currently listening through, for per-track loudness compensation. */
+    getActiveChain: () => AutomixDeckChain | null;
+    /** Set when a pause interrupted an armed transition; suppresses exactly one autoplay. */
+    suppressAutoplayRef: MutableRefObject<boolean>;
+    /** True while automix has the next track loaded but its blend is not due to start yet. */
+    isAutoplayHeld: boolean;
+    syncOutputGain: (targetVolume: number, smoothing?: number) => void;
+    getTargetPlaybackVolume: () => number;
+    getCoverUrl: () => string | null;
+    updateCacheSize: () => void;
+};
+
+// Bridges audio element setup, autoplay, replay gain, and media caching.
+export function usePlaybackAudioBridge({
+    audioRef,
+    localSongs,
+    isLyricsLoading,
+    shouldAutoPlayRef,
+    audioContextRef,
+    analyserRef,
+    gainNodeRef,
+    connectDecks,
+    getActiveChain,
+    suppressAutoplayRef,
+    isAutoplayHeld,
+    syncOutputGain,
+    getTargetPlaybackVolume,
+    getCoverUrl,
+    updateCacheSize,
+}: UsePlaybackAudioBridgeParams) {
+    // Read here rather than passed in: all store fields or i18n.
+    const { t } = useTranslation();
+    const audioSrc = usePlaybackStore(state => state.audioSrc);
+    const currentSong = usePlaybackStore(state => state.currentSong);
+    const replayGainMode = usePlaybackStore(state => state.replayGainMode);
+    const enableMediaCache = useAudioSettingsStore(state => state.enableMediaCache);
+    const isPanelOpen = useAppViewStore(state => state.isPanelOpen);
+    const panelTab = useAppViewStore(state => state.panelTab);
+
+    const previousAudioSrcRef = useRef<string | null>(null);
+    const replayGainLogSignatureRef = useRef<string | null>(null);
+    const equalizerNodesRef = useRef<BiquadFilterNode[]>([]);
+    const effectChainRef = useRef<AudioEffectChain | null>(null);
+    const audioEqualizerSettings = useAudioSettingsStore(state => state.audioEqualizerSettings);
+
+    // Recalculates source-specific gain after the audio graph or playback settings become ready.

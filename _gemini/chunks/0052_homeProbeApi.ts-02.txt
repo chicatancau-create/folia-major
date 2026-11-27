@@ -1,0 +1,80 @@
+    closeBravaisDirectoryPanel,
+    isBravaisPanelOpen,
+    openBravaisDirectoryPanel,
+} from './bravaisHomeProbe';
+
+// dev/probes/homeBehavior/homeProbeApi.ts
+// `window.__homeProbe` 的实现。页签、当前列表的条目 / section / 动作 / 加载态 / 隐藏作用域 / 批量类型 / 目录树
+// 读的是 Library Core 的首页模型：首页注册在 core/state/useLibraryHomeSurfaceStore 里的句柄（任何 suite 的首页
+// 都注册它），切页签、切 section、点动作、导入歌单文件也经这些句柄——与界面上的按钮同一个函数。
+// 仍读网格组件树的（见 reactFiberProbe.ts 的说明）只剩网格专属的部分：滑条上实际显示 / 能打开的卡、地图按钮、
+// GridMap 的条目与目录会话 key、批量面板是否在场。只有两处没有 props 可调、只能点 DOM：GridMap 标题上
+// 打开侧面板的按钮，和隐藏管理面板里的两个开关（都在本文件里注明）。隐藏状态读的是 core 的隐藏 store
+// （按当前列表的作用域），不从组件 props 推断。
+// 目录的筛选词、批选、隐藏视图读写 core 的目录会话（GridMap 的 directoryKey 指向哪一个），批量范围用 core 的
+// resolveDirectoryBatchScope 现算，批量动作经 runDirectoryBatchAction 交给控制器——与面板按钮同一个入口。
+//
+// P3.4 起首页也可以是 TUI（setSuite('tui')）：仍读组件树的那几个接口按「当前首页由哪套 suite 渲染」分两种实现。
+// TUI 读的是 LibraryTuiDirectory 的 props（directoryKey、items、hiddenScope、batchConfig、onOpen），网格专属概念的对应：
+// - open：在可见（去隐藏）的条目里找，调 onOpen——与 Enter / 双击同一个回调。
+// - visibleItems：TUI 列表在浏览视图、没有筛选时显示的条目（去掉隐藏的），对应网格滑条上的卡。
+// - openMap / isMapOpen：TUI 的目录视图一直开着（目录会话的 openDirectoryKey 就是它）：openMap 什么都不做、返回 true，
+//   isMapOpen 在 TUI 列表在场时为 true。closeMap = 关闭目录：与 TUI 里 Esc 的最后一步同一个 store 动作
+//   （closeDirectory 丢掉会话，再 openDirectory 重新打开一个空会话），所以之后 getQuery 是 ''（网格关掉地图后是 null）。
+// - mapItems：TUI 此刻按隐藏视图与筛选词显示的条目（与 GridMap 同一个条目映射 core/model/directoryItems）。
+// - 批量：TUI 没有「批量面板」，有批量的目录（本地 folders / albums / artists）一直可选；openPanel / closePanel 什么都不做，
+//   isBatchOpen 就是「这个目录有批量」。
+// - 隐藏：toggleHidden 与行尾按钮、命令面板同一个 store 动作；setHiddenView 直接写目录会话的隐藏视图（TUI 的
+//   [全部] / [只看隐藏的] / [完成] 写的就是它）。
+//
+// B9 起首页也可以是 bravais（setSuite('bravais')）：读 BravaisHomeDirectory 的 props，对应关系见 bravaisHomeProbe.ts 的
+// 文件头（墙就是目录；筛选与批量 = 本地的目录树面板；在线页签没有目录过滤）。
+
+const HIDDEN_STORAGE_KEY = 'hidden_grid_playlists';
+
+type HarnessBindings = Pick<HomeProbeApi, 'sandbox' | 'ready' | 'remount' | 'localSongIds' | 'localPlaylists' | 'providers' | 'activeProvider' | 'switchProvider' | 'signOut' | 'setStage' | 'setLattice'>;
+
+type SliderProps = { items: Grid3DSliderItem[]; onSelect: (item: Grid3DSliderItem, index: number) => void };
+type GridMapProps = {
+    directoryKey?: string;
+    items: GridMapItem[];
+    onBack: () => void;
+    onTogglePlaylistHidden?: (item: GridMapItem) => void;
+    batchConfig?: GridMapBatchConfig;
+};
+type BatchPanelProps = {
+    config: GridMapBatchConfig;
+};
+
+const surfaceFiber = () => findPresentComponent(DesktopGrid3DSurface);
+/** 首页模型：页签条与当前列表的句柄（没有显示列表时为 null）。 */
+const homeTabs = () => useLibraryHomeSurfaceStore.getState().tabs;
+const homeList = () => useLibraryHomeSurfaceStore.getState().list;
+const listState = () => homeList()?.getState() ?? null;
+const sliderProps = () => propsOf<SliderProps>(findPresentComponent(Grid3DSlider, surfaceFiber()));
+const gridMapFiber = () => findPresentComponent(GridMap, surfaceFiber());
+const gridMapProps = () => propsOf<GridMapProps>(gridMapFiber());
+const batchPanelProps = () => propsOf<BatchPanelProps>(findPresentComponent(GridMapBatchPanel, gridMapFiber()));
+// GridMap 把筛选后的 displayItems 原样交给侧栏列表（侧栏收起时也在渲染），它就是「GridMap 此刻显示的卡」。
+const mapDisplayItems = (): GridMapItem[] | null => {
+    const map = gridMapFiber();
+    if (!map) return null;
+    return propsOf<{ items: GridMapItem[] }>(findPresentComponent(SidePanelList, map))?.items ?? null;
+};
+
+type TuiDirectoryProps = {
+    directoryKey: string;
+    hiddenScope: LibraryHiddenScope;
+    items: LibraryHomeCard[];
+    batchConfig?: LibraryDirectoryBatchConfig;
+    onOpen: (card: LibraryHomeCard) => void;
+};
+
+/** 此刻渲染首页的 suite（选中的 suite 没实现首页时回退网格）。 */
+const homeSuite = () => resolveLibrarySurface('home', useLibrarySuiteStore.getState().suite).suiteId;
+
+/** 一首只有身份的在线歌（playback key `online:<provider>:<id>`），给播放队列与正在播放的那首用。 */
+const probeOnlineSong = (key: string): SongResult => {
+    const [, providerId, mediaId] = key.split(':');
+    return {
+        id: mediaId, name: mediaId, artists: [], album: { id: 0, name: '' }, durationMs: 0,

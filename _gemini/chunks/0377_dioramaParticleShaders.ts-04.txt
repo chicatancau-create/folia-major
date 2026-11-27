@@ -1,0 +1,59 @@
+    // Stretch the base shape FIRST, then displace: scaling AFTER would multiply the displacement by
+    // aScale.y too, and a tall pillar's caps would travel ~3.4x further than its sides.
+    vec3 basePos = position;
+    basePos.y *= aScale.y;
+
+    // ONE scalar swell per mode, then ONE displacement shape for both. Nothing here is per-face.
+    // The field is read from the UNSTRETCHED position in the shape's own unit space, so one set of ripple
+    // parameters fits every primitive and a 3.4x pillar reads the same wavefront across its width as
+    // along its length.
+    vec3 unitPos = position / localRadius;
+    bool corridor = uCorridor > 0.5;
+    float audio = corridor ? corridorRipples(aWave) : cloudRipples(unitPos, aPhase);
+    float idle = corridor ? corridorIdle(aWave) : cloudIdle(unitPos);
+
+    // HIGH FREQUENCY. Gated by the swell that is ALREADY there, so sustained treble can only sharpen the
+    // texture of a crest that exists - on a still surface the gate is 0 and it cannot manufacture noise.
+    // It is a continuous field like everything else, so neighbours share it and it cannot flicker or
+    // scatter; and it is deliberately a fraction of the low-frequency travel, so it layers on top of the
+    // big swell instead of competing with it.
+    float detail = uDetail * smoothstep(0.06, 0.45, abs(audio));
+    audio += (corridor ? corridorDetail(aWave) : cloudDetail(unitPos)) * detail * 0.3;
+
+    // Safety net only: several sources peaking together must not throw a point clear of its own body.
+    float swell = clamp(audio + idle, -1.6, 1.6) * uAmplitude;
+    vec3 displaced = basePos + normalDir * (swell * localRadius);
+    // d = how far the music ACTUALLY moved this point, against a fixed full-reach displacement. Two things
+    // it must not be: the raw wave (a point held still by a zero amplitude would still glow), or the total
+    // swell (the idle breath would light the shape up with no music playing). Both were true before.
+    float d = clamp(abs(clamp(audio, -1.6, 1.6) * uAmplitude) / max(uMaxSwell, 0.0001), 0.0, 1.0);
+
+    // Whole-body sway on mid energy (the reference's offsetGain): a RIGID translation of the entire
+    // cluster along a FIXED local axis, exactly as the reference does it (newpos.z += ...). Along
+    // normalDir it would translate each face in its own direction - a per-face displacement, which is the
+    // very thing that splits a cube open. On the corridor aPhase is now ring-constant, so a ring sways as
+    // one rigid ring rather than shearing itself open at the seam.
+    displaced.z += sin(uTime * 0.6 + aPhase) * 0.12 * uOffsetGain * localRadius;
+
+    // Dissolve: as uFormation falls to 0 the points fly apart into the surroundings (and fade below), so a
+    // corridor leaves by dispersing and arrives by gathering back in - never a flat alpha cut.
+    float scatter = 1.0 - uFormation;
+    if (scatter > 0.001) {
+        float r1 = hash11(aPhase * 12.9898 + aWave.x * 78.233);
+        float r2 = hash11(aPhase * 39.346 + aWave.y * 11.135 + 3.7);
+        float r3 = hash11(r1 * 91.7 + r2 * 47.3);
+        vec3 spread = normalize(normalDir * 0.75 + vec3(r1 - 0.5, r2 - 0.5, r3 - 0.5) * 1.6);
+        displaced += spread * (scatter * scatter * uScatter * (0.55 + r3 * 0.9));
+    }
+
+    displaced *= aScale.x * uPulse;
+    vec3 worldPosition = aAnchor + displaced;
+
+    float life = resolveLife(distance(worldPosition, cameraPosition));
+    vec4 mvPosition = viewMatrix * vec4(worldPosition, 1.0);
+
+    // The reaching points GROW - in the reference this size gain, not the travel, is what reads as the
+    // amplitude. Treble adds a further, smaller, SMOOTH size lift over its (continuous) detail region -
+    // never a per-point random scale, which would read as the flicker we must avoid. The glow layer draws
+    // the same points as wide soft haloes.
+    float glowScale = mix(1.0, 1.9 + uGlow * 1.3, uGlowPass);

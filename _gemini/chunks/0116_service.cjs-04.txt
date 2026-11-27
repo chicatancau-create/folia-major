@@ -1,0 +1,82 @@
+        const cacheKey = buildTranscodeCacheKey(source);
+        const logId = cacheKey.slice(0, 12);
+        log('info', 'request', { requestId, cacheKey: logId, priority: payload.priority, sourceKind: source.kind });
+        let job = jobs.get(cacheKey);
+        if (!job) {
+            const controller = new AbortController();
+            job = { controller, consumers: new Set(), promise: null };
+            const queuedRun = enqueue(() => {
+                if (controller.signal.aborted) {
+                    throw Object.assign(new Error('Transcode cancelled'), { code: 'CANCELLED' });
+                }
+                return runJob(source, cacheKey, controller, payload.limitBytes);
+            }, payload.priority === 'playback' ? 0 : 1);
+            job.promise = queuedRun.finally(() => jobs.delete(cacheKey));
+            jobs.set(cacheKey, job);
+        }
+        job.consumers.add(requestId);
+        requestJobs.set(requestId, job);
+        try {
+            const entry = await job.promise;
+            pinCacheKey(cacheKey);
+            log('info', 'representation-ready', {
+                requestId,
+                cacheKey: logId,
+                format: entry.format,
+            });
+            return {
+                ok: true,
+                representation: {
+                    songKey: source.songKey,
+                    sourceRevision: source.sourceRevision,
+                    representationId: `transcode:${cacheKey}`,
+                    kind: 'transcoded',
+                    url: `${TRANSCODE_PROTOCOL_SCHEME}://media/${cacheKey}/audio.${entry.format}`,
+                    mimeType: entry.mimeType,
+                    timelineOffsetSec: 0,
+                },
+            };
+        } catch (error) {
+            log('warn', error?.code === 'CANCELLED' || error?.name === 'AbortError' ? 'cancelled' : 'failed', {
+                requestId,
+                cacheKey: logId,
+                code: error?.code || error?.name || 'TRANSCODE_FAILED',
+            });
+            return { ok: false, errorCode: error?.code || 'TRANSCODE_FAILED', message: String(error?.message || error) };
+        } finally {
+            job.consumers.delete(requestId);
+            requestJobs.delete(requestId);
+        }
+    };
+
+    const cancel = requestId => {
+        const job = requestJobs.get(requestId);
+        if (!job) return false;
+        job.consumers.delete(requestId);
+        requestJobs.delete(requestId);
+        if (job.consumers.size === 0) job.controller.abort();
+        log('info', 'cancel-request', { requestId, abortedJob: job.consumers.size === 0 });
+        return true;
+    };
+
+    const dispose = () => {
+        jobs.forEach(job => job.controller.abort());
+        jobs.clear();
+        requestJobs.clear();
+    };
+
+    return {
+        cacheDirectory,
+        cancel,
+        clearCache,
+        dispose,
+        getPinnedCacheKeys,
+        initialize,
+        listCacheEntries,
+        removeCacheEntry,
+        request,
+        resolveEntry,
+    };
+};
+
+module.exports = { createTranscodeService, safeExtension, shouldUseWavFallback, validateSource };

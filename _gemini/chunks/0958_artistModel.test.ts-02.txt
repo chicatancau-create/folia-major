@@ -1,0 +1,66 @@
+    it('reads a song\'s album and first artist from its assignment', () => {
+        const index = buildLocalCatalogIndex(catalog);
+        expect(resolveLocalSongEntityId(index, 's2', 'album')).toBe('al-old');
+        expect(resolveLocalSongEntityId(index, 's3', 'artist')).toBe('ar1');
+        expect(resolveLocalSongEntityId(index, 's5', 'album')).toBeUndefined();
+        expect(resolveLocalCatalogLink(catalog, songs, { kind: 'album', entityId: resolveLocalSongEntityId(index, 's2', 'album') }, index)?.entity.id).toBe('al1');
+    });
+});
+
+describe('deriveLocalArtist', () => {
+    it('derives the detail, the albums with cover fallback and the top songs', () => {
+        const derived = deriveLocalArtist('ar-old', local, localDeps)!;
+        expect(derived.detail).toEqual({
+            name: 'Artist One',
+            coverUrl: 'cover-s2',
+            description: 'artistGrid.localArtist:{"artistName":"Artist One"}',
+            trackCount: 4,
+            albumCount: 3,
+        });
+        // al1 的第一首（s1）没封面，组里第二首（s2）补上；没归属的歌进「未知专辑」。
+        expect(derived.albums).toEqual([
+            { id: 'al1', name: 'Alpha', coverUrl: 'cover-s2', publishedAt: undefined, trackCount: 2 },
+            { id: 'al2', name: 'Beta', coverUrl: 'cover-s3', publishedAt: undefined, trackCount: 1 },
+            { id: UNKNOWN_LOCAL_ALBUM_KEY, name: 'localMusic.unknownAlbum', coverUrl: 'cover-s5', publishedAt: undefined, trackCount: 1 },
+        ]);
+        // s1 自己没封面：用所在专辑的封面。
+        expect(derived.topSongs.map(track => [track.id, track.album?.coverUrl])).toEqual([
+            ['s1', 'cover-s2'], ['s2', 'cover-s2'], ['s3', 'cover-s3'], ['s5', 'cover-s5'],
+        ]);
+    });
+
+    it('keeps at most ten top songs and returns null for a missing or non-artist entity', () => {
+        const many = Array.from({ length: 14 }, (_, index) => song(`m${index}`));
+        const manyCatalog = {
+            ready: true,
+            entities: [entity('ar1', 'artist', 'Artist One')],
+            assignments: many.map(item => assignment(item.id, ['ar1'])),
+        };
+        expect(deriveLocalArtist('ar1', { catalog: manyCatalog, songs: many }, localDeps)!.topSongs).toHaveLength(10);
+        expect(deriveLocalArtist('nope', local, localDeps)).toBeNull();
+        expect(deriveLocalArtist('al1', local, localDeps)).toBeNull();
+    });
+
+    it('reads the entity id from the descriptor', () => {
+        expect(localArtistEntityId({ source: 'local', type: 'artist', id: 'group-x', entityId: 'ar1', name: 'A', songIds: [] })).toBe('ar1');
+        expect(localArtistEntityId({ source: 'navidrome', type: 'artist', id: 'navi-ar-1', name: 'A' })).toBe('navi-ar-1');
+    });
+});
+
+describe('online and Navidrome mapping', () => {
+    it('maps the online detail', () => {
+        expect(mapOnlineArtistDetail({
+            providerId: 'p', id: 7, name: 'Main', type: 'artist', coverUrl: 'c', description: 'd', trackCount: 3, albumCount: 2, aliases: ['M'],
+        })).toEqual({ id: 7, name: 'Main', coverUrl: 'c', description: 'd', trackCount: 3, albumCount: 2, aliases: ['M'] });
+    });
+
+    it('maps a Navidrome artist: cover from the first album, years, the first five albums for top songs', () => {
+        const albums = Array.from({ length: 6 }, (_, index) => ({
+            id: `al${index}`, name: `Album ${index}`, artist: 'A', artistId: 'ar', songCount: 1, duration: 1, created: '',
+            coverArt: index === 1 ? undefined : `art${index}`, year: index === 0 ? 2001 : undefined,
+        }));
+        const mapped = mapNavidromeArtist({ id: 'ar', name: '', album: albums }, {
+            fallbackName: 'Fallback', coverArtUrl: id => `url:${id}`, t,
+        });
+        expect(mapped.detail).toEqual({ name: 'Fallback', coverUrl: 'url:art0', description: 'navidrome.artists', trackCount: 0, albumCount: 6 });
+        expect(mapped.albums[0]).toEqual({ id: 'al0', name: 'Album 0', coverUrl: 'url:art0', publishedAt: new Date(2001, 0, 1).getTime(), trackCount: 1 });

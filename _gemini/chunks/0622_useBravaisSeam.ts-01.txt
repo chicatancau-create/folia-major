@@ -1,0 +1,86 @@
+import { animate } from 'framer-motion';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MutableRefObject, type RefObject } from 'react';
+import { blockSeamPlan, getSeamGeometry } from '../../../components/wall/seamPlan';
+import type { WallViewCenter } from '../../../components/wall/wallView';
+import { BRAVAIS_METRICS, BRAVAIS_SEAM_TWEEN_S } from './bravaisConstants';
+import type { BravaisLayer } from './bravaisLayer';
+import { useBravaisSeamStore } from './bravaisSeamLevel';
+import { resolveSeamContentIdentity, resolveVariantWidth, type BravaisSeamContentVariant } from './bravaisSeamTarget';
+import { clearSeamFlipPhase, playSeamFlipIn, playSeamFlipOut } from './bravaisSeamMotion';
+import type { BravaisFrameState } from './useBravaisFrame';
+
+// src/library/suites/bravais/useBravaisSeam.ts
+// 缝（设计稿 §5）：锚点（块边界的世界 x，React state——墙按它分左右两半）、开口宽度的补间（只写帧状态）、
+// 缝里渲染的那套内容。换层、换等级时内容原地翻转：转到 90° 才换成新内容与新的排版宽度（翻转不重排），所以
+// 「此刻渲染的内容」是单独的 state，只在换的那一刻 setState 一次。开口变宽或恢复时，锚点还在屏内就沿用它的
+// 块边界、相机只做最小让位；不在屏内就在当前视口里另取最近的块边界（B5 的 blockSeamPlan）。
+// 缝内过渡（设计稿 §7「缝内的过渡」）：内容翻转用 bravaisSeamMotion 的半圈（与墙上磁贴同一种绕 Y 轴的翻牌），降低动效
+// （B11 的同一套判断）时换成 0.18s 淡出 → 换 → 淡入；从折叠回来时开口补间、内容随之淡入（降低动效时开口不补间，内容
+// 淡入）。过渡中内容层挂 data-bravais-seam-flip。首页换页签也整条翻（2026-10-09 起，与原型一致）。
+
+export type BravaisRenderedSeam = { variant: BravaisSeamContentVariant; layer: BravaisLayer | null };
+
+/** 焦点此刻没落在任何控件上（被 inert 挤掉后浏览器交给了 body）。 */
+const isFocusDropped = () => document.activeElement === null || document.activeElement === document.body;
+
+
+export const useBravaisSeam = ({
+    frameRef,
+    renderFrame,
+    layer,
+    target,
+    viewportWidth,
+    contentRef,
+    reducedMotion,
+    reducedTransitions,
+    tweenCamera,
+    checkCull,
+}: {
+    frameRef: MutableRefObject<BravaisFrameState>;
+    renderFrame: () => void;
+    layer: BravaisLayer | null;
+    /** 此刻的开口与内容（等级之上还有表单、列表面板、过滤框的临时展开，见 bravaisSeamTarget）。 */
+    target: { width: number; variant: BravaisSeamContentVariant };
+    viewportWidth: number;
+    contentRef: RefObject<HTMLDivElement | null>;
+    /** 开口补间降级（只看 lattice，与相机一致）。 */
+    reducedMotion: boolean;
+    /** 内容翻转降级成淡入淡出（B11 的同一套判断，bravaisMotion）。 */
+    reducedTransitions: boolean;
+    tweenCamera: (center: WallViewCenter) => void;
+    /** 开口变了（可见的世界范围随之变了）：让相机检查要不要重新裁剪；force = 开口落定，按含开口的范围裁剪一次。 */
+    checkCull: (force?: boolean) => void;
+}) => {
+    const level = useBravaisSeamStore(state => state.level);
+    const [anchorX, setAnchorState] = useState<number | null>(null);
+    const targetWidth = layer ? target.width : 0;
+    const targetVariant: BravaisSeamContentVariant = layer ? target.variant : 'none';
+    const [rendered, setRendered] = useState<BravaisRenderedSeam>({ variant: targetVariant, layer });
+    const widthAnimationRef = useRef<{ stop: () => void } | null>(null);
+
+    const setAnchor = useCallback((x: number | null) => {
+        frameRef.current.anchorX = x;
+        setAnchorState(x);
+        renderFrame();
+    }, [frameRef, renderFrame]);
+
+    /** 缝锚点此刻在不在屏内（在就沿用它的块边界）。 */
+    const isAnchorOnScreen = useCallback(() => {
+        const { anchorX: x, view, center } = frameRef.current;
+        if (x === null || !view) return false;
+        const geometry = getSeamGeometry({ anchorX: x, cameraX: center.x, openWidth: 1, view });
+        return geometry.screenX > 0 && geometry.screenX < view.width;
+    }, [frameRef]);
+
+    /** 要张开 `width` 的缝：选块边界、算相机的最小让位（相对 `center`，返回让位后的视图中心）。 */
+    const planOpening = useCallback((center: WallViewCenter, width: number, preferAnchor: boolean) => {
+        const { view, anchorX: current } = frameRef.current;
+        if (!view) return { anchorX: current, center };
+        const plan = blockSeamPlan({
+            cameraX: center.x,
+            openWidth: width,
+            view,
+            metrics: BRAVAIS_METRICS,
+            preferX: preferAnchor && current !== null ? current : undefined,
+        });
+        return { anchorX: plan.x, center: { x: plan.cameraX, y: center.y } };

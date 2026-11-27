@@ -1,0 +1,106 @@
+
+    // now-playing returns track/lyric duration in seconds (for example 170),
+    // while progress fields arrive in milliseconds.
+    if (safeValue > 0 && safeValue < 10_000) {
+        return Math.floor(safeValue * 1000);
+    }
+
+    return Math.floor(safeValue);
+};
+
+const resolveSnapshotDurationMs = (snapshot: NowPlayingProviderSnapshot): number => {
+    return snapshot.track?.durationMs || snapshot.lyric?.durationMs || 0;
+};
+
+const normalizePauseStateProgressMs = (
+    value: unknown,
+    snapshot: NowPlayingProviderSnapshot,
+    statePercent?: unknown
+): number => {
+    const numericValue = typeof value === 'number' ? value : Number(value);
+    const numericPercent = typeof statePercent === 'number' ? statePercent : Number(statePercent);
+    const durationMs = resolveSnapshotDurationMs(snapshot);
+
+    if (!Number.isFinite(numericValue)) {
+        if (Number.isFinite(numericPercent) && durationMs > 0) {
+            return Math.max(0, Math.min(durationMs, Math.floor(durationMs * numericPercent)));
+        }
+        return 0;
+    }
+
+    const safeValue = Math.max(0, numericValue);
+
+    if (durationMs > 0) {
+        const durationSeconds = durationMs / 1000;
+        if (safeValue <= durationSeconds + 1) {
+            return Math.min(durationMs, Math.floor(safeValue * 1000));
+        }
+    }
+
+    return Math.floor(safeValue);
+};
+
+export const normalizeNowPlayingTrack = (raw: unknown): NowPlayingTrackSnapshot | null => {
+    if (!raw || typeof raw !== 'object') {
+        return null;
+    }
+
+    const track = raw as NowPlayingTrackMessage;
+    const title = typeof track.title === 'string' ? track.title.trim() : '';
+    const artist = typeof track.author === 'string' ? track.author.trim() : '';
+    const album = typeof track.album === 'string' ? track.album.trim() : '';
+    const coverUrl = typeof track.cover === 'string' ? track.cover.trim() : '';
+    const durationMs = normalizeDurationMs(track.duration);
+    const idValue = track.id;
+    const id = idValue === undefined || idValue === null ? null : String(idValue);
+
+    if (!title && !artist && !album && !coverUrl && durationMs === 0 && !id) {
+        return null;
+    }
+
+    return {
+        id,
+        title: title || 'Now Playing',
+        artist: artist || 'Now Playing',
+        album: album || '',
+        coverUrl: coverUrl || null,
+        durationMs: durationMs || null,
+    };
+};
+
+export const normalizeNowPlayingLyricPayload = (raw: unknown): NowPlayingLyricPayload | null => {
+    if (!raw || typeof raw !== 'object') {
+        return null;
+    }
+
+    const lyric = raw as NowPlayingLyricMessage;
+    const lrc = typeof lyric.lrc === 'string' ? lyric.lrc : '';
+    const translatedLyric = typeof lyric.translatedLyric === 'string' ? lyric.translatedLyric : '';
+    const karaokeLyric = typeof lyric.karaokeLyric === 'string'
+        ? extractQrcLyricContent(lyric.karaokeLyric)
+        : '';
+    const hasUsableLyric = Boolean(lrc.trim() || translatedLyric.trim() || karaokeLyric.trim());
+
+    if (!hasUsableLyric && !lyric.hasLyric && !lyric.hasKaraokeLyric) {
+        return null;
+    }
+
+    return {
+        source: typeof lyric.source === 'string' ? lyric.source.trim().toLowerCase() : null,
+        title: typeof lyric.title === 'string' ? lyric.title.trim() : '',
+        artist: typeof lyric.author === 'string' ? lyric.author.trim() : '',
+        durationMs: normalizeDurationMs(lyric.duration) || null,
+        hasLyric: Boolean(lyric.hasLyric || lrc.trim()),
+        hasTranslatedLyric: Boolean(lyric.hasTranslatedLyric || translatedLyric.trim()),
+        hasKaraokeLyric: Boolean(lyric.hasKaraokeLyric || karaokeLyric.trim()),
+        lrc: lrc || null,
+        translatedLyric: translatedLyric || null,
+        karaokeLyric: karaokeLyric || null,
+    };
+};
+
+export class NowPlayingProvider {
+    private readonly callbacks: NowPlayingProviderCallbacks;
+    private readonly debug: boolean;
+    private readonly wsUrl: string;
+    private socket: WebSocket | null = null;

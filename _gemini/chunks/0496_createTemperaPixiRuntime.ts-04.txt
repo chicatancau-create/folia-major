@@ -1,0 +1,95 @@
+            // staged card carries the outgoing song's name and has to be rebuilt.
+            const pending = swap.song;
+            const staged = swap.staged;
+            if (pending && staged && this.lastWidth > 0 && this.lastHeight > 0) {
+                const stale = staged.credits;
+                staged.credits = this.buildCreditsView(
+                    pending,
+                    staged.scene.palette,
+                    this.lastWidth,
+                    this.lastHeight,
+                );
+                if (stale) this.creditsLayer.destroyView(stale);
+            }
+            return;
+        }
+        if (this.lastWidth > 0 && this.lastHeight > 0) {
+            this.drawCredits(this.lastWidth, this.lastHeight);
+            if (this.options.paused) this.renderOnce();
+        }
+    }
+
+    private drawOverlay(width: number, height: number) {
+        this.overlay.draw(width, height, this.options.tuning, this.options.theme);
+    }
+
+    private clearScenes() {
+        this.sceneCache.clear();
+        this.activeParagraphIndex = -1;
+    }
+
+    /**
+     * Takes the cache off screen without paying for its teardown yet. Used only by the song
+     * handover: freeing every glyph's Text on the frame the swap lands is precisely the stall
+     * the block was drawn to hide.
+     */
+    private retireScenes() {
+        this.sceneCache.retireAll();
+        this.activeParagraphIndex = -1;
+    }
+
+    private destroyScene(scene: TemperaSceneView) {
+        this.sceneContainer.removeChild(scene.container);
+        unloadPixiDisplayTree(scene.container);
+        scene.container.filters = null;
+        scene.shots.forEach(shot => {
+            shot.textLayer.filters = null;
+        });
+        scene.postProcessFilters.forEach(filter => filter.destroy());
+        destroyTemperaGradientFills(this.pixi, scene.container);
+        // 逐节点销毁：destroy({ children: true }) 会留下每个 Graphics 自建的 GraphicsContext 与它的 GPU 缓冲。
+        destroyPixiDisplayTree(scene.container);
+    }
+
+    /**
+     * Builds one paragraph scene. This is the expensive call in the whole runtime: it runs the
+     * layout fit loop over every grapheme and then creates a `pixi.Text` per glyph, plus its
+     * shadow and echo copies. Nothing here should ever run more than once per frame.
+     */
+    private buildScene(song: TemperaSongContext, index: number) {
+        return buildTemperaScene(this.pixi, {
+            programSeed: song.program.seed,
+            host: this.options.host,
+            theme: song.theme,
+            tuning: this.options.tuning,
+            renderResolution: this.renderResolution,
+            lyricsFontScale: this.options.lyricsFontScale,
+            staticMode: this.options.staticMode,
+            coverColors: song.coverColors,
+            imageTextures: this.imageTextures.textures,
+        }, song.program.paragraphs[index]);
+    }
+
+    /** The live song as a context, for building scenes against what is currently on screen. */
+    private get liveSong(): TemperaSongContext {
+        return {
+            seed: this.options.songSeed,
+            program: this.options.program,
+            theme: this.options.theme,
+            coverColors: this.options.coverColors ?? [],
+        };
+    }
+
+    private renderFrame = () => {
+        if (this.destroyed) return;
+        const time = this.options.currentTime.get();
+        // Advanced before the paragraph lookup so a cut lands on this frame's scene selection
+        // instead of leaving one frame of the outgoing program on the incoming one.
+        this.songSwap.advance();
+        if (this.options.program.paragraphs.length === 0) return;
+        const paragraphIndex = findTemperaParagraphIndexAtTime(this.options.program, time);
+        if (paragraphIndex !== this.activeParagraphIndex) {
+            this.activeParagraphIndex = paragraphIndex;
+            this.sceneCache.ensure(paragraphIndex);
+            this.sceneCache.prune(paragraphIndex);
+        } else if (!this.songSwap.active) {

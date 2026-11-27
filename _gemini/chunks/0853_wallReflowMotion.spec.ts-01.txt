@@ -1,0 +1,80 @@
+import type { Page } from '@playwright/test';
+import { expect, test } from './fixtures';
+import { buildServiceStubModule, LOCAL_MUSIC_SERVICE_ROUTE } from '../../dev/probes/homeBehavior/serviceStubModule';
+import '../../dev/probes/homeBehavior/probeApi';
+import { spring } from 'framer-motion';
+import { WALL_REFLOW_SPRING } from '../../src/components/wall/wallReflowMotion';
+
+// test/component/wallReflowMotion.spec.ts
+// 块内让位的运动（设计稿 §7「聚焦卡」、§11.3）：bravais 点开歌曲磁贴展开成 6×6 聚焦卡时，被换位的磁贴与 Lattice 上
+// 点海报放大时走同一条弹簧——不过冲、不回弹（2026-10-08 之前 bravais 是带回弹的 cubic-bezier，每张换位的磁贴都会
+// 「弹一下」）。两边各逐帧采样一次块里磁贴的位置与尺寸（世界单位，不含相机平移），断言：
+// - 每条变化的量单调趋近目标，从不越过；
+// - 走到离目标 0.5 个单位以内的时刻 ≈ 这条弹簧把这段位移走到差 0.5 以内的时刻（springReachMs），两边同一个时长。
+// bravais 还量收起（同一条过渡回原位）与换到另一块（旧块收回、新块展开同时过渡）。
+
+type Sample = { t: number; rects: Record<string, [number, number, number, number]> };
+type SamplerWindow = Window & { __reflowSamples?: Sample[]; __reflowSampling?: boolean };
+
+/**
+ * 在页面里按 rAF 逐帧记下选中元素的 [x, y, 宽, 高]（世界单位）。bravais 的外框由 useBravaisReflowDriver 逐帧写，读计算样式；Lattice 的
+ * 海报由 framer 每帧写内联样式（transform 里还带悬停抬起的 scaleX / scaleY，只取平移）。
+ */
+const startSampling = (page: Page, kind: 'bravais' | 'lattice') => page.evaluate((which) => {
+    const samplerWindow = window as SamplerWindow;
+    const samples: Sample[] = [];
+    samplerWindow.__reflowSamples = samples;
+    samplerWindow.__reflowSampling = true;
+    const readBravais = () => {
+        const rects: Sample['rects'] = {};
+        document.querySelectorAll<HTMLElement>('.bravais-tile[data-bravais-slot]').forEach((element) => {
+            const style = getComputedStyle(element);
+            const matrix = new DOMMatrixReadOnly(style.transform === 'none' ? undefined : style.transform);
+            rects[element.dataset.bravaisSlot!] = [matrix.m41, matrix.m42, parseFloat(style.width), parseFloat(style.height)];
+        });
+        return rects;
+    };
+    const readLattice = () => {
+        const rects: Sample['rects'] = {};
+        document.querySelectorAll<HTMLElement>('.lattice-poster[data-instance-id]').forEach((element) => {
+            const transform = element.style.transform;
+            const x = Number(/translateX\((-?[\d.]+)px\)/.exec(transform)?.[1] ?? 0);
+            const y = Number(/translateY\((-?[\d.]+)px\)/.exec(transform)?.[1] ?? 0);
+            rects[element.dataset.instanceId!] = [x, y, parseFloat(element.style.width), parseFloat(element.style.height)];
+        });
+        return rects;
+    };
+    const read = which === 'bravais' ? readBravais : readLattice;
+    /** 两帧之间有没有哪个量变了（同一批磁贴里比）。 */
+    const changed = (previous: Sample['rects'], next: Sample['rects']) => Object.keys(next).some((key) => {
+        const before = previous[key];
+        return before !== undefined && next[key]!.some((value, index) => Math.abs(value - before[index]!) > 0.001);
+    });
+    // 采到动起来、再连续 20 帧（约 330ms）不动为止（加载重时点击与起步都可能晚），最多 5s。
+    const started = performance.now();
+    let moved = false;
+    let still = 0;
+    samples.push({ t: started, rects: read() });
+    const tick = (now: number) => {
+        const sample = { t: now, rects: read() };
+        const moving = changed(samples.at(-1)!.rects, sample.rects);
+        samples.push(sample);
+        moved ||= moving;
+        still = moving ? 0 : still + 1;
+        if ((moved && still >= 20) || now - started > 5_000) samplerWindow.__reflowSampling = false;
+        else requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+}, kind);
+
+const collectSamples = async (page: Page) => {
+    await expect.poll(() => page.evaluate(() => (window as SamplerWindow).__reflowSampling), { timeout: 15_000 }).toBe(false);
+    return page.evaluate(() => (window as SamplerWindow).__reflowSamples ?? []);
+};
+
+/**
+ * 一条轨迹。真正的起步落在 (startedAt, startedBy] 里（起步前最后一帧到第一帧动了），走到目标 0.5 以内落在
+ * (reachedAfter, reachedAt] 里——加载重时帧间隔会拉长，所以时长按区间比，不按单帧。
+ */
+type Track = {
+    key: string; channel: number; from: number; to: number; overshoot: number; reverse: number;

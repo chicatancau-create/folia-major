@@ -1,0 +1,84 @@
+        lyricsFontScale = 1,
+        subtitleFontScale = 1,
+        subtitleOverlayOpacity,
+        subtitleOverlayBackground,
+        subtitleUpcomingLyricsBlur,
+        isPlayerChromeHidden = false,
+        hideTranslationSubtitle = false,
+        showSubtitleTranslation = true,
+        subtitleContentMode,
+        classicTuning,
+    } = props;
+    const { t } = useTranslation();
+    const resolvedClassicTuning = useMemo(() => resolveClassicTuning(classicTuning), [classicTuning]);
+    const {
+        activeLine,
+        recentCompletedLine,
+        nextLines,
+    } = useVisualizerRuntime({
+        currentTime,
+        currentLineIndex,
+        lines,
+        getLineEndTime: getLineRenderEndTime,
+    });
+    const activeLineRenderProfile = activeLine ? resolveGlowWordRenderProfile(activeLine) : null;
+    const activeWordRenderProfile = activeLineRenderProfile ?? (activeLine ? resolveGlowWordRenderProfile(activeLine) : null);
+    const activeLineContainerMotion = getGlowWordLineContainerMotion(activeLineRenderProfile);
+
+    const [viewportWidth, setViewportWidth] = useState(() => (
+        typeof window === 'undefined' ? 1200 : window.innerWidth
+    ));
+
+    useEffect(() => {
+        const handleResize = () => {
+            setViewportWidth(window.innerWidth);
+        };
+        window.addEventListener('resize', handleResize);
+        return () => window.removeEventListener('resize', handleResize);
+    }, []);
+
+    const displayWords = useMemo(() => {
+        if (!activeLine) return [];
+        if (resolvedClassicTuning.useLegacyLayout) {
+            return activeLine.words;
+        }
+        const layoutUnits = buildPostLyricLayoutUnits(activeLine, { semantic: true, sticky: true });
+        return buildDisplayWordsFromLayoutUnits(layoutUnits);
+    }, [activeLine, resolvedClassicTuning.useLegacyLayout]);
+
+    const mainFontSize = `clamp(${(2.25 * lyricsFontScale).toFixed(3)}rem, ${(6 * lyricsFontScale).toFixed(3)}vw, ${(4.5 * lyricsFontScale).toFixed(3)}rem)`;
+    const emptyFontSize = `clamp(${(1.5 * lyricsFontScale).toFixed(3)}rem, ${(3.5 * lyricsFontScale).toFixed(3)}vw, ${(2.25 * lyricsFontScale).toFixed(3)}rem)`;
+    const { translationFontSize, upcomingFontSize } = resolveSubtitleFontSizes(lyricsFontScale);
+
+    // Generate a stable random layout configuration for the current line.
+    // Use the line start time as seed so the same lyric does not reshuffle every rerender.
+    const { wordConfigs, lineConfig } = useMemo(() => {
+        if (!activeLine) return { wordConfigs: [], lineConfig: { justifyContent: 'center', alignItems: 'center', perspective: 1000 } };
+
+        const seed = activeLine.startTime;
+        const intensity = theme.animationIntensity;
+
+        // Intensity mostly controls how wild the random spread is allowed to become.
+        const isChaotic = intensity === 'chaotic';
+        const isCalm = intensity === 'calm';
+
+        // Container layout decides how the whole line sits in the visual field before word offsets kick in.
+        const justifyOptions = isCalm
+            ? ['justify-center']
+            : ['justify-start', 'justify-center', 'justify-end', 'justify-around', 'justify-between'];
+        const alignOptions = isCalm
+            ? ['items-center']
+            : ['items-start', 'items-center', 'items-end'];
+
+        const isInterlude = activeLine.fullText === "......";
+
+        const lineConfig: LineLayoutConfig = {
+            justifyContent: isInterlude ? 'justify-center' : justifyOptions[Math.floor(seed % justifyOptions.length)], // deterministic random
+            alignItems: alignOptions[Math.floor((seed * 2) % alignOptions.length)],
+            perspective: isChaotic ? 500 + (seed % 500) : 1000,
+        };
+
+        // Word layouts stay deterministic for a given line.
+        // That is important because time should change the animation state, not the base geometry.
+        const fontStack = resolveThemeFontStack(theme);
+        const fontWeight = resolveThemeFontWeight(theme, 700);

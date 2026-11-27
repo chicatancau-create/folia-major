@@ -1,0 +1,87 @@
+            row[index] = row[previous]!;
+            offset[index] = offset[previous]! + (advances[previous]! / 2);
+        }
+    }
+    for (let index = glyphs.length - 1; index >= 0; index -= 1) {
+        if (row[index] !== -1) continue;
+        row[index] = index + 1 < glyphs.length && row[index + 1] !== -1 ? row[index + 1]! : 0;
+        offset[index] = index + 1 < glyphs.length ? Math.max(0, offset[index + 1]! - advances[index + 1]! / 2) : 0;
+    }
+    return { row, offset, lengths: lengths.length ? lengths : [0] };
+};
+
+/** 太长的单位（一个词就超过行长上限）拆成单字，标点仍黏在前一个字上。 */
+const splitLongUnits = (
+    glyphs: readonly FlowGlyph[],
+    pieces: ReturnType<typeof unitsOf>,
+    advances: readonly number[],
+    limit: number,
+    heroPx: number,
+): ReturnType<typeof unitsOf> => pieces.flatMap(piece => {
+    if (piece.kind === 'space') return [piece];
+    const { unit } = piece;
+    const extent = advances.slice(unit.start, unit.end).reduce((sum, advance) => sum + advance, 0);
+    if (extent <= limit || unit.end - unit.start < 2) return [piece];
+    const out: ReturnType<typeof unitsOf> = [];
+    for (let index = unit.start; index < unit.end; index += 1) {
+        const char = glyphs[index]!.char;
+        const last = out[out.length - 1];
+        if (last && last.kind === 'unit' && !/[\p{L}\p{N}]/u.test(char)) {
+            last.unit.end = index + 1;
+            continue;
+        }
+        out.push({ kind: 'unit', unit: { start: index, end: index + 1, text: char, px: heroPx * glyphs[index]!.scale } });
+    }
+    return out;
+});
+
+/**
+ * 一行的四种排版（横 / 竖 × 单行 / 两行）。limits 为横排行长、竖排列长的上限（逻辑像素）：只用来决定哪些词
+ * 长到必须拆字；要不要折行由歌词窗口按槽位的缩放判断（shouldWrap）。
+ * 横排：每行居中，行从上往下；竖排：列从右往左，各列居中对齐（列心在同一条横线上，单列时就是原来的居中竖排）。
+ */
+export const flowLine = (
+    measurer: TextMeasurer,
+    glyphs: readonly FlowGlyph[],
+    words: readonly WordSpan[],
+    options: { heroPx: number; limits: { horizontal: number; vertical: number } },
+): LineFlow => {
+    const { heroPx } = options;
+    const spans = spansOf(glyphs, words);
+    const basePieces = unitsOf(glyphs, spans, heroPx);
+
+    // 横排逐字宽度：每段（词 / 标点 / 空白）的 pretext 宽度按画布宽度分摊到字上。
+    const horizontal = new Array<number>(glyphs.length).fill(0);
+    for (const span of spans) {
+        const px = heroPx * glyphs[span.start]!.scale;
+        const text = textOf(glyphs, span.start, span.end);
+        const width = measurer.natural(text, px);
+        const canvas = glyphs.slice(span.start, span.end).reduce((sum, glyph) => sum + glyph.advance, 0);
+        for (let index = span.start; index < span.end; index += 1) {
+            horizontal[index] = canvas > 0 ? (width * glyphs[index]!.advance) / canvas : width / (span.end - span.start);
+        }
+    }
+    // 竖排逐字长度：直立的字占一个字号（加字距），侧转的拉丁字母、数字占它的横排宽度。
+    const vertical = glyphs.map((glyph, index) => (
+        glyph.upright ? heroPx * glyph.scale * (1 + measurer.spacing(1)) : horizontal[index]!
+    ));
+
+    const variant = (orient: 0 | 1, lines: number): LineVariant => {
+        const advances = orient === 0 ? horizontal : vertical;
+        const pieces = splitLongUnits(glyphs, basePieces, advances, orient === 0 ? options.limits.horizontal : options.limits.vertical, heroPx);
+        const { row, offset, lengths } = breakLines(measurer, glyphs, pieces, advances, heroPx, lines);
+        const count = lengths.length;
+        const along = Math.max(...lengths);
+        const pitch = (orient === 0 ? ROW_PITCH : COLUMN_PITCH) * heroPx;
+        const points: Point[] = [];
+        const spots: Point[] = [];
+        let inkX = 0;
+        let inkY = 0;
+        glyphs.forEach((glyph, index) => {
+            const r = row[index]!;
+            // 字面：横排宽 = 逐字宽度、高 = 字号；竖排宽 = 字号（侧转的字也是）、高 = 逐字长度。
+            const size = heroPx * glyph.scale;
+            let point: Point;
+            if (orient === 0) {
+                const x = offset[index]! - lengths[r]! / 2;
+                const rowY = (r - (count - 1) / 2) * pitch;

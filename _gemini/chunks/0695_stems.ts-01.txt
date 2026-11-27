@@ -1,0 +1,71 @@
+import type { SongResult } from '../../types';
+import { getPlaybackSongKey, getPlaybackSourceRef } from '../../utils/appPlaybackGuards';
+import { onAudioCached } from '../audioCache';
+import { getCachedSongAudioBlob } from '../onlineMusic/resourceCache';
+import { getSongResourceCacheKey } from '../onlineMusic/resourceKeys';
+import { getPlaybackAnalysisKey, getPlaybackRepresentation } from '../playbackRecovery/representationRegistry';
+import { canRunBeatThis } from './beatThis';
+import { modelCanRun, noteModelFailed } from './modelAvailability';
+import { profilesSettled } from './profileService';
+// The one edge back the other way is `import type`, so it is erased and this is not a cycle.
+import { envelopeOf, lastVocalMoment } from './stemGesture';
+
+// src/services/automix/stems.ts
+// Separated audio for the two ends of a transition: the outgoing track's tail and the incoming
+// track's head, four stems each, ready to be played as buffers.
+//
+// This is the "material" half of automix and the reason the round-eleven vocal exit can exist at all.
+// Everything the planner decides about WHEN is useless for that rule without a stream carrying only
+// the voice, because a finished master offers no way to take a voice out of itself.
+//
+// Two rules keep it honest about cost:
+//
+// Bytes are never downloaded for this. Only a track already in the media cache, or a local file, is
+// separated - the same rule profileService follows, and stricter, because separation is worth less
+// than a download nobody agreed to. A non-local track simply has no stems and the transition falls
+// back to the master crossfade, which is what every build before this did.
+//
+// Only a WINDOW is separated, never a whole track, kept at sixteen bits with the peak scaled out. A
+// four-minute track is a minute of CPU and a third of a gigabyte of stems; the last thirty seconds is
+// about ten seconds and 21MB - see STEM_WINDOW_SEC.
+
+export type StemName = 'drums' | 'bass' | 'other' | 'vocals';
+export const STEM_NAMES: readonly StemName[] = ['drums', 'bass', 'other', 'vocals'];
+
+/** The rate htdemucs is bound to. Not a preference - the export has it baked in. */
+export const STEM_SAMPLE_RATE = 44100;
+
+/**
+ * How much of a track's end (or start) is separated.
+ *
+ * The memory bound and the CPU bound at once: four stereo stems is 0.7MB per second stored (see `pcm`
+ * below), and the model spends roughly a third of a second per second of window. A transition holds
+ * two windows, so every second here is paid twice in bytes and twice in wait.
+ *
+ * NOT free to shorten, and the earlier claim that it was is retracted: the gesture needs the window to
+ * cover the WHOLE overlap, and the planner may ask for up to AUTOMIX_MAX_OVERLAP_SEC (25s), so a blend
+ * longer than this loses its stems and falls back to the master crossfade.
+ *
+ * It was briefly 20 to save memory, solving the wrong problem. Sixteen-bit storage halved what a window
+ * costs on its own - 21MB rather than 42 - and MAX_WINDOWS bounds how many there are, which between
+ * them is where this subsystem's resident cost is decided; the window length is not worth trading a
+ * whole gesture against. So it is back at a number that covers every overlap the
+ * planner can ask for, and the ten seconds the model spends on it are spent minutes before the blend
+ * needs them.
+ *
+ * `stems do not cover this window` is the line that would say this number is too low; it prints both
+ * figures for exactly that reason.
+ */
+export const STEM_WINDOW_SEC = 30;
+
+/** Which end of a track a window came from. A track needs both over its life, never at once. */
+export type StemRole = 'head' | 'tail';
+
+export interface TrackStems {
+    /** Media time of the window's first sample. Everything in `buffers` is relative to this. */
+    from: number;
+    duration: number;
+    role: StemRole;
+    /**
+     * Seconds from `from` to the last moment this track is still singing, or null.
+     *

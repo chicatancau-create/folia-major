@@ -1,0 +1,72 @@
+        await expect.poll(async () => (await artist(page))?.albumIds).toEqual(artistAlbumIdsMatching(main, 'cedar'));
+
+        await pressOnPage(page, 'Escape');
+        await expect(artistLayer(page).locator('[data-tui-bio]')).toHaveAttribute('data-tui-bio', 'collapsed');
+        expect(await getQuery(page)).toBe('cedar');
+        await pressOnPage(page, 'Escape');
+        await expect.poll(() => getQuery(page)).toBe('');
+        expect(await stack(page)).toEqual([main.name]);
+        await pressOnPage(page, 'Escape');
+        await expect.poll(() => stack(page)).toEqual([]);
+        await expect(artistLayer(page)).toHaveCount(0);
+    });
+
+    test('the header offers editing only for a local artist, above the TUI', async ({ mount, page }) => {
+        await mountProbe(mount, page, 'tui');
+        await openArtist(page, 'artist-main');
+        await waitForArtist(page, main.albumCount);
+        await expect(artistLayer(page).locator('[data-tui-action="edit-entity"]')).toHaveCount(0);
+        await expect(artistLayer(page).locator('[data-tui-action="reload"]')).toBeEnabled();
+        await back(page);
+        await expect(artistLayer(page)).toHaveCount(0);
+
+        await openArtist(page, 'local-artist');
+        await waitForArtist(page, LOCAL_ALBUM_NAMES.length);
+        await expect(artistLayer(page).locator('[data-tui-action="reload"]')).toHaveCount(0);
+        await artistLayer(page).locator('[data-tui-action="edit-entity"]').click();
+        await expect(page.getByRole('dialog')).toBeVisible();
+    });
+});
+
+// 换 suite：歌手资源由宿主持有，两套订阅同一个；筛选词与焦点在浏览会话里，所以换过去都还在，而且不发任何新请求。
+test.describe('[switch] artist page between suites', () => {
+    test('the grid exits when switching just as a filtered album action enters', async ({ mount, page }) => {
+        await mountProbe(mount, page);
+        await openArtist(page, 'artist-main');
+        await waitForArtist(page, main.albumCount);
+        // 通过真实切换预热 lazy surface：再次切到 TUI 时无需等待首次 Suspense 揭示，两个层会短暂重叠。
+        await setSuite(page, 'tui');
+        await waitForSuite(page, 'tui');
+        await setSuite(page, 'grid');
+        await waitForSuite(page, 'grid');
+        expect(await setQuery(page, 'track')).toBe(true);
+        await expect(artistLayer(page).getByTestId('grid-list-search-button')).toHaveCount(0);
+
+        // 在按钮刚挂到 DOM 的提交中切换：不要等它的入场动画落定，覆盖筛选/分页晚一帧提交的真实时序。
+        const overlaps = await page.evaluate(() => new Promise<boolean>(resolve => {
+            let switched = false;
+            const observer = new MutationObserver(() => {
+                if (!switched && document.querySelector('[data-library-renderer="grid"] [data-testid="grid-list-search-button"]')) {
+                    switched = true;
+                    window.__libraryProbe!.setSuite('tui');
+                }
+                if (document.querySelector('[data-library-surface="artist"][data-library-renderer="tui"]')) {
+                    observer.disconnect();
+                    resolve(Boolean(document.querySelector('[data-library-surface="artist"][data-library-renderer="grid"]')));
+                }
+            });
+            observer.observe(document.body, { childList: true, subtree: true });
+            window.__libraryProbe!.setQuery('cedar');
+        }));
+        expect(overlaps).toBe(true);
+        await waitForSuite(page, 'tui');
+        await expect(page.locator('[data-library-surface="artist"][data-library-renderer="tui"]')).toHaveCount(1);
+        await expect(page.locator('[data-library-surface="artist"][data-library-renderer="grid"]')).toHaveCount(0);
+        expect((await artist(page))!.query).toBe('cedar');
+    });
+
+    // P4.5：在 TUI 里点了返回（完成），网格那份歌手页布局记录也一起忘掉——下次在网格里打开从头开始。
+    test('the TUI back button also drops the grid artist layout record', async ({ mount, page }) => {
+        const record = () => page.evaluate(key => sessionStorage.getItem(`folia_artist_grid_state:v2:${key}`), mainSessionKey);
+        await mountProbe(mount, page);
+        await openArtist(page, 'artist-main');

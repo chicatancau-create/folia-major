@@ -1,0 +1,80 @@
+    const loadUserData = useCallback(async () => {
+        try {
+            const snapshot = await loadProviderAccountSnapshot('netease');
+            const cachedUserRaw = snapshot?.user
+                ?? await getProviderCacheWithLegacyMigration<unknown>('netease', 'user_profile', ['user_profile']);
+            const cachedPlaylistsRaw = snapshot?.collections.filter(collection => collection.type === 'playlist')
+                ?? await getProviderCacheWithLegacyMigration<unknown>('netease', 'user_playlists', ['user_playlists']);
+            const cachedLikedSongs = snapshot?.likedSongIds
+                ?? await getProviderCacheWithLegacyMigration<unknown>('netease', 'user_liked_songs', ['user_liked_songs']);
+            const cachedCloudPlaylistRaw = snapshot?.collections.find(collection => collection.type === 'cloud')
+                ?? await getProviderCacheWithLegacyMigration<unknown>('netease', 'user_cloud_playlist', ['user_cloud_playlist']);
+            const cachedUser: ProviderUser | null = cachedUserRaw != null
+                ? omni.normalizeCachedUser('netease', cachedUserRaw)
+                : null;
+            const cachedPlaylists = Array.isArray(cachedPlaylistsRaw)
+                ? cachedPlaylistsRaw.map(item => omni.normalizeCachedCollection('netease', item, 'playlist')).filter(Boolean) as ProviderCollection[]
+                : [];
+            const cachedCloudPlaylist = cachedCloudPlaylistRaw
+                ? omni.normalizeCachedCollection('netease', cachedCloudPlaylistRaw, 'cloud')
+                : null;
+
+            if (cachedUser) {
+                setUser(cachedUser);
+                setPlaylists(cachedPlaylists);
+
+                if (Array.isArray(cachedLikedSongs)) {
+                    setLikedSongIds(new Set(cachedLikedSongs as MediaId[]));
+                }
+                if (cachedCloudPlaylist) {
+                    setCloudPlaylist(cachedCloudPlaylist);
+                }
+                const collections = [...cachedPlaylists, ...(cachedCloudPlaylist ? [cachedCloudPlaylist] : [])];
+                const normalizedLikedSongIds = Array.isArray(cachedLikedSongs) ? cachedLikedSongs as MediaId[] : [];
+                const cachedSnapshot = snapshot ?? await saveProviderAccountSnapshot('netease', {
+                    user: cachedUser,
+                    collections,
+                    likedSongIds: normalizedLikedSongIds,
+                });
+                updateProviderAccount('netease', {
+                    status: 'authenticated',
+                    user: cachedUser,
+                    collections,
+                    likedSongIds: normalizedLikedSongIds,
+                    hydration: 'ready',
+                    freshness: 'stale',
+                    lastUpdatedAt: cachedSnapshot.savedAt,
+                });
+                return;
+            }
+
+            initialBackgroundRefreshStartedRef.current = true;
+            await refreshUserData();
+        } finally {
+            setIsUserDataReady(true);
+        }
+    }, [refreshUserData, updateProviderAccount]);
+
+    useEffect(() => {
+        if (!isUserDataReady || !user || initialBackgroundRefreshStartedRef.current) return;
+        initialBackgroundRefreshStartedRef.current = true;
+        void refreshUserData(user.id);
+    }, [isUserDataReady, refreshUserData, user]);
+
+    const handleClearCache = useCallback(async () => {
+        const preserveKeys = [
+            ...Object.values(NETEASE_USER_CACHE_KEYS),
+            ...omni.getProviderSummaries().map(provider => getProviderAccountSnapshotCacheKey(provider.providerId)),
+            'last_song',
+            'last_queue',
+            'last_theme',
+        ];
+
+        try {
+            const playlistKeys = await getCacheKeysByPrefix([
+                getProviderCacheKey('netease', 'playlist_tracks_'),
+                getProviderCacheKey('netease', 'playlist_detail_'),
+            ]);
+
+            await clearCache([...preserveKeys, ...playlistKeys]);
+            updateCacheSize();

@@ -1,0 +1,87 @@
+import type { Page } from '@playwright/test';
+import { expect, test } from './fixtures';
+import type { ProbeCallKind } from '../../dev/probes/libraryBehavior/probeLog';
+import {
+    HOME_FAVORITE_ALBUM_COUNTS,
+    HOME_FM_COUNT,
+    HOME_FM_PREFIX,
+    HOME_PLAYLIST_FIXTURES,
+    HOME_RECOMMENDED_COUNTS,
+    homeFavoriteAlbumIds,
+    homeRecommendedId,
+    localSongTitle,
+    NAVIDROME_HOME_ALBUMS,
+    NAVIDROME_HOME_ARTISTS,
+    NAVIDROME_NEWEST_ALBUM_IDS,
+    NAVIDROME_RANDOM_SONGS,
+    NAVIDROME_RECENT_ALBUM_IDS,
+    NAVIDROME_STARRED_SONGS,
+    ONLINE_FIXTURES,
+    onlinePlaybackKey,
+    onlineSongId,
+    PROBE_PROVIDER_A,
+    PROBE_PROVIDER_B,
+} from '../../dev/probes/libraryBehavior/fixtureRules';
+import {
+    HOME_ALL_SONGS_ID,
+    HOME_LOCAL_FOLDER_IDS,
+    HOME_LOCAL_IGNORED_FOLDER,
+    HOME_LOCAL_PLAYLIST,
+    HOME_LOCAL_SONGS,
+    homeFolderId,
+    homeLocalSongId,
+    homeLocalSongIds,
+    homeLocalSongsIn,
+} from '../../dev/probes/homeBehavior/homeFixtureRules';
+import { buildServiceStubModule, LOCAL_MUSIC_SERVICE_ROUTE } from '../../dev/probes/homeBehavior/serviceStubModule';
+import type { HomeBatchAction, HomeHiddenView, HomeTabKey } from '../../dev/probes/homeBehavior/probeApi';
+import '../../dev/probes/homeBehavior/probeApi';
+
+// test/component/homeBehavior.spec.ts
+// 首页与目录（GridMap）的行为回归闸门（Library Core P3 期间每一步都跑，和 libraryBehavior 一起）。
+//
+// 断言的是语义：宿主收到的集合描述（provider-aware key）、上游请求账、播放 / 入队回调、本地曲库服务调用账
+// （经 serviceStubModule 的转接模块记下）、隐藏表。探针接口（window.__homeProbe）按语义命名，网格与 TUI 首页
+// 各实现一套（网格专属概念——地图、批量面板——在 TUI 上的对应见 dev/probes/homeBehavior/homeProbeApi.ts 的文件头）；
+// 标题前缀为 `[grid]` / `[tui]` / `[bravais]` 的那批用例对三个 suite 各跑一遍（B9 起 bravais 也实现首页；它的对应见
+// dev/probes/homeBehavior/bravaisHomeProbe.ts：墙就是目录，筛选与批量是本地的目录树面板，在线页签没有目录过滤）。`[grid-only]` 的用例点的是网格专属的 DOM
+// （地图按钮、卡片、批量面板按钮、确认框、Escape 阶梯），`[tui-only]` 的按 TUI 的键；`[switch]` 的在两套之间切换。
+//
+// 探针页开着 StrictMode：首页挂载时的请求会出现两次，分页断言看去重后的 offset 序列。
+// test.fixme 记录的是现状缺陷，注释里写明由哪一步转正。
+
+const SUITES = ['grid', 'tui', 'bravais'] as const;
+type Suite = (typeof SUITES)[number];
+const A = PROBE_PROVIDER_A;
+const B = PROBE_PROVIDER_B;
+
+const playlistIds = (providerId: string) => HOME_PLAYLIST_FIXTURES[providerId].map(id => ONLINE_FIXTURES[id].collectionId);
+const localKeys = (indexes: readonly number[]) => homeLocalSongIds(indexes).map(id => `local:${id}`);
+const localFilePath = (index: number) => {
+    const rule = HOME_LOCAL_SONGS.find(song => song.index === index)!;
+    return `${rule.folder}/${String(index).padStart(2, '0')} - ${localSongTitle(index)}.mp3`;
+};
+
+const mountHome = async (mount: (id: string) => Promise<unknown>, page: Page, suite: Suite = 'grid') => {
+    // 本地曲库服务换成转接模块：需要目录句柄的函数走探针替身，其余放行到真实现（都记账）。
+    await page.route(LOCAL_MUSIC_SERVICE_ROUTE, route => route.fulfill({
+        contentType: 'text/javascript',
+        body: buildServiceStubModule(),
+    }));
+    await mount('homeBehavior');
+    await expect.poll(() => page.evaluate(() => window.__homeProbe?.ready() ?? false), { timeout: 30_000 }).toBe(true);
+    await expect.poll(() => itemIds(page)).toEqual(['public', 'cloud', 'owned', 'big', 'same']);
+    if (suite !== 'grid') await setSuite(page, suite);
+};
+
+/** 换 suite（与首页上 DEV 浮层同一条路径），等新 suite 的首页挂上、列表交给首页 surface 句柄。 */
+const setSuite = async (page: Page, suite: Suite) => {
+    await page.evaluate(id => window.__homeProbe!.setSuite(id), suite);
+    await expect.poll(() => page.evaluate(() => window.__homeProbe!.homeSuite())).toBe(suite);
+    await expect(page.locator('[data-library-home="tui"]')).toHaveCount(suite === 'tui' ? 1 : 0);
+    // bravais 的首页与 stage 是 lazy chunk：加载完之前网格的首页还在，等墙上出现首页层。
+    await expect(page.locator('[data-library-home="bravais"]')).toHaveCount(suite === 'bravais' ? 1 : 0);
+    if (suite === 'bravais') await expect(page.locator('[data-library-stage="bravais"]')).toHaveAttribute('data-bravais-layer', /^home:/);
+};
+
+const setTab = (page: Page, tab: HomeTabKey) => page.evaluate(key => window.__homeProbe!.setTab(key), tab);

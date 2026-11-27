@@ -1,0 +1,82 @@
+        const state = { v: 1 as const, anchor: start, counts: { queue: 8 } };
+
+        expect(decayCommandFrequencyState(state, start + 1000)).toBe(state);
+    });
+
+    it('keeps only the most used commands', () => {
+        let state = createEmptyCommandFrequencyState(0);
+        for (let i = 0; i < 90; i += 1) {
+            state = recordCommandUse(`command-${i}`, state, 0);
+        }
+
+        expect(Object.keys(state.counts).length).toBeLessThanOrEqual(64);
+    });
+});
+
+describe('frequency never disturbs the recency rule', () => {
+    const commands = COMMAND_PALETTE_COMMANDS;
+    const queries = ['queue', 'set', 'play', 'panel', 'vis', 'lyric', 'search', 'the'];
+
+    /**
+     * 这条属性测试就是 commandFrequency.ts 顶部那段保证的可执行版本。
+     *
+     * 比较器第二步在任一方出现在最近列表里且名次不同时就 return，而名次是唯一的；所以第三步
+     * （分数，也就是频次加成唯一介入的地方）只在双方都不在最近列表里时才会被执行。推论：
+     * 只要一对命令中有任意一方最近用过，有无频次数据的排序结果必须逐字相同。
+     */
+    it('produces byte-identical order for pairs where either side is remembered', () => {
+        const heavyCounts: Record<string, number> = {};
+        commands.forEach((command, index) => {
+            heavyCounts[command.id] = (index % 32) + 1;
+        });
+
+        queries.forEach(query => {
+            const recents = commands.slice(0, 10).map(command => command.id);
+
+            const withoutCounts = rankCommands(query, commands, recents, 'en');
+            const withCounts = rankCommands(query, commands, recents, 'en', heavyCounts);
+
+            const remembered = new Set(recents);
+            const positionsWithout = new Map(withoutCounts.map((match, index) => [match.command.id, index]));
+            const positionsWith = new Map(withCounts.map((match, index) => [match.command.id, index]));
+
+            withoutCounts.forEach(a => {
+                withoutCounts.forEach(b => {
+                    if (a.command.id === b.command.id) {
+                        return;
+                    }
+                    if (!remembered.has(a.command.id) && !remembered.has(b.command.id)) {
+                        return;
+                    }
+                    if (!positionsWith.has(a.command.id) || !positionsWith.has(b.command.id)) {
+                        return;
+                    }
+
+                    const orderWithout = Math.sign(positionsWithout.get(a.command.id)! - positionsWithout.get(b.command.id)!);
+                    const orderWith = Math.sign(positionsWith.get(a.command.id)! - positionsWith.get(b.command.id)!);
+                    expect(orderWith, `${query}: ${a.command.id} vs ${b.command.id}`).toBe(orderWithout);
+                });
+            });
+        });
+    });
+
+    it('leaves the landing list untouched', () => {
+        const counts = Object.fromEntries(commands.map(command => [command.id, 30]));
+
+        expect(rankCommands('', commands, ['playback-like'], 'en', counts).map(match => match.command.id))
+            .toEqual(rankCommands('', commands, ['playback-like'], 'en').map(match => match.command.id));
+    });
+
+    it('can lift a frequently used command among ones nobody used recently', () => {
+        // 加成确实有效，只是作用域被限制在「都不在最近列表里」的那部分。
+        const baseline = rankCommands('panel', commands, [], 'en');
+        const underdog = baseline[baseline.length - 1]?.command.id;
+        expect(underdog).toBeTruthy();
+
+        const boosted = rankCommands('panel', commands, [], 'en', { [underdog!]: 32 });
+        const before = baseline.findIndex(match => match.command.id === underdog);
+        const after = boosted.findIndex(match => match.command.id === underdog);
+
+        expect(after).toBeLessThanOrEqual(before);
+    });
+});

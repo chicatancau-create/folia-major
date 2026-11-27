@@ -1,0 +1,70 @@
+        expect(source({ provider: summary({ status: 'unknown', hydration: 'loading' } as Partial<ProviderAccountSummary>) }).accountView).toBe('resolving');
+        expect(source({ provider: summary({ status: 'anonymous' }), platformAvailable: true }).accountView).toBe('guest');
+        expect(source({ provider: summary({ requiresAccount: false } as Partial<ProviderAccountSummary>) }).accountView).toBe('accountless');
+        expect(source({ provider: summary({ error: 'auth-required' } as Partial<ProviderAccountSummary>) }).needsRelogin).toBe(true);
+    });
+});
+
+describe('home tabs', () => {
+    const online = source();
+    const supported = { supported: true, reason: null } as const;
+
+    it('lists playlist, radio, albums, local and navidrome in that order', () => {
+        const tabs = resolveHomeTabs({
+            visibility: { playlist: true, radio: true, albums: true, local: true },
+            navidromeEnabled: true,
+            online,
+            localAvailability: supported,
+        });
+        expect(tabs.map(tab => tab.key)).toEqual(['playlist', 'radio', 'albums', 'local', 'navidrome']);
+        expect(tabs.every(tab => !tab.disabledReason)).toBe(true);
+        expect(translateHomeTabs(tabs, t).map(tab => tab.label)).toEqual(['home.playlists', 'home.radio', 'home.albums', 'localMusic.folder', 'navidrome.title']);
+    });
+
+    it('hides the tabs the layout settings turn off and Navidrome when it is disabled', () => {
+        const tabs = resolveHomeTabs({
+            visibility: { playlist: true, radio: false, albums: true, local: false },
+            navidromeEnabled: false,
+            online,
+            localAvailability: supported,
+        });
+        expect(tabs.map(tab => tab.key)).toEqual(['playlist', 'albums']);
+    });
+
+    it('gives each unavailable tab its reason, naming the provider', () => {
+        const tabs = translateHomeTabs(resolveHomeTabs({
+            visibility: { playlist: true, radio: true, albums: true, local: true },
+            navidromeEnabled: false,
+            online: source({ capabilities: NONE }),
+            localAvailability: { supported: false, reason: 'insecure-http' },
+        }), t);
+        expect(tabs.map(tab => [tab.key, tab.disabledReason])).toEqual([
+            ['playlist', 'status.providerLibraryUnavailable(provider=fallback)'],
+            ['radio', 'status.providerRecommendationsUnavailable(provider=fallback)'],
+            ['albums', 'status.providerUserAlbumsUnavailable(provider=fallback)'],
+            ['local', 'localMusic.insecureHttpDisabled'],
+        ]);
+    });
+
+    it('a missing translation falls back (Navidrome)', () => {
+        expect(translateHomeMessage((() => '') as unknown as TFunction, { key: 'navidrome.title', fallback: 'Navidrome' })).toBe('Navidrome');
+    });
+
+    it('explains why local is unavailable', () => {
+        expect(resolveLocalUnavailableReason({ supported: true, reason: null })).toBeUndefined();
+        expect(resolveLocalUnavailableReason({ supported: false, reason: 'insecure-http' })?.key).toBe('localMusic.insecureHttpDisabled');
+        expect(resolveLocalUnavailableReason({ supported: false, reason: 'file-system-api-unavailable' })?.key).toBe('localMusic.importNotSupported');
+    });
+
+    it('knows the online tabs and their titles', () => {
+        expect(['playlist', 'radio', 'albums', 'local', 'navidrome'].map(tab => isOnlineHomeTab(tab as never))).toEqual([true, true, true, false, false]);
+        expect(onlineHomeTitleKey('playlist')).toBe('home.playlists');
+        expect(onlineHomeTitleKey('albums')).toBe('home.albums');
+        expect(onlineHomeTitleKey('radio')).toBe('home.radio');
+        expect(resolveOnlineTabUnavailableReason(online, 'radio')).toBeUndefined();
+    });
+});
+
+describe('online loading and import state', () => {
+    it('the playlist tab is loading while a signed-in account has no playlists yet', () => {
+        const signedIn = source({ provider: summary({ user: { id: 1, nickname: 'U' } }) });

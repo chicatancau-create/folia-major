@@ -1,0 +1,95 @@
+import { createRequire } from 'node:module';
+import dns from 'node:dns/promises';
+import net from 'node:net';
+import tls from 'node:tls';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import process from 'node:process';
+import {
+  SEGMENTATION_GEMINI_GENERATION_CONFIG,
+  SEGMENTATION_JSON_SCHEMA,
+  SEGMENTATION_SCHEMA_NAME,
+  buildSegmentationSourcePrompt,
+  buildSegmentationSystemPrompt,
+} from '../../shared/lyricSegmentationPrompt.mjs';
+
+// test/manual/ai_probe.mjs
+// Answers one question: when an AI call takes 40 seconds, is it the network or the model?
+//
+// The app's own logging cannot tell those apart — it only sees "fetch resolved after N ms". This
+// times DNS, TCP, TLS and time-to-first-byte separately, then sends a near-empty prompt and the
+// real segmentation prompt back to back. If the tiny prompt is also slow, generation is not the
+// problem and no amount of prompt tuning will help.
+//
+//   node test/manual/ai_probe.mjs                 # uses the provider configured in the app
+//   node test/manual/ai_probe.mjs --provider openai
+//   node test/manual/ai_probe.mjs --lines 12
+//   node test/manual/ai_probe.mjs --repeat 3      # variance matters more than one sample
+//   node test/manual/ai_probe.mjs --app-client    # go through electron/aiTextClient.cjs itself,
+//                                                 # which is what the app actually runs
+//
+// Run it while the app is being slow, ideally with the same things playing/analysing. A raw fetch
+// that is fast while the app is slow points at the app's environment, not the provider.
+//
+// Reads the desktop app's own settings so it exercises the exact key, URL and model the app uses.
+// It never prints a key.
+
+const args = process.argv.slice(2);
+const argValue = (name, fallback) => {
+  const index = args.indexOf(`--${name}`);
+  return index >= 0 && args[index + 1] ? args[index + 1] : fallback;
+};
+
+const CONFIG_CANDIDATES = [
+  path.join(os.homedir(), '.config', 'Folia', 'config.json'),
+  path.join(os.homedir(), 'AppData', 'Roaming', 'Folia', 'config.json'),
+  path.join(os.homedir(), 'Library', 'Application Support', 'Folia', 'config.json'),
+];
+
+const readConfig = () => {
+  for (const candidate of CONFIG_CANDIDATES) {
+    try {
+      return { path: candidate, values: JSON.parse(fs.readFileSync(candidate, 'utf8')) };
+    } catch {
+      // Try the next platform's location.
+    }
+  }
+  return { path: null, values: {} };
+};
+
+const ms = (start) => `${Math.round(performance.now() - start)}ms`;
+
+const summarise = (label, samples) => {
+  if (samples.length === 0) return;
+  const sorted = [...samples].sort((a, b) => a - b);
+  const total = samples.reduce((sum, value) => sum + value, 0);
+  console.log(`  ${label}: min ${sorted[0]}ms · median ${sorted[Math.floor(sorted.length / 2)]}ms`
+    + ` · max ${sorted[sorted.length - 1]}ms · mean ${Math.round(total / samples.length)}ms`);
+};
+
+/**
+ * Runs the request through electron/aiTextClient.cjs — the same function the IPC handler calls,
+ * with the same timeout, body and logging. If this is slow while the raw fetch above is fast, the
+ * difference is in the app's code rather than the network.
+ */
+const runThroughAppClient = async (config, systemPrompt, sourcePrompt) => {
+  const require = createRequire(import.meta.url);
+  const client = require('../../electron/aiTextClient.cjs');
+  const store = { get: (key) => config[key] };
+
+  const start = performance.now();
+  try {
+    const content = await client.runAiJsonCompletion({
+      store,
+      systemPrompt,
+      sourcePrompt,
+      schema: SEGMENTATION_JSON_SCHEMA,
+      schemaName: SEGMENTATION_SCHEMA_NAME,
+      geminiResponseSchema: undefined,
+      customFetch: (url, options) => fetch(url, options),
+      maxTokens: 4096,
+    });
+    console.log(`  app client: ok in ${ms(start)} · ${content.length} bytes`);
+    return Math.round(performance.now() - start);
+  } catch (error) {

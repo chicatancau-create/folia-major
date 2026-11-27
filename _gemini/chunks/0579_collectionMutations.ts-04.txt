@@ -1,0 +1,82 @@
+        if (descriptor.source !== 'online') return fail('unsupported');
+        if (descriptor.isLiked === true) {
+            await omni.likeSong(entry.track, false);
+        } else {
+            await omni.updateCollectionTracks(descriptor, 'del', [entry.track]);
+        }
+        // 上游按歌删，资源也删掉这首的全部条目，并记墓碑、作废曲目缓存（之后到达的分页不会带回来）。
+        const playbackKey = getPlaybackSongKey(entry.track);
+        try {
+            await inputs.resource?.removeTracks(track => getPlaybackSongKey(track) === playbackKey);
+        } catch (error) {
+            console.warn('[LibraryUi] Failed to invalidate collection tracks cache:', error);
+        }
+        try {
+            await removeCacheEntry(getProviderCacheKey(descriptor.providerId, `playlist_detail_${descriptor.id}`));
+        } catch (error) {
+            console.warn('[LibraryUi] Failed to remove playlist detail cache:', error);
+        }
+        followUp('Refreshing collections after removal', () => inputs.port.onCollectionMutated?.());
+        return OK;
+    };
+
+    // 同一首歌（在线 / 本地按歌删）或整个集合（串行的删除）作为去重范围。
+    const removalScope = (kind: CollectionEntryRemovalKind, entry: LibraryEntryRef) => {
+        if (isSerializedRemoval(kind)) return 'collection';
+        return kind === 'local-playlist'
+            ? `local:${localPlaylistSongIdOf(entry.track)}`
+            : `song:${getPlaybackSongKey(entry.track)}`;
+    };
+
+    const removeEntry = async (entry: LibraryEntryRef): Promise<LibraryMutationResult> => {
+        if (disposed) return fail('stale');
+        const { descriptor, port } = inputs;
+        const kind = resolveEntryRemovalKind(resolveBranches(), port);
+        if (!kind) return fail('unsupported');
+        // 与 GridView 一致：次数用完时先告诉用户，不再发请求。
+        if (kind === 'daily-dislike' && dailyLimitReached) return fail('limit-reached');
+        const scope = removalScope(kind, entry);
+        if (pendingRemovals.has(entry.entryKey) || [...pendingRemovals.values()].includes(scope)) return fail('busy');
+        if (isSerializedRemoval(kind) && pendingRemovals.size > 0) return fail('busy');
+
+        let run: () => Promise<LibraryMutationResult>;
+        const removeLocalSongs = port.local?.removePlaylistSongs;
+        const removeNavidromeSongs = port.navidrome?.removePlaylistSongs;
+        if (kind === 'daily-dislike') {
+            run = () => removeDaily(entry);
+        } else if (kind === 'local-playlist' && descriptor.source === 'local' && descriptor.playlistId && removeLocalSongs) {
+            const playlistId = descriptor.playlistId;
+            run = () => removeLocal(entry, playlistId, removeLocalSongs);
+        } else if (kind === 'navidrome-playlist' && removeNavidromeSongs) {
+            // 发请求前先在资源当前的曲目里解出原始下标：不用界面上的显示下标。
+            const rawIndex = resolveRawIndex(inputs.resource?.getSnapshot().tracks ?? [], entry.entryKey);
+            if (rawIndex < 0) return fail('stale');
+            const playlistId = String(descriptor.id);
+            run = () => removeNavidrome(entry, playlistId, rawIndex, removeNavidromeSongs);
+        } else if (kind === 'online-playlist') {
+            run = () => removeOnline(entry);
+        } else {
+            return fail('unsupported');
+        }
+
+        pendingRemovals.set(entry.entryKey, scope);
+        emit();
+        try {
+            return await run();
+        } catch (error) {
+            console.error('[LibraryUi] Failed to remove collection entry:', error);
+            return failed(error);
+        } finally {
+            pendingRemovals.delete(entry.entryKey);
+            emit();
+        }
+    };
+
+    // ---- 订阅 ----
+
+    const toggleSubscribe = async (): Promise<LibraryMutationResult> => {
+        if (disposed) return fail('stale');
+        const { descriptor, port } = inputs;
+        if (!currentCapabilities().subscribe.supported || descriptor.source !== 'online') return fail('unsupported');
+        if (subscribing) return fail('busy');
+        const isAlbum = resolveBranches().isOnlineAlbum;

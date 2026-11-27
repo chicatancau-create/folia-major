@@ -1,0 +1,102 @@
+        mesh: [primary, secondary, tertiary, quaternary, theme.backgroundColor, theme.accentColor],
+    };
+};
+
+const LatentBackground: React.FC<LatentBackgroundProps> = ({
+    theme,
+    coverUrl,
+    audioPower,
+    audioBands,
+    staticMode,
+    paused,
+    tuning: tuningOverride,
+}) => {
+    const ditheringRef = useRef<PaperShaderElement | null>(null);
+    const meshRef = useRef<PaperShaderElement | null>(null);
+    // Stable callback refs: they also lose each shader's WebGL context when it unmounts.
+    const ditheringShaderRef = useMemo(() => createPaperShaderReleaseRef(ditheringRef), []);
+    const meshShaderRef = useMemo(() => createPaperShaderReleaseRef(meshRef), []);
+    const ditheringLayerRef = useRef<HTMLDivElement | null>(null);
+    const meshLayerRef = useRef<HTMLDivElement | null>(null);
+    const pausedRef = useRef(paused);
+    const [coverColors, setCoverColors] = useState<string[]>([]);
+    const tuning = tuningOverride ?? DEFAULT_LATENT_BACKGROUND_TUNING;
+    const showDithering = tuning.displayMode !== 'mesh';
+    const showMesh = tuning.displayMode !== 'dithering';
+    pausedRef.current = paused;
+
+    useEffect(() => {
+        let active = true;
+
+        if (!coverUrl) {
+            setCoverColors([]);
+            return () => {
+                active = false;
+            };
+        }
+
+        void extractRepresentativeColors(coverUrl, 6).then(colors => {
+            if (active) {
+                setCoverColors(colors);
+            }
+        });
+
+        return () => {
+            active = false;
+        };
+    }, [coverUrl]);
+
+    const shaderColors = useMemo(
+        () => resolveLatentShaderColors(coverColors, theme, tuning.colorSource),
+        [coverColors, theme, tuning.colorSource],
+    );
+
+    useEffect(() => {
+        const ditheringMount = ditheringRef.current?.paperShaderMount;
+        const meshMount = meshRef.current?.paperShaderMount;
+
+        if (staticMode) {
+            ditheringMount?.setSpeed(0);
+            meshMount?.setSpeed(0);
+            return;
+        }
+
+        let animationFrame = 0;
+        // The full-screen layers' last written styles: once the smoothed audio settles (paused,
+        // silence) the strings stop changing, and the layers are left alone instead of being
+        // handed the same filter every frame.
+        const writtenStyles = new WeakMap<HTMLElement, Partial<Record<'opacity' | 'transform' | 'filter', string>>>();
+        const writeLayerStyle = (element: HTMLElement, property: 'opacity' | 'transform' | 'filter', value: string) => {
+            let written = writtenStyles.get(element);
+            if (!written) {
+                written = {};
+                writtenStyles.set(element, written);
+            }
+            if (written[property] === value) return;
+            written[property] = value;
+            element.style[property] = value;
+        };
+        let smoothedPower = 0;
+        let smoothedBass = 0;
+        let smoothedMid = 0;
+        let smoothedBeatSpeed = 0;
+        let previousBeatEnergy = 0;
+        let latentOnsetPulse = 0;
+
+        // Keep audio-rate changes inside the shader/DOM layer so React only rerenders on palette changes.
+        const updateAudioResponse = () => {
+            const isPaused = pausedRef.current;
+            const targetPower = isPaused ? 0 : normalizeAudio(audioPower.get());
+            const targetBass = isPaused ? 0 : normalizeAudio(audioBands.bass.get());
+            const targetBeatEnergy = isPaused
+                ? 0
+                : resolveLatentBroadbandEnergy(
+                    audioBands.bass.get(),
+                    audioBands.lowMid.get(),
+                    audioBands.mid.get(),
+                    audioBands.vocal.get(),
+                    audioBands.treble.get(),
+                );
+            const targetMid = isPaused
+                ? 0
+                : normalizeAudio(Math.max(audioBands.mid.get(), audioBands.vocal.get()));

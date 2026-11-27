@@ -1,0 +1,81 @@
+        // role would drop the next track onto an element nothing is going to start.
+        expect(harness.session.getActiveDeck()).toBe('B');
+        expect(harness.activeDeckChanges).toEqual(['B']);
+        expect(harness.tailSrcChanges.at(-1)).toBeNull();
+    });
+
+    it('lets the scheduled ramp finish when the outgoing track ends on cue', () => {
+        const harness = createHarness();
+        harness.arm();
+        harness.session.handleActiveDeckPlaying('local:next-song');
+        const incomingEventCount = harness.chains.B.fadeNode.events.length;
+
+        harness.session.handleTailEnded();
+
+        expect(harness.session.getPhase()).toBe('fading');
+        expect(harness.chains.B.fadeNode.events).toHaveLength(incomingEventCount);
+    });
+
+    it('ends the transition when playback is paused while armed', () => {
+        const harness = createHarness();
+        harness.arm();
+
+        // True tells the caller the in-flight advance still has to have its autoplay suppressed.
+        expect(harness.session.abort()).toBe(true);
+
+        expect(harness.session.getPhase()).toBe('idle');
+        expect(harness.session.getActiveDeck()).toBe('B');
+        // Deck A is the one actually making a sound while armed, so it is the one to stop.
+        expect(harness.elements.A.pause).toHaveBeenCalled();
+        expect(finalTarget(harness.chains.B.fadeNode)).toBe(1);
+    });
+
+    it('reports nothing to suppress when the pause lands mid-blend', () => {
+        const harness = createHarness();
+        harness.arm();
+        harness.session.handleActiveDeckPlaying('local:next-song');
+
+        // The next track is already playing by now, so its autoplay is not pending.
+        expect(harness.session.abort()).toBe(false);
+        expect(harness.session.getActiveDeck()).toBe('B');
+    });
+
+    it('keeps the outgoing deck when the cancel comes from a control aimed at the displayed track', () => {
+        const harness = createHarness();
+        harness.arm();
+
+        // What a mid-blend seek or pause asks for: the listener is acting on the track they can
+        // hear, which is deck A. Ordinary abort settles onto B and would need the whole song-change
+        // path run again to get back to A.
+        expect(harness.session.abort(true)).toBe(true);
+
+        expect(harness.session.getPhase()).toBe('idle');
+        expect(harness.session.getActiveDeck()).toBe('A');
+        // The roles swapped, so settle's tail is now the INCOMING deck. A is left sounding for the
+        // caller to move or to stop; B is the one that gets stopped here.
+        expect(harness.elements.B.pause).toHaveBeenCalled();
+        expect(harness.elements.A.pause).not.toHaveBeenCalled();
+        // Both back to unity: a deck left attenuated is silent playback the listener cannot fix.
+        expect(finalTarget(harness.chains.A.fadeNode)).toBe(1);
+        expect(finalTarget(harness.chains.B.fadeNode)).toBe(1);
+    });
+
+    it('reports nothing to suppress when the keep-tail cancel lands mid-blend', () => {
+        const harness = createHarness();
+        harness.arm();
+        harness.session.handleActiveDeckPlaying('local:next-song');
+
+        // Same asymmetry as the plain abort: past the arm the advance's autoplay has been spent, so
+        // a pause here has nothing left to suppress and must not leave the flag set for a later track.
+        expect(harness.session.abort(true)).toBe(false);
+        expect(harness.session.getActiveDeck()).toBe('A');
+    });
+
+    it('stops the tail when the listener picks a third song in the middle of the blend', () => {
+        const harness = createHarness();
+        harness.arm();
+        harness.session.handleActiveDeckPlaying('local:next-song');
+        expect(harness.session.getPhase()).toBe('fading');
+
+        // Two decks are sounding at this point and only one of them - the incoming one - is what
+        // any control on screen is pointing at. Without this the outgoing deck keeps its scheduled

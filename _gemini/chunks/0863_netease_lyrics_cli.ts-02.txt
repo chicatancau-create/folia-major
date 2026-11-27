@@ -1,0 +1,95 @@
+                options.outputPath = readValue(args, index, arg);
+                index += 1;
+                break;
+            default:
+                if (arg.startsWith('--')) {
+                    throw new Error(`Unknown option: ${arg}`);
+                }
+                positional.push(arg);
+                break;
+        }
+    }
+
+    if (positional.length !== 1) {
+        throw new Error('Expected exactly one songId.');
+    }
+
+    return {
+        options: {
+            songId: parseSongId(positional[0]),
+            ...options,
+        },
+        shouldShowHelp: false,
+    };
+};
+
+const parseNeteaseLyricsForCli = (
+    source: RawNeteaseLyric,
+    options: LyricProcessingOptions
+): LyricData | null => {
+    const payload = extractNeteaseLyricPayload(source);
+    const primaryLyrics = payload.yrcLrc || payload.mainLrc;
+
+    if (!primaryLyrics || payload.isPureMusic) {
+        return null;
+    }
+
+    const resolvedOptions = resolveLyricProcessingOptions(options);
+    const format: LyricParseFormat = payload.yrcLrc
+        ? 'yrc'
+        : detectTimedLyricFormat(payload.mainLrc || primaryLyrics);
+
+    let lyrics = parseLyricsByFormat(
+        format,
+        primaryLyrics,
+        payload.transLrc || '',
+        resolvedOptions
+    );
+
+    if (lyrics && payload.mainLrc) {
+        lyrics = applyDetectedChorusEffects(lyrics, payload.mainLrc);
+    }
+
+    return applyLyricDisplayFilter(lyrics, resolvedOptions.filterPattern);
+};
+
+const main = async () => {
+    const { options, shouldShowHelp } = parseArgs(process.argv.slice(2));
+
+    if (shouldShowHelp) {
+        console.log(usage);
+        return;
+    }
+
+    if (!options) {
+        throw new Error('Missing CLI options.');
+    }
+
+    if (options.apiBase) {
+        process.env.VITE_NETEASE_API_BASE = options.apiBase;
+    }
+
+    const rawPayload = await neteaseApi.getLyric(options.songId);
+    const lyricSource = neteaseApi.getProcessedLyricPayload(rawPayload);
+    const lyrics = parseNeteaseLyricsForCli(lyricSource, {
+        includeInterludes: options.includeInterludes,
+        filterPattern: options.filterPattern,
+    });
+    const json = `${JSON.stringify(lyrics, null, 2)}\n`;
+
+    const finalOutputPath = options.outputPath || path.resolve(process.cwd(), 'test/manual/lyric-output', `${options.songId}.json`);
+    const outputDir = path.dirname(finalOutputPath);
+    if (!fs.existsSync(outputDir)) {
+        fs.mkdirSync(outputDir, { recursive: true });
+    }
+
+    fs.writeFileSync(finalOutputPath, json, 'utf8');
+    console.error(`Wrote parsed lyrics to ${finalOutputPath}`);
+};
+
+main().catch(error => {
+    console.error(error instanceof Error ? error.message : error);
+    console.error('');
+    console.error(usage);
+    process.exitCode = 1;
+});

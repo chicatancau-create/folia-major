@@ -1,0 +1,63 @@
+        await mountProbe(mount, page, renderer);
+        await open(page, 'online-owned-twice');
+        await waitForScope(page, 12);
+        await expectEntryShown(page, renderer, songKey, 1);
+        await clearLog(page);
+
+        await removeEntry(page, renderer, songKey, 1);
+        await expect.poll(() => requests(page, 'updatePlaylistTracks:del')).toHaveLength(1);
+        expect((await requests(page, 'updatePlaylistTracks:del'))[0]?.ids).toEqual([onlineSongId(rule.prefix, 1)]);
+        await waitForScope(page, 10);
+        await expect(page.locator(`${entrySelector(songKey, 0)}, ${entrySelector(songKey, 1)}`)).toHaveCount(0);
+        expect(await playFilteredIds(page)).toEqual(keysOf(PROBE_PROVIDER_A, rule.prefix, rule.rawIndexes.filter(index => index !== 1)));
+    });
+
+    test('removing the second of two Navidrome duplicates sends only its raw index and keeps the first', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await open(page, 'navi-playlist-dupes');
+        await waitForScope(page, 4);
+        await removeEntry(page, renderer, 'navidrome:navi-song-21', 1);
+
+        await expect.poll(() => requests(page, 'updatePlaylist', 'navi-pl-2')).toHaveLength(1);
+        expect((await requests(page, 'updatePlaylist', 'navi-pl-2'))[0]?.ids).toEqual(['2']);
+        await waitForScope(page, 3);
+        await expectEntryShown(page, renderer, 'navidrome:navi-song-21', 0);
+        await expect(page.locator(entrySelector('navidrome:navi-song-21', 1))).toHaveCount(0);
+        expect(await playFilteredIds(page)).toEqual(['navidrome:navi-song-21', 'navidrome:navi-song-22', 'navidrome:navi-song-23']);
+    });
+
+    test('a background page arriving right after the removal does not bring the removed song back', async ({ mount, page }) => {
+        const rule = fixture['online-owned-dupes'];
+        const target = 'probe-a:playlist:owned-dupes';
+        const removedKey = onlinePlaybackKey(PROBE_PROVIDER_A, onlineSongId(rule.prefix, 0));
+        const expectedAfter = expectedPlayableIndexes(expectedLoadedIndexes(rule.rawIndexes).filter(index => index !== 0));
+
+        await mountProbe(mount, page, renderer);
+        // 后台分页在删除之前就按当时的上游生成（里面还有第一首的重复条目），删除之后才送达；
+        // 账户刷新也按住，免得在线集合因版本变化从第一页重拉，掩盖晚到的那一页。
+        await page.evaluate(() => window.__libraryProbe!.holdPages('online-owned-dupes'));
+        await page.evaluate(() => window.__libraryProbe!.holdRefresh('refreshUser'));
+        await open(page, 'online-owned-dupes');
+        await waitForScope(page, expectedPlayableIndexes(rule.rawIndexes.slice(0, PROBE_FIRST_PAGE)).length);
+        await expect.poll(async () => (await requests(page, 'playlistTracks', target)).some(request => request.offset === PROBE_FIRST_PAGE)).toBe(true);
+
+        await removeEntry(page, renderer, removedKey);
+        await expect.poll(() => requests(page, 'updatePlaylistTracks:del', target)).toHaveLength(1);
+        // 网格：退出动画还在播（展示被按住）时送达；TUI：删除刚提交之后送达。
+        await page.evaluate(() => window.__libraryProbe!.releasePages('online-owned-dupes'));
+
+        await waitForScope(page, expectedAfter.length);
+        await expect(page.locator(entrySelector(removedKey))).toHaveCount(0);
+        expect(await playFilteredIds(page)).toEqual(keysOf(PROBE_PROVIDER_A, rule.prefix, expectedAfter));
+
+        await page.evaluate(() => window.__libraryProbe!.releaseRefresh('refreshUser'));
+        await expect.poll(() => calls(page, 'refreshUser')).not.toEqual([]);
+        await page.waitForTimeout(500);
+        await waitForScope(page, expectedAfter.length);
+        expect(await playFilteredIds(page)).toEqual(keysOf(PROBE_PROVIDER_A, rule.prefix, expectedAfter));
+    });
+
+    // 晚到：删除请求还没回来，后台分页先到了。那一页照常追加（这首此刻还在），删除回来时同一首的全部条目一起删掉。
+    test('a slow removal with a background page landing meanwhile still ends without the removed song', async ({ mount, page }) => {
+        const rule = fixture['online-owned-dupes'];
+        const target = 'probe-a:playlist:owned-dupes';

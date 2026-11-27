@@ -1,0 +1,85 @@
+    // mount and startup renders land in the control window. Wait for App's first render instead.
+    await page.waitForFunction(() => (
+        ((window as unknown as { __renderCounts: Counts }).__renderCounts.App ?? 0) > 0
+    ));
+    await page.waitForTimeout(1500);
+};
+
+// One write per task, the way a pointer-move stream arrives. Writing them in a single block would
+// let React batch all ten into one commit and report a cost no drag ever pays.
+const spacedWrites = async (page: import('@playwright/test').Page, modulePath: string, body: string) => {
+    await page.evaluate(async ([path, source]) => {
+        const module = await import(/* @vite-ignore */ path);
+        const step = new Function('store', 'i', source) as (store: unknown, i: number) => void;
+        for (let i = 0; i < 10; i += 1) {
+            step(module, i);
+            await new Promise(resolve => setTimeout(resolve, 25));
+        }
+    }, [modulePath, body]);
+};
+
+// Best effort: let startup settle before measuring. Not load-bearing - the control window below
+// is what actually makes the numbers attributable - so this gives up rather than failing the test.
+const waitForQuiet = async (page: import('@playwright/test').Page) => {
+    let consecutive = 0;
+    for (let attempt = 0; attempt < 20 && consecutive < 2; attempt += 1) {
+        await arm(page);
+        await page.waitForTimeout(500);
+        const busy = await page.evaluate(() => (
+            Object.keys((window as unknown as { __renderCounts: Counts }).__renderCounts).length
+        ));
+        consecutive = busy === 0 ? consecutive + 1 : 0;
+    }
+};
+
+// Measures the same loop twice: once writing nothing, once writing for real. The app has periodic
+// work of its own - playback ticks, cache polling, taskbar sync - and under a loaded machine the
+// loop stretches long enough for that to land inside the window. Both windows pay it, so what is
+// left after subtraction is what the writes actually caused.
+const measureWrites = async (
+    page: import('@playwright/test').Page,
+    label: string,
+    modulePath: string,
+    body: string,
+): Promise<Counts> => {
+    await waitForQuiet(page);
+    await arm(page);
+    await spacedWrites(page, modulePath, 'void store; void i;');
+    await page.waitForTimeout(600);
+    const control = await collect(page);
+
+    await arm(page);
+    await spacedWrites(page, modulePath, body);
+    await page.waitForTimeout(600);
+    const treatment = await collect(page);
+
+    const attributed: Counts = {};
+    for (const name of new Set([...Object.keys(control), ...Object.keys(treatment)])) {
+        attributed[name] = Math.max(0, (treatment[name] ?? 0) - (control[name] ?? 0));
+    }
+    if (Object.values(control).some(n => n > 0)) {
+        show(`${label} — idle control window`, control);
+    }
+    show(`${label} — attributed to the writes`, attributed);
+    return attributed;
+};
+
+const TUNING_WRITE = 'store.useVisualizerSettingsStore.getState().handleSetBackgroundOpacity(0.3 + i * 0.01);';
+const VOLUME_WRITE = 'store.useAudioSettingsStore.getState().handleSetVolume(0.4 + i * 0.01);';
+
+const measureTuning = (page: import('@playwright/test').Page, label: string) => measureWrites(
+    page, label, '/src/stores/useVisualizerSettingsStore.ts', TUNING_WRITE,
+);
+
+const measureVolume = (page: import('@playwright/test').Page, label: string) => measureWrites(
+    page, label, '/src/stores/useAudioSettingsStore.ts', VOLUME_WRITE,
+);
+
+test('a visualizer tuning drag renders nothing below App', async ({ page }) => {
+    await openApp(page, 'player');
+    const counts = await measureTuning(page, 'player: 10x backgroundOpacity write');
+
+    // App re-renders because it subscribes to the tuning; nothing it assembles depends on it, so
+    // every child must be skipped. This is the assertion that catches a newly-unstable callback.
+    expect(counts.App).toBeGreaterThan(0);
+    for (const name of ['Home', 'PlayerPanel', 'UnifiedPanel', 'AppOverlays', 'AppDialogs']) {

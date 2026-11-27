@@ -1,0 +1,115 @@
+    const { logger } = loadFile(path.join(packageRoot, LOGGER_FILE));
+    for (const level of ['info', 'warn', 'error']) {
+      const original = logger?.[level];
+      if (typeof original !== 'function') continue;
+      logger[level] = (...args) => {
+        const [event, details] = args;
+        if (typeof event === 'string' && event.startsWith('qq-auth.')) {
+          pushBounded(authEvents, {
+            at: now(),
+            level,
+            event,
+            details: details && typeof details === 'object' ? { ...details } : details ?? null,
+          });
+        }
+        return original(...args);
+      };
+    }
+    installed.push('logger');
+  } catch (error) {
+    errors.push(`logger: ${describeError(error)}`);
+  }
+
+  return { installed, error: errors.length > 0 ? errors.join('; ') : null };
+}
+
+/**
+ * 建 QQ 后端的控制面。getStateFilePath() 给设备标识文件的路径（拉起时才取，userData 路径在 app ready 前可能还会变）；
+ * authSessionRepository 是主进程的加密凭据仓库。
+ */
+function createQqBackend({
+  broadcast,
+  networkRecorder = null,
+  getStateFilePath = () => null,
+  authSessionRepository,
+  logger = console,
+  now = Date.now,
+  resolvePackageRoot = () => path.dirname(require.resolve(`${QQ_API_MODULE}/package.json`)),
+  startServer = startQqApi,
+  loadFile = require,
+}) {
+  const status = createBackendStatus({ channel: STATUS_CHANNEL, broadcast, now });
+  const startup = createStartupRecorder({ name: 'QQ API', now, logger });
+  const failures = [];
+  const authEvents = [];
+  let hooks = { installed: [], error: null };
+  let handle = null;
+  let packageVersion = null;
+
+  const start = async () => {
+    status.update({ status: 'starting', port: null, error: null });
+    startup.begin();
+    let currentStep = '';
+    const step = (id, fn) => {
+      currentStep = id;
+      return startup.step(id, fn);
+    };
+    try {
+      const port = await step('port', async (note) => {
+        const freePort = await findFreePort();
+        note({ port: freePort });
+        return freePort;
+      });
+
+      handle = await step('listen', async (note) => {
+        const stateFilePath = getStateFilePath();
+        const started = await startServer({ port, stateFilePath, authSessionRepository });
+        note({ port, stateFile: stateFilePath || null, sessionRepository: authSessionRepository?.kind ?? null });
+        return started;
+      });
+
+      await step('login-hooks', async (note) => {
+        try {
+          const packageRoot = resolvePackageRoot();
+          packageVersion = loadFile(path.join(packageRoot, 'package.json')).version ?? null;
+          hooks = installQqLoginHooks({ packageRoot, loadFile, failures, authEvents, now });
+        } catch (error) {
+          hooks = { installed: [], error: describeError(error) };
+        }
+        // 钩子装不上只影响诊断的详细程度，不算拉起失败。
+        note({ version: packageVersion, installed: hooks.installed, ...(hooks.error ? { error: hooks.error } : {}) });
+      });
+
+      status.update({ status: 'running', port, error: null });
+      startup.finish('running');
+    } catch (error) {
+      handle = null;
+      // 打包时漏了这个包：永远恢复不了，报 unavailable；其余（端口被抢、包内部抛错）是真正的运行时故障。
+      if (isModuleNotFound(error)) {
+        status.update({ status: 'unavailable', port: null, error: describeError(error) });
+        startup.finish('unavailable');
+        return;
+      }
+      status.update({ status: 'error', port: null, error: `${currentStep}: ${describeError(error)}` });
+      startup.finish('failed');
+    }
+  };
+
+  const stop = async () => {
+    const current = handle;
+    handle = null;
+    if (!current) return;
+    try {
+      await current.close();
+    } catch (error) {
+      logger.error('[QQ API] failed to stop', error);
+    }
+  };
+
+  const getDiagnostics = () => ({
+    backend: { ...status.get() },
+    version: packageVersion,
+    startup: startup.snapshot(),
+    hooks: { installed: [...hooks.installed], error: hooks.error },
+    failures: failures.map(item => ({ ...item, error: { ...item.error } })),
+    authEvents: authEvents.map(item => ({ ...item })),

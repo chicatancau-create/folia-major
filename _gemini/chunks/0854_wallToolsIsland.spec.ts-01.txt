@@ -1,0 +1,73 @@
+import type { Locator, Page } from '@playwright/test';
+import { expect, test } from './fixtures';
+import type { IslandProbeCall } from '../../dev/probes/wallToolsIsland/islandProbeApi';
+import '../../dev/probes/wallToolsIsland/islandProbeApi';
+
+// test/component/wallToolsIsland.spec.ts
+// 墙面工具面板的队列浮岛（components/wall/WallToolsQueueIsland，探针 wallToolsIsland：就地的 WallToolsSurface + 改播放 store
+// 的假宿主，200 首）：快捷排「队列」格开合与偏好记忆、打开时滚到当前歌曲、点歌播放（面板不收）、悬停动作、手柄拖拽（含越过
+// 虚拟窗口的长距离自动滚动、Esc 撤拖拽）、键盘（Enter / ↑↓ / Alt+↑↓ / Delete）、清空两步确认、存为本地歌单的内联输入、
+// 私人 FM 下隐藏（偏好保留）、外部舞台只读、Esc 分层、点浮岛不收面板，以及暗色 / 日光两张截图（写进 test-results，不是基线）。
+// 另外：正在播放的那一行不给移除、Delete 在浮岛里一律被消费、双击清空不绕过确认、保存失败后焦点回到输入框、
+// 强调色等于正文色时清空确认胶囊的前景仍与底不同色、2–8 首时列表不出滚动条、矮窗口里打开时按真实高度居中、
+// 帮助展开 + 浮岛打开时整体留在视口里且不压到标题栏区。
+
+/** 在页面里拿探针接口跑一段（函数源码连同接口一起送进页面；只用于不闭包外部变量的短箭头函数）。 */
+const probe = <T>(page: Page, run: (api: NonNullable<Window['__wallToolsIslandProbe']>) => T) => (
+    page.evaluate(`(${run.toString()})(window.__wallToolsIslandProbe)`) as Promise<T>
+);
+const calls = (page: Page, kind?: IslandProbeCall['kind']) => page.evaluate(
+    callKind => window.__wallToolsIslandProbe!.calls().filter(call => !callKind || call.kind === callKind),
+    kind,
+);
+const queueIds = (page: Page) => page.evaluate(() => window.__wallToolsIslandProbe!.queueIds());
+
+const tools = (page: Page) => page.getByRole('button', { name: 'Wall tools', exact: true });
+const panel = (page: Page) => page.getByRole('menu', { name: 'Wall tools', exact: true });
+const queueQuick = (page: Page) => panel(page).locator('[data-wall-tools-quick="queue"]');
+const island = (page: Page) => page.getByRole('region', { name: 'Play queue', exact: true });
+const row = (page: Page, index: number) => island(page).locator(`[data-queue-index="${index}"]`);
+const song = (page: Page, index: number) => row(page, index).locator('.lattice-tools-island-song');
+const live = (page: Page) => island(page).locator('[data-queue-island-live]');
+
+/** 在 window 上（冒泡最后一站，bravais 的按键监听就挂在这里）记下最近一次 Delete 有没有被消费。 */
+const watchDelete = (page: Page) => page.evaluate(() => {
+    const target = window as unknown as { __lastDeletePrevented?: boolean | null };
+    target.__lastDeletePrevented = null;
+    window.addEventListener('keydown', event => {
+        if (event.key === 'Delete') target.__lastDeletePrevented = event.defaultPrevented;
+    });
+});
+const lastDeletePrevented = (page: Page) => page.evaluate(
+    () => (window as unknown as { __lastDeletePrevented?: boolean | null }).__lastDeletePrevented ?? null,
+);
+
+/** 在 fixtures 的种子脚本之后再写几项存储（store 在模块 import 时读）。 */
+const seedStorage = (page: Page, entries: [string, string][]) => page.addInitScript(pairs => {
+    for (const [key, value] of pairs) localStorage.setItem(key, value);
+}, entries);
+
+const mountProbe = async (mount: (id: string) => Promise<Locator>, page: Page, { islandOpen = true } = {}) => {
+    if (islandOpen) await seedStorage(page, [['wall_tools_queue_island_open', 'true']]);
+    await mount('wallToolsIsland');
+    await expect.poll(() => page.evaluate(() => window.__wallToolsIslandProbe?.queueIds().length ?? 0)).toBe(200);
+};
+
+const openPanel = async (page: Page) => {
+    await tools(page).click();
+    await expect(panel(page)).toBeVisible();
+};
+
+/** 行在列表视口里的位置（相对列表顶，px）；不在 DOM 里时 null。 */
+const rowOffset = (page: Page, index: number) => page.evaluate(i => {
+    const list = document.querySelector('.lattice-tools-island-scroll');
+    const node = document.querySelector(`[data-queue-index="${i}"]`);
+    if (!list || !node) return null;
+    return node.getBoundingClientRect().top - list.getBoundingClientRect().top;
+}, index);
+
+test.describe('wall tools queue island', () => {
+    test('the queue cell opens and closes the island, and the choice is remembered', async ({ mount, page }) => {
+        await mountProbe(mount, page, { islandOpen: false });
+        await openPanel(page);
+        await expect(queueQuick(page)).toHaveAttribute('aria-expanded', 'false');

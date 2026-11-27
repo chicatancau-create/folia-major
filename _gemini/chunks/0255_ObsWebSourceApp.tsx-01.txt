@@ -1,0 +1,73 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useMotionValue } from 'framer-motion';
+import VisualizerRenderer from '../visualizer/VisualizerRenderer';
+import { NO_LYRIC_LINES } from '../../utils/lyrics/noLyricLines';
+import { buildVisualizerTheme } from '../app/presentation/buildVisualizerTheme';
+import type { DualTheme, Line, MonetPortraitImage, Theme } from '../../types';
+import type { VisualizerBackgroundConfig } from '../visualizer/backgrounds/definition';
+import { findLatestActiveLineIndex } from '../../utils/appPlaybackHelpers';
+import { buildBuiltinDualTheme } from '../../hooks/themeControllerState';
+import { extractColors } from '../../utils/colorExtractor';
+import { readObsCustomCssAssets, type ObsCustomCssAssets } from '../../services/obs/obsCustomCss';
+import type { WebLyricSource } from '../../types/webLyricSource';
+import type { ObsWebAppearance } from '../../utils/obsWebAppearance';
+import { useObsAiTheme } from '../../hooks/useObsAiTheme';
+import type { ObsAiConfig } from '../../services/gemini';
+
+// src/components/obs/ObsWebSourceApp.tsx
+// Source-neutral browser OBS overlay shell: consumes an injected WebLyricSource
+// (NowPlaying / PlayerCap / ...) plus the URL cfg appearance, reusing the same
+// VisualizerRenderer pipeline as the main window (4K scaling, rAF clock, transparent bg).
+// A pure browser OBS source has no local audio, so the spectrum/energy stay 0 (visuals
+// take the static / low-energy branch).
+
+const EMPTY_SPECTRUM = new Uint8Array(0);
+
+
+interface ObsWebSourceAppProps {
+    source: WebLyricSource;
+    appearance: ObsWebAppearance;
+    // Dynamic AI mode: when set, the overlay regenerates an AI theme per song (overrides cfg/cover);
+    // null/undefined keeps the cfg-or-cover behavior unchanged.
+    obsAiConfig?: ObsAiConfig | null;
+}
+
+const ObsWebSourceApp: React.FC<ObsWebSourceAppProps> = ({ source, appearance, obsAiConfig }) => {
+    const { state, getCurrentTimeSec } = source;
+    const { isDaylight, transparent } = appearance;
+
+    const [currentLineIndex, setCurrentLineIndex] = useState(-1);
+    // The builtin fallback is generated as a light/dark pair and kept whole: it is randomized per
+    // cover, so re-deriving it on a daylight toggle would hand back an unrelated theme.
+    const [builtinDualTheme, setBuiltinDualTheme] = useState<DualTheme>(() => buildBuiltinDualTheme());
+    const [obsScale, setObsScale] = useState(1);
+    const [obsDimensions, setObsDimensions] = useState({ width: '100vw', height: '100vh' });
+    // Uploaded assets OBS injected through the Custom CSS field; the cfg URL cannot carry an image blob.
+    const [cssAssets, setCssAssets] = useState<ObsCustomCssAssets>({ backgroundUrl: null, portraitUrl: null, cappellaEmojis: [], cappellaAvatars: [] });
+
+    const currentLineIndexRef = useRef(-1);
+    const linesRef = useRef<Line[]>([]);
+    const getTimeRef = useRef(getCurrentTimeSec);
+    getTimeRef.current = getCurrentTimeSec;
+    linesRef.current = state.lyrics?.lines ?? [];
+
+    const currentTime = useMotionValue(0);
+    const audioPower = useMotionValue(0);
+    const bass = useMotionValue(0);
+    const lowMid = useMotionValue(0);
+    const mid = useMotionValue(0);
+    const vocal = useMotionValue(0);
+    const treble = useMotionValue(0);
+    const spectrum = useMotionValue(EMPTY_SPECTRUM);
+    const audioBands = useMemo(() => ({ bass, lowMid, mid, vocal, treble, spectrum }), [bass, lowMid, mid, spectrum, treble, vocal]);
+
+    // Dynamic AI overlay: a per-song regenerated DualTheme (null unless/until generated; overrides cfg/cover below).
+    const aiDualTheme = useObsAiTheme({ enabled: !!obsAiConfig, aiConfig: obsAiConfig ?? null, state });
+
+    useEffect(() => {
+        document.body.style.backgroundColor = 'transparent';
+        document.documentElement.style.backgroundColor = 'transparent';
+        document.body.style.overflow = 'hidden';
+        document.title = 'Folia OBS';
+    }, []);
+

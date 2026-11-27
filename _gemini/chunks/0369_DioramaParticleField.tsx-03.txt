@@ -1,0 +1,67 @@
+    resetKey,
+}) => {
+    // The buffer and the detail ceiling its lattice can carry come from one build - the shader must clamp
+    // wave detail against the lattice it is actually drawing, so raising density genuinely buys finer
+    // ripples instead of aliasing them into scatter.
+    const built = useMemo(() => {
+        const data = mode === 'corridor'
+            ? buildDioramaCorridorGeometryData(corridorSpans, density)
+            : buildDioramaCloudGeometryData(clusters, density);
+        return {
+            geometry: createDioramaBufferGeometry(data),
+            waveNumberMax: resolveWaveNumberMax(data.spacing),
+        };
+    }, [mode, clusters, corridorSpans, density]);
+    const { geometry, waveNumberMax } = built;
+    const targetColors = useMemo(() => resolveDioramaParticleContrastColors({
+        primary: new THREE.Color(primaryColor),
+        accent: new THREE.Color(accentColor),
+        secondary: new THREE.Color(secondaryColor),
+    }, new THREE.Color(backgroundColor)), [primaryColor, accentColor, secondaryColor, backgroundColor]);
+    // Materials are created ONCE; their colours chase the theme via lerp each frame (see useFrame), and
+    // the glow intensity is pushed by the effect below. Lazy refs, not useMemo: useMemo is a cache React
+    // is explicitly allowed to discard and rebuild, and these own GPU resources - "must exist exactly
+    // once" is a lifetime, not a performance hint. This is React's own documented pattern for it.
+    const materialRef = useRef<ReturnType<typeof createDioramaParticleMaterial> | null>(null);
+    if (materialRef.current === null) materialRef.current = createDioramaParticleMaterial(targetColors);
+    const material = materialRef.current;
+    const glowMaterialRef = useRef<ReturnType<typeof createDioramaParticleGlowMaterial> | null>(null);
+    if (glowMaterialRef.current === null) {
+        glowMaterialRef.current = createDioramaParticleGlowMaterial(targetColors, particleGlowIntensity);
+    }
+    const glowMaterial = glowMaterialRef.current;
+    // One valley/peak tracker per band. These are what keep a steady beat reading as a beat for the whole
+    // song instead of fading into the background - see stepDioramaBandTracker.
+    const trackersRef = useRef(RIPPLE_BANDS.map(() => createDioramaBandTracker()));
+    const ripplesRef = useRef<RipplePool>(createRipplePool());
+    const flowTimeRef = useRef(0);
+    const previousPlaybackTimeRef = useRef<number | null>(null);
+    const drawingBufferSizeRef = useRef(new THREE.Vector2());
+    const elasticStateRef = useRef(createDioramaParticleElasticState());
+    // 1 = formed, 0 = dispersed. Falls while the transition flight runs, gathers back once the camera has
+    // locked on to the new scene's lyric and held it for FORMATION_SETTLE_SECONDS.
+    const formationRef = useRef(1);
+    const lockedSecondsRef = useRef(FORMATION_SETTLE_SECONDS);
+
+    useEffect(() => () => { geometry.dispose(); }, [geometry]);
+    useEffect(() => () => {
+        material.dispose();
+        glowMaterial.dispose();
+    }, [glowMaterial, material]);
+
+    useEffect(() => {
+        glowMaterial.uniforms.uGlow.value = particleGlowIntensity;
+    }, [glowMaterial, particleGlowIntensity]);
+
+    useEffect(() => {
+        previousPlaybackTimeRef.current = null;
+        elasticStateRef.current = createDioramaParticleElasticState();
+        ripplesRef.current = createRipplePool();
+        // A new song has its own loudness; the trackers must re-prime onto it rather than carry the last
+        // song's floor and peak across (which would mis-read the first seconds in both directions).
+        trackersRef.current = RIPPLE_BANDS.map(() => createDioramaBandTracker());
+    }, [resetKey]);
+
+    useFrame((frameState, rawDelta) => {
+        const delta = Math.min(rawDelta, 0.1);
+        // Project-standard shared 0..255 bands, normalised. The audio-response slider is DELIBERATELY not

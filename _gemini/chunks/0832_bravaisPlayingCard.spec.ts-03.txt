@@ -1,0 +1,68 @@
+        // 应用开始播放这首（探针只记账，这里替它摆上正在播放）；在原处（留在原处 / 探针不跳转）卡片保持展开。
+        await setNowPlaying(page, playbackKey, true);
+        await expect(card).toHaveAttribute('data-library-entry', entry);
+        await expect(card.locator('[data-bravais-action="play"]')).toHaveAccessibleName('Pause');
+
+        // 离开首页再回来：stage 重新挂载，那首的聚焦卡又是展开的，键盘焦点在它上面，相机让它整张可见。
+        await page.evaluate(() => window.__homeProbe!.remount());
+        await expect(stage(page)).toHaveAttribute('data-bravais-layer', /.+/);
+        await settled(page);
+        const restored = page.locator('[data-bravais-expanded]');
+        await expect(restored).toHaveCount(1, { timeout: 10_000 });
+        await expect(restored).toHaveAttribute('data-library-entry', entry);
+        await expect(restored).toHaveAttribute('data-bravais-focused', 'true');
+        await expect(restored).toHaveAttribute('data-bravais-current', 'true');
+        await expect.poll(() => isInViewport(page)).toBe(true);
+        expect(await stack(page)).toHaveLength(1);
+
+        // 正在播放的换成同一层里的另一首（自动切歌）：回来时展开的是新的那首。
+        const other = await page.evaluate(current => {
+            const keys = [...document.querySelectorAll<HTMLElement>('.bravais-tile[data-library-entry]')]
+                .map(element => element.dataset.libraryEntry!)
+                .filter(key => key !== current);
+            return keys[0] ?? null;
+        }, entry);
+        expect(other).not.toBeNull();
+        await setNowPlaying(page, other!.replace(/-\d+$/, ''), true);
+        await page.evaluate(() => window.__homeProbe!.remount());
+        await settled(page);
+        await expect(page.locator('[data-bravais-expanded]')).toHaveAttribute('data-library-entry', other!, { timeout: 10_000 });
+
+        // 用户自己收起（Esc）之后不再保持。
+        await page.locator('[data-bravais-expanded] article').evaluate(node => (node as HTMLElement).blur());
+        await page.keyboard.press('Escape');
+        await expect(page.locator('[data-bravais-expanded]')).toHaveCount(0);
+        await page.evaluate(() => window.__homeProbe!.remount());
+        await settled(page);
+        await expect(page.locator('.bravais-tile[data-library-entry]').first()).toBeAttached();
+        await page.waitForTimeout(400);
+        await expect(page.locator('[data-bravais-expanded]')).toHaveCount(0);
+    });
+
+    test('coming back from Lattice, the playing card opens as the seam starts opening, not after the handoff', async ({ mount, page }) => {
+        await mountBravais(mount, page);
+        await openCard(page);
+        const { card, entry, playbackKey } = await expandSong(page);
+        await card.locator('[data-bravais-action="play"]').dispatchEvent('click');
+        await setNowPlaying(page, playbackKey, true);
+        await expect(card).toHaveAttribute('data-library-entry', entry);
+
+        // 回资料库墙的翻牌交接（探针里没有 Lattice：直接开一次会话，stage 重新挂载后报准备好，之后按时间表
+        // 翻进 → 缝张开 → 结束）。逐帧记下聚焦卡第一次出现时根节点的交接阶段（2026-10-10：在缝开始张开时就展开）。
+        await page.evaluate(async () => {
+            const storePath = '/src/stores/useWallHandoffStore.ts';
+            const timingPath = '/src/components/wall/wallHandoff.ts';
+            const { useWallHandoffStore } = await import(/* @vite-ignore */ storePath);
+            const { WALL_HANDOFF_TIMING } = await import(/* @vite-ignore */ timingPath);
+            const w = window as unknown as { __expandedAt?: string | null; __phases: string[] };
+            w.__phases = [];
+            const tick = () => {
+                const root = document.querySelector('[data-library-stage="bravais"]');
+                const phase = root?.getAttribute('data-wall-handoff-phase') ?? null;
+                if (phase && w.__phases.at(-1) !== phase) w.__phases.push(phase);
+                if (root?.querySelector('[data-bravais-expanded]')) {
+                    w.__expandedAt = phase;
+                    return;
+                }
+                requestAnimationFrame(tick);
+            };

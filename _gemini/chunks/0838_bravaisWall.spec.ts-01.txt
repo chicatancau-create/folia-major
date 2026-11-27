@@ -1,0 +1,72 @@
+import type { Page } from '@playwright/test';
+import { expect, test } from './fixtures';
+import type { ProbeCallKind } from '../../dev/probes/libraryBehavior/probeLog';
+import { buildServiceStubModule, LOCAL_MUSIC_SERVICE_ROUTE } from '../../dev/probes/homeBehavior/serviceStubModule';
+import '../../dev/probes/homeBehavior/probeApi';
+
+// test/component/bravaisWall.spec.ts
+// bravais 骨架（B6）的组件用例：挂真实的 Home（homeBehavior 探针：GridViewOverlayHost → registry 解析出的首页与集合
+// surface，以及生效 suite 的 stage），经 window.__homeProbe.setSuite('bravais') 切到 bravais。
+// 墙是虚拟化的：条目不保证都在 DOM 里，用例只找「此刻在视口里、没被缝挡住」的磁贴，或经键盘焦点走过去。
+// 覆盖：首页歌单墙、从卡片打开集合（被点的磁贴原地成为第 1 项）、缝里的返回、聚焦卡与立即播放 / 加入队列、
+// 方向键 / Enter / Esc 阶梯、外观动作（缝的三级开口）。
+
+const stage = (page: Page) => page.locator('[data-library-stage="bravais"]');
+const seam = (page: Page) => page.locator('[data-bravais-seam]');
+const stack = (page: Page) => page.evaluate(() => window.__homeProbe!.stack());
+const calls = (page: Page, kind: ProbeCallKind) => (
+    page.evaluate(callKind => window.__homeProbe!.calls().filter(call => call.kind === callKind), kind)
+);
+
+const mountBravais = async (mount: (id: string) => Promise<unknown>, page: Page) => {
+    await page.route(LOCAL_MUSIC_SERVICE_ROUTE, route => route.fulfill({
+        contentType: 'text/javascript',
+        body: buildServiceStubModule(),
+    }));
+    await mount('homeBehavior');
+    await expect.poll(() => page.evaluate(() => window.__homeProbe?.ready() ?? false), { timeout: 30_000 }).toBe(true);
+    await page.evaluate(() => window.__homeProbe!.setSuite('bravais'));
+    await expect.poll(() => page.evaluate(() => window.__homeProbe!.homeSuite())).toBe('bravais');
+    await expect(stage(page)).toHaveAttribute('data-bravais-layer', 'home:playlist', { timeout: 15_000 });
+    await expect(page.locator('[data-library-card]').first()).toBeAttached();
+};
+
+/**
+ * 一张此刻完整在视口里、没被缝盖住的磁贴（slot key）。`kind` 是 card（首页卡片）或 entry（集合曲目），
+ * `exclude` 排除某个 slot（例如起点磁贴）。
+ */
+const visibleTile = (page: Page, kind: 'card' | 'entry', exclude?: string) => page.evaluate(([attribute, skip]) => {
+    const seamRect = document.querySelector('[data-bravais-seam]')?.getBoundingClientRect();
+    const tiles = [...document.querySelectorAll<HTMLElement>(`.bravais-tile[${attribute}]`)];
+    const fits = (rect: DOMRect) => rect.left > 8 && rect.top > 8
+        && rect.right < window.innerWidth - 8 && rect.bottom < window.innerHeight - 140
+        && (!seamRect || seamRect.width < 1 || rect.right < seamRect.left - 4 || rect.left > seamRect.right + 4);
+    const tile = tiles.find(element => element.dataset.bravaisSlot !== skip && fits(element.getBoundingClientRect()));
+    return tile?.dataset.bravaisSlot ?? null;
+}, [kind === 'card' ? 'data-library-card' : 'data-library-entry', exclude ?? ''] as const);
+
+const tile = (page: Page, slotKey: string) => page.locator(`[data-bravais-slot="${slotKey}"]`);
+
+/** 此刻打开「思索当前页面」会进哪一篇（与长按 Ctrl+G、触屏灯泡同一条解析）。 */
+const pageTarget = (page: Page) => page.evaluate(async () => {
+    const modulePath = '/src/services/ponder/pagePonderTarget.ts';
+    const { readCurrentPagePonderTarget } = await import(/* @vite-ignore */ modulePath);
+    return readCurrentPagePonderTarget();
+});
+
+/** 点开一张首页卡片，等集合层接管墙面。 */
+const openCard = async (page: Page) => {
+    const slot = await visibleTile(page, 'card');
+    expect(slot).not.toBeNull();
+    const name = await tile(page, slot!).locator('strong').getAttribute('aria-label');
+    await tile(page, slot!).locator('article').click();
+    await expect.poll(() => stack(page)).toEqual([name]);
+    await expect(stage(page)).not.toHaveAttribute('data-bravais-layer', 'home:playlist');
+    await expect(tile(page, slot!)).toHaveAttribute('data-library-entry', /.+/);
+    // 翻牌放完：墙上已经没有首页卡片。
+    await expect(page.locator('.bravais-tile[data-library-card]')).toHaveCount(0);
+    return { slot: slot!, name: name! };
+};
+
+test.describe('[bravais] skeleton wall', () => {
+    test.beforeEach(async ({ mount, page }) => {

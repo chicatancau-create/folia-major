@@ -1,0 +1,88 @@
+import type { SongResult, UnifiedSong } from '../../types';
+import type {
+    AudioQualityPreference,
+    MediaId,
+    OnlineMusicProvider,
+    ProviderCollection,
+    ProviderLyricsResult,
+    ProviderPage,
+    ProviderPlaybackAttempt,
+    ProviderUser,
+    QrLoginMethod,
+    QrLoginState,
+} from '../../types/onlineMusic';
+import { OnlineProviderError } from '../../types/onlineMusic';
+import { createProviderSongMetadata } from '../../utils/songMetadata';
+import { toSafePlaybackUrl } from '../../utils/appPlaybackHelpers';
+import { fetchQQLyrics, searchQQLyrics } from '../../utils/lyrics/providers/qqLyricProvider';
+import { writeProviderSessionValue } from './providerStorage';
+import { normalizeQqCollection, normalizeQqSong, normalizeQqUser } from './qqNormalize';
+import { clearQqSession, getQqRemoteApiBase, getQqTransportAvailability, hasQqSession, requestQq } from './qqTransport';
+import { attemptChainDecision, attemptFromError, emptyAttempt, summarizePlaybackAttempts } from './playbackAttempts';
+import { collectLoginBackendDiagnostics } from './loginBackendDiagnostics';
+import { canRunLoginSelfCheck, runLoginSelfCheck } from './loginSelfCheck';
+import { formatDiagnosticClock } from '../../utils/qrLoginDiagnosticReport';
+
+// src/services/onlineMusic/qqProvider.ts
+
+const errorFields = (error: unknown) => ({
+    name: error instanceof Error ? error.name : 'Error',
+    message: error instanceof Error ? error.message : String(error),
+});
+
+const searchSongs = async (query: string, limit: number, offset: number) => {
+    // Reuses the QQ search that already backs lyric matching; only the provider contract is new.
+    const results = await searchQQLyrics(query, Math.floor(offset / Math.max(1, limit)) + 1, limit);
+    const items = results.map(normalizeQqSong);
+    return { items, hasMore: items.length === limit, nextOffset: offset + items.length };
+};
+
+const QQ_QUALITY_FALLBACKS: Record<
+    AudioQualityPreference,
+    Array<{ apiQuality: '128' | '320' | 'flac'; resolvedQuality: AudioQualityPreference }>
+> = {
+    standard: [{ apiQuality: '128', resolvedQuality: 'standard' }],
+    high: [
+        { apiQuality: '320', resolvedQuality: 'high' },
+        { apiQuality: '128', resolvedQuality: 'standard' },
+    ],
+    lossless: [
+        { apiQuality: 'flac', resolvedQuality: 'lossless' },
+        { apiQuality: '320', resolvedQuality: 'high' },
+        { apiQuality: '128', resolvedQuality: 'standard' },
+    ],
+    // The current backend protocol exposes FLAC but no distinct Hi-Res tier.
+    hires: [
+        { apiQuality: 'flac', resolvedQuality: 'lossless' },
+        { apiQuality: '320', resolvedQuality: 'high' },
+        { apiQuality: '128', resolvedQuality: 'standard' },
+    ],
+};
+
+const getQqSongMid = (song: SongResult): string => {
+    const sourceRef = song.sourceRef?.kind === 'online' && song.sourceRef.providerId === 'qq'
+        ? song.sourceRef
+        : undefined;
+    return String(song.qqMid || sourceRef?.providerData?.songMid || sourceRef?.mediaId || '').trim();
+};
+
+/**
+ * 读一次歌单详情，并把「上游没读到这个歌单」和「歌单确实是空的」分开。
+ *
+ * 上游这条是匿名 CGI：歌单不公开时它**照样回 `code: 0`**，只是 `cdlist[0]` 退化成一个空壳 ——
+ * 没有 `dissname`，songlist 为空数组。2026-09-11 用真实账号对一个 `dirShow: 2` 的自建歌单抓到的是
+ * `{ code: 0, disstid: '9777066643', dissname: undefined, songlist: [] }`：`disstid` 照样回声，
+ * 所以判据是 `dissname` 在不在，而不是 `disstid`，也不是 `cdlist` 或 songlist 的长度 —— 真的空歌单
+ * 会带着完整的 `dissname` 回来。两者混成同一个空结果，就是用户看到的那个没有报错的「暂无内容」。
+ */
+const loadRawPlaylistTracks = async (
+    id: MediaId,
+    collection?: ProviderCollection,
+): Promise<{ tracks: unknown[]; total?: number }> => {
+    const response = await requestQq<any>('song_list_detail', { disstid: String(id) });
+    const cdlist = response?.response?.cdlist;
+    const detail = Array.isArray(cdlist) ? cdlist[0] : undefined;
+    const dissname = String(detail?.dissname ?? '').trim();
+
+    if (!detail || typeof detail !== 'object' || !dissname) {
+        // 已知不公开时报 `not-public` 而不是 `invalid-response`：这不是协议坏了，是这条匿名

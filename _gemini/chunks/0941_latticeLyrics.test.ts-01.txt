@@ -1,0 +1,56 @@
+import { describe, expect, it } from 'vitest';
+import { motionValue } from 'framer-motion';
+import type { Line } from '../../../src/types';
+import { DEFAULT_THEME } from '../../../src/services/baseThemes';
+import { buildMonetDisplayTokens } from '../../../src/components/visualizer/monet/monetLyricsModel';
+import { resolveMonetFillWidth, resolveMonetGlow, MONET_SCROLL_SPRING } from '../../../src/components/visualizer/monet/monetLyricMotion';
+import { layoutLatticeLine, resolveLatticeLongLineOffset, resolveLatticeTypography, wrapLatticeTokens,
+    type MeasureText } from '../../../src/components/app/lattice/lyrics/latticeLyricLayout';
+import { createLatticeTimeline, stepLatticeSpring } from '../../../src/components/app/lattice/lyrics/latticeLyricTimeline';
+import type { LatticeLyricInput } from '../../../src/components/app/lattice/lyrics/types';
+
+// test/unit/lattice/latticeLyrics.test.ts
+const input = (patch: Partial<LatticeLyricInput> = {}): LatticeLyricInput => ({ songKey: 'song-a',
+    lines: [], currentLineIndex: -1, currentTime: motionValue(0), theme: DEFAULT_THEME,
+    keywordColoringEnabled: true, reducedMotion: false, fontsEpoch: 0, ...patch });
+const measure: MeasureText = (text, font) => {
+    const size = Number(font.match(/([\d.]+)px/)?.[1] ?? 20);
+    const factor = font.startsWith('900') ? 1.4 : 1;
+    return { width: [...text].length * size * 0.6 * factor, height: size * factor };
+};
+const line = (text: string, startTime = 0, endTime = 10): Line => ({ fullText: text, words: [], startTime, endTime });
+
+describe('Lattice card typography budget', () => {
+    it('uses the largest fitting size within 24–64 local pixels', () => {
+        expect(resolveLatticeTypography(input(), 900, 700, measure).fontPx).toBe(64);
+        expect(resolveLatticeTypography(input(), 700, 500, measure).fontPx).toBeGreaterThan(36);
+        expect(resolveLatticeTypography(input(), 40, 20, measure).fontPx).toBe(24);
+        const fitting = resolveLatticeTypography(input(), 360, 260, measure);
+        expect(fitting.fontPx).toBeGreaterThan(24);
+        expect(fitting.fontPx).toBeLessThan(64);
+        expect(fitting.translationPx).toBe(fitting.fontPx * 0.5);
+    });
+    it('ignores all global and Monet font scale fields and the active sentence', () => {
+        const base = input();
+        const extra = { ...base, lyricsFontScale: 8, subtitleFontScale: 0.1, monetTuning: { fontScale: 5 },
+            lines: [line('超长歌词'.repeat(100))], currentLineIndex: 0 };
+        expect(resolveLatticeTypography(extra, 450, 260, measure)).toEqual(resolveLatticeTypography(base, 450, 260, measure));
+    });
+    it('reserves translation space only when the effective toggle allows it', () => {
+        const shown = resolveLatticeTypography(input(), 450, 260, measure);
+        const hidden = resolveLatticeTypography(input({ hideTranslationSubtitle: true }), 450, 260, measure);
+        expect(shown.fontPx).toBeLessThan(hidden.fontPx);
+        expect(resolveLatticeTypography(input({ subtitleContentMode: 'none' }), 450, 260, measure).fontPx).toBe(hidden.fontPx);
+        expect(resolveLatticeTypography(input({ showSubtitleTranslation: false }), 450, 260, measure).fontPx).toBe(hidden.fontPx);
+    });
+    it('uses theme font families and weights for both measurement paths', () => {
+        const custom = input({ theme: { ...DEFAULT_THEME, fontFamily: 'CardFont', fontWeight: 900 },
+            subtitleTheme: { ...DEFAULT_THEME, fontFamily: 'SubFont', fontWeight: 400 } });
+        const result = resolveLatticeTypography(custom, 450, 260, measure);
+        expect(result.font).toContain('900'); expect(result.font).toContain('CardFont');
+        expect(result.translationFont).toContain('400'); expect(result.translationFont).toContain('SubFont');
+        expect(result.fontPx).toBeLessThan(resolveLatticeTypography(input(), 450, 260, measure).fontPx);
+    });
+});
+
+describe('Lattice wrapping and long-line following', () => {

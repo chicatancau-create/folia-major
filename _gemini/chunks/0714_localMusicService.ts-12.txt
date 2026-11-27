@@ -1,0 +1,105 @@
+                totalSongs: songs.length,
+                completedSongs: savedCount
+            });
+            console.log(`[LocalMusic][Import] Background metadata hydration saved ${savedCount}/${songs.length} songs for "${rootFolderName}".`);
+        })();
+        flushInFlight = currentFlush;
+        try {
+            await currentFlush;
+        } finally {
+            if (flushInFlight === currentFlush) {
+                flushInFlight = null;
+            }
+        }
+    };
+
+    const worker = async () => {
+        while (true) {
+            const currentIndex = nextIndex++;
+            if (currentIndex >= songs.length) {
+                return;
+            }
+
+            const hydratedSong = await hydrateSongMetadata(songs[currentIndex]);
+
+            pendingBatch.push(hydratedSong);
+
+            if (pendingBatch.length >= HYDRATION_BATCH_SIZE) {
+                await flushBatch();
+            }
+        }
+    };
+
+    try {
+        const workerCount = Math.min(IMPORT_CONCURRENCY, songs.length);
+        await Promise.all(Array.from({ length: workerCount }, () => worker()));
+        while (pendingBatch.length > 0) {
+            await flushBatch(true);
+        }
+        if (flushInFlight) {
+            await flushInFlight;
+        }
+        console.log(`[LocalMusic][Import] Background metadata hydration for "${rootFolderName}" finished in ${formatImportDuration(performance.now() - hydrationStartedAt)}.`);
+    } finally {
+        notifyLocalMusicScanProgress({
+            active: false,
+            folderName: rootFolderName,
+            totalSongs: songs.length,
+            completedSongs: savedCount
+        });
+    }
+}
+
+
+// Import folder using File System Access API (if supported)
+export async function importFolder(expectedRootName?: string): Promise<LocalSong[]> {
+    // Request access in the user gesture before waiting for other library writes.
+    try {
+        const dirHandle = await getImportDirectoryHandle(expectedRootName);
+        if (!dirHandle) return [];
+        return await runLocalFolderMutation(() => importFolderContents(dirHandle, expectedRootName));
+    } catch (error) {
+        if ((error as Error).name === 'AbortError') return [];
+        throw error;
+    }
+}
+
+async function importFolderContents(dirHandle: FileSystemDirectoryHandle, expectedRootName?: string): Promise<LocalSong[]> {
+    try {
+        const importStartedAt = performance.now();
+
+        let rootFolderName = expectedRootName || dirHandle.name;
+        let isRescanningExistingRoot = Boolean(expectedRootName);
+
+        // If the picked directory is already imported, rescan the existing root instead of duplicating it.
+        if (!expectedRootName) {
+            const existingRootName = await findImportedRootForHandle(dirHandle);
+            if (existingRootName) {
+                rootFolderName = existingRootName;
+                isRescanningExistingRoot = true;
+                console.log(`[LocalMusic][Import] Directory "${dirHandle.name}" already imported as "${rootFolderName}", rescanning existing root.`);
+            }
+        }
+
+        // If it's a new import (no expectedRootName), ensure the root folder name is unique
+        if (!expectedRootName && !isRescanningExistingRoot) {
+            const allSongs = await getLocalSongs();
+
+            // Collect existing root folder names (the part before the first '/')
+            const existingRootFolders = new Set(
+                allSongs
+                    .map(s => s.folderName)
+                    .filter(Boolean)
+                    .map(name => name!.split('/')[0])
+            );
+
+            let originalRootName = rootFolderName;
+            let counter = 1;
+            while (existingRootFolders.has(rootFolderName)) {
+                counter++;
+                rootFolderName = `${originalRootName} (${counter})`;
+            }
+        }
+
+        const traversalStartedAt = performance.now();
+        const allSongs = await getLocalSongs();

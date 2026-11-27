@@ -1,0 +1,85 @@
+            localStorage.getItem('local_track_sort_direction'),
+        ])).toEqual(['albumTrack', 'asc']);
+    });
+
+    test('local folder, album entity and Navidrome playlist load their own track sets', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await open(page, 'local-folder');
+        await waitForScope(page, 5);
+        expect([...await playFilteredIds(page)].sort()).toEqual([1, 2, 3, 4, 5].map(localKey).sort());
+
+        await back(page);
+        await open(page, 'local-album');
+        await waitForScope(page, 4);
+        expect([...await playFilteredIds(page)].sort()).toEqual([1, 2, 3, 4].map(localKey).sort());
+
+        await back(page);
+        await open(page, 'navi-playlist');
+        await waitForScope(page, 5);
+        expect(await requests(page, 'getPlaylist')).not.toEqual([]);
+    });
+
+    // P0.1 之前：集合身份不含 provider，两个 provider 下同 id 的歌单共用一个视图实例，
+    // 后打开的那个显示的是前一个的曲目。
+    test('two providers with the same playlist id never share tracks', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await open(page, 'collide-a');
+        await waitForScope(page, 5);
+        expect(await playFilteredIds(page)).toEqual(keysOf(PROBE_PROVIDER_A, 'ca', fixture['collide-a'].rawIndexes));
+
+        await open(page, 'collide-b');
+        await expect.poll(() => stack(page)).toEqual(['Same Id (B)']);
+        await expect.poll(() => requests(page, 'playlistTracks', 'probe-b:playlist:same')).not.toEqual([]);
+        await waitForScope(page, 5);
+        expect(await playFilteredIds(page)).toEqual(keysOf(PROBE_PROVIDER_B, 'cb', fixture['collide-b'].rawIndexes));
+    });
+});
+}
+
+/**
+ * 删一个条目：网格进编辑模式点卡片上的删除按钮，TUI 点一下那一行（移动焦点）再按 Delete，bravais 经列表面板聚焦它、
+ * 点聚焦卡右上角「⋯」里的「移出歌单」（每日推荐是「不喜欢」）。
+ * 都落到同一个变更控制器，所以下面的请求账、结果条数与 play-filtered 断言对三边相同。
+ */
+const removeEntry = async (page: Page, renderer: Renderer, itemKey: string, occurrence = 0) => {
+    if (renderer === 'bravais') {
+        const card = await focusBravaisEntry(page, itemKey, occurrence);
+        await card.locator('[data-bravais-action="more"]').click();
+        await card.locator('[data-bravais-action="remove-entry"]').click();
+        return;
+    }
+    if (renderer === 'grid') {
+        if (!(await surface(page))?.isEditMode) {
+            await expect.poll(async () => (await surface(page))?.availableActions.includes('toggle-edit-mode')).toBe(true);
+            expect(await runSurface(page, 'toggle-edit-mode')).toBe(true);
+            await expect.poll(async () => (await surface(page))?.isEditMode).toBe(true);
+        }
+        await page.locator(cardSelector(itemKey, occurrence)).locator('button.bg-red-500').click();
+        return;
+    }
+    const row = page.locator(`[data-library-entry="${itemKey}-${occurrence}"]`);
+    // 点行首（焦点标记那一列）：P4.4 起行中间的歌手 / 专辑名是链接，点中会打开嵌套页。
+    await row.click({ position: { x: 6, y: 10 } });
+    await expect(row).toHaveAttribute('aria-selected', 'true');
+    await pressOnGrid(page, 'Delete');
+};
+
+/** 同一个条目再提交一次（网格再点一次删除按钮，TUI 再按一次 Delete，bravais 再走一遍「⋯ → 移出」），不等结果。 */
+const removeAgain = async (page: Page, renderer: Renderer, itemKey: string, occurrence = 0) => {
+    if (renderer === 'bravais') {
+        await removeEntry(page, renderer, itemKey, occurrence);
+    } else if (renderer === 'grid') {
+        await page.locator(cardSelector(itemKey, occurrence)).locator('button.bg-red-500').click();
+    } else {
+        await pressOnGrid(page, 'Delete');
+    }
+};
+
+/** 订阅星标：网格在信息面板的封面上，TUI 在状态栏上，bravais 在缝里标题下面；title 是同一句。 */
+const showSubscribeButton = async (page: Page, renderer: Renderer) => {
+    if (renderer === 'grid' && !(await surface(page))?.isInfoPanelOpen) {
+        expect(await runSurface(page, 'toggle-info-panel')).toBe(true);
+    }
+};
+/** 当前 suite 里的那个星标（换 suite 时旧的那一层可能还在退场）。bravais 的画面在 stage 里，不在 surface 的锚点里。 */
+const subscribeButton = (page: Page, renderer: Renderer, title: 'Subscribe Playlist' | 'Unsubscribe Playlist') => (

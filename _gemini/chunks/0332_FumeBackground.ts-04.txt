@@ -1,0 +1,98 @@
+            depth: seeded(`${localSeed}:depth`),
+            audioBand: sparkBands[index % sparkBands.length],
+        };
+    });
+
+    const shapes = [...baseShapes, ...sparkShapes].sort((left, right) => left.depth - right.depth);
+
+    return {
+        width: worldWidth,
+        height: worldHeight,
+        shapes,
+    };
+};
+
+// A line shape's gradient depends only on its size, its opacity and the two theme colours, none
+// of which move between frames (rotation and position are applied to the context, not baked in).
+// Built per frame it was two gradients and a dozen colour conversions per shape.
+const lineGradients = new WeakMap<CanvasRenderingContext2D, Map<string, CanvasGradient>>();
+const LINE_GRADIENT_LIMIT = 256;
+
+export const drawFumeBackground = ({
+    context,
+    scene,
+    theme,
+    time = 0,
+    audioLevels,
+    parallax,
+    objectOpacityMultiplier = 1,
+}: {
+    context: CanvasRenderingContext2D;
+    scene: FumeBackgroundScene;
+    theme: Theme;
+    time?: number;
+    audioLevels?: FumeBackgroundAudioLevels;
+    parallax?: FumeBackgroundParallax;
+    objectOpacityMultiplier?: number;
+}) => {
+    const resolvedObjectOpacityMultiplier = clamp(objectOpacityMultiplier, 0, 2);
+    let gradients = lineGradients.get(context);
+    if (!gradients) {
+        gradients = new Map();
+        lineGradients.set(context, gradients);
+    }
+    const createLineGradient = (
+        shape: FumeBackgroundShape,
+        opacity: number,
+    ) => {
+        const key = `${shape.width}|${shape.height}|${opacity}|${theme.secondaryColor}|${theme.accentColor}`;
+        const cached = gradients.get(key);
+        if (cached) return cached;
+        const gradient = context.createLinearGradient(-shape.width * 0.55, -shape.height * 0.28, shape.width * 0.55, shape.height * 0.28);
+        gradient.addColorStop(0, colorWithAlpha(theme.secondaryColor, opacity * 0.18));
+        gradient.addColorStop(0.28, colorWithAlpha(mixColors(theme.secondaryColor, theme.accentColor, 0.24), opacity * 0.58));
+        gradient.addColorStop(0.54, colorWithAlpha(mixColors(theme.secondaryColor, theme.accentColor, 0.62), opacity * 0.92));
+        gradient.addColorStop(1, colorWithAlpha(theme.accentColor, opacity * 0.7));
+        return rememberBounded(gradients, key, gradient, LINE_GRADIENT_LIMIT);
+    };
+
+    const drawGradientGeometry = (
+        shape: FumeBackgroundShape,
+        opacity: number,
+    ) => {
+        const baseWidth = Math.max(shape.strokeWidth * 0.28, 0.14);
+        const topWidth = Math.max(shape.strokeWidth * 0.92, 0.78);
+
+        buildShapePath(context, shape);
+        context.strokeStyle = createLineGradient(shape, opacity * 0.56);
+        context.lineWidth = baseWidth;
+        context.shadowBlur = 0;
+        context.shadowColor = 'transparent';
+        context.stroke();
+
+        buildShapePath(context, shape);
+        context.strokeStyle = createLineGradient(shape, opacity);
+        context.lineWidth = topWidth;
+        context.shadowBlur = 0;
+        context.shadowColor = 'transparent';
+        context.stroke();
+    };
+
+    for (const shape of scene.shapes) {
+        const bandValue = shape.audioBand ? audioLevels?.[shape.audioBand] : undefined;
+        const audioScale = bandValue === undefined
+            ? 1
+            : mix(0.95, 1.45, clamp((bandValue - 10) / 190, 0, 1));
+        const audioOpacityBoost = bandValue === undefined
+            ? 1
+            : mix(0.85, 1.55, clamp((bandValue - 10) / 190, 0, 1));
+
+        context.save();
+        context.lineWidth = shape.strokeWidth;
+        const shapeColor = shape.color === 'accent' ? theme.accentColor : theme.secondaryColor;
+        const layerResponse = mix(0.58, 1.16, shape.depth);
+        const parallaxStrength = parallax?.strength ?? 1;
+        const parallaxOffsetX = parallax
+            ? (parallax.cameraX - parallax.originX) * (1 - layerResponse) * parallaxStrength
+            : 0;
+        const parallaxOffsetY = parallax

@@ -1,0 +1,117 @@
+  const completeStagePlayerRendererRequest = (pendingRequests, { requestId, ok, error, snapshot, result } = {}) => {
+    const normalizedRequestId = normalizeStageText(requestId);
+    if (!normalizedRequestId) {
+      return false;
+    }
+
+    const pendingRequest = pendingRequests.get(normalizedRequestId);
+    if (!pendingRequest) {
+      return false;
+    }
+
+    clearTimeout(pendingRequest.timer);
+    pendingRequests.delete(normalizedRequestId);
+
+    const previousSnapshot = stagePlayerSnapshot || getFallbackStagePlayerSnapshot();
+    if (snapshot) {
+      publishStagePlayerSnapshot(snapshot);
+    }
+    const nextSnapshot = stagePlayerSnapshot || getFallbackStagePlayerSnapshot();
+
+    if (ok) {
+      pendingRequest.resolve(withStagePlayerQueueDiffRevisions(result || { ok: true }, previousSnapshot, nextSnapshot));
+      return true;
+    }
+
+    pendingRequest.reject(new StageApiError(normalizeStageText(error) || 'Renderer rejected the Stage player request.', {
+      statusCode: 502,
+      code: 'STAGE_PLAYER_REQUEST_REJECTED',
+      details: {
+        requestId: normalizedRequestId,
+      },
+    }));
+    return true;
+  };
+
+  const requestStagePlayerControl = (payload) =>
+    requestStagePlayerRendererAction(
+      'stage-player-control-request',
+      pendingStagePlayerControlRequests,
+      'stage-player-control',
+      payload,
+      'STAGE_PLAYER_CONTROL_UNAVAILABLE',
+    );
+
+  const requestStagePlayerQueueOperation = (payload) =>
+    requestStagePlayerRendererAction(
+      'stage-player-queue-request',
+      pendingStagePlayerQueueRequests,
+      'stage-player-queue',
+      payload,
+      'STAGE_PLAYER_QUEUE_UNAVAILABLE',
+    );
+
+  const completeStagePlayerControlRequest = (result) =>
+    completeStagePlayerRendererRequest(pendingStagePlayerControlRequests, result);
+
+  const completeStagePlayerQueueRequest = (result) =>
+    completeStagePlayerRendererRequest(pendingStagePlayerQueueRequests, result);
+
+  const completeStageExternalPlayRequest = ({ requestId, ok, error, baseSnapshot, snapshot, result } = {}) => {
+    const normalizedRequestId = normalizeStageText(requestId);
+    if (!normalizedRequestId) {
+      return false;
+    }
+
+    const pendingRequest = pendingExternalPlayRequests.get(normalizedRequestId);
+    if (!pendingRequest) {
+      return false;
+    }
+
+    clearTimeout(pendingRequest.timer);
+    pendingExternalPlayRequests.delete(normalizedRequestId);
+
+    const previousSnapshot = baseSnapshot || stagePlayerSnapshot || getFallbackStagePlayerSnapshot();
+    if (snapshot) {
+      publishStagePlayerSnapshot(snapshot);
+    }
+    const nextSnapshot = stagePlayerSnapshot || getFallbackStagePlayerSnapshot();
+
+    if (ok) {
+      pendingRequest.resolve(withStagePlayerQueueDiffRevisions(result || { ok: true }, previousSnapshot, nextSnapshot));
+      return true;
+    }
+
+    pendingRequest.reject(new StageApiError(normalizeStageText(error) || 'Renderer rejected the Stage play request.', {
+      statusCode: 502,
+      code: 'STAGE_PLAY_REJECTED',
+      details: {
+        requestId: normalizedRequestId,
+      },
+    }));
+    return true;
+  };
+
+  const readStageJsonPayload = async (req, errorMessage, errorCode) => {
+    const requestBody = await readRequestBodyWithLimit(req, STAGE_JSON_BODY_LIMIT_BYTES);
+    try {
+      return JSON.parse(requestBody.toString('utf-8') || '{}');
+    } catch (error) {
+      throw new StageApiError(errorMessage, {
+        statusCode: 400,
+        code: errorCode,
+        details: {
+          reason: error instanceof Error ? error.message : String(error),
+        },
+      });
+    }
+  };
+
+  const handleStagePlayerSearchRequest = async (req, { deprecated = false } = {}) => {
+    const payload = await readStageJsonPayload(
+      req,
+      'Failed to parse Stage player search JSON payload.',
+      'INVALID_STAGE_PLAYER_SEARCH_JSON',
+    );
+    const query = normalizeStageText(payload.query);
+    const limit = Number.isFinite(payload.limit) ? Math.max(1, Math.min(50, Math.floor(payload.limit))) : 10;

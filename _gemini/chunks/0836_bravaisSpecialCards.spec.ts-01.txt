@@ -1,0 +1,57 @@
+import type { Page } from '@playwright/test';
+import { expect, test } from './fixtures';
+import { HOME_FM_COUNT, HOME_FM_PREFIX, onlinePlaybackKey, onlineSongId, PROBE_PROVIDER_A, PROBE_PROVIDER_B } from '../../dev/probes/libraryBehavior/fixtureRules';
+import { HOME_ALL_SONGS_ID, HOME_LOCAL_SONGS, homeLocalSongId } from '../../dev/probes/homeBehavior/homeFixtureRules';
+import { buildServiceStubModule, LOCAL_MUSIC_SERVICE_ROUTE } from '../../dev/probes/homeBehavior/serviceStubModule';
+import '../../dev/probes/homeBehavior/probeApi';
+
+// test/component/bravaisSpecialCards.spec.ts
+// bravais 首页的特殊集合（我喜欢的音乐、云盘、私人 FM、每日推荐、全部歌曲、本地「我喜欢」、Navidrome 随机 / 收藏）：
+// - 墙上那张卡左上角的类型标签换一身（is-special + data-bravais-special：强调色底、带小图标），普通卡片不变；
+// - 缝里中段底部的直达入口（fb11：竖排文字，显示种类的短名，并排成列；贴在账户入口 / 工具格上方）：只在那张集合此刻真有时出现（在线看当前页签的卡；provider 没有、未登录都不出现），
+//   点它与点墙上那张卡同一条打开路径——墙上（屏内）找得到那张卡就以它为起点磁贴，找不到（别的 section）就以缝为中心，
+//   不拿键盘焦点所在的那张不相干的磁贴当起点；私人 FM 直接播放；键盘可达（Tab 进缝、方向键、Enter）；
+// - 放不下时入口先于二级切换让位，挪进「⋯」菜单。
+// fixture：probe-a 的 public 在首页歌单列表上标成 isLiked（HOME_LIKED_PLAYLIST），只有 probe-a 有云盘；本地的「我喜欢」
+// 是曲库自带的；Navidrome 的随机 / 收藏是概览里的虚拟歌单。
+
+const stage = (page: Page) => page.locator('[data-library-stage="bravais"]');
+const seam = (page: Page) => page.locator('[data-bravais-seam]');
+const settled = (page: Page) => expect(stage(page)).not.toHaveAttribute('data-bravais-settling', /.*/, { timeout: 10_000 });
+const card = (page: Page, itemKey: string) => page.locator(`.bravais-tile[data-library-card="${itemKey}"]`).first();
+const stack = (page: Page) => page.evaluate(() => window.__homeProbe!.stack());
+const lastOpened = async (page: Page) => (await page.evaluate(() => window.__homeProbe!.opened())).at(-1);
+const calls = (page: Page, kind: string) => page.evaluate(callKind => window.__homeProbe!.calls().filter(call => call.kind === callKind), kind);
+const shortcutsGroup = (page: Page) => seam(page).locator('[data-bravais-home-jumps] [data-bravais-shortcuts]');
+const shortcut = (page: Page, special: string) => seam(page).locator(`[data-bravais-home-jumps] [data-bravais-shortcut="${special}"]`);
+const shortcutKinds = (page: Page) => seam(page).locator('[data-bravais-home-jumps] [data-bravais-shortcut]').evaluateAll(
+    elements => elements.map(element => [(element as HTMLElement).dataset.bravaisShortcut, element.getAttribute('aria-label'), element.getAttribute('title')]),
+);
+
+const mountBravais = async (mount: (id: string) => Promise<unknown>, page: Page) => {
+    await page.route(LOCAL_MUSIC_SERVICE_ROUTE, route => route.fulfill({ contentType: 'text/javascript', body: buildServiceStubModule() }));
+    await mount('homeBehavior');
+    await expect.poll(() => page.evaluate(() => window.__homeProbe?.ready() ?? false), { timeout: 30_000 }).toBe(true);
+    await page.evaluate(() => window.__homeProbe!.setSuite('bravais'));
+    await expect(stage(page)).toHaveAttribute('data-bravais-layer', 'home:playlist', { timeout: 15_000 });
+    await expect(page.locator('[data-library-card]').first()).toBeAttached();
+    await settled(page);
+};
+
+const showTab = async (page: Page, tab: string) => {
+    await seam(page).locator(`[data-bravais-tab="${tab}"]`).click();
+    await expect(stage(page)).toHaveAttribute('data-bravais-layer', `home:${tab}`);
+    await settled(page);
+};
+
+/** 焦点所在的缝里控件（动作名 / 页签 key）。 */
+const focusedAction = (page: Page) => page.evaluate(() => {
+    const active = document.activeElement as HTMLElement | null;
+    return active?.dataset.bravaisSeamAction ?? (active?.dataset.bravaisTab ? `tab:${active.dataset.bravaisTab}` : active?.tagName ?? null);
+});
+
+const section = (page: Page, name: string) => seam(page).locator('[data-bravais-home-body]').getByRole('tab', { name, exact: true });
+
+/** 墙上每个 slot 此刻显示的条目（虚拟化：只有 DOM 里的）。 */
+const wallContent = (page: Page) => page.evaluate(() => Object.fromEntries(
+    [...document.querySelectorAll<HTMLElement>('.bravais-tile')]

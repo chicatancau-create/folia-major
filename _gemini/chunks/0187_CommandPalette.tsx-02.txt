@@ -1,0 +1,78 @@
+    onActiveIndexChange,
+    onClose,
+    onCompositionEnd,
+    onCompositionStart,
+    onExecuteActive,
+    onExecuteMatch,
+    onExecutePinnedCommand,
+    onQueryChange,
+    onQueryCommit,
+}) => {
+    const { t, i18n } = useTranslation();
+    const inputRef = useRef<HTMLInputElement | null>(null);
+    const [idlePlaceholderIndex, setIdlePlaceholderIndex] = useState(() => Math.floor(Math.random() * IDLE_PLACEHOLDER_COUNT));
+    const [isShowingAllCommands, setIsShowingAllCommands] = useState(false);
+    const surface = activeCommand?.surface ?? null;
+    const surfaceArgs = useMemo<CommandSurfaceRenderArgs>(() => ({
+        context,
+        query,
+        setQuery: onQueryCommit,
+        matches,
+        activeIndex,
+        setActiveIndex: onActiveIndexChange,
+        isExecuting,
+        isDaylight,
+        theme,
+        executeMatch: onExecuteMatch,
+        executeCommand: onExecutePinnedCommand,
+        close: onClose,
+    }), [activeIndex, context, isDaylight, isExecuting, matches, onActiveIndexChange, onClose, onExecuteMatch, onExecutePinnedCommand, onQueryCommit, query, theme]);
+    const surfaceBody = surface ? resolveSurfaceComponent(surface) : null;
+
+    // Generic `--` completions for any command that declares flags. Built from the live query, not
+    // the debounced one: a completion list that lags the caret by 120ms feels broken.
+    const syntaxSuggestions = useMemo<SyntaxSuggestion[]>(() => {
+        if (!activeCommand?.syntax) {
+            return [];
+        }
+        // The filter's flags run the track grid's own buttons; the other filtering surfaces have
+        // none. Withheld here rather than in the strip, so the keyboard does not silently complete
+        // a flag that is not on screen.
+        if (activeCommand.id === FILTER_VIEW_COMMAND_ID && !isGridFilterSyntaxAvailable(context)) {
+            return [];
+        }
+        return buildFlagSuggestions(activeCommand.syntax, parseCommandQuery(activeCommand.syntax, query));
+    }, [activeCommand, context, query]);
+    const [syntaxIndex, setSyntaxIndex] = useState(0);
+    // The list changes as the draft is typed, so the highlight has to come back into range.
+    useEffect(() => {
+        setSyntaxIndex(index => (index < syntaxSuggestions.length ? index : 0));
+    }, [syntaxSuggestions]);
+
+    // Arrow keys only move activeIndex; the body is a fixed-height scroller, so the highlighted
+    // row has to be pulled back into view or it walks off the bottom edge.
+    const activeMatchRowRef = useRef<HTMLButtonElement | null>(null);
+    useEffect(() => {
+        activeMatchRowRef.current?.scrollIntoView({ block: 'nearest' });
+    }, [activeIndex]);
+
+    // What `--play` / `--add` would do, for the inline box that has no preview row to say so.
+    // Null whenever no flag is typed, which is also every command that is not the filter.
+    const inlineAction = useMemo(() => (
+        surface?.presentation === 'inline' ? resolveGridFilterAction(query, context) : null
+    ), [context, query, surface]);
+
+    const acceptSyntaxSuggestion = useCallback((suggestion: SyntaxSuggestion) => {
+        onQueryCommit(suggestion.replacement);
+        window.requestAnimationFrame(() => inputRef.current?.focus());
+    }, [onQueryCommit]);
+    // An inline surface draws itself where the control it replaces used to sit, so it needs a host
+    // element from the surface that registered. Without one there is nowhere to put it, and the
+    // overlay is the honest fallback rather than a box floating at a guessed offset.
+    const liveFilterAnchor = surface?.presentation === 'inline'
+        ? context.scope.filter?.getAnchor() ?? null
+        : null;
+    // Closing drops isOpen and the active command in one commit, so reading the live anchor alone
+    // would swap branches mid-close and the box would vanish instead of animating out. Remember the
+    // host until the palette has finished leaving it.
+    const lastFilterAnchorRef = useRef<HTMLElement | null>(null);

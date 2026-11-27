@@ -1,0 +1,52 @@
+            sessionSongRef.current = song;
+        };
+
+        // Switching the feature off must not bank the play that was in progress: the listener asked
+        // for nothing to be reported, and a settle here would report one last time.
+        if (!enabled) {
+            tracker.clear();
+            sessionSongRef.current = null;
+            return;
+        }
+
+        // The song changed under an open session, so the previous one is over. This is also the path
+        // an automix handover takes: the queue advances when the blend STARTS, and the outgoing
+        // deck's `ended` never reaches the listeners below.
+        if (tracker.getSongKey() !== (currentSong ? getPlaybackSongKey(currentSong) : null)) {
+            settle();
+            openSession(currentSong);
+        }
+
+        const audioElement = audioRef.current;
+        if (!audioElement) return;
+
+        const handleTimeUpdate = () => {
+            if (audioElement.paused || audioElement.ended) return;
+            if (tracker.handleProgress(audioElement.currentTime || 0).restarted) {
+                // Loop-one, or a replay by hand: bank the first listen before counting the second.
+                const song = sessionSongRef.current;
+                settle();
+                openSession(song);
+            }
+        };
+
+        const handleEnded = () => settle();
+
+        // No `pagehide` settle. `sendPlaybackReport` reaches the network through an async hop
+        // (`getApiBase`) and a plain `fetch`, neither of which survives an unloading page or a
+        // destroyed renderer - it would clear the session, lose the listen to a bfcache restore, and
+        // still send nothing. The track playing when the app closes goes unreported, which is the
+        // safe direction, and saying so beats a listener that promises what it cannot do.
+        audioElement.addEventListener('timeupdate', handleTimeUpdate);
+        audioElement.addEventListener('ended', handleEnded);
+
+        return () => {
+            audioElement.removeEventListener('timeupdate', handleTimeUpdate);
+            audioElement.removeEventListener('ended', handleEnded);
+        };
+        // `activeDeck` is here because `audioRef` names a different element after an automix swap and
+        // these listeners are bound to the element itself. That swap happens at ARM time, before the
+        // outgoing track really ends, so its last few seconds go uncounted - an under-report of the
+        // blend's length, which is the safe direction for a feature that writes to a real account.
+    }, [audioRef, activeDeck, currentSong, enabled]);
+};

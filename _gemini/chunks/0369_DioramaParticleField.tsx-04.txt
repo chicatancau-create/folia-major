@@ -1,0 +1,61 @@
+        // applied here: it used to multiply the bands before onset detection, where it scaled the signal
+        // and the reference it was compared against by the same factor - so it barely reached the ripples,
+        // and past a point made them WORSE by saturating the bands. Detection stays loudness-invariant and
+        // the slider applies once, at the output, as `gain` below.
+        const bassTarget = Math.min(1, audioBands.bass.get() / 255);
+        const midTarget = Math.min(1, (audioBands.lowMid.get() * 0.5 + audioBands.mid.get() * 0.5) / 255);
+        const trebleTarget = Math.min(1, audioBands.treble.get() / 255);
+        const trackers = trackersRef.current;
+        const bass = stepDioramaBandTracker(trackers[0], bassTarget, delta);
+        const mid = stepDioramaBandTracker(trackers[1], midTarget, delta);
+        const treble = stepDioramaBandTracker(trackers[2], trebleTarget, delta);
+        const bands: DioramaBandSignal[] = [bass, mid, treble];
+        const response = resolveDioramaParticleAudioResponse(bass, mid);
+        // The one place the slider lands. 0 disables the audio response entirely; 1 is the designed feel;
+        // the top of the range genuinely overdrives it, because it scales the DISPLACEMENT rather than a
+        // detection threshold that was already saturated.
+        const gain = Math.max(0, audioLevel);
+
+        // Flow time advances with playback (not wall-clock), so a pause freezes drift and a seek/loop
+        // jumps rather than smears. Bass accelerates the flow - the music drives the world.
+        const playbackTime = Math.max(0, currentTime.get());
+        const previousPlaybackTime = previousPlaybackTimeRef.current;
+        const playbackDelta = previousPlaybackTime == null ? 0 : playbackTime - previousPlaybackTime;
+        const playbackDiscontinuity = previousPlaybackTime == null
+            || playbackDelta < -0.05
+            || playbackDelta > 0.5;
+        if (playbackDiscontinuity) {
+            flowTimeRef.current = playbackTime * 0.28;
+            // Ripples carry a birth time on this clock, so a seek/loop would otherwise leave sources
+            // "born in the future" (or aged by hours) and freeze the surface.
+            ripplesRef.current = createRipplePool();
+        } else if (playbackDelta > 0) {
+            flowTimeRef.current += playbackDelta * response.flowSpeed;
+        }
+        previousPlaybackTimeRef.current = playbackTime;
+
+        // AUDIO -> GEOMETRY, the only crossing point: a hit crossing its band's trigger spawns ONE ripple
+        // of that band's scale, then the shader owns the motion. Nothing downstream reads a band value per
+        // frame, which is why the surface cannot twitch or jump. The trigger is a rising edge with
+        // hysteresis, so one hit is one ripple - not a new source every frame the band happens to be loud.
+        const pool = ripplesRef.current;
+        const isCorridor = mode === 'corridor';
+        const readHeadAlong = readHeadLine * CORRIDOR_UNITS_PER_LINE;
+        if (gain > 0.001) {
+            bands.forEach((signal, index) => {
+                if (!signal.onset) return;
+                spawnRipple(pool, index, signal.transient, flowTimeRef.current, isCorridor, readHeadAlong);
+            });
+        }
+
+        // The corridor keeps only a trace of the whole-body pulse (see DIORAMA_CORRIDOR_PULSE_SHARE): its
+        // motion is the ripple field's, and a uniform scale here pumps the whole tunnel wall around the
+        // camera. The clouds keep it in full - a cluster breathing on the beat is the point there.
+        const elasticPulse = stepDioramaParticleElasticResponse(
+            elasticStateRef.current,
+            resolveDioramaPulseTarget(response.clusterPulse, gain, isCorridor),
+            delta,
+        );
+        frameState.gl.getDrawingBufferSize(drawingBufferSizeRef.current);
+        const colorAmount = 1 - Math.exp(-1.2 * delta);
+

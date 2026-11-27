@@ -1,0 +1,92 @@
+// src/components/visualizer/sonnet/sonnetShotFlowLayouts.ts
+// Flow-based placement passes for the non-poster shot kinds. Each variant keeps
+// its own composition identity (ribbon, cross, orbit, badge...), but all of them
+// share the poster-blocks principles: exact measured boxes, gaps in the
+// clamp(baseFontSize * 0.35, 16, 40) range, a scan order that equals the timeline
+// order, and uniform global-scale retries instead of per-word shrink loops.
+
+export interface SonnetFlowLayoutBox {
+    index: number;
+    isHero: boolean;
+    isSemiHero: boolean;
+    displayText: string;
+    fontScale: number;
+    measuredWidth: number;
+    measuredHeight: number;
+    vertical: boolean;
+    layoutDirection: 'horizontal' | 'vertical';
+    rotation: number;
+    x: number;
+    y: number;
+    enterX: number;
+    enterY: number;
+}
+
+export interface SonnetFlowLayoutContext<T extends SonnetFlowLayoutBox> {
+    boxes: T[];
+    heroIndex: number;
+    width: number;
+    height: number;
+    flowGap: number;
+    stackGap: number;
+}
+
+const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
+
+// Word-to-word gap (flowGap) and line/column gap (stackGap) shared by all branches.
+export const resolveSonnetFlowGaps = (baseFontSize: number) => {
+    const flowGap = clamp(baseFontSize * 0.35, 16, 40);
+    return { flowGap, stackGap: Math.max(24, flowGap * 1.35) };
+};
+
+// Runs a placement pass at shrinking global scales until every measured box sits
+// inside the stage safe area. All roles shrink together, so the hero > semi-hero >
+// support hierarchy and the "supports never upscale" rule survive every retry.
+export const placeWithGlobalFit = <T extends SonnetFlowLayoutBox>(
+    ctx: SonnetFlowLayoutContext<T>,
+    place: (globalScale: number) => void,
+) => {
+    const snapshot = ctx.boxes.map(box => ({
+        fontScale: box.fontScale,
+        measuredWidth: box.measuredWidth,
+        measuredHeight: box.measuredHeight,
+    }));
+    const safeHalfW = ctx.width * 0.48;
+    const safeHalfH = ctx.height * 0.46;
+    for (const globalScale of [1, 0.92, 0.84, 0.76, 0.68, 0.6, 0.52]) {
+        ctx.boxes.forEach((box, index) => {
+            box.fontScale = snapshot[index].fontScale * globalScale;
+            box.measuredWidth = snapshot[index].measuredWidth * globalScale;
+            box.measuredHeight = snapshot[index].measuredHeight * globalScale;
+        });
+        place(globalScale);
+        const fits = ctx.boxes.every(box => (
+            Math.abs(box.x) + box.measuredWidth / 2 <= safeHalfW + 0.5
+            && Math.abs(box.y) + box.measuredHeight / 2 <= safeHalfH + 0.5
+        ));
+        if (fits) return;
+    }
+};
+
+// Quiet tableau: one calm stack, earlier words above the hero and later words
+// below it, so the column reads top-to-bottom in exact timeline order. When a
+// run outgrows the safe height it wraps into side columns instead of shrinking:
+// earlier words continue in columns marching right, later words in columns
+// marching left — columns always read right-to-left in timeline order.
+export const layoutQuietTableau = <T extends SonnetFlowLayoutBox>(
+    ctx: SonnetFlowLayoutContext<T>,
+    variant: number,
+) => {
+    const { boxes, heroIndex, height, stackGap } = ctx;
+    const heroBox = boxes[heroIndex];
+    const horizontalCard = variant === 2 || variant === 3;
+    boxes.forEach(box => { box.layoutDirection = horizontalCard ? 'horizontal' : 'vertical'; });
+    const safeHalfH = height * 0.46;
+    placeWithGlobalFit(ctx, () => {
+        heroBox.x = 0;
+        heroBox.y = horizontalCard ? 0 : -height * 0.1;
+        const stagger = variant === 3 ? 70 : 0;
+        const columnStep = Math.max(...boxes.map(box => box.measuredWidth)) + stackGap + stagger;
+        const xFor = (box: T, index: number) => {
+            if (variant === 1) return heroBox.x - heroBox.measuredWidth / 2 + box.measuredWidth / 2;
+            if (variant === 3) return heroBox.x + ((index % 2 === 0) ? 1 : -1) * 35;

@@ -1,0 +1,94 @@
+import type { SongResult } from '../../../types';
+import type { LibraryArtistAlbum, LibraryArtistAlbumSync, LibraryArtistLoadError, LibraryArtistSnapshot } from '../../core/contracts/artist';
+import { ARTIST_ALBUM_PAGE_SIZE, artistAlbumCoverUrl } from '../../core/model/artistModel';
+import { artistAlbumEntryKey, artistSongEntryKey } from '../../core/model/artistSurface';
+import type { BravaisItem } from './bravaisLayer';
+import { formatDuration, formatEntryBadge, type TrackDescription } from './bravaisProjection';
+import { formatCollectionBadge, resolveCollectionTrackCount } from './bravaisTileForm';
+import type { BravaisSeamStatus, BravaisSeamSync } from './bravaisSeamModels';
+
+// src/library/suites/bravais/bravaisArtistModel.ts
+// 歌手页的纯投影（设计稿 §10.4 / §10.6）：热门歌曲与专辑混排成一面墙的条目（热门歌曲在前、专辑在后——无限拼贴里
+// 起点磁贴是第 1 首热门歌曲，有限拼贴里热门歌曲的 rank 离缝最近）；专辑后台分页期间无限拼贴的循环周期（新页只翻
+// 原本空着的 slot）；缝底的状态行（加载、错误、空、过滤无结果分开）与元数据行的专辑分页进度 / 续页。
+// 条目 key 用 core 的歌手页条目键（song:<播放键> / album:<id>），与网格、TUI 写进浏览会话的焦点同一套。
+
+/** 混排条目：热门歌曲（全部，不受过滤影响）在前，专辑（按过滤之后的）在后。 */
+export const projectArtistItems = ({
+    topSongs,
+    albums,
+    describeTrack,
+    unknownArtist,
+    albumLabel,
+    trackCountLabel,
+}: {
+    topSongs: readonly SongResult[];
+    albums: readonly LibraryArtistAlbum[];
+    describeTrack: (track: SongResult) => TrackDescription;
+    unknownArtist: string;
+    /** 专辑磁贴的徽标（「专辑」）。 */
+    albumLabel: string;
+    /** 专辑的「N 首」（进可访问名；设计稿 §7.7，标签上另写「专辑 · N」）；曲目数未知时没有。 */
+    trackCountLabel: (count: number) => string;
+}): BravaisItem[] => {
+    const items: BravaisItem[] = [];
+    const seen = new Set<string>();
+    // 同一个播放键出现两次（上游的热门歌曲偶有重复）：后一份带序号，层内 key 唯一；会话焦点认第一份。
+    const uniqueKey = (key: string) => {
+        let candidate = key;
+        for (let copy = 1; seen.has(candidate); copy += 1) candidate = `${key}#${copy}`;
+        seen.add(candidate);
+        return candidate;
+    };
+    topSongs.forEach((song, index) => {
+        const description = describeTrack(song);
+        items.push({
+            key: uniqueKey(artistSongEntryKey(song)),
+            kind: 'track',
+            title: song.name,
+            subtitle: description.artists.join(', ') || description.album || unknownArtist,
+            coverUrl: description.coverUrl,
+            badge: formatEntryBadge(index, topSongs.length),
+            playbackKey: description.playbackKey,
+            album: description.album || undefined,
+            artists: description.artists,
+            durationLabel: formatDuration(description.durationMs),
+            unavailable: description.unavailable || undefined,
+        });
+    });
+    albums.forEach(album => {
+        const year = albumYear(album);
+        const count = resolveCollectionTrackCount('stack', album.trackCount);
+        const item: BravaisItem = {
+            key: uniqueKey(artistAlbumEntryKey(album)),
+            kind: 'album',
+            title: String(album.name ?? ''),
+            subtitle: year,
+            coverUrl: artistAlbumCoverUrl(album),
+            badge: formatCollectionBadge(albumLabel, count),
+        };
+        if (count !== undefined) item.trackCountLabel = trackCountLabel(count);
+        items.push(item);
+    });
+    return items;
+};
+
+const albumYear = (album: LibraryArtistAlbum) => {
+    const publishedAt = album.publishedAt;
+    if (typeof publishedAt !== 'number' || !Number.isFinite(publishedAt) || publishedAt <= 0) return '';
+    return String(new Date(publishedAt).getFullYear());
+};
+
+const isAlbumSyncPending = (sync: LibraryArtistAlbumSync) => sync.state !== 'none';
+
+/** 上游总数不可信（没有、比已到的还少）时，按页大小翻倍分档估一个周期：同一档里每来一页只翻新 slot。 */
+const estimateAlbumPeriod = (loaded: number) => {
+    let period = ARTIST_ALBUM_PAGE_SIZE;
+    while (period < loaded + ARTIST_ALBUM_PAGE_SIZE) period *= 2;
+    return period;
+};
+
+/**
+ * 专辑后台分页期间无限拼贴的循环周期（与集合的补页周期同一个思路，见 bravaisCollectionStatus.resolveWallPeriodCount）：
+ * 分页进行中或中断时按「热门歌曲数 + 专辑总数」算周期——已到的条目位置不变、还没到的位置是墙面，新页只让这些 slot
+ * 翻牌。专辑总数优先用详情里的 albumCount；没有（或比已到的还少）时按页大小翻倍分档估，跨档时整面对齐一次。

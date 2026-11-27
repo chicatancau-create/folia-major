@@ -1,0 +1,75 @@
+<!-- docs/library-suites.md：音乐库浏览的 headless core 与 UI suite 之间的关系，以及一套 UI 可以 / 建议实现的 core 能力。 -->
+
+# 音乐库：core 与 UI suite
+
+这份文档讲清楚两件事：
+
+1. 音乐库浏览（首页、集合详情、歌手页）与在线账户（扫码登录、选平台、切换确认、登出）的代码怎么分成「core」和「UI suite」，它们之间怎么配合；
+2. 想写一套新的 UI 时，core 提供了哪些能力、哪些建议实现、哪些可以不做。
+
+代码都在 `src/library/` 下。目前有三套 suite：
+
+- `grid`：默认 suite，也是**回退 suite**——未知 id、某套 suite 缺某个 surface 时都由它渲染。
+- `bravais`：library v2 的正式新 UI（「一面墙 + 一道缝」），实现全部四个 surface，开发阶段是没做过选择的用户的**初始选择**。
+- `tui`：开发验证 suite，默认关闭，需显式启用。
+
+选哪套、初始选择与回退见「选哪套：设置项、初始选择与回退」。
+
+## 一句话
+
+**core 负责「数据和规则」，suite 负责「长什么样、怎么操作」。** core 说「这个歌单现在能删歌、能订阅」；suite 决定「删歌是点卡片上的红色按钮，还是按 Delete 键」。同一份数据、同一套规则，可以有任意多套 UI。
+
+## 四个角色
+
+```mermaid
+flowchart LR
+    Shell[应用外壳<br/>Home / App] --> Host[宿主 library/app<br/>创建资源、控制器、端口]
+    Host --> Registry[registry.ts<br/>按 surface 选 suite]
+    Registry --> Grid[suites/grid]
+    Registry --> Bravais[suites/bravais]
+    Registry --> Tui[suites/tui]
+    Grid --> Core[core<br/>契约 · 规则 · 资源 · 状态 · hooks]
+    Bravais --> Core
+    Tui --> Core
+    Bravais --> Wall[components/wall<br/>共享 wall 引擎]
+    Host --> Core
+    Core --> Svc[既有服务<br/>Omni · 本地曲库 · Navidrome · 播放器]
+```
+
+| 角色 | 位置 | 做什么 | 不做什么 |
+| --- | --- | --- | --- |
+| core | `src/library/core/` | 定义能力；加载、缓存、分页；判定「此刻能不能做」；执行删歌、订阅等动作；保存筛选词、选中项、焦点；持有在线账户的扫码登录、待确认切换与登出流程 | 不知道任何 UI 长什么样，不 import 任何 suite 或组件 |
+| suite | `src/library/suites/<id>/` | 把 core 的数据画出来，把按键 / 点击映射成 core 的动作；声明自己实现了哪些能力 | 不自己请求数据，不直接调 Omni / Navidrome / 本地曲库服务，不读账户 store，不 import 别的 suite |
+| 宿主 | `src/library/app/` | 为当前打开的页面创建资源和控制器，接好播放、编辑等端口，挂载共用的对话框，通过 registry 渲染当前 suite（以及它的常驻舞台）；创建在线账户 controller（`useLibraryAccountController.ts`），接好切换清理端口（`createLibraryAccountPort.ts`），在首页外壳里按 suite 渲染账户界面（`LibraryAccountHost.tsx`） | 不画具体界面 |
+| registry | `src/library/registry.ts` | 自动发现 `suites/*/entry.ts`；给定「哪个页面 + 用户选了哪套 suite」，返回该渲染的组件和它声明的动作；给出生效 suite 的 stage | — |
+
+suite 可以 import `src/components/`（共享组件，例如 bravais 用的 wall 引擎 `src/components/wall/`）、`src/hooks/`、`src/stores/` 里的 app 级 store（播放、动效设置等），但不碰 `core/services`、不读账户与网易后端 store（见「账户」与「规则」两节）。
+
+core 内部再分五层，依赖只能从上往下：
+
+| 层 | 目录 | 内容 |
+| --- | --- | --- |
+| contracts | `core/contracts/` | 只有类型：能力清单、各页面的 props、资源快照、端口接口 |
+| model | `core/model/` | 纯函数：筛选、条目身份、批量范围、能力判定、账户规则（选平台、可登出、登录文案）、导航栈规则 |
+| services | `core/services/` | 资源（加载、分页、缓存、作废晚到结果）、动作控制器、账户 controller 与扫码登录会话 |
+| state | `core/state/` | zustand store：浏览会话、目录会话、隐藏项、当前 suite、外观动作注册 |
+| bindings | `core/bindings/` | React hooks：订阅资源、读写会话、拿到动作、注册外观动作 |
+
+这些依赖规则由 `test/unit/library/layerBoundaries.test.ts` 和 `dev/mcp/ts-code-map/codemap.mjs` 检查，违反会直接报错。
+
+## 环境与依赖注入
+
+契约、纯计算和资源 / 动作 controller 不依赖 React、组件、DOM 几何、CSS 或 framer-motion；React 生命周期与订阅在 `core/bindings/`，Zustand 状态在 `core/state/`。`core/contracts/suite.ts` 是宿主与视图之间的结构化装配协议：`Theme`、`isDaylight` 等展示输入不参与资源或 controller 的业务规则，组件类型也没有引入 React。
+
+默认装配复用 Folia 现有环境服务。需要在其他运行环境中复用 controller 时，应注入对应依赖，而不是从 suite 直接访问这些服务；当前整个 `src/library/` 没有独立 npm 包、跨框架或服务端运行承诺。
+
+| 默认装配入口 | 环境依赖 |
+| --- | --- |
+| `core/services/createCollectionResource.ts` | Omni、应用缓存 / IndexedDB、当前 Navidrome 账号与服务器作用域；本地集合接收宿主已解析的曲目 |
+| `core/services/navidromeCollectionTracks.ts` | Navidrome 配置存储、Subsonic 请求、现有播放队列转换 |
+| `core/services/collectionMutationDeps.ts` | Omni 变更、应用数据库的缓存失效 |
+| `core/services/artistResourceDeps.ts` | Omni / Navidrome、本地封面与队列转换、翻译与等待端口 |
+| `core/services/onlineHomeFeedDeps.ts` / `onlineHomeProvider.ts` | 当前 provider、账户与 feed、封面 metadata |
+| `core/services/navidromeHomeLibraryDeps.ts` / `localDirectoryTreesDeps.ts` | 当前 Navidrome 配置与概览、本地导入根快照 |
+| `app/createLibrary*Port.ts` / `useLibraryHomeResources.ts` | 播放与导航 store、导入导出、对话框、状态提示、收藏专辑刷新事件 |
+| `core/services/providerAccountDeps.ts` | Omni 的扫码 auth（建码、轮询、取消、TTL、登录方式、诊断）与 provider 注册表、`useOnlineProviderAccountStore`（provider 列表与当前平台）、`useNeteaseApiStatusStore`（网易本地后端状态与重启）、window 定时器、`__APP_VERSION__` / `navigator` |

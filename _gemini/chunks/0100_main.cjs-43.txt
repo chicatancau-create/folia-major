@@ -1,0 +1,121 @@
+function stopMainWindowClickThroughUnlockHoverMonitor() {
+  if (!mainWindowClickThroughUnlockHoverTimer) {
+    return;
+  }
+
+  clearInterval(mainWindowClickThroughUnlockHoverTimer);
+  mainWindowClickThroughUnlockHoverTimer = null;
+}
+
+function applyMainWindowMouseIgnoreState() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return false;
+  }
+
+  mainWindow.setIgnoreMouseEvents(
+    mainWindowClickThroughEnabled && !mainWindowClickThroughUnlockHover,
+    { forward: true }
+  );
+  publishMainWindowClickThroughState();
+  return true;
+}
+
+function setMainWindowClickThroughEnabled(enabled) {
+  // Refuse to enable on wallpaper modes: X11/Windows sink the window below the desktop-icon
+  // layer, where real clicks never reach it; the live macOS session forces the window
+  // mouse-transparent at the full-screen presentation layer, where an unlock hotspot would eat
+  // the desktop clicks the session forwards through its tap. The state stays off.
+  if (Boolean(enabled) && (isX11WallpaperMode() || isWindowsWallpaperMode() || isMacWallpaperActive)) {
+    return mainWindowClickThroughEnabled;
+  }
+
+  mainWindowClickThroughEnabled = Boolean(enabled);
+  if (!mainWindowClickThroughEnabled) {
+    mainWindowClickThroughUnlockHover = false;
+    stopMainWindowClickThroughUnlockHoverMonitor();
+  }
+
+  applyMainWindowMouseIgnoreState();
+  if (mainWindowClickThroughEnabled) {
+    startMainWindowClickThroughUnlockHoverMonitor();
+  }
+  refreshTrayMenu();
+  patchRemoteControlSnapshot({
+    mainWindowClickThroughEnabled,
+  });
+  return mainWindowClickThroughEnabled;
+}
+
+function setMainWindowClickThroughUnlockHover(active) {
+  const nextActive = Boolean(active) && mainWindowClickThroughEnabled;
+  if (mainWindowClickThroughUnlockHover === nextActive) {
+    return mainWindowClickThroughUnlockHover;
+  }
+
+  mainWindowClickThroughUnlockHover = nextActive;
+  applyMainWindowMouseIgnoreState();
+  return mainWindowClickThroughUnlockHover;
+}
+
+function sendRemoteControlSnapshot(snapshot) {
+  if (!remoteControlWindow || remoteControlWindow.isDestroyed()) {
+    return false;
+  }
+
+  remoteControlWindow.webContents.send('remote-control-snapshot', snapshot);
+  return true;
+}
+
+// Wallpaper mode (Wayland): windowtolayer turns the first window it sees into the layer
+// surface and passes every later one through to xdg-shell as an ordinary window. The main
+// window claims that slot at startup, but a hidden window has no surface at all, so show it
+// again before building a secondary window — otherwise the secondary window would become the
+// wallpaper. No-op outside a wrapped session.
+function ensureWallpaperLayerHeldByMainWindow() {
+  if (!isWallpaperWrapped() || !mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+  if (!mainWindow.isVisible()) {
+    mainWindow.show();
+  }
+}
+
+function createRemoteControlWindow() {
+  if (remoteControlWindow && !remoteControlWindow.isDestroyed()) {
+    remoteControlWindow.setTitle(REMOTE_CONTROL_WINDOW_TITLE);
+    applyRemoteControlAlwaysOnTop(remoteControlWindow);
+    applyRemoteControlSkipTaskbar(remoteControlWindow);
+    applyRemoteControlWindowPresentation(remoteControlWindow);
+    remoteControlWindow.show();
+    remoteControlWindow.focus();
+    broadcastPlaybackSyncBridgeStatus();
+    refreshTrayMenu();
+    return remoteControlWindow;
+  }
+
+  ensureWallpaperLayerHeldByMainWindow();
+
+  const win = new BrowserWindow({
+    modal: false,
+    width: 450,
+    height: 230,
+    minWidth: 450,
+    minHeight: 230,
+    maxWidth: 450,
+    maxHeight: 230,
+    frame: false,
+    transparent: true,
+    hasShadow: false,
+    backgroundColor: '#00000000',
+    title: REMOTE_CONTROL_WINDOW_TITLE,
+    name: 'folia-remote',
+    autoHideMenuBar: true,
+    resizable: false,
+    minimizable: true,
+    maximizable: false,
+    alwaysOnTop: remoteControlAlwaysOnTop,
+    skipTaskbar: remoteControlSkipTaskbarEnabled,
+    icon: APP_ICON_PATH,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      nodeIntegration: false,

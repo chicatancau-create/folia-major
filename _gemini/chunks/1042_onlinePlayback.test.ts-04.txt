@@ -1,0 +1,90 @@
+            const sleep = vi.fn(async (_ms: number) => { });
+
+            await loadOnlineSongAudioSource(song, 'high', null, { retry: { isCurrent: () => true, sleep } });
+
+            expect(sourceMock).toHaveBeenCalledTimes(1);
+            expect(sleep).not.toHaveBeenCalled();
+        });
+
+        it('does not retry without retry options', async () => {
+            sourceMock.mockRejectedValue(networkError());
+
+            await loadOnlineSongAudioSource(song, 'high', null);
+
+            expect(sourceMock).toHaveBeenCalledTimes(1);
+        });
+    });
+
+    it('answers from the cooldown without asking the provider again after a stated Retry-After', async () => {
+        sourceMock.mockRejectedValueOnce(new OnlineProviderError('network', 'Too many', 'kugou', undefined, 429, 25_000));
+        await loadOnlineSongAudioSource(song, 'high', null);
+
+        const second = await loadOnlineSongAudioSource(song, 'high', null);
+
+        expect(sourceMock).toHaveBeenCalledTimes(1);
+        expect(second).toMatchObject({ kind: 'failed', failure: { reason: 'rate-limited', stage: 'cooldown', providerId: 'kugou' } });
+        if (second.kind === 'failed') {
+            expect(second.failure.retryAfterMs).toBeGreaterThan(0);
+            expect(second.failure.retryAfterMs).toBeLessThanOrEqual(25_000);
+        }
+    });
+
+    describe('media cache', () => {
+        it('falls back to the provider when reading the cache throws', async () => {
+            cachedAudioMock.mockRejectedValueOnce(new Error('IndexedDB is gone'));
+            sourceMock.mockResolvedValueOnce(okSource);
+
+            await expect(loadOnlineSongAudioSource(song, 'high', null)).resolves.toMatchObject({ kind: 'ok', audioSrc: okSource.url });
+            expect(sourceMock).toHaveBeenCalledTimes(1);
+        });
+
+        it('uses the cached blob by default', async () => {
+            cachedAudioMock.mockResolvedValueOnce(new Blob([new Uint8Array([1])]));
+
+            await expect(loadOnlineSongAudioSource(song, 'high', null)).resolves.toMatchObject({ kind: 'ok', audioSrc: 'blob:test', blobUrl: 'blob:test' });
+            expect(sourceMock).not.toHaveBeenCalled();
+        });
+
+        it('skips the cached blob when asked to bypass it', async () => {
+            cachedAudioMock.mockResolvedValue(new Blob([new Uint8Array([1])]));
+            sourceMock.mockResolvedValueOnce(okSource);
+
+            await expect(loadOnlineSongAudioSource(song, 'high', null, { bypassMediaCache: true })).resolves.toMatchObject({ kind: 'ok', audioSrc: okSource.url });
+            expect(cachedAudioMock).not.toHaveBeenCalled();
+        });
+
+        it('skips the cached blob of a song whose cache is distrusted', async () => {
+            cachedAudioMock.mockResolvedValue(new Blob([new Uint8Array([1])]));
+            sourceMock.mockResolvedValueOnce(okSource);
+            distrustCachedSongAudio(song);
+
+            await expect(loadOnlineSongAudioSource(song, 'high', null)).resolves.toMatchObject({ kind: 'ok', audioSrc: okSource.url });
+            expect(cachedAudioMock).not.toHaveBeenCalled();
+        });
+    });
+});
+
+describe('online QQ lyric candidate plumbing', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        songCacheMock.mockResolvedValue(null);
+        loadLyricsStateMock.mockResolvedValue(null);
+    });
+
+    it('passes the already-loaded QQ song and lyrics to auto-match as its provider candidate', async () => {
+        const qqSong: SongResult = {
+            ...song,
+            id: 201,
+            qqMid: 'qq-mid',
+            sourceRef: { kind: 'online', providerId: 'qq', mediaId: 'qq-mid' },
+        };
+        const lyrics = {
+            lines: [{ startTime: 0, endTime: 1, fullText: 'line', words: [] }],
+            isWordByWord: true,
+        };
+        lyricsMock.mockResolvedValue({
+            lyrics,
+            mainText: '[00:00.00]line',
+            wordByWordText: '[0,1000](0,1000,0)line',
+            translationText: null,
+            isPureMusic: false,

@@ -1,0 +1,72 @@
+        // its own position against the other track's, which both mis-draws the bar and hands
+        // `checkTransitionPoint` a wrong number to plan the NEXT blend from; the cover has to be put
+        // back through `cachedCoverUrl` because the resolver prefers it over the song's own metadata.
+        if (frozen) {
+            setDuration(frozen.duration);
+            setLyrics(frozen.lyrics);
+            setCachedCoverUrl(frozen.coverUrl);
+        }
+        // The advance pointed this at the incoming track; playSong normally moves it, but this path
+        // does not run playSong. Left stale, every callback gated on "is this still the current song"
+        // (recovery, scrobble, the deck-playing handler) would answer for a track that isn't playing.
+        currentSongRef.current = getPlaybackSongKey(exitingSong);
+        playbackGenerationRef.current += 1;
+        // One line per cancel, because everything this path does is invisible by design - it is the
+        // absence of a song change. Without it a report of "I pressed something and it went wrong"
+        // has nothing in the log to sit next to, which is exactly how the wrong-duration bug above
+        // stayed hidden.
+        console.log(
+            `[Automix] blend cancelled by a ${resume ? 'seek' : 'pause'} while ${wasArmed ? 'armed' : 'fading'},`
+            + ` staying on "${exitingSong.name}" (${(frozen?.duration ?? 0).toFixed(1)}s long)`,
+        );
+        return tailElement;
+    };
+    /**
+     * A seek that lands during an automix blend, or false when there is no blend to cancel.
+     *
+     * Held in a ref - declared up by the transport controller, and reused by the Electron bridge for
+     * the remote's own seek - refreshed every render, so `seekMainAudio` itself can stay a stable
+     * callback (it is threaded through the memoised overlay model) while this closure always sees
+     * the live song, queue-mode and blend state.
+     */
+    seekDuringTransitionRef.current = (time: number) => {
+        const tailElement = cancelBlendToDisplayedTrack(true);
+        if (!tailElement) return false;
+        const seekTarget = Math.max(0, time);
+        tailElement.currentTime = seekTarget;
+        currentTime.set(seekTarget);
+        return true;
+    };
+    /**
+     * A pause that lands during an automix blend, or false when there is no blend to cancel.
+     *
+     * Pressing pause is a statement about the track on screen, and mid-blend that track is on the
+     * deck no control points at. Pausing the active deck instead stopped the ARRIVING track - silent
+     * anyway for the whole lead - and left the outgoing one playing with its blend still scheduled,
+     * so the listener pressed pause and then watched it hand over to the next song. Cancel onto the
+     * track they meant and stop that deck; both end up silent, because the cancel's own settle
+     * pauses the deck being discarded.
+     *
+     * Held in a ref for the same reason as the seek above: the transport controller that calls it is
+     * wired far above the point where automix exists to write it.
+     */
+    pauseDuringTransitionRef.current = () => {
+        const tailElement = cancelBlendToDisplayedTrack(false);
+        if (!tailElement) return false;
+        tailElement.pause();
+        return true;
+    };
+    const seekMainAudio = useCallback((time: number) => {
+        // A seek is a statement that playback should go on, same as it is on a paused track. If a
+        // pause is still fading out, take it back (the audio never stopped) so the pending pause
+        // cannot land after the seek.
+        const resumedFromFade = playbackFade.cancelPendingPause();
+        if (resumedFromFade) {
+            setPlayerState(PlayerState.PLAYING);
+        }
+        if (seekDuringTransitionRef.current(time)) {
+            return;
+        }
+        if (audioRef.current) {
+            audioRef.current.currentTime = time;
+            if (audioRef.current.paused) {

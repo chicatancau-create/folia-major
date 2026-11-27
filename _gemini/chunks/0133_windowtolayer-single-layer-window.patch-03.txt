@@ -1,0 +1,88 @@
++ * maximum supported version, so a compositor providing an older xdg-shell must not receive
++ * requests the client made at a version it does not implement. */
++fn passthrough_wm_base(state: &WindowToLayer, version: u32) -> Option<UpstreamID> {
++    let upstream_id = state.upstream_xdg_wm_base?;
++    if state.objs.up_to_down.get(&upstream_id)?.version < version {
++        return None;
++    }
++    Some(upstream_id)
++}
++
++/** True iff this downstream xdg_toplevel is the one backed by a layer surface; every other
++ * toplevel has a real xdg_toplevel upstream and is forwarded unchanged. */
++fn is_layer_toplevel(state: &WindowToLayer, alt_id: Option<UpstreamID>) -> bool {
++    let Some(upstream_id) = alt_id else {
++        return false;
++    };
++    let Some(obj) = state.objs.up_to_down.get(&upstream_id) else {
++        return false;
++    };
++    obj.intf.uid == ZWLR_LAYER_SURFACE_V1.uid
++}
++
++/** True iff this downstream object is an xdg_toplevel forwarded to the compositor's own
++ * xdg-shell, and thus has an upstream object of the same interface. */
++fn is_passthrough_toplevel(state: &WindowToLayer, downstream_id: DownstreamID) -> bool {
++    let Some(upstream_id) = state.objs.down_to_up.get(&downstream_id).and_then(|obj| obj.alt) else {
++        return false;
++    };
++    state
++        .objs
++        .up_to_down
++        .get(&upstream_id)
++        .is_some_and(|obj| obj.intf.uid == XDG_TOPLEVEL.uid)
++}
++
+ fn process_request_w2l(
+     state: &mut WindowToLayer,
+     msg: &[u8],
+@@ -778,9 +964,25 @@ fn process_request_w2l(
+             ZxdgDecorationManagerV1ReqIDs::Destroy => { /* todo */ }
+             ZxdgDecorationManagerV1ReqIDs::GetToplevelDecoration => {
+                 /* create a downstream only toplevel object, and link it to the xdg-surface */
+-                let (new_decoration_id, _xdg_toplevel_id) =
++                let (new_decoration_id, xdg_toplevel_id) =
+                     parse_zxdg_decoration_manager_v1_req_get_toplevel_decoration(msg)?;
+ 
++                /* A passed-through window has a real xdg_toplevel, so let it negotiate
++                 * decorations with the compositor as it normally would. */
++                if is_passthrough_toplevel(state, xdg_toplevel_id) {
++                    return forward_request(
++                        state,
++                        msg,
++                        meth,
++                        object_id,
++                        alt_id.unwrap(),
++                        version,
++                        fds,
++                        dst,
++                        reverse_dst,
++                    );
++                }
++
+                 // TODO: associate the decoration with the surface
+ 
+                 /* this object has _no_ corresponding object on the other side */
+@@ -792,8 +994,8 @@ fn process_request_w2l(
+             }
+         }
+         Ok(Done)
+-    } else if intf.uid == ZXDG_TOPLEVEL_DECORATION_V1.uid {
+-        /* Ignore all */
++    } else if intf.uid == ZXDG_TOPLEVEL_DECORATION_V1.uid && alt_id.is_none() {
++        /* Ignore all (decorations of the layer surface, which has none) */
+         Ok(Done)
+     } else if intf.uid == WL_SEAT.uid && state.dummy_seat {
+         match parse_wl_seat_req_ids(opcode).unwrap() {
+@@ -875,9 +1077,31 @@ fn process_request_w2l(
+                     .insert(new_xdg_surface_id, wl_surface_id);
+                 Ok(Done)
+             }
+-            XdgWmBaseReqIDs::CreatePositioner => Err(WaylandError::Other(
+-                "unimplemented: xdg_wm_base::create_positioner".to_string(),
+-            )),
++            XdgWmBaseReqIDs::CreatePositioner => {
++                /* Positioners are only useful for popups, which can only be forwarded for the
++                 * windows that this program passes through to xdg-shell. */
++                let Some(wm_base_id) = passthrough_wm_base(state, version) else {
++                    return Err(WaylandError::Other(

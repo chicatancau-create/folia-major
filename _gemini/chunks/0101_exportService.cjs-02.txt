@@ -1,0 +1,88 @@
+        // Clamp the render *duration* (not the absolute end timestamp) to the
+        // limit, so late segments of long tracks (mixes/podcasts) stay exportable.
+        const endSec = Math.min(requestedEndSec, startSec + EXPORT_LIMITS.maxDurationSec);
+        if (endSec <= startSec) {
+            errors.push('export-invalid-duration');
+        }
+        if (!['win32', 'linux', 'darwin'].includes(process.platform)) {
+            errors.push('export-unsupported-platform');
+        }
+        // Only Windows preserves the alpha channel on capturePage. Other
+        // platforms keep rendering but the alpha channel may come out black.
+        const alphaGuaranteed = process.platform === 'win32';
+        // 'transparent' (default) renders lyrics-only on a fully transparent
+        // window; 'theme' renders an opaque window filled with the song theme's
+        // background color, which is usable on every platform.
+        const backgroundMode = spec.background === 'theme' ? 'theme' : 'none';
+        const transparent = backgroundMode === 'none';
+
+        return {
+            ok: errors.length === 0,
+            errors,
+            spec: {
+                width, height, fps, startSec, endSec,
+                lyricData,
+                visualizerMode: typeof state.visualizerMode === 'string' ? state.visualizerMode : 'classic',
+                visualizerTunings: state.visualizerTunings && typeof state.visualizerTunings === 'object' ? state.visualizerTunings : null,
+                theme: state.theme && typeof state.theme === 'object' ? state.theme : null,
+                songMeta: state.songMeta && typeof state.songMeta === 'object' ? state.songMeta : {},
+                foliumParams: state.foliumParams && typeof state.foliumParams === 'object' ? state.foliumParams : {},
+                alphaGuaranteed,
+                backgroundMode,
+                transparent,
+                codec: spec.codec === 'prores' ? 'prores' : 'vp9',
+            },
+        };
+    };
+
+    const buildDefaultOutputPath = (songMeta, codec) => {
+        const titlePart = sanitizeFileName(songMeta && (songMeta.title || songMeta.name));
+        const artistPart = sanitizeFileName(songMeta && (songMeta.artist || songMeta.artists?.[0]?.name));
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const base = artistPart ? `${artistPart} - ${titlePart}` : titlePart;
+        const extension = codec === 'prores' ? '.mov' : '.webm';
+        return path.join(getExportDirectory(), `${base} - ${stamp}${extension}`);
+    };
+
+    const waitForPageReady = async (win, timeoutMs = 15000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+            try {
+                const ready = await win.webContents.executeJavaScript('Boolean(window.__foliaModExport)');
+                if (ready) {
+                    return true;
+                }
+            } catch {
+                // Page may still be booting; keep polling until the deadline.
+            }
+            await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        return false;
+    };
+
+    const getModExportPageUrl = () => {
+        if (isElectronDevRuntime()) {
+            return new URL('http://localhost:3000/mod-export.html').toString();
+        }
+        return path.join(__dirname, '../../dist/mod-export.html');
+    };
+
+    /*
+     * Mod client descriptors for the export page, never allowed to break an
+     * export: a failure here just means a mod mode falls back to a builtin one.
+     */
+    const safeModClients = () => {
+        try {
+            const descriptors = typeof getModClients === 'function' ? getModClients() : [];
+            return Array.isArray(descriptors) ? descriptors : [];
+        } catch {
+            return [];
+        }
+    };
+
+    const renderFrame = (win, tSec) => win.webContents.executeJavaScript(
+        `window.__foliaModExport.renderFrame(${tSec})`,
+        true
+    );
+
+    /*

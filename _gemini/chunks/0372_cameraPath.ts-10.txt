@@ -1,0 +1,92 @@
+    scale: number;
+    stretchY: number;
+    upright: boolean;
+    colorSlot?: 0 | 1;
+}
+
+const getSpecClearanceRadius = (spec: FormationSpec): number => {
+    const familyRadius = spec.kind === 'box'
+        ? 0.5
+        : spec.kind === 'sphere'
+            ? 0.74
+            : spec.kind === 'cone'
+                ? 0.68
+                : 0.9;
+    return spec.scale * Math.max(familyRadius, spec.stretchY * 0.55);
+};
+
+// Push apart any two pieces closer than their visual footprints, then re-clamp depth behind the text
+// plane. The old scale-only radius underestimated torus/ribbon silhouettes and created nested highlights.
+const separateSpecs = (specs: FormationSpec[]): void => {
+    for (let iter = 0; iter < 6; iter += 1) {
+        for (let a = 0; a < specs.length; a += 1) {
+            for (let b = a + 1; b < specs.length; b += 1) {
+                const A = specs[a];
+                const B = specs[b];
+                const minDist = (getSpecClearanceRadius(A) + getSpecClearanceRadius(B)) * 1.3;
+                let dr = B.r - A.r;
+                let du = B.u - A.u;
+                let dd = B.d - A.d;
+                let dist = Math.hypot(dr, du, dd);
+                if (dist >= minDist) continue;
+                if (dist < 0.001) {
+                    dr = 1;
+                    du = 0.5;
+                    dd = 0.25;
+                    dist = Math.hypot(dr, du, dd);
+                }
+                const push = (minDist - dist) / 2 / dist;
+                A.r -= dr * push;
+                A.u -= du * push;
+                A.d -= dd * push;
+                B.r += dr * push;
+                B.u += du * push;
+                B.d += dd * push;
+            }
+        }
+    }
+    specs.forEach((s) => {
+        s.d = Math.max(s.d, 1);
+    });
+};
+
+// Keep a lateral clearance belt around the text row: any piece sitting at text height is pushed out
+// past the longest line's half-width, so even a full-width line never visually collides with a pillar.
+// Sized for the worst case: frame-fraction fit x the max per-line staging scale (~1.28) ~= 4.5 half
+// width, plus margin - long lyrics stay readable instead of poking into gate pillars/colonnades.
+const TEXT_CLEAR_LATERAL = 5.2;
+const TEXT_CLEAR_VERTICAL = 1.4;
+const enforceTextClearance = (specs: FormationSpec[]): void => {
+    specs.forEach((s, i) => {
+        const radius = getSpecClearanceRadius(s) * DIORAMA_PARTICLE_AUDIO_SCALE_MAX;
+        if (
+            Math.abs(s.u) - radius < TEXT_CLEAR_VERTICAL
+            && Math.abs(s.r) - radius < TEXT_CLEAR_LATERAL
+        ) {
+            const side = s.r === 0 ? (i % 2 === 0 ? 1 : -1) : Math.sign(s.r);
+            s.r = side * (TEXT_CLEAR_LATERAL + radius + 0.35);
+        }
+    });
+};
+
+// Keep the complete cloud footprint outside the camera/lyric rail, not only its anchor point.
+const enforceRailClearance = (specs: FormationSpec[]): void => {
+    specs.forEach((s, i) => {
+        const radius = getSpecClearanceRadius(s) * DIORAMA_PARTICLE_AUDIO_SCALE_MAX;
+        const minimum = 2.8 + radius;
+        const distance = Math.hypot(s.r, s.u);
+        if (distance >= minimum) return;
+        const fallbackAngle = (i % 2 === 0 ? 1 : -1) * Math.PI * 0.16;
+        const directionR = distance > 0.001 ? s.r / distance : Math.cos(fallbackAngle);
+        const directionU = distance > 0.001 ? s.u / distance : Math.sin(fallbackAngle);
+        s.r = directionR * minimum;
+        s.u = directionU * minimum;
+    });
+};
+
+/**
+ * Grow a procedural geometric formation for a line, shaped to match its camera move so the geometry and
+ * the shot perform together: a RING for an orbit to sweep around, GATE pillars for a push-in to fly
+ * between, a COLONNADE for a track to streak past, an ARCH for a crane to rise under, a HELIX for a
+ * spiral to coil past, a hanging CANOPY for a pendulum to swing beneath, a RAIL for a flyby to skim, a
+ * TOTEM for a swell, a revealed CLUSTER for a pull-back, a sparse scatter for a hold. Each formation

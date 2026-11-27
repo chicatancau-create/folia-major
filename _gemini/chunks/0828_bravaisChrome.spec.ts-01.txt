@@ -1,0 +1,63 @@
+import type { Page } from '@playwright/test';
+import { expect, test } from './fixtures';
+import type { ProbeCallKind } from '../../dev/probes/libraryBehavior/probeLog';
+import { buildServiceStubModule, LOCAL_MUSIC_SERVICE_ROUTE } from '../../dev/probes/homeBehavior/serviceStubModule';
+import '../../dev/probes/homeBehavior/probeApi';
+
+// test/component/bravaisChrome.spec.ts
+// 实测反馈 1 的组件用例（homeBehavior 探针 + setSuite('bravais')）：
+// - Lattice 的墙面外观设置（灯光、叠色）作用到 bravais 根节点，三档透光下熄灯不涂黑窗；
+// - 右下角共享工具按钮（components/wall/WallToolsButton）：点按打开面板、滑动打开命令面板、Esc 只收面板；面板分三组——
+//   顶部一排纯图标快捷格（定位、队列洗牌、生成主题、队列、前往 Lattice、前往播放页：墙面工具宿主 wallToolsHost——探针里是
+//   只记账的 probeWallToolsHost——与 onOpenLattice）、音量滑条（应用的音量 store）、墙面外观（透光、叠色、灯）；
+// - 左上角隐藏式返回（WallBackButton concealed）：热区 / 键盘聚焦出现；首页根层有歌时回到播放页、没有歌时不画，
+//   集合层上与缝里的 ‹ 同一个返回（先关面板再退层）；
+// - 聚焦卡：立即播放是纯图标按钮，「已在队列」悬停 / 聚焦时显示「插入队列」。
+// 探针左下角的 DEV 浮层可能盖住磁贴，点磁贴用 article 的 click（磁贴都在屏幕中部）。
+
+const stage = (page: Page) => page.locator('[data-library-stage="bravais"]');
+const settled = (page: Page) => expect(stage(page)).not.toHaveAttribute('data-bravais-settling', /.*/, { timeout: 10_000 });
+const calls = (page: Page, kind: ProbeCallKind) => (
+    page.evaluate(callKind => window.__homeProbe!.calls().filter(call => call.kind === callKind), kind)
+);
+const stack = (page: Page) => page.evaluate(() => window.__homeProbe!.stack());
+const tools = (page: Page) => page.getByRole('button', { name: 'Wall tools', exact: true });
+const panel = (page: Page) => page.getByRole('menu', { name: 'Wall tools', exact: true });
+const quick = (page: Page, id: string) => panel(page).locator(`[data-wall-tools-quick="${id}"]`);
+const volumeSlider = (page: Page) => panel(page).getByRole('slider', { name: 'Volume', exact: true });
+const audio = (page: Page) => page.evaluate(() => window.__homeProbe!.volume());
+const back = (page: Page) => page.locator('[data-library-stage="bravais"] .lattice-back');
+const opacityOf = (page: Page, selector: string) => page.locator(selector).first().evaluate(node => Number(getComputedStyle(node).opacity));
+
+/** 在 fixtures 的种子脚本之后再写几项存储（store 在模块 import 时读，必须在页面脚本之前落地）。 */
+const seedStorage = (page: Page, entries: [string, string][]) => page.addInitScript(pairs => {
+    for (const [key, value] of pairs) localStorage.setItem(key, value);
+}, entries);
+
+const mountBravais = async (mount: (id: string) => Promise<unknown>, page: Page) => {
+    await page.route(LOCAL_MUSIC_SERVICE_ROUTE, route => route.fulfill({ contentType: 'text/javascript', body: buildServiceStubModule() }));
+    await mount('homeBehavior');
+    await expect.poll(() => page.evaluate(() => window.__homeProbe?.ready() ?? false), { timeout: 30_000 }).toBe(true);
+    await page.evaluate(() => window.__homeProbe!.setSuite('bravais'));
+    await expect(stage(page)).toHaveAttribute('data-bravais-layer', 'home:playlist', { timeout: 15_000 });
+    await expect(page.locator('[data-library-card]').first()).toBeAttached();
+    await settled(page);
+};
+
+/** 一张此刻完整在视口中部、没被缝盖住的磁贴（slot key）。 */
+const middleTile = (page: Page, attribute: 'data-library-card' | 'data-library-entry') => page.evaluate(name => {
+    const seamRect = document.querySelector('[data-bravais-seam]')?.getBoundingClientRect();
+    const fits = (rect: DOMRect) => rect.left > 200 && rect.top > 120
+        && rect.right < window.innerWidth - 200 && rect.bottom < window.innerHeight - 200
+        && (!seamRect || seamRect.width < 1 || rect.right < seamRect.left - 4 || rect.left > seamRect.right + 4);
+    const tile = [...document.querySelectorAll<HTMLElement>(`.bravais-tile[${name}]`)]
+        .find(element => fits(element.getBoundingClientRect()));
+    return tile?.dataset.bravaisSlot ?? null;
+}, attribute);
+
+const tile = (page: Page, slotKey: string) => page.locator(`[data-bravais-slot="${slotKey}"]`);
+
+/** 点开一张首页卡片，等集合层接管墙面、翻牌放完。 */
+const openCard = async (page: Page) => {
+    const slot = await middleTile(page, 'data-library-card');
+    expect(slot).not.toBeNull();

@@ -1,0 +1,76 @@
+            // off to each other directly, which is what makes a paragraph read as one take.
+            const transitionFrame = paragraphTransitionFrame;
+            scene.shots.forEach((shot, shotIndex) => {
+                // The outgoing shot stays on screen through its hand-off window, so two
+                // compositions overlap exactly while one is pushing the other out.
+                const isShotActive = shotIndex === activeShotIndex;
+                const isHandingOff = shotIndex < activeShotIndex
+                    && resolveTemperaShotExit(shot, time) < 1;
+                setPixiDisplayTreeVisibility(shot.container, isShotActive || isHandingOff);
+                if (!shot.container.visible) return;
+                updateTemperaShot(shot, time, width, height, this.options.tuning, this.options.theme);
+            });
+            scene.activeShotIndex = activeShotIndex;
+
+            const isFinalScene = index === this.options.program.paragraphs.length - 1;
+            const lyricAlpha = isFinalScene && hasCredits ? creditsFrame.lyricAlpha : 1;
+            scene.container.alpha = transitionFrame.alpha * lyricAlpha;
+            scene.container.pivot.set(width / 2, height / 2);
+            scene.container.position.set(
+                width / 2 + transitionFrame.x * width,
+                height / 2 + transitionFrame.y * height,
+            );
+            scene.container.scale.set(transitionFrame.scale);
+            scene.container.rotation = transitionFrame.rotation;
+            // Attached only while it blurs: a parked filter on this container would take
+            // over the lyric inversion's backdrop copy (`temperaSceneFilters.ts`).
+            setTemperaTransitionBlur(scene, transitionFrame.blur);
+            if (transitionFrame.wipe > 0.001 && transitionFrame.wipe < 1.999) {
+                this.overlay.drawWipe(
+                    transitionFrame.wipe,
+                    transitionFrame.wipeAngle,
+                    width,
+                    height,
+                    scene.palette.tone3,
+                );
+                wipeDrawn = true;
+            }
+        });
+
+        if (!wipeDrawn) this.overlay.drawWipe(0, 0, width, height, '#000000');
+        this.creditsLayer.applyFrame(creditsFrame, hasCredits, time, finalParagraph?.endTime, width, height);
+    };
+
+    renderOnce() {
+        if (this.destroyed || !this.app.canvas.isConnected) return;
+        this.renderFrame();
+        if (this.destroyed) return;
+        this.app.renderer.render(this.app.stage);
+    }
+
+    /**
+     * Hands the renderer a new track without rebuilding it. The argument is exactly the one that
+     * `setTuning` makes for tuning changes: a rebuild re-initialises WebGL, re-decodes every
+     * placed image and re-measures every line, and it does it with the canvas out of the DOM, so
+     * the frame goes empty for the whole async build. Here only the scene layer changes, under
+     * the block wipe that already exists for paragraph cuts.
+     *
+     * Resolves when the block has swept back off.
+     */
+    swapSong(next: TemperaSongContext, signal?: AbortSignal): Promise<void> {
+        if (this.destroyed) return Promise.resolve();
+        // Straight through when there is nothing to protect - no scene sized yet, an outgoing
+        // program with no paragraphs, a swap already running, an abort, or a paused renderer
+        // whose ticker is stopped and would never reach the second frame. A hitch none of these
+        // can show is not worth a frame of latency. And a swap that is not a track change never
+        // gets one either - see TemperaSongContext.seed.
+        if (
+            next.seed === this.options.songSeed
+            || this.songSwap.active
+            || this.lastWidth === 0
+            || this.options.program.paragraphs.length === 0
+            || this.options.paused
+            || signal?.aborted
+        ) {
+            this.commitSongContext(next);
+            if (this.options.paused) this.renderOnce();

@@ -1,0 +1,78 @@
+        expect(lyricShots[0].endTime).toBeCloseTo(lyricShots[1].startTime, 6);
+    });
+
+    it('never draws decor from the glyphs its own shot is showing', () => {
+        // Whole-line mode makes single-line paragraphs cover their whole line, so the decor pool
+        // has to reach into the rest of the song instead of echoing the words on screen.
+        const alphabets = ['aaaa bbbb', 'cccc dddd', 'eeee ffff', 'gggg hhhh'];
+        const lines = alphabets.map((text, index) => line(text, index * 8, index * 8 + 3, [
+            { text: text.split(' ')[0], startTime: index * 8, endTime: index * 8 + 1.4 },
+            { text: text.split(' ')[1], startTime: index * 8 + 1.6, endTime: index * 8 + 3 },
+        ]));
+        const program = compileTemperaProgram(lines, 'decor-pool', { wholeLineLyrics: true });
+        const lyricShots = program.paragraphs.flatMap(paragraph => paragraph.shots.filter(shot => !shot.isBridge));
+
+        expect(lyricShots).toHaveLength(lines.length);
+        expect(lyricShots.some(shot => shot.decor.fragments.length > 0)).toBe(true);
+        lyricShots.forEach((shot, index) => {
+            const own = new Set(Array.from(alphabets[index].replace(/\s/g, '')));
+            shot.decor.fragments.forEach(fragment => {
+                expect(own.has(fragment.char), `${alphabets[index]} -> ${fragment.char}`).toBe(false);
+            });
+            if (shot.decor.watermark) {
+                expect(own.has(shot.decor.watermark.text[0])).toBe(false);
+            }
+        });
+    });
+
+    it('drops decor rather than echoing the only line in the song', () => {
+        const program = compileTemperaProgram([line('alone', 0, 2)], 'decor-pool-empty', { wholeLineLyrics: true });
+        const lyricShots = program.paragraphs.flatMap(paragraph => paragraph.shots.filter(shot => !shot.isBridge));
+
+        expect(lyricShots.length).toBeGreaterThan(0);
+        lyricShots.forEach(shot => {
+            expect(shot.decor.fragments).toEqual([]);
+            expect(shot.decor.watermark).toBeNull();
+        });
+    });
+
+    it('assigns valid, non-repeating transitions between paragraphs only', () => {
+        const lines = [
+            line('alpha', 0, 2),
+            line('beta', 2.2, 4),
+            line('gamma', 8, 10),
+            line('delta', 10.2, 12),
+            line('omega', 16, 18),
+        ];
+        const program = compileTemperaProgram(lines, 'transitions');
+        expect(program.paragraphs.length).toBeGreaterThanOrEqual(3);
+
+        const transitions = program.paragraphs.map(paragraph => paragraph.transitionOut);
+        expect(transitions.at(-1)).toBeNull();
+        const kinds = transitions.filter(Boolean).map(transition => transition!.kind);
+        kinds.forEach(kind => expect(TEMPERA_TRANSITION_KINDS).toContain(kind));
+        for (let index = 1; index < kinds.length; index += 1) {
+            expect(kinds[index]).not.toBe(kinds[index - 1]);
+        }
+        transitions.filter(Boolean).forEach(transition => {
+            expect(transition!.endTime).toBeGreaterThan(transition!.startTime);
+        });
+    });
+
+    it('routes breath paragraphs to quiet compositions and a chorus away from them', () => {
+        // A trailing normal paragraph keeps the short opener from being classified as outro.
+        const breath = compileTemperaProgram([
+            line('嗯', 0, 2),
+            line('后面还有一整段歌词继续唱下去', 10, 14),
+        ], 'breath');
+        expect(breath.paragraphs[0].kind).toBe('breath');
+        expect(TEMPERA_SHOT_PROFILES[breath.paragraphs[0].shots[0].kind].mood).toBe('quiet');
+
+        const chorus = compileTemperaProgram([
+            line('副歌来了', 0, 2, undefined, { isChorus: true }),
+            line('一起唱吧', 2.2, 4, undefined, { isChorus: true }),
+        ], 'chorus');
+        expect(chorus.paragraphs[0].kind).toBe('chorus');
+        expect(TEMPERA_SHOT_PROFILES[chorus.paragraphs[0].shots[0].kind].mood).not.toBe('quiet');
+    });
+

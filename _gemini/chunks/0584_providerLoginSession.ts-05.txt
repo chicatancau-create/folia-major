@@ -1,0 +1,101 @@
+        }, ttlMs);
+    };
+
+    // ─── 第 2 步：要码 ─────────────────────────────────────────────────
+
+    /** 发出要码请求并登记为在途；同步抛错由调用方按 start-error 处理，此时没有在途请求，不必登记。 */
+    const requestQr = (round: RoundState): Promise<{ key: string; imageUrl: string }> => {
+        const request = Promise.resolve(auth.createQrLogin(round.providerId, round.methodId));
+        const settledRequest = request.then(() => undefined, () => undefined);
+        pendingCreate = settledRequest;
+        void settledRequest.then(() => {
+            if (pendingCreate === settledRequest) pendingCreate = null;
+        });
+        return request;
+    };
+
+    // ─── 一轮扫码 ─────────────────────────────────────────────────────
+
+    const run = async (round: RoundState): Promise<void> => {
+        note('start', { methodId: round.methodId });
+        // 第 1 步：能力判定。
+        if (!auth.getProviderCapabilities(round.providerId).auth) {
+            update({ phase: 'error' });
+            return;
+        }
+
+        let qr: { key: string; imageUrl: string };
+        try {
+            if (pendingCreate) {
+                await pendingCreate;
+                // 等的时候又被更新的 start（或 stop）取代：这一轮不再要码，交给更新的那一轮。
+                if (!isCurrent(round)) return;
+            }
+            qr = await requestQr(round);
+        } catch (error) {
+            if (!isCurrent(round)) return;
+            note('start:error', describeLoginError(error), 'warn');
+            fail(round, 'error', qrLoginErrorReasonOf(error) ?? 'start-error', retryAfterMsOf(error));
+            return;
+        }
+        if (!isCurrent(round)) {
+            // 这一轮已被更新的 start（或 stop）取代（例如连点刷新）：把刚拿到的会话还回去，
+            // 否则它会一直占着后端直到 TTL 到期。
+            releaseSession({ providerId: round.providerId, key: qr.key });
+            return;
+        }
+
+        activeSession = { providerId: round.providerId, key: qr.key };
+        update({ qrImageUrl: qr.imageUrl, phase: 'waiting' });
+        lastLoggedPhase = 'waiting';
+        note('ready');
+        armTtl(round);
+        scheduleNextPoll(round, qr.key);
+    };
+
+    const start = (providerId: OnlineProviderId, methodId?: string): ProviderLoginStartTicket => {
+        if (disposed) return { sessionId: snapshot.sessionId, settled: Promise.resolve() };
+        stop();
+        cooldownTimer = clearTimer(cooldownTimer);
+        const sessionId = generation;
+        timeline = [];
+        meta = { providerId, methodId: methodId ?? null, startedAt: clock.now() };
+        lastLoggedPhase = 'loading';
+        pendingSelfCheck = null;
+        update({
+            sessionId,
+            providerId,
+            methodId: methodId ?? null,
+            phase: 'loading',
+            qrImageUrl: '',
+            failure: null,
+            retryCooldownSeconds: null,
+            selfCheck: null,
+        });
+        const round: RoundState = { sessionId, providerId, methodId, scanned: false, polls: 0, transientFailures: 0 };
+        return { sessionId, settled: run(round) };
+    };
+
+    // 等还在跑的自检（属于当前会话的那个），最多等 SELF_CHECK_REPORT_WAIT_MS。
+    const waitForSelfCheck = async (): Promise<void> => {
+        const pending = pendingSelfCheck;
+        if (!pending || pending.sessionId !== snapshot.sessionId) return;
+        let timer: ScheduledTimer | null = null;
+        await Promise.race([
+            pending.done,
+            new Promise<void>(resolve => { timer = schedule(resolve, SELF_CHECK_REPORT_WAIT_MS); }),
+        ]);
+        clearTimer(timer);
+    };
+
+    // 生成可以直接贴进 issue 的诊断报告：本轮时间线 + 自检 + provider 自己的诊断（后端状态、拉起步骤、请求与连接记录）。
+    const buildDiagnosticReport = async (): Promise<string | null> => {
+        const { providerId, methodId } = meta;
+        if (providerId === null) return null;
+        await waitForSelfCheck();
+        return formatQrLoginDiagnosticReport({
+            generatedAt: clock.now(),
+            appVersion: diagnostics.appVersion,
+            userAgent: diagnostics.userAgent,
+            build: diagnostics.build ?? null,
+            origin: diagnostics.origin ?? null,

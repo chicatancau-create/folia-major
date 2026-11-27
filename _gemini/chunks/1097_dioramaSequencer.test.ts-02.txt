@@ -1,0 +1,69 @@
+    it('flightSide is a deterministic +/-1 that varies per epoch', () => {
+        expect([1, -1]).toContain(flightSide('song', 1));
+        expect(flightSide('song', 1)).toBe(flightSide('song', 1));
+    });
+});
+
+describe('dioramaSequencer', () => {
+    it('places the first segment at the world origin', () => {
+        const state = createSequencerState();
+        appendSegment(state, { seed: 's1', lines: mkLines(3), round: 0, placementOrigin: ORIGIN });
+        expect(state.segments).toHaveLength(1);
+        expect(state.segments[0].globalStart).toBe(0);
+        expect(totalGlobalLines(state)).toBe(3);
+        expect(state.segments[0].frames[0].position).toEqual(buildDioramaPath(3, 's1')[0].position);
+    });
+
+    it('spawns a following song at its placement offset, coexisting with the first', () => {
+        const state = createSequencerState();
+        appendSegment(state, { seed: 's1', lines: mkLines(3), round: 0, placementOrigin: ORIGIN });
+        const origin2: DioramaVec = { x: 30, y: 20, z: -50 };
+        appendSegment(state, { seed: 's2', lines: mkLines(4), round: 0, placementOrigin: origin2 });
+
+        expect(state.segments[1].globalStart).toBe(3);
+        expect(totalGlobalLines(state)).toBe(7);
+        // The incoming corridor's line 0 sits at the requested placement origin, far from segment 1.
+        expect(state.segments[1].frames[0].position).toEqual(origin2);
+        expect(dist(state.segments[1].frames[0].position, state.segments[0].frames[0].position)).toBeGreaterThan(40);
+    });
+
+    it('resolves global indices to the right segment / local line across the gap', () => {
+        const state = createSequencerState();
+        appendSegment(state, { seed: 's1', lines: mkLines(3), round: 0, placementOrigin: ORIGIN });
+        appendSegment(state, { seed: 's2', lines: mkLines(4), round: 0, placementOrigin: { x: 40, y: 0, z: 0 } });
+
+        expect(resolveGlobal(state, 0)?.segment.key).toBe('s1#0');
+        expect(resolveGlobal(state, 2)).toMatchObject({ localIndex: 2 });
+        expect(resolveGlobal(state, 3)?.segment.key).toBe('s2#0');
+        expect(resolveGlobal(state, 3)?.localIndex).toBe(0);
+        expect(resolveGlobal(state, 6)?.localIndex).toBe(3);
+        expect(resolveGlobal(state, 7)).toBeNull();
+    });
+
+    it('appends a loop round as a fresh offset segment', () => {
+        const state = createSequencerState();
+        appendSegment(state, { seed: 'loop', lines: mkLines(4), round: 0, placementOrigin: ORIGIN });
+        appendSegment(state, { seed: 'loop', lines: mkLines(4), round: 1, placementOrigin: { x: 0, y: 44, z: -10 } });
+
+        expect(state.segments.map((s) => s.key)).toEqual(['loop#0', 'loop#1']);
+        expect(activeSegment(state)?.round).toBe(1);
+        expect(state.segments[1].globalStart).toBe(4);
+    });
+
+    it('prunes fully-passed segments without renumbering the kept ones', () => {
+        const state = createSequencerState();
+        appendSegment(state, { seed: 's1', lines: mkLines(3), round: 0, placementOrigin: ORIGIN }); // 0..2
+        appendSegment(state, { seed: 's2', lines: mkLines(4), round: 0, placementOrigin: { x: 40, y: 0, z: 0 } }); // 3..6
+        appendSegment(state, { seed: 's2', lines: mkLines(4), round: 1, placementOrigin: { x: 80, y: 0, z: 0 } }); // 7..10
+
+        pruneSegments(state, 7);
+        expect(state.segments.map((s) => s.key)).toEqual(['s2#1']);
+        expect(resolveGlobal(state, 8)?.localIndex).toBe(1);
+        expect(resolveGlobal(state, 0)).toBeNull();
+    });
+
+    it('rebuilds the active corridor in place when lyrics load late (no new corridor, no move)', () => {
+        const state = createSequencerState();
+        appendSegment(state, { seed: 's1', lines: mkLines(3), round: 0, placementOrigin: ORIGIN });
+        const origin2: DioramaVec = { x: 30, y: 20, z: -50 };
+        // Song switched; its corridor spawned before the (slow) lyrics arrived - here as empty/instrumental.

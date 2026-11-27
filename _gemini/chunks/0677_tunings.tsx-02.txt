@@ -1,0 +1,87 @@
+    onAdd: (entry) => claimKeys(entry.def.target, entry.id, entry.def.params.map((param) => param.key)),
+    onRemove: (entry) => releaseKeys(entry.def.target, entry.id),
+});
+
+/*
+ * Merged multipliers for one target, recomputed only when the registry or the
+ * param store changes. Keys no tuning claims are absent, so the target's own
+ * fallback (identity) applies.
+ */
+const EMPTY_TUNINGS: Readonly<Record<string, number>> = Object.freeze({});
+const tuningCache = new Map<string, {
+    list: readonly FoliumRegistryEntry<StoredFoliumTuning>[];
+    byScope: unknown;
+    value: Readonly<Record<string, number>>;
+}>();
+
+export const readFoliumTunings = (target: string): Readonly<Record<string, number>> => {
+    const list = tuningsRegistry.list();
+    const byScope = useFoliumParamStore.getState().byScope;
+    const cached = tuningCache.get(target);
+    if (cached && cached.list === list && cached.byScope === byScope) {
+        return cached.value;
+    }
+    const merged: Record<string, number> = {};
+    list.forEach((entry) => {
+        if (entry.def.target !== target) return;
+        const values = entry.def.access.get();
+        entry.def.params.forEach((param) => {
+            const value = values[param.key];
+            if (typeof value === 'number') merged[param.key] = value;
+        });
+    });
+    const value = Object.keys(merged).length > 0 ? Object.freeze(merged) : EMPTY_TUNINGS;
+    tuningCache.set(target, { list, byScope, value });
+    return value;
+};
+
+const subscribeTunings = (listener: () => void) => {
+    const offRegistry = tuningsRegistry.subscribe(listener);
+    const offStore = useFoliumParamStore.subscribe(listener);
+    return () => {
+        offRegistry();
+        offStore();
+    };
+};
+
+/** What a builtin mode reads every render: `{ [tunableKey]: value }` from every tuning targeting it. */
+export const useFoliumTunings = (target: string): Readonly<Record<string, number>> => useSyncExternalStore(
+    subscribeTunings,
+    () => readFoliumTunings(target),
+    () => readFoliumTunings(target),
+);
+
+/** The tuning cards of every mod targeting `mode`, for the mode's settings page. */
+export const FoliumTuningCards: React.FC<{
+    mode: string;
+    theme: Theme;
+    isDaylight: boolean;
+    controlCardBg: string;
+    rangeInputClass: string;
+    description: string;
+}> = ({ mode, theme, isDaylight, controlCardBg, rangeInputClass, description }) => {
+    const entries = useFoliumRegistryEntries(tuningsRegistry);
+    const relevant = entries.filter((entry) => entry.def.target === mode);
+    if (relevant.length === 0) return null;
+    return (
+        <>
+            {relevant.map((entry) => (
+                <FoliumSettingsCard
+                    key={entry.id}
+                    modId={entry.modId}
+                    where={`tuning ${entry.id}`}
+                    entryKind="tuning"
+                    entryId={entry.id}
+                    title={entry.def.def.label}
+                    fallbackTitle={entry.id}
+                    access={entry.def.access}
+                    theme={theme}
+                    isDaylight={isDaylight}
+                    controlCardBg={controlCardBg}
+                    rangeInputClass={rangeInputClass}
+                    description={description}
+                />
+            ))}
+        </>
+    );
+};

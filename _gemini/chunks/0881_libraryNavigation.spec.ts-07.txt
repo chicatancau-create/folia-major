@@ -1,0 +1,88 @@
+        await expect.poll(reverseRuns).toBe(round);
+        await page.waitForTimeout(600);
+        await openAlbum();
+        await expect.poll(async () => (await historyState(page)).stack).toEqual(['All Songs', 'Test Artist', 'Fixture Album']);
+        expect(await historyLength()).toBe(deepestLength);
+    }
+    expect(await reverseRuns()).toBe(4);
+
+    // 浏览器后退：落到上一个不同的集合（歌手页），反向转场一次。
+    await page.waitForTimeout(600);
+    await page.goBack();
+    await expect.poll(async () => (await historyState(page)).stack).toEqual(['All Songs', 'Test Artist']);
+    await expect(active('artist')).toHaveCount(1);
+    await expect.poll(reverseRuns).toBe(5);
+
+    // 前进回到专辑，再用应用内返回：落在同一层，反向转场同样只一次。
+    await page.goForward();
+    await expect.poll(async () => (await historyState(page)).stack).toEqual(['All Songs', 'Test Artist', 'Fixture Album']);
+    await expect(active('collection')).toHaveCount(1);
+    await page.waitForTimeout(600);
+    await active('collection').locator('button').filter({ has: page.locator('svg.lucide-chevron-left') }).first().click();
+    await expect.poll(async () => (await historyState(page)).stack).toEqual(['All Songs', 'Test Artist']);
+    await expect(active('artist')).toHaveCount(1);
+    await page.waitForTimeout(600);
+    expect(await reverseRuns()).toBe(6);
+});
+
+// B11：bravais 的每一种返回都只翻一次——应用内返回（‹）、浏览器后退、N1 折回（聚焦卡上点上一层的歌手）、面包屑跳层
+// （列表面板开着，跳过折叠的中间层回到第 1 层；导航层越过面板记录）都是一次深度变浅，stage 各记一次 back；压栈各记一次
+// push。bravais 不声明 beforeBack，翻牌由 stage 观察深度驱动，所以这里数的是 stage 的换层，不是钩子。
+test('[bravais] every way back flips the wall once: Back, browser back, the N1 fold and a breadcrumb jump past the list panel', async ({ page }) => {
+    await openLocalHome(page);
+    await page.getByRole('heading', { name: 'All Songs' }).first().click();
+    await expect(grid(page)).toHaveCount(1);
+    await selectSuite(page, 'bravais');
+    await expect(bravais(page)).toHaveAttribute('data-library-surface', 'collection');
+    await expect(bravaisStage(page).locator('.bravais-tile[data-library-entry]').first()).toBeAttached();
+
+    const stackNow = async () => (await historyState(page)).stack;
+    // 聚焦卡上的歌手（全部歌曲、专辑页都有这一首）。
+    const openArtist = async () => {
+        await waitForWall(page);
+        await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+        await page.keyboard.press('ArrowRight');
+        await page.keyboard.press('Enter');
+        await page.locator('[data-bravais-focus-card]').getByRole('button', { name: 'Test Artist', exact: true }).click();
+        await expect(bravais(page)).toHaveAttribute('data-library-surface', 'artist');
+    };
+    // 歌手墙上的专辑磁贴。
+    const openAlbum = async () => {
+        await waitForWall(page);
+        await page.locator('.bravais-tile[data-bravais-kind="album"]').filter({ hasText: 'Fixture Album' }).first()
+            .locator('article').dispatchEvent('click');
+        await expect.poll(stackNow).toEqual(['All Songs', 'Test Artist', 'Fixture Album']);
+        await expect(bravais(page)).toHaveAttribute('data-library-surface', 'collection');
+    };
+    const settle = async () => {
+        await waitForWall(page);
+        await page.waitForTimeout(400);
+    };
+
+    await openArtist();
+    await openAlbum();
+    await settle();
+    await watchShifts(page);
+
+    // 应用内返回（缝里的 ‹）。
+    await bravaisBack(page).click();
+    await expect.poll(stackNow).toEqual(['All Songs', 'Test Artist']);
+    await settle();
+    expect(await shifts(page)).toEqual(['back']);
+
+    // 浏览器后退。
+    await openAlbum();
+    await settle();
+    await page.goBack();
+    await expect.poll(stackNow).toEqual(['All Songs', 'Test Artist']);
+    await settle();
+    expect(await shifts(page)).toEqual(['back', 'push', 'back']);
+
+    // N1 折回：专辑页的聚焦卡上点歌手（正好是上一层）。
+    await openAlbum();
+    await settle();
+    await openArtist();
+    await expect.poll(stackNow).toEqual(['All Songs', 'Test Artist']);
+    await settle();
+    expect(await shifts(page)).toEqual(['back', 'push', 'back', 'push', 'back']);
+

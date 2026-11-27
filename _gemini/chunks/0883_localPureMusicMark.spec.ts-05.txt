@@ -1,0 +1,67 @@
+    await boot(page, { onlineFirst: true });
+    const searches = trackLyricSearches(page);
+
+    // 没有本地歌曲在放时，命令不出现。
+    await searchPalette(page, '纯音乐');
+    await page.waitForTimeout(400);
+    await expect(paletteRow(page)).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await expect(palette(page)).toHaveCount(0);
+
+    await playFromGrid(page);
+    await expect.poll(() => searches.length).toBeGreaterThan(0);
+    const playing = await playbackSnapshot(page);
+
+    await runPaletteToggle(page);
+    await expect(page.getByText(MARKED_TOAST)).toBeVisible();
+    await expectLyricsCleared(page);
+    expect((await playbackSnapshot(page)).audioSrc).toBe(playing.audioSrc);
+    expect(await storedSong(page)).toEqual({ markedPureMusic: true, matchedIsPureMusic: true, lyricsSource: 'online' });
+
+    await runPaletteToggle(page);
+    await expect(page.getByText(UNMARKED_TOAST)).toBeVisible();
+    await expectLocalLyricsShown(page);
+    expect((await playbackSnapshot(page)).audioSrc).toBe(playing.audioSrc);
+    expect(await storedSong(page)).toEqual({ markedPureMusic: false, matchedIsPureMusic: false, lyricsSource: null });
+
+    // 取消标记后自动匹配恢复：再播一次又会去搜索。
+    searches.length = 0;
+    await replayFromGrid(page);
+    await expect.poll(() => searches.length).toBeGreaterThan(0);
+});
+
+test('saving a provider result that is pure music in the player window marks the song too', async ({ page }) => {
+    await boot(page);
+    // 搜索给出一首网易标成纯音乐的候选（歌词只有提示语）；以前选它保存，歌词上什么都不记。
+    await page.route('**/__mock_netease__/cloudsearch?*', route => route.fulfill({
+        json: {
+            result: {
+                songCount: 1,
+                songs: [{
+                    id: 424242,
+                    name: 'Midnight Train',
+                    ar: [{ id: 1, name: 'Test Artist' }],
+                    al: { id: 2, name: 'Night Instrumentals' },
+                    dt: 126000,
+                }],
+            },
+        },
+    }));
+    await page.route('**/__mock_netease__/lyric/new?*', route => route.fulfill({
+        json: { pureMusic: true, lrc: { lyric: '[00:00.00]纯音乐，请欣赏' } },
+    }));
+    await playFromGrid(page);
+
+    await openLocalTab(page);
+    await panel(page).getByRole('button', { name: 'Match Online' }).click();
+    await expect(lyricMatchModal(page)).toBeVisible();
+    await lyricMatchModal(page).getByText('Test Artist · Night Instrumentals', { exact: true }).click();
+    await lyricMatchModal(page).getByRole('button', { name: 'Save', exact: true }).click();
+
+    await expect(lyricMatchModal(page)).toHaveCount(0);
+    await expect.poll(() => storedSong(page)).toEqual({ markedPureMusic: true, matchedIsPureMusic: true, lyricsSource: 'online' });
+    await expectLyricsCleared(page);
+    expect((await playbackSnapshot(page)).song).toBe('Midnight Train');
+    await openLocalTab(page);
+    await expect(panel(page).getByTitle('Local / Instrumental', { exact: true })).toBeVisible();
+});

@@ -1,0 +1,92 @@
+import { useEffect, useRef, type RefObject } from 'react';
+import { drawFumeBackground } from '../FumeBackground';
+import { isGlowBlurQuantized } from '../../../utils/glowBlurQuantize';
+import type { StaticBlockSnapshot } from './fumeTypes';
+import { resolveFumeBackgroundView, stepFumeCamera, syncFumeCameraToArticle } from './fumeCameraStep';
+import { isFumeBlockOnScreen, resolveFumeBlockTiming, resolveFumeGlowBases, resolveFumeStaticLayers, type FumeStaticLayerInput } from './fumeBlockFrame';
+import { clamp } from './fumeMath';
+import { createStaticBlockSnapshot, drawFumeLiveBlock, type FumeLiveBlockParams } from './fumeCanvasText';
+import { FumeLiveRaster } from './fumeLiveRaster';
+import { readFumeAudioLevels, type FumeStageDriver, type FumeStageScene } from './fumeStage';
+
+// src/components/visualizer/fume/useFumeCanvasStage.ts
+// Fume's stage: one full-viewport canvas redrawn every frame - background, then every block on screen,
+// waiting and passed blocks from cached snapshots, printing blocks glyph by glyph.
+//
+// While Lab > Fix lyric animation freeze on Linux is on, a printing block goes through FumeLiveRaster
+// (drawn at a bounded set of raster scales, then placed under the camera) instead of straight under
+// the camera transform, which asked Chromium's glyph cache for a new size every frame. A Pixi stage
+// was built and measured as the alternative: no less CPU, 85 MiB more video memory
+// (docs/linux-glyph-cache-fd-leak.md).
+
+/** A snapshot unused this long is released; it is cheap to draw again. */
+const SNAPSHOT_IDLE_MS = 15_000;
+
+export const useFumeCanvasStage = (
+    canvasRef: RefObject<HTMLCanvasElement | null>,
+    scene: FumeStageScene,
+    driver: FumeStageDriver,
+    paused: boolean,
+) => {
+    const staticBlockSnapshotCacheRef = useRef<Map<string, { snapshot: StaticBlockSnapshot; lastUsed: number }>>(new Map());
+    const liveRasterRef = useRef<FumeLiveRaster | null>(null);
+    const { article, theme } = scene;
+
+    useEffect(() => () => {
+        liveRasterRef.current?.clear();
+        releaseSnapshots(staticBlockSnapshotCacheRef.current, Number.POSITIVE_INFINITY);
+    }, []);
+
+    useEffect(() => {
+        releaseSnapshots(staticBlockSnapshotCacheRef.current, Number.POSITIVE_INFINITY);
+    }, [
+        article,
+        theme.name,
+        theme.primaryColor,
+        theme.secondaryColor,
+        theme.accentColor,
+        theme.fontStyle,
+        theme.fontFamily,
+        theme.fontFamilyStack,
+    ]);
+
+    useEffect(() => {
+        const canvas = canvasRef.current;
+        if (!canvas) {
+            return;
+        }
+
+        const context = canvas.getContext('2d');
+        if (!context) {
+            return;
+        }
+
+        const {
+            lines, viewport, backgroundScene, overviewCamera, overviewStartTime, passedFadeDuration, cameraSpeed,
+            cameraTrackingMode, glowIntensity, backgroundObjectOpacity, showPrintStamp, textHoldRatio, showText, staticMode,
+        } = scene;
+        const { currentTime, cameraState } = driver;
+        liveRasterRef.current ??= new FumeLiveRaster();
+        const liveRaster = liveRasterRef.current;
+        let hasPrintedContent = false;
+
+        const width = Math.max(Math.floor(viewport.width), 1);
+        const height = Math.max(Math.floor(viewport.height), 1);
+        const dpr = window.devicePixelRatio || 1;
+
+        if (canvas.width !== Math.floor(width * dpr) || canvas.height !== Math.floor(height * dpr)) {
+            canvas.width = Math.floor(width * dpr);
+            canvas.height = Math.floor(height * dpr);
+            canvas.style.width = `${width}px`;
+            canvas.style.height = `${height}px`;
+        }
+
+        context.setTransform(dpr, 0, 0, dpr, 0, 0);
+        context.clearRect(0, 0, width, height);
+
+        syncFumeCameraToArticle(cameraState, article);
+        let frameId = 0;
+        let lastFrameAt: number | null = null;
+
+        const draw = () => {
+            const now = performance.now();

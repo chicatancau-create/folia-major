@@ -1,0 +1,68 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useFrame, useThree } from '@react-three/fiber';
+import { type MotionValue } from 'framer-motion';
+import * as THREE from 'three';
+import { type AudioBands, type DioramaGeometryVisibility, type Theme } from '../../../types';
+import { buildLineGraphemeTimeline, type GraphemeTiming } from '../../../utils/lyrics/graphemeTiming';
+import { resolveThemeFontStack, resolveThemeFontWeight } from '../../../utils/fontStacks';
+import { prepareDioramaKeywordMatchers, resolveDioramaKeywordUnitColors } from './dioramaKeywordColor';
+import { DIORAMA_HERO_DISTANCE, type DioramaMotionParams } from './cameraPath';
+import { resolveGlobal, type SequencerState, totalGlobalLines } from './dioramaSequencer';
+import { buildDioramaFontSpec } from './dioramaTextRaster';
+import { DioramaParticleField } from './DioramaParticleField';
+import { DIORAMA_MOTE_WINDOW_LINES, resolveDioramaMoteCircumference, resolveDioramaMoteRadial } from './dioramaMoteField';
+import {
+    COLOR_DAMP_RATE,
+    FOG_FAR,
+    FOG_NEAR,
+    LINE_FONT_SIZE,
+    resolveNeighborLineOpacity,
+    resolveOutgoingLineOpacity,
+    stepEnvelope,
+} from './dioramaSceneConstants';
+import { resolveFrameFitScale, resolveTextLife, shouldResetDioramaUnitState } from './dioramaSceneUnits';
+import { type DampedThemeColors, type LyricUnit } from './dioramaSceneTypes';
+import {
+    buildDioramaCorridorSpans,
+    buildDioramaParticleClusters,
+    buildDioramaVisibleLines,
+    layoutDioramaActiveUnits,
+    resolveDioramaMountedIndices,
+    splitDioramaLyricUnits,
+} from './dioramaSceneLayout';
+import { DioramaLineRasterCache } from './dioramaLineRasterCache';
+import {
+    type DioramaUnitPlanes,
+    recycleDioramaMoteWindow,
+    updateDioramaActiveUnits,
+    updateDioramaNeighborLines,
+} from './dioramaSceneFrame';
+import { DioramaActiveUnitPlanes } from './DioramaActiveUnitPlanes';
+
+// src/components/visualizer/diorama/DioramaScene.tsx
+// Renders the lyric corridor along the winding path. Each nearby lyric line is staged on its path
+// frame (per-line offset, scale, roll, yaw), plus a per-line procedural geometry formation matched to
+// that line's camera move. Text, camera and geometry all read from the same shared `frames` +
+// placements, so everything stays consistent as the path bends. Formation anchors render as a single
+// self-lit point-cloud field; camera, text and transition logic remain independent from audio.
+//
+// TEXT is canvas-rasterised (see dioramaTextRaster.ts for why not SDF): the browser's own text engine
+// draws every glyph - perfect stroke continuity for every script and the full shared subtitle font
+// stack (theme style, weight, uploaded custom font, fallback). The ACTIVE line renders as INDIVIDUAL
+// units (every CJK char / latin word its own plane), laid out by measuring the full line so kerning
+// is preserved; behind each unit sits an additive plane holding the cadenza (心象) glow raster of the
+// SAME glyph - registration is exact by construction. 辉光跟唱 follows the classic reveal model: the
+// sung unit turns accent-coloured and lit, finished units return to plain bright, unsung units wait
+// dim; each unit's light swells/decays on its own smoothed envelope, breathing with the music.
+//
+// The music is expressed HERE, in the world - never in the camera: bass accelerates the point-cloud
+// flow while treble increases curl disturbance and sparkle. Particle clouds AND text live a
+// distance-based LIFECYCLE: born
+// from the far haze (no pop-in) and dissolving gracefully when the camera closes in. Theme colours
+// are DAMPED per-frame (fog, lights, materials), so theme/AI theme changes and song switches glide
+// instead of snapping. All per-frame values are refs inside useFrame - never React state.
+//
+// 结构推导在 dioramaSceneLayout（纯函数），邻行栅格缓存在 dioramaLineRasterCache，每帧的写入在
+// dioramaSceneFrame，当前行逐单元平面在 DioramaActiveUnitPlanes；这里只做 React 装配与 useFrame 调度。
+interface DioramaSceneProps {
+    theme: Theme;

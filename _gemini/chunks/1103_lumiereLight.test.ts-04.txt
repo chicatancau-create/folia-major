@@ -1,0 +1,79 @@
+            const random = (() => { let n = seed * 7919; return () => ((n = (n * 16807) % 2147483647) / 2147483647); })();
+            const placements = freePlacements(random, region, 0.95);
+            expect(placements.get(-1)!.dy).toBeLessThan(0);
+            expect(placements.get(1)!.dy).toBeGreaterThan(0);
+            expect(placements.get(-2)!.alpha).toBe(0);
+            expect(placements.get(2)!.alpha).toBe(0);
+            expect(Math.abs(placements.get(-1)!.dx)).toBeLessThanOrEqual(region.w * 0.46);
+            orients.add(placements.get(-1)!.orient);
+            orients.add(placements.get(1)!.orient);
+        }
+        expect(orients).toEqual(new Set([0, 1]));
+    });
+});
+
+describe('分词字号', () => {
+    const words = segmentWords({ fullText: '我把名字写进晨雾里' });
+    it('按词切开、覆盖整行', () => {
+        expect(words.length).toBeGreaterThan(1);
+        expect(words[0]!.start).toBe(0);
+        expect(words[words.length - 1]!.end).toBe(9);
+    });
+    it('虚词小一号、重点词大一号，按种子确定', () => {
+        const scales = wordScales(words, 'seed');
+        expect(scales).toEqual(wordScales(words, 'seed'));
+        const first = words.findIndex(word => word.text === '我');
+        if (first >= 0) expect(scales[first]).toBeCloseTo(0.62);
+        expect(Math.max(...scales)).toBeCloseTo(1.45);
+        scales.forEach(scale => expect(scale).toBeLessThanOrEqual(MAX_WORD_SCALE));
+    });
+    it('用户保存的精细分词优先（走 folia 的 segmentLyricWords）', () => {
+        const custom = segmentWords({ fullText: '我把名字写进晨雾里', wordSegments: ['我把', '名字写', '进晨雾里'] });
+        expect(custom.map(word => word.text)).toEqual(['我把', '名字写', '进晨雾里']);
+        expect(custom.map(word => [word.start, word.end])).toEqual([[0, 2], [2, 5], [5, 9]]);
+        // 与原文拼不回去的旧分词被忽略，退回默认分词。
+        const stale = segmentWords({ fullText: '我把名字写进晨雾里', wordSegments: ['别的', '歌词'] });
+        expect(stale.at(-1)!.end).toBe(9);
+    });
+    it('空白与标点不算词', () => {
+        const words = segmentWords({ fullText: 'light falls, again' });
+        expect(words.filter(word => !word.blank).map(word => word.text)).toEqual(['light', 'falls', 'again']);
+    });
+    it('错落：重点词不动，其余词上下错开、小字错得多', () => {
+        const scales = wordScales(words, 'seed');
+        const jags = wordJags(words, scales, 'seed');
+        expect(jags).toEqual(wordJags(words, scales, 'seed'));
+        expect(jags[scales.indexOf(Math.max(...scales))]).toBe(0);
+        jags.forEach((jag, index) => expect(Math.abs(jag)).toBeLessThanOrEqual(scales[index]! < 0.7 ? 0.32 : 0.2));
+        expect(jags.some(jag => Math.abs(jag) > 0.02)).toBe(true);
+    });
+});
+
+describe('光位 profile', () => {
+    it.each(LUMIERE_PROFILES)('$kind：光束不超过上限、文字区在画内', profile => {
+        const light = profile.light({ aspect, random: () => 0.5 });
+        expect(light.beams.length).toBeGreaterThan(0);
+        expect(light.beams.length).toBeLessThanOrEqual(6);
+        const { cx, cy, w, h } = profile.region;
+        expect(cx - w / 2).toBeGreaterThanOrEqual(0);
+        expect(cx + w / 2).toBeLessThanOrEqual(1);
+        expect(cy - h / 2).toBeGreaterThanOrEqual(0);
+        expect(cy + h / 2).toBeLessThanOrEqual(1);
+        const art = profile.lineArt({ aspect, random: () => 0.5 });
+        expect(art.paths.every(path => path.points.every(([x, y]) => Number.isFinite(x) && Number.isFinite(y)))).toBe(true);
+    });
+});
+
+describe('片尾卡', () => {
+    it('最后一句之前不出现；歌词先失焦熄去，卡随后淡入到位', () => {
+        expect(resolveLumiereCreditsFrame(99, 100)).toMatchObject({ active: false, lyricAlpha: 1, posterAlpha: 0 });
+        const early = resolveLumiereCreditsFrame(100.4, 100);
+        expect(early.active).toBe(true);
+        expect(early.lyricAlpha).toBeLessThan(1);
+        expect(early.posterAlpha).toBe(0);
+        const late = resolveLumiereCreditsFrame(103, 100);
+        expect(late).toMatchObject({ lyricAlpha: 0, posterAlpha: 1, posterScale: 1 });
+        expect(late.lyricBlur).toBeGreaterThan(0);
+    });
+
+    it('没有曲名、艺人、专辑时不做片尾卡', () => {

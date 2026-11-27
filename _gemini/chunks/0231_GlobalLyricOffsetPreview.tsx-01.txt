@@ -1,0 +1,98 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { AnimatePresence, motion } from 'framer-motion';
+import type { MotionValue } from 'framer-motion';
+import type { Line, LyricData } from '../../../types';
+import { findLatestActiveLineIndex } from '../../../utils/appPlaybackHelpers';
+
+// src/components/modal/settings/GlobalLyricOffsetPreview.tsx
+// 全局时间偏移校准窗口的实时歌词预览：沿用 LyricPreviewPanel 的逐字渐变高亮做法，
+// 但时间源是已应用偏移的歌词时钟，再叠加“草稿偏移 - 已生效偏移”的差值，
+// 让用户在点击应用前就能看到调整后的推进位置。高频更新只写 DOM，行切换才进 React state。
+
+type GlobalLyricOffsetPreviewProps = {
+    lyrics: LyricData | null;
+    lyricCurrentTime: MotionValue<number>;
+    /** 相对已生效偏移的草稿增量（毫秒），正值表示歌词更晚出现。 */
+    draftDeltaMs: number;
+    isDaylight: boolean;
+};
+
+type PreviewDisplay = {
+    currentLine: Line | null;
+    nextLine: Line | null;
+};
+
+const EMPTY_DISPLAY: PreviewDisplay = { currentLine: null, nextLine: null };
+
+const clampProgress = (value: number) => Math.max(0, Math.min(100, value));
+
+const buildGradient = (activeColor: string, baseColor: string, progress: number) => (
+    `linear-gradient(to right, ${activeColor} ${progress}%, ${baseColor} ${progress}%)`
+);
+
+const resolveDisplay = (lyrics: LyricData | null, time: number): PreviewDisplay => {
+    if (!lyrics?.lines.length) {
+        return EMPTY_DISPLAY;
+    }
+
+    const index = findLatestActiveLineIndex(lyrics.lines, time);
+    if (index !== -1) {
+        return { currentLine: lyrics.lines[index] ?? null, nextLine: lyrics.lines[index + 1] ?? null };
+    }
+
+    const upcomingIndex = lyrics.lines.findIndex(line => line.startTime > time);
+    return {
+        currentLine: null,
+        nextLine: upcomingIndex === -1 ? null : lyrics.lines[upcomingIndex] ?? null,
+    };
+};
+
+const getLineKey = (line: Line | null) => (
+    line ? `${line.startTime}-${line.endTime}-${line.fullText}` : 'empty'
+);
+
+const GlobalLyricOffsetPreview: React.FC<GlobalLyricOffsetPreviewProps> = ({
+    lyrics,
+    lyricCurrentTime,
+    draftDeltaMs,
+    isDaylight,
+}) => {
+    const { t } = useTranslation();
+    const [display, setDisplay] = useState<PreviewDisplay>(EMPTY_DISPLAY);
+    const displayRef = useRef(display);
+    const wordRefs = useRef<HTMLElement[]>([]);
+    const singleLineRef = useRef<HTMLSpanElement | null>(null);
+    // 草稿增量放进 ref，change 回调里读最新值，避免每次微调都重建订阅。
+    const draftDeltaRef = useRef(draftDeltaMs);
+    // 最近一次预览时间：换行后新节点首帧就能按正确进度着色，不闪回未唱状态。
+    const previewTimeRef = useRef(0);
+
+    const activeColor = isDaylight ? '#2563eb' : '#60a5fa';
+    const mutedColor = isDaylight ? 'rgba(0, 0, 0, 0.35)' : 'rgba(255, 255, 255, 0.3)';
+
+    const updateProgress = useCallback((time: number) => {
+        wordRefs.current.forEach(node => {
+            if (!node) return;
+            const start = Number.parseFloat(node.getAttribute('data-start') || '0');
+            const end = Number.parseFloat(node.getAttribute('data-end') || '0');
+            const progress = end > start
+                ? clampProgress(((time - start) / (end - start)) * 100)
+                : (time >= start ? 100 : 0);
+            node.style.backgroundImage = buildGradient(activeColor, mutedColor, progress);
+        });
+
+        const singleLine = singleLineRef.current;
+        if (singleLine) {
+            const start = Number.parseFloat(singleLine.getAttribute('data-start') || '0');
+            const end = Number.parseFloat(singleLine.getAttribute('data-end') || '0');
+            const progress = end > start
+                ? clampProgress(((time - start) / (end - start)) * 100)
+                : (time >= start ? 100 : 0);
+            singleLine.style.backgroundImage = buildGradient(activeColor, mutedColor, progress);
+        }
+    }, [activeColor, mutedColor]);
+
+    const applyTime = useCallback((appliedLyricTime: number) => {
+        const previewTime = appliedLyricTime - draftDeltaRef.current / 1000;
+        previewTimeRef.current = previewTime;

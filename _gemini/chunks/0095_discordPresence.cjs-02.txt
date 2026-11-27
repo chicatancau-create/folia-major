@@ -1,0 +1,142 @@
+  const getStatus = () => ({ ...status });
+
+  const destroyClient = async () => {
+    const activeClient = client;
+    client = null;
+    connectingPromise = null;
+    lastActivityKey = '';
+    lastUpdateAt = 0;
+    if (!activeClient) {
+      return;
+    }
+    try {
+      await activeClient.user?.clearActivity?.(process.pid);
+    } catch {
+      // Clearing presence is best-effort; Discord may already be closed.
+    }
+    try {
+      await activeClient.destroy();
+    } catch {
+      // The local Discord IPC can disappear at any time.
+    }
+  };
+
+  const ensureClient = async () => {
+    const applicationId = normalizeDiscordApplicationId(getApplicationId?.());
+    const enabled = Boolean(isEnabled?.());
+    publishStatus({
+      enabled,
+      configured: Boolean(applicationId),
+      applicationId: applicationId || null,
+    });
+
+    if (!enabled || !applicationId) {
+      await destroyClient();
+      publishStatus({
+        connected: false,
+        error: enabled ? 'Discord application identity is unavailable.' : null,
+      });
+      return null;
+    }
+
+    if (client && currentApplicationId === applicationId && client.isConnected) {
+      return client;
+    }
+
+    if (connectingPromise && currentApplicationId === applicationId) {
+      return connectingPromise;
+    }
+
+    await destroyClient();
+    currentApplicationId = applicationId;
+
+    connectingPromise = Promise.resolve()
+      .then(() => {
+        const { Client } = require('@xhayper/discord-rpc');
+        const nextClient = new Client({
+          clientId: applicationId,
+          transport: { type: 'ipc' },
+        });
+        nextClient.on('disconnected', () => {
+          if (client === nextClient) {
+            publishStatus({ connected: false, error: 'Discord disconnected.' });
+          }
+        });
+        return nextClient.login().then(() => {
+          client = nextClient;
+          publishStatus({ connected: true, error: null });
+          return nextClient;
+        });
+      })
+      .catch((error) => {
+        client = null;
+        publishStatus({
+          connected: false,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return null;
+      })
+      .finally(() => {
+        connectingPromise = null;
+      });
+
+    return connectingPromise;
+  };
+
+  const publishSnapshot = async (snapshot) => {
+    lastSnapshot = snapshot || null;
+    const activity = buildDiscordActivity(lastSnapshot);
+    const activeClient = await ensureClient();
+    if (!activeClient) {
+      return getStatus();
+    }
+
+    if (!activity) {
+      if (lastActivityKey !== 'empty') {
+        try {
+          await activeClient.user?.clearActivity?.(process.pid);
+          lastActivityKey = 'empty';
+          publishStatus({ connected: true, error: null });
+        } catch (error) {
+          publishStatus({ connected: false, error: error instanceof Error ? error.message : String(error) });
+        }
+      }
+      return getStatus();
+    }
+
+    const activityKey = getActivityKey(activity);
+    const now = Date.now();
+    if (activityKey === lastActivityKey && now - lastUpdateAt < DISCORD_PRESENCE_UPDATE_INTERVAL_MS) {
+      return getStatus();
+    }
+
+    try {
+      await activeClient.user?.setActivity(activity, process.pid);
+      lastActivityKey = activityKey;
+      lastUpdateAt = now;
+      publishStatus({ connected: true, error: null });
+    } catch (error) {
+      publishStatus({ connected: false, error: error instanceof Error ? error.message : String(error) });
+    }
+    return getStatus();
+  };
+
+  const refresh = async () => {
+    return publishSnapshot(lastSnapshot);
+  };
+
+  return {
+    getStatus,
+    publishSnapshot,
+    refresh,
+    destroy: destroyClient,
+  };
+}
+
+module.exports = {
+  buildDiscordActivity,
+  createDiscordPresenceController,
+  DEFAULT_DISCORD_APPLICATION_ID,
+  normalizeDiscordApplicationId,
+  normalizeDiscordImageUrl,
+};

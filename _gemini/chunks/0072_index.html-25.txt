@@ -1,0 +1,70 @@
+        <div class="rule"></div>
+        <div class="meta" id="seamMeta"></div>
+        ${bio ? `<div class="bio">${bio}</div>` : ''}
+        ${sub ? `<div class="meta">${sub}</div>` : ''}
+        <div class="actions">${actions}</div>
+        <div class="input-slot"></div>`;
+    attachInput(placeholder, value);
+    renderSeamMeta();
+}
+// 书脊形态：返回、竖排标题、计数、播放、展开；过滤中时计数显示为 匹配/总数
+function renderSpine(layer) {
+    seamInner.classList.add('spine');
+    const title = layer.kind === 'search' ? layer.query : layer.source.title;
+    const tracks = layerItems(layer).filter(it => it.kind === 'track');
+    const count = layer.query ? `${layer.count}/${layer.items.length}` : `${tracks.length}首`;
+    seamInner.innerHTML = `<button class="icon-btn sm" data-act="back" title="返回 (Esc)">‹</button>
+        <button class="icon-btn sm" data-act="hide" title="折叠到屏幕侧边" aria-label="折叠"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12h6"/><path d="M22 12h-6"/><path d="M12 2v2"/><path d="M12 8v2"/><path d="M12 14v2"/><path d="M12 20v2"/><path d="m19 9-3 3 3 3"/><path d="m5 15 3-3-3-3"/></svg></button>
+        <div class="vtitle spine-title" data-act="expand" title="展开" style="font-size:${Math.max(18, Math.min(30, (state.vh * .42) / Math.max(1, [...title].length)))}px">${title}</div>
+        <div class="spine-count">${count}</div>
+        <div style="flex:1"></div>
+        <button class="icon-btn sm" data-act="play-all" title="播放全部">▶</button>
+        <button class="icon-btn sm" data-act="expand" title="展开 / 过滤">⌕</button>`;
+}
+const seamHidden = (layer = cur()) => !!layer && layer.seamFull > 0 && layer.kind !== 'queue' && state.seamLevel === 'hidden';
+// 手动切换缝的等级（完整 → 书脊 → 完全收起，或反向恢复）。变宽时：锚点还在屏内就沿用它的块边界，
+// 相机只做放下整条缝所需的最小让位；锚点已经不在屏内就在当前视口里另取最近的块边界
+async function setSeamLevel(level, { focus = false } = {}) {
+    const layer = cur();
+    if (!layer || !layer.seamFull || layer.kind === 'queue' || busy) return;
+    if (state.seamLevel === level && !(layer.kind === 'home' && layer.searchOpen)) return;
+    const from = state.seamLevel;
+    if (level === 'hidden') state.seamRestore = from;
+    // 收窄时顺带关掉首页的搜索框（它只能以完整宽度存在）
+    if (level !== 'full' && layer.kind === 'home' && layer.searchOpen) {
+        layer.searchOpen = false;
+        layer.seamTarget = SEAM_NARROW;
+        seamInput.blur();
+    }
+    state.seamLevel = level;
+    if (level !== 'hidden') {
+        const g = seamGeom(), target = layer.seamTarget;
+        const onScreen = layer.anchor && g.x > 0 && g.x < state.vw;
+        const plan = blockSeamPlan(target, onScreen ? layer.anchor.x : undefined);
+        if (!onScreen) {
+            layer.anchor = { x: plan.x, y: state.cam.y };
+            if (layer.mode === 'finite') layer.orderStale = true;
+        }
+        if (Math.abs(plan.camX - state.cam.x) > .5) tweenCam({ x: plan.camX, y: state.cam.y }, 340);
+    }
+    if (level === 'hidden' || from === 'hidden') renderSeam(); else flipSeamContent(renderSeam);
+    await tweenSeam(layer.seamTarget, 340);
+    if (focus) seamInput.focus();
+}
+// 悬浮按钮：手动收起时恢复到收起前的等级；自动出屏收起时在当前视口裂开新缝
+function onSeamTab() {
+    if (seamHidden()) setSeamLevel(state.seamRestore === 'hidden' ? 'spine' : state.seamRestore);
+    else reopenSeamHere();
+}
+// 面板形态：标题横排压在顶部，下面是工具行（过滤 + 排序）、可滚动列表、底部批量操作（在播放条安全区之上）
+const listSort = { field: 'default', dir: 1 };
+const SORT_FIELDS = [['default', '默认'], ['title', '标题'], ['artist', '歌手'], ['dur', '时长']];
+function renderPanel(layer) {
+    seamInner.classList.add('panel');
+    const kind = panelKind(layer);
+    const title = kind === 'tree' ? '本地文件夹' : layer.source.title;
+    const sortable = kind === 'tracks' && layer.kind === 'collection';
+    seamInner.innerHTML = `<div class="crumbs">${crumbsHTML(true)}</div>
+        <div class="pnl-title">${title}</div>
+        <div class="meta" id="seamMeta"></div>
+        <div class="pnl-tools"><div class="input-slot"></div>

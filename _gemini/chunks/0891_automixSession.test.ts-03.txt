@@ -1,0 +1,88 @@
+            // Its own lyric end rather than the shared fixture's 94s, which sings to one second
+            // before its music stops. Now that the vocal floor is a real floor, that fixture can
+            // only ever produce a one second blend - a correct answer to a different question,
+            // and it left this test measuring the floor rather than the lead. Eight seconds of
+            // instrumental tail is what this one needs to have a length worth measuring.
+            lines: [line(10, 87)],
+            profile: makeProfile({ duration: 100, leadOut: 5 }),
+        };
+        const harness = createHarness();
+
+        const plan = harness.arm({ time: 87 - AUTOMIX_ARM_LEAD_SEC, from: padded });
+        // Whatever the length works out to, it finishes where the MUSIC does - 95s - and not
+        // where the file does.
+        expect(plan!.outStart + plan!.overlap).toBeCloseTo(95, 6);
+        expect(plan?.outStart).toBe(87);
+        expect(harness.autoplayHolds).toEqual([true]);
+
+        vi.advanceTimersByTime(HOLD_MS + 100);
+        expect(harness.autoplayHolds).toEqual([true, false]);
+
+        harness.elements.A.currentTime = 87;
+        harness.session.handleActiveDeckPlaying('local:next-song');
+
+        // Close to the planned eight, and nudged off it only by the beat snap - which is the grid
+        // moving the length, not the release round trip eating it.
+        const duration = lastCurve(harness.chains.A.fadeNode)!.duration;
+        expect(duration).toBeGreaterThan(6);
+        expect(duration).toBeLessThanOrEqual(8);
+        // 120 BPM from the profile: the handover itself lands on a beat.
+        expect((duration * 0.45) % 0.5).toBeCloseTo(0, 6);
+    });
+
+    it('holds nothing when the blend is already due as it arms', () => {
+        const harness = createHarness();
+
+        harness.arm();
+
+        // Nothing to wait out, so the app's autoplay is never touched: a hold that is set and
+        // cleared in the same tick is a render nobody needs.
+        expect(harness.autoplayHolds).toEqual([]);
+    });
+
+    it('lifts the hold when the listener pauses during the lead', () => {
+        // A held autoplay outlives its transition exactly once before the app is silent for good:
+        // the deck is loaded, nothing is going to press play on it, and nothing says why.
+        const harness = createHarness();
+        harness.arm({ time: ARM_AT });
+
+        harness.session.abort();
+
+        expect(harness.autoplayHolds).toEqual([true, false]);
+    });
+
+    it('lifts the hold when the outgoing track ends before the blend was due', () => {
+        const harness = createHarness();
+        harness.arm({ time: ARM_AT });
+
+        harness.session.handleTailEnded();
+
+        expect(harness.autoplayHolds).toEqual([true, false]);
+        expect(harness.session.getPhase()).toBe('idle');
+    });
+
+    it('lifts the hold when something else starts the deck first', () => {
+        // The stall check, or the listener pressing play. Either way the deck is sounding, so a
+        // hold left standing would only suppress the NEXT track's autoplay.
+        const harness = createHarness();
+        harness.arm({ time: ARM_AT });
+
+        harness.session.handleActiveDeckPlaying('local:next-song');
+
+        expect(harness.autoplayHolds).toEqual([true, false]);
+    });
+
+    it('hands the deck role over and requests the next track once the overlap begins', () => {
+        const harness = createHarness();
+
+        harness.arm();
+
+        expect(harness.session.getPhase()).toBe('armed');
+        expect(harness.session.getActiveDeck()).toBe('B');
+        expect(harness.activeDeckChanges).toEqual(['B']);
+        // Pinned before the roles moved, so the outgoing deck's src never changes and its
+        // playback is never interrupted.
+        expect(harness.tailSrcChanges).toEqual(['outgoing.mp3']);
+        expect(harness.advanceTrack).toHaveBeenCalledTimes(1);
+    });
+

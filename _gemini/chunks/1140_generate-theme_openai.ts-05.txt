@@ -1,0 +1,74 @@
+        const configuredTemperature = Number.parseFloat(env.OPENAI_API_TEMPERATURE?.trim() || '');
+        const temperature = Number.isFinite(configuredTemperature) && configuredTemperature >= 0 && configuredTemperature <= 2
+            ? configuredTemperature
+            : DEFAULT_OPENAI_TEMPERATURE;
+        const provider = detectOpenAICompatibleProvider(apiUrl) as OpenAICompatibleProvider;
+
+        if (!apiKey) {
+            console.error('OpenAI API Key is missing in server environment.');
+            return Response.json({ error: 'Server configuration error' }, { status: 500 });
+        }
+
+        // Limit text to avoid token limits if lyrics are huge
+        const snippet = lyricsText.slice(0, 2000);
+        const systemPrompt = buildThemeSystemPrompt(true);
+        const sourcePrompt = buildThemeSourcePrompt(snippet, isPureMusic, songTitle);
+
+        const response = await sendOpenAICompatibleRequest({
+            apiUrl,
+            provider,
+            body: buildOpenAICompatibleRequestBody(model, provider, systemPrompt, sourcePrompt, temperature),
+            init: {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${apiKey}`,
+                },
+                signal: AbortSignal.timeout(120_000),
+            },
+        });
+
+        if (!response.ok) {
+            const errorMessage = await formatOpenAICompatibleError(response);
+            console.error('OpenAI API Error:', errorMessage);
+            throw new Error(errorMessage);
+        }
+
+        const data = await response.json() as {
+            choices?: Array<{ message?: { content?: unknown; refusal?: unknown; }; }>;
+        };
+        const content = extractResponseContentText(data.choices?.[0]?.message);
+
+        if (!content) {
+            throw new Error('Failed to generate theme JSON');
+        }
+
+        // Attempt to parse JSON
+        let dualTheme;
+        let jsonStr = content.trim();
+
+        // Remove markdown code blocks if present
+        if (jsonStr.startsWith('```')) {
+            jsonStr = jsonStr.replace(/^```(json)?\n/, '').replace(/\n```$/, '');
+        }
+
+        try {
+            dualTheme = sanitizeDualTheme(JSON.parse(jsonStr));
+        } catch (e) {
+            console.error('Failed to parse JSON from AI response:', jsonStr);
+            throw new Error('Invalid JSON response from AI');
+        }
+
+        // Force fixed properties for both themes
+        dualTheme.light.fontStyle = 'sans';
+        dualTheme.light.provider = 'OpenAI Compatible';
+        dualTheme.dark.fontStyle = 'sans';
+        dualTheme.dark.provider = 'OpenAI Compatible';
+
+        return Response.json(dualTheme);
+    } catch (error) {
+        console.error('Error generating theme:', error);
+        const errorMessage = error instanceof Error ? error.message : 'Internal Server Error';
+        return Response.json({ error: errorMessage }, { status: 500 });
+    }
+}

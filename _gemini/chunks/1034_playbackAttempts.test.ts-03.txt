@@ -1,0 +1,55 @@
+        expect(failure).toMatchObject({ reason: 'unknown', hint: 'sign-in-may-help' });
+        expect(getPlaybackFailureMessage(failure).key).toBe('status.songTemporarilyUnavailableSignInHint');
+    });
+
+    it('reads all HTTP 4xx network attempts as invalid-response', () => {
+        expect(conclude([failed('network', { httpStatus: 400 }), failed('network', { httpStatus: 403 })]).code).toBe('invalid-response');
+    });
+
+    it.each([
+        ['before', [failed('network', { httpStatus: 404 }), failed('network')]],
+        ['after', [failed('network'), failed('network', { httpStatus: 404 })]],
+    ])('still lets a real network failure %s an HTTP 4xx decide', (_order, attempts) => {
+        const summary = conclude(attempts);
+        expect(summary.code).toBe('network');
+        expect(summary.httpStatus).toBeUndefined();
+    });
+
+    it('reads no attempts at all as invalid-response', () => {
+        expect(conclude([]).code).toBe('invalid-response');
+    });
+
+    it('puts a session failure above everything else', () => {
+        const attempts = [
+            failed('network', { httpStatus: 429, retryAfterMs: 25_000 }),
+            failed('unavailable'),
+            failed('timeout'),
+            failed('auth-required'),
+            failed('membership-required'),
+        ];
+        expect(conclude(attempts).code).toBe('auth-required');
+    });
+
+    it('keeps the auth state of the session attempt', () => {
+        const attempts = [failed('auth-required', { details: { auth: 'expired' } }), failed('network')];
+        const summary = conclude(attempts, { lastError: error('network') });
+        expect(summary).toMatchObject({ code: 'auth-required', details: { auth: 'expired' } });
+        expect(classifyPlaybackError(summary, { stage: 'resolve-url' }).reason).toBe('session-expired');
+    });
+
+    it('keeps the attempts, the sign-in hint and the last error', () => {
+        const lastError = error('not-playable');
+        const attempts = [empty('hires'), empty('high')];
+        const summary = conclude(attempts, { lastError, signInMayHelp: true });
+
+        expect(summary).toBeInstanceOf(OnlineProviderError);
+        expect(summary).toMatchObject({
+            code: 'not-playable',
+            providerId: 'kugou',
+            cause: lastError,
+            message: 'All kugou playback attempts failed (not-playable)',
+            details: { stage: 'audio-source', attempts, signInMayHelp: true },
+        });
+        expect(classifyPlaybackError(summary, { stage: 'resolve-url' })).toMatchObject({ reason: 'unknown', hint: 'sign-in-may-help', attempts });
+    });
+});

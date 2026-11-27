@@ -1,0 +1,64 @@
+            // saying so keeps it independent of whether React has committed the hold yet.
+            void handleNextTrack({
+                allowStopOnMissing: true,
+                shouldNavigateToPlayer: false,
+                fromSong: currentSong ?? undefined,
+                isAutomixAdvance: true,
+            });
+        },
+        onDeckPlayedOut: (song, src) => cachePlayedOutRef.current(song, src),
+        getLocalStemBytes,
+    });
+
+    automixRef.current = automix;
+
+    /**
+     * The now-playing picture, which lags the app's own idea of what is playing.
+     *
+     * A transition advances the queue at its START, because that advance is what loads and plays
+     * the next track. So from that moment `currentSong`, the lyrics, the cover and the progress
+     * bar all describe the track that is arriving - seconds before anybody hears it arrive, which
+     * is the listener still hearing one song and reading another one's title.
+     *
+     * Everything here is presentation and nothing here touches the audio path. That is deliberate:
+     * the obvious fix is to defer the advance itself, and it does not work, because for anything
+     * already in the media cache `playSong` mints a fresh blob URL - `warmSrc` is null for those
+     * tracks and the advance is the only thing that ever gives the incoming deck a source. What is
+     * safe to hold back is the picture.
+     */
+    // Derived in usePlaybackStore now, so that any consumer can read the display layer without
+    // being handed it. The ternaries (rather than `??`) live there for the same reason they lived
+    // here: null is a real value for lyrics, cover and duration.
+    const displaySong = usePlaybackStore(selectDisplaySong);
+    const displayCoverUrl = usePlaybackStore(selectDisplayCoverUrl);
+    const displayDuration = usePlaybackStore(selectDisplayDuration);
+    /** While true the progress bar is driven by the deck that is finishing, not the active one. */
+    const isShowingTail = usePlaybackStore(selectIsShowingTail);
+    /**
+     * The transport the picture belongs to, which is not idle just because the next track is.
+     *
+     * `playSong` resets the state to IDLE for the track it is loading, and that is correct for the
+     * track it is loading - but the advance happens at the START of a blend, so nothing puts it
+     * back until the incoming deck actually starts making sound. Measured at about a second, and
+     * the outgoing deck is sounding for all of it: "idle" there describes nothing anybody can hear.
+     *
+     * IDLE only. PAUSED during a blend is a listener pressing pause and has to be shown.
+     */
+    const displayPlayerState = usePlaybackStore(selectDisplayPlayerState);
+    // The bar is driven by the tail deck for the length of a blend, so at BOTH edges of the hold
+    // it briefly reads one track's position against the other's length. One write at each edge
+    // rather than waiting up to a quarter second for the next timeupdate to correct it.
+    //
+    // Entering used to be missing, and that edge is the one anybody sees: `playSong` zeroes the
+    // clock for the arriving track from the same block that starts the hold, so the bar dropped to
+    // the beginning and stayed there until the OUTGOING deck's next timeupdate put it back - a song
+    // change that visibly happened and then visibly un-happened, while the title never moved.
+    const getDisplayElement = automix.getDisplayElement;
+    useEffect(() => {
+        const element = isShowingTail ? getDisplayElement() : audioRef.current;
+        if (element) currentTime.set(element.currentTime);
+    }, [audioRef, currentTime, getDisplayElement, isShowingTail]);
+
+    // Restore the displayed song's remembered manual offset (0 when never adjusted, so a fresh
+    // song behaves exactly like the old reset). Keyed on the DISPLAYED song, not the playing one:
+    // this is what the lyrics on screen are read against, and firing it when a blend arms would

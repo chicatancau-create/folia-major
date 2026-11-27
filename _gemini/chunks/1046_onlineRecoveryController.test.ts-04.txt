@@ -1,0 +1,63 @@
+        const { controller, playbackGenerationRef, blobUrlRef, pendingResumeTimeRef } = createController(streamUrl('one'), {
+            blobUrlRef: ref<string | null>('blob:folia/replay'),
+        });
+        const load = pendingLoad();
+        loadAudioSourceMock.mockImplementation(() => load.promise);
+
+        const recovery = controller.recoverOnlinePlaybackSource({ failedSrc: streamUrl('one'), resumeAt: 95, autoplay: true });
+        playbackGenerationRef.current += 1; // playSong landed the same song again
+        load.finish(loaded);
+
+        await expect(recovery).resolves.toEqual({ status: 'stale' });
+        expect(setAudioSrcMock).not.toHaveBeenCalled();
+        expect(pendingResumeTimeRef.current).toBeNull();
+        expect(blobUrlRef.current).toBe('blob:folia/replay');
+        expect(revoke).not.toHaveBeenCalledWith('blob:folia/replay');
+        if (loaded.kind === 'ok') expect(revoke).toHaveBeenCalledWith('blob:folia/old-refresh');
+        revoke.mockRestore();
+    });
+
+    it('starts a replay its own refresh instead of joining the one left from the earlier playback', async () => {
+        const { controller, playbackGenerationRef, recoveryRef } = createController(streamUrl('one'));
+        const oldLoad = pendingLoad();
+        const newLoad = pendingLoad();
+        loadAudioSourceMock.mockImplementationOnce(() => oldLoad.promise).mockImplementationOnce(() => newLoad.promise);
+
+        const oldRecovery = controller.recoverOnlinePlaybackSource({ autoplay: true, force: true });
+        playbackGenerationRef.current += 1;
+        const newRecovery = controller.recoverOnlinePlaybackSource({ autoplay: true, force: true });
+        expect(loadAudioSourceMock).toHaveBeenCalledTimes(2);
+
+        // The old task settles first; its cleanup must leave the replay's in-flight entry alone.
+        oldLoad.finish({ kind: 'failed', failure: { reason: 'network', stage: 'resolve-url' } });
+        await expect(oldRecovery).resolves.toEqual({ status: 'stale' });
+        expect(recoveryRef.current.size).toBe(1);
+        const joined = controller.recoverOnlinePlaybackSource({ autoplay: true, force: true });
+        expect(loadAudioSourceMock).toHaveBeenCalledTimes(2);
+
+        newLoad.finish({ kind: 'ok', audioSrc: streamUrl('two') });
+        await expect(newRecovery).resolves.toEqual({ status: 'recovered' });
+        await expect(joined).resolves.toEqual({ status: 'recovered' });
+        expect(setAudioSrcMock).toHaveBeenCalledWith(streamUrl('two'));
+        expect(recoveryRef.current.size).toBe(0);
+    });
+
+    it('gives a second song its own recovery while the first one is still in flight', async () => {
+        const recoveryRef = ref(new Map<string, Promise<OnlineRecoveryResult>>());
+        const currentSongRef = ref<string | number | null>(getPlaybackSongKey(song));
+        const first = createController(streamUrl('one'), { recoveryRef, currentSongRef });
+        const firstLoad = pendingLoad();
+        loadAudioSourceMock.mockImplementationOnce(() => firstLoad.promise);
+        const firstRecovery = first.controller.recoverOnlinePlaybackSource({ failedSrc: streamUrl('one'), autoplay: true });
+
+        // The listener moves on; App rebuilds the controller for the new song over the same refs.
+        currentSongRef.current = getPlaybackSongKey(otherSong);
+        const second = createController('https://cdn.example/other.mp3', { currentSong: otherSong, recoveryRef, currentSongRef });
+        loadAudioSourceMock.mockResolvedValueOnce({ kind: 'ok', audioSrc: 'https://cdn.example/other-fresh.mp3' });
+        const secondRecovery = second.controller.recoverOnlinePlaybackSource({ failedSrc: 'https://cdn.example/other.mp3', autoplay: true });
+
+        await expect(secondRecovery).resolves.toEqual({ status: 'recovered' });
+        firstLoad.finish({ kind: 'ok', audioSrc: streamUrl('two') });
+        await expect(firstRecovery).resolves.toEqual({ status: 'stale' });
+
+        expect(loadAudioSourceMock).toHaveBeenCalledTimes(2);

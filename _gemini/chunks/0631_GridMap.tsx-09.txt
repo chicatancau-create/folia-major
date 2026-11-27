@@ -1,0 +1,115 @@
+        displayItems,
+        baseCoords,
+        isDaylight,
+        isPlaylistEditMode,
+        hiddenIds,
+        batchConfig,
+        showCutInPanel,
+        selectedBatchItemIds,
+        toggleBatchItemSelected,
+        onTogglePlaylistHidden,
+        layoutConfig.cardWidth,
+        layoutConfig.cardHeight,
+        layoutConfig.maxDistance,
+        clipRadius,
+        selectDisplayedItem,
+    ]);
+
+    useEffect(() => {
+        return () => {
+            if (pendingTimeoutRef.current) {
+                clearTimeout(pendingTimeoutRef.current);
+            }
+        };
+    }, []);
+
+    /**
+     * Centralized animation frame callback that coordinates translation,
+     * scaling, opacity, and layering of all honeycomb grid cards dynamically.
+     */
+    useEffect(() => {
+        let rafId: number | null = null;
+
+        const updateFocusedIndexThrottled = (newIndex: number) => {
+            if (pendingTimeoutRef.current) {
+                clearTimeout(pendingTimeoutRef.current);
+                pendingTimeoutRef.current = null;
+            }
+
+            const now = performance.now();
+            const timeSinceLast = now - lastUpdateRef.current;
+
+            if (timeSinceLast >= 200) {
+                setFocusedIndex(newIndex);
+                focusedIndexRef.current = newIndex;
+                lastUpdateRef.current = now;
+            } else {
+                const remaining = 200 - timeSinceLast;
+                pendingTimeoutRef.current = setTimeout(() => {
+                    setFocusedIndex(newIndex);
+                    focusedIndexRef.current = newIndex;
+                    lastUpdateRef.current = performance.now();
+                }, remaining);
+            }
+        };
+
+        const update = () => {
+            if (rafId !== null) return;
+            rafId = requestAnimationFrame(() => {
+                rafId = null;
+                const dx = dragX.get();
+                const dy = dragY.get();
+                const { maxDistance } = layoutConfig;
+                updateRenderedIndexesForViewport(dx, dy);
+
+                let closestIdx = focusedIndexRef.current;
+                let minDistSq = Infinity;
+                const activeIndexes = renderedIndexesRef.current;
+
+                for (let activeIndex = 0; activeIndex < activeIndexes.length; activeIndex++) {
+                    const i = activeIndexes[activeIndex];
+                    const coord = baseCoords[i];
+                    if (!coord) continue;
+                    const cx = coord.baseX + dx;
+                    const cy = coord.baseY + dy;
+                    const distSq = cx * cx + cy * cy;
+
+                    if (distSq < minDistSq) {
+                        minDistSq = distSq;
+                        closestIdx = i;
+                    }
+
+                    const el = cardWrapperRefs.current[i];
+                    if (!el) continue;
+
+                    const dist = Math.sqrt(distSq);
+
+                    if (dist > clipRadius) {
+                        el.style.display = 'none';
+                        continue;
+                    }
+
+                    el.style.display = '';
+                    const t = Math.min(dist / maxDistance, 1);
+                    const scale = 1.1 - 0.65 * t;
+                    const opac = 1.0 - 0.72 * t;
+                    const z = Math.round(50 - 49 * t);
+
+                    el.style.transform = `translate(${coord.baseX}px, ${coord.baseY}px) scale(${scale})`;
+                    el.style.opacity = String(opac);
+                    el.style.zIndex = String(z);
+                }
+
+                updateFocusedIndexThrottled(closestIdx);
+            });
+        };
+
+        update();
+
+        const unsubX = dragX.on('change', update);
+        const unsubY = dragY.on('change', update);
+        return () => {
+            unsubX();
+            unsubY();
+            if (rafId !== null) cancelAnimationFrame(rafId);
+        };

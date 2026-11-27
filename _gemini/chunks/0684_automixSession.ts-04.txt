@@ -1,0 +1,73 @@
+                // Not seekable yet. The second attempt before release usually is.
+            }
+        };
+        if (element.readyState >= 1) apply();
+        else element.addEventListener('loadedmetadata', apply, { once: true });
+    };
+
+    /**
+     * Keeps the outgoing track from sitting on top of the incoming one for the length of a blend.
+     *
+     * The curves hand over equal *power*, which only means equal *loudness* if the two masters were cut
+     * at the same level - and across a real library they differ by up to 10dB, exactly what "the old song
+     * drowns the new one" sounds like. Both decks are measured ahead of their fade, so the comparison is
+     * master against master whatever the curves are doing.
+     *
+     * The correction only ever attenuates, only ever the track that is leaving, and never backs off once
+     * applied: a monotonic one-way trim cannot oscillate, and over-trimming a track halfway out of the
+     * door costs nothing.
+     *
+     * `incomingReference` is what the incoming track settles at rather than what it is doing in the second
+     * it starts, and that distinction is the whole correctness of this. A track's first seconds are nearly
+     * always its intro, quiet *on purpose*; measuring it live and calling the difference a mastering
+     * imbalance pulled the outgoing track down by the full ceiling on essentially every song change, which
+     * is a constant, not a correction.
+     */
+    const startBalanceCorrection = (
+        context: AudioContext,
+        tailChain: AutomixDeckChain,
+        activeChain: AutomixDeckChain,
+        incomingReference: number | null,
+    ) => {
+        appliedTrimDb = 0;
+        balanceTimer = setInterval(() => {
+            const outgoingDb = referenceDb(plannedFrom, tailChain) ?? tailChain.analyser.loudnessDb();
+            const incomingDb = incomingReference ?? activeChain.analyser.loudnessDb();
+            if (outgoingDb === null || incomingDb === null) return;
+
+            const target = trimForBalance(outgoingDb, incomingDb);
+            if (target < appliedTrimDb + BALANCE_STEP_DB) return;
+
+            appliedTrimDb = target;
+            rampGainDb(context, tailChain.trim, -appliedTrimDb, BALANCE_RAMP_SEC);
+        }, BALANCE_INTERVAL_MS);
+    };
+
+    /**
+     * Either track's own average level, in the units the taps report.
+     *
+     * Both sides go through here, and the symmetry is the point. This correction exists to cancel a
+     * MASTERING imbalance - one record cut six decibels hotter than another - a property of a whole track.
+     * It does not exist to cancel musical dynamics: a quiet intro and a decaying outro are the music, and
+     * flattening them is deleting it.
+     *
+     * So both sides must be the same KIND of measurement, and for two rounds they were not. The incoming
+     * side was the whole-track integrated value while the outgoing side was a live tap - a short window
+     * over the last few seconds - and a short window over anything with dynamics reads several decibels
+     * above the same track's integrated value. The difference carried a built-in offset in the same
+     * direction every time, and the symptom was the trim sitting on its 6dB clamp on nearly every
+     * transition in a real log. A correction that saturates on every input is a constant, not a correction.
+     *
+     * The live tap stays as the fallback, for a track that was never analysed - there it is the only
+     * reading, and both sides fall back together.
+     *
+     * The taps read *after* each deck's ReplayGain and the profile was measured *before* it, so the deck's
+     * current compensation is added back on - otherwise with ReplayGain switched on the comparison would
+     * credit a track with an imbalance ReplayGain had already removed.
+     */
+    const referenceDb = (
+        profile: TrackProfile | null,
+        chain: AutomixDeckChain,
+    ): number | null => (
+        profile === null
+            ? null

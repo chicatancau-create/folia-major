@@ -1,0 +1,112 @@
+import type { LocalSong } from '../../../types';
+import type { LibraryMutationResult } from './mutations';
+
+// src/library/core/contracts/directory.ts
+// 首页目录的契约：目录条目（任意 suite 展示的一张卡 / 一行的业务部分）、本地文件夹树节点、批量范围与批量动作。
+// 只有类型。条目里不放 ReactNode 之类的 UI 字段；网格需要随卡带回的原对象（rawCollection）由网格自己的
+// GridMapItem 扩展，不进契约。
+
+/**
+ * 目录里的一个条目（歌单、专辑、歌手、文件夹、电台……）。
+ * `id` 在同一个目录（同一来源的同一 section）里唯一；隐藏、批选、焦点都按它认人。
+ */
+export interface LibraryDirectoryItem {
+    id: string | number;
+    name: string;
+    /** 条目类型：playlist、album、artist、folder、cloud、radio、daily_recommendations、personal_fm…… */
+    type?: string;
+    /** 本地真实文件夹的相对路径（目录树与批量范围按它匹配）；虚拟条目没有。 */
+    path?: string;
+    description?: string;
+    summary?: string;
+    trackCount?: number;
+    /** 这个条目包含的歌曲 id（目前只有本地条目有），批量范围按它去重保序。 */
+    trackIds?: string[];
+    coverUrl?: string;
+    /** 不对应真实来源对象的条目：本地「全部歌曲」「我喜欢」、未知专辑 / 歌手、Navidrome 随机 / 收藏歌单。 */
+    isVirtual?: boolean;
+    /** 显式声明能否隐藏；不给时按类型推断（见 core/model/directoryVisibility 的 isHideableDirectoryItem）。 */
+    hideable?: boolean;
+}
+
+/** 本地文件夹树的一个节点（只含目录，不含曲目）。service 构建它，批量面板 / 目录树展示它。 */
+export interface LibraryDirectoryNode {
+    id: string;
+    name: string;
+    path: string;
+    rootPath: string;
+    depth: number;
+    ignored?: boolean;
+    directTrackCount: number;
+    totalTrackCount: number;
+    children: LibraryDirectoryNode[];
+}
+
+/** 支持批量的 section。 */
+export type LibraryDirectorySelectionType = 'folders' | 'albums' | 'artists';
+
+/**
+ * 批量动作 id。隐藏不是批量动作（见 directoryVisibility 的产品语义）。
+ * play / enqueue / create-playlist 每个批量 section 都有；其余只有本地文件夹有。
+ */
+export type LibraryDirectoryBatchActionId =
+    | 'play'
+    | 'enqueue'
+    | 'create-playlist'
+    | 'remove'
+    | 'rescan-root'
+    | 'remove-root'
+    | 'clear-ignore';
+
+/** 批量范围：选中的条目（按目录顺序）与它们去重保序后的歌曲 id。 */
+export interface LibraryDirectoryBatchContext<TItem extends LibraryDirectoryItem = LibraryDirectoryItem> {
+    items: TItem[];
+    trackIds: string[];
+}
+
+/**
+ * 批量动作进行中的那一个（同一时间只允许一个，见 core/services/localDirectoryActions）。
+ * rootPath：落在某个导入根上的动作（重扫根、移除根、恢复忽略目录）——面板只让那一行显示忙。
+ */
+export interface LibraryDirectoryBatchPending {
+    action: LibraryDirectoryBatchActionId;
+    rootPath?: string;
+}
+
+/** 批量动作控制器的快照。 */
+export interface LibraryDirectoryBatchSnapshot {
+    pending: LibraryDirectoryBatchPending | null;
+}
+
+/** 控制器动作的可选收尾：在 pending 期间、曲库刷新之后执行（本地文件夹视图在这里重读目录树）。 */
+export interface LibraryDirectoryBatchRunOptions {
+    after?: () => Promise<void> | void;
+}
+
+/**
+ * 本地目录的批量动作控制器（实现在 core/services/localDirectoryActions，宿主装配端口后创建，
+ * 经首页 surface 交给 suite）。所有动作返回 LibraryMutationResult：进行中再提交返回 busy，
+ * 范围里没有歌返回 unsupported，抛错返回 failed；做成的动作之后都会刷新曲库。
+ */
+export interface LibraryDirectoryBatchController {
+    getSnapshot(): LibraryDirectoryBatchSnapshot;
+    subscribe(listener: () => void): () => void;
+    play(context: LibraryDirectoryBatchContext): Promise<LibraryMutationResult>;
+    enqueue(context: LibraryDirectoryBatchContext): Promise<LibraryMutationResult>;
+    createPlaylist(name: string, context: LibraryDirectoryBatchContext): Promise<LibraryMutationResult>;
+    /** 文件夹删除的路径规则见实现（「全部歌曲」不按文件夹删；整个文件夹都选中才删文件夹）。 */
+    remove(context: LibraryDirectoryBatchContext, options?: LibraryDirectoryBatchRunOptions): Promise<LibraryMutationResult>;
+    clearIgnore(folderPath: string, options?: LibraryDirectoryBatchRunOptions): Promise<LibraryMutationResult>;
+    rescanRoot(rootPath: string, options?: LibraryDirectoryBatchRunOptions): Promise<LibraryMutationResult>;
+    removeRoot(rootPath: string, options?: LibraryDirectoryBatchRunOptions): Promise<LibraryMutationResult>;
+}
+
+/**
+ * 批量动作的副作用端口（宿主装配，见 library/app/createLibraryDirectoryBatchPort）：播放 / 入队怎么建队列、
+ * 本地曲库服务怎么调，都在宿主一侧；core 只决定调哪些、按什么顺序。
+ */
+export interface LibraryDirectoryBatchPort {
+    /** 宿主此刻的本地曲库（批量范围的歌曲 id 按它解析；文件夹删除的路径规则读 folderName）。 */
+    getLocalSongs(): readonly LocalSong[];
+    playLocalSongs(songs: LocalSong[]): Promise<void> | void;
+    enqueueLocalSongs(songs: LocalSong[]): Promise<void> | void;

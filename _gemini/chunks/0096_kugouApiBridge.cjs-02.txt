@@ -1,0 +1,95 @@
+      // Load the old value into memory once, then remove the plaintext immediately. `save` below
+      // either upgrades it to V2 or leaves it process-local when secure encryption is unavailable.
+      remove(LEGACY_SESSION_KEY);
+      return { ...legacy };
+    },
+    save(cookies) {
+      try {
+        assertEncryptionAvailable(safeStorage, platform);
+        const plaintext = JSON.stringify({
+          version: SESSION_ENVELOPE_VERSION,
+          cookies,
+        });
+        const encrypted = safeStorage.encryptString(plaintext);
+        store.set(SESSION_KEY, encrypted.toString('base64'));
+        remove(LEGACY_SESSION_KEY);
+      } catch (error) {
+        report('save-failed', error);
+      }
+    },
+  };
+}
+
+// Builds the stable lite-client identity expected by KuGouMusicApi without starting its HTTP server.
+function createDeviceCookies() {
+  const guid = crypto.randomUUID().replace(/-/g, '').toUpperCase();
+  const digest = crypto.createHash('md5').update(guid).digest('hex');
+  const mac = Array.from(crypto.randomBytes(6)).map(value => value.toString(16).padStart(2, '0')).join(':').toUpperCase();
+  return {
+    KUGOU_API_PLATFORM: 'lite',
+    KUGOU_API_GUID: guid,
+    KUGOU_API_MID: BigInt(`0x${digest}`).toString(10),
+    KUGOU_API_DEV: randomUpperHex(5),
+    KUGOU_API_MAC: mac,
+    KUGOU_API_WEBGL: BigInt(`0x${randomUpperHex(8)}`).toString(10),
+  };
+}
+
+function parseCookieEntry(entry) {
+  const firstPart = String(entry || '').split(';', 1)[0];
+  const separator = firstPart.indexOf('=');
+  if (separator <= 0) return null;
+  return [firstPart.slice(0, separator).trim(), firstPart.slice(separator + 1).trim()];
+}
+
+const isDeviceVerificationRequired = (body) => {
+  const errorCode = Number(body?.errcode ?? body?.error_code);
+  const message = String(body?.error ?? body?.error_msg ?? body?.msg ?? '');
+  return errorCode === 20028 || message.includes('本次请求需要验证');
+};
+
+const MAX_ERROR_DETAIL_LENGTH = 160;
+
+// Reduces an upstream failure detail to a short plain string; credentials never travel in it.
+const describeErrorDetail = (value) => {
+  let text = '';
+  if (value instanceof Error) {
+    text = value.code ? `${value.code}: ${value.message}` : value.message;
+  } else if (typeof value === 'string' || typeof value === 'number') {
+    text = String(value);
+  }
+  text = text.replace(/\s+/g, ' ').trim();
+  return text.length > MAX_ERROR_DETAIL_LENGTH ? `${text.slice(0, MAX_ERROR_DETAIL_LENGTH)}...` : text;
+};
+
+/**
+ * KuGouMusicApi rejects with a bare `{ status, body, cookie, headers }` answer object, and Electron
+ * IPC only carries an Error's message across the process boundary, so such a rejection reaches the
+ * renderer as "[object Object]". This turns any failure into an Error whose message holds the
+ * operation, HTTP-like status and upstream error_code in a `KuGouApi[k=v ...]` prefix the renderer
+ * transport parses. The original answer is deliberately not attached: it carries cookies.
+ */
+function normalizeBridgeError(operation, error) {
+  const answer = isRecord(error) && !(error instanceof Error) ? error : null;
+  const body = isRecord(answer?.body) ? answer.body : null;
+  const rawStatus = Number(answer?.status);
+  const status = answer && Number.isFinite(rawStatus) ? rawStatus : undefined;
+  const rawErrorCode = body?.error_code ?? body?.errcode;
+  const errorCode = rawErrorCode === undefined || rawErrorCode === null || rawErrorCode === ''
+    ? undefined
+    : rawErrorCode;
+  const detail = describeErrorDetail(
+    answer
+      ? (body?.msg ?? body?.error ?? body?.error_msg)
+      : error,
+  );
+
+  const fields = [`operation=${operation}`];
+  if (status !== undefined) fields.push(`status=${status}`);
+  if (errorCode !== undefined) fields.push(`error_code=${errorCode}`);
+  const normalized = new Error(`KuGouApi[${fields.join(' ')}]${detail ? `: ${detail}` : ''}`);
+  normalized.name = 'KuGouApiError';
+  normalized.operation = operation;
+  normalized.status = status;
+  normalized.errorCode = errorCode;
+  return normalized;

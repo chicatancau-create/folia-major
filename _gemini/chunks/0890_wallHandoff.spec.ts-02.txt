@@ -1,0 +1,73 @@
+        const stageNode = document.querySelector('[data-library-stage="bravais"]');
+        const latticeNode = document.querySelector('.lattice-queue-root');
+        const tools = document.querySelector('.lattice-tools');
+        const rect = tools?.getBoundingClientRect();
+        w.__handoffSamples.push({
+            t: performance.now() - t0,
+            stage: document.querySelectorAll('[data-library-stage="bravais"]').length,
+            lattice: document.querySelectorAll('.lattice-queue-root').length,
+            homeRole: stageNode?.getAttribute('data-wall-handoff') ?? null,
+            homePhase: stageNode?.getAttribute('data-wall-handoff-phase') ?? null,
+            homeMode: stageNode?.getAttribute('data-wall-handoff-mode') ?? null,
+            latticeRole: latticeNode?.getAttribute('data-wall-handoff') ?? null,
+            latticePhase: latticeNode?.getAttribute('data-wall-handoff-phase') ?? null,
+            visualizer: (document.querySelector('[data-testid="player-visual-surface"]')?.childElementCount ?? 0) > 0,
+            toolsSame: tools ? tools === w.__handoffTools : null,
+            toolsRect: rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null,
+            posters: document.querySelectorAll('.lattice-poster').length,
+        });
+        if (!w.__handoffStop) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+});
+
+const stopSampling = (page: Page) => page.evaluate(() => {
+    const w = window as unknown as { __handoffSamples: Sample[]; __handoffStop: boolean };
+    w.__handoffStop = true;
+    return w.__handoffSamples;
+});
+
+const expectToolsSteady = (samples: Sample[], before: Sample['toolsRect']) => {
+    const withTools = samples.filter(sample => sample.toolsSame !== null);
+    expect(withTools.length).toBe(samples.length);
+    expect(withTools.every(sample => sample.toolsSame)).toBe(true);
+    for (const sample of withTools) {
+        expect(Math.abs(sample.toolsRect!.x - before!.x)).toBeLessThan(0.5);
+        expect(Math.abs(sample.toolsRect!.y - before!.y)).toBeLessThan(0.5);
+    }
+};
+
+const toolsRect = (page: Page) => page.locator('.lattice-tools').evaluate(node => {
+    const rect = node.getBoundingClientRect();
+    return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+});
+
+test('[bravais] entering and leaving Lattice flips one wall into the other, with one tools button throughout', async ({ page }) => {
+    await boot(page, { suite: 'bravais', look: 'solid', motion: 'full' });
+    await seedQueue(page);
+    await bravaisSettled(page);
+    await expect(page.locator('.lattice-tools')).toHaveCount(1);
+    const before = await toolsRect(page);
+
+    // 进 Lattice。
+    await startSampling(page);
+    await setView(page, 'lattice');
+    await expect(stage(page)).toHaveCount(0, { timeout: 10_000 });
+    await expect(latticeRoot(page)).not.toHaveAttribute('data-wall-handoff', /.*/);
+    let samples = await stopSampling(page);
+    const overlapIn = samples.filter(sample => sample.homeRole === 'out' && sample.latticeRole === 'in');
+    expect(overlapIn.length).toBeGreaterThan(0);
+    expect(new Set(samples.map(sample => sample.homePhase))).toEqual(new Set(['closing', 'flipping', null]));
+    expect(samples.every(sample => sample.homeMode === null || sample.homeMode === 'flip')).toBe(true);
+    // 合缝的那一段 Lattice 已经挂着、海报侧立着等；翻完只剩 Lattice。
+    expect(overlapIn.some(sample => sample.homePhase === 'closing' && sample.posters > 0)).toBe(true);
+    const last = samples[samples.length - 1];
+    expect(last).toMatchObject({ stage: 0, lattice: 1, latticeRole: null });
+    expectToolsSteady(samples, before);
+    await expect(page.locator('.lattice-tools')).toHaveCount(1);
+    await expect(page.locator('.lattice-poster.is-expanded')).toHaveCount(1);
+
+    // 出 Lattice。
+    await startSampling(page);
+    await setView(page, 'home');
+    await expect(latticeRoot(page)).toHaveCount(0, { timeout: 10_000 });

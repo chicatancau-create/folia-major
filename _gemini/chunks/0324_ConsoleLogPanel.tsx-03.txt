@@ -1,0 +1,84 @@
+    isDaylight,
+    className = '',
+    listMaxHeightClass = 'max-h-[26rem]',
+}) => {
+    const entries = useSyncExternalStore(subscribeToConsoleLog, getConsoleLogEntries);
+    // Its own subscription, not a plain read: switching capture back ON changes nothing about
+    // `entries`, so a derived read left this panel showing the off state after the switch was on.
+    const capturing = useSyncExternalStore(subscribeToConsoleLog, isConsoleCaptureEnabled);
+    const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
+    const [query, setQuery] = useState('');
+    const [hiddenScopes, setHiddenScopes] = useState<Set<string>>(
+        () => new Set(readConsoleLogFilters().hiddenScopes),
+    );
+    const [hiddenLevels, setHiddenLevels] = useState<Set<ConsoleLevel>>(
+        () => new Set(readConsoleLogFilters().hiddenLevels),
+    );
+    const [selected, setSelected] = useState<Set<number>>(() => new Set());
+    /** Where a shift-click measures its range from - the last line clicked without a modifier. */
+    const anchorRef = useRef<number | null>(null);
+
+    useEffect(() => {
+        writeConsoleLogFilters({
+            hiddenScopes: [...hiddenScopes],
+            hiddenLevels: [...hiddenLevels],
+        });
+    }, [hiddenLevels, hiddenScopes]);
+
+    // Every module the session has produced, with how much of the log each accounts for. The counts
+    // are the point: they are what tells you which one to mute to get your log back.
+    const scopeCounts = useMemo(() => {
+        const counts = new Map<string, number>();
+        entries.forEach(entry => {
+            const scope = entry.scope ?? UNSCOPED;
+            counts.set(scope, (counts.get(scope) ?? 0) + 1);
+        });
+        return [...counts.entries()].sort((a, b) => b[1] - a[1]);
+    }, [entries]);
+
+    const levelCounts = useMemo(() => {
+        const counts = new Map<ConsoleLevel, number>();
+        entries.forEach(entry => counts.set(entry.level, (counts.get(entry.level) ?? 0) + 1));
+        return counts;
+    }, [entries]);
+
+    const visible = useMemo(() => {
+        const needle = query.trim().toLowerCase();
+        return entries.filter(entry => {
+            if (hiddenLevels.has(entry.level)) return false;
+            if (hiddenScopes.has(entry.scope ?? UNSCOPED)) return false;
+            return needle === '' || entry.text.toLowerCase().includes(needle);
+        });
+    }, [entries, hiddenLevels, hiddenScopes, query]);
+
+    // A selection is a set of lines picked out of a view. Change the view and it becomes a set of
+    // lines nobody can see any more - which then quietly copies itself instead of what is on
+    // screen. Dropping it is the only behaviour that never lies about what Copy will produce.
+    useEffect(() => {
+        setSelected(new Set());
+        anchorRef.current = null;
+    }, [hiddenLevels, hiddenScopes, query]);
+
+    const toggle = <T,>(set: Set<T>, value: T): Set<T> => {
+        const next = new Set(set);
+        if (!next.delete(value)) next.add(value);
+        return next;
+    };
+
+    const handleRowClick = (entry: ConsoleLogEntry, event: React.MouseEvent) => {
+        if (event.shiftKey && anchorRef.current !== null) {
+            // Ranges run over what is ON SCREEN, not over the buffer: picking two lines either side
+            // of a filtered-out block should hand you the block you can see between them.
+            const from = visible.findIndex(item => item.id === anchorRef.current);
+            const to = visible.findIndex(item => item.id === entry.id);
+            if (from >= 0 && to >= 0) {
+                const [start, end] = from < to ? [from, to] : [to, from];
+                setSelected(new Set(visible.slice(start, end + 1).map(item => item.id)));
+                return;
+            }
+        }
+        anchorRef.current = entry.id;
+        if (event.ctrlKey || event.metaKey) {
+            setSelected(current => toggle(current, entry.id));
+            return;
+        }

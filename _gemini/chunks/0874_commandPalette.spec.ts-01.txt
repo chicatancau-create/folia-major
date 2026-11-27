@@ -1,0 +1,86 @@
+import { expect, test } from '@playwright/test';
+import { APP_VERSION, GUIDE_VERSION_STORAGE_KEY, waitForAppMounted } from '../helpers/appState';
+
+// test/ui/commandPalette.spec.ts
+// 覆盖命令面板的三类入口：默认匹配列表、surface 接管（音量 / 队列 / 模式选择器），
+// 以及执行模式的单键立即执行。这些路径在重构后不再有按 id 硬编码的分支，需要真实浏览器验证。
+
+const QUEUE_FIXTURE = [
+    { id: 1, name: 'Current', artists: [{ id: 10, name: 'Alpha' }], album: { id: 20, name: 'Shared Album' }, durationMs: 180_000 },
+    { id: 2, name: 'Same Artist', artists: [{ id: 10, name: 'Alpha' }], album: { id: 21, name: 'Other Album' }, durationMs: 180_000 },
+    { id: 3, name: 'Same Album', artists: [{ id: 11, name: 'Beta' }], album: { id: 20, name: 'Shared Album' }, durationMs: 180_000 },
+    { id: 4, name: 'Other', artists: [{ id: 12, name: 'Gamma' }], album: { id: 22, name: 'Third Album' }, durationMs: 180_000 },
+];
+
+// Settings live in several domain stores now, so look the key up across them rather than
+// naming one store here — otherwise every further store split silently breaks these reads.
+const readStore = (page: import('@playwright/test').Page, key: string) => page.evaluate(async (stateKey) => {
+    const modulePaths = [
+        '/src/stores/useVisualizerSettingsStore.ts',
+        '/src/stores/useThemeSettingsStore.ts',
+        '/src/stores/usePlayerChromeSettingsStore.ts',
+        '/src/stores/useAudioSettingsStore.ts',
+        '/src/stores/useAutomixSettingsStore.ts',
+        '/src/stores/usePlaybackStore.ts',
+    ];
+    for (const modulePath of modulePaths) {
+        const module = await import(modulePath) as Record<string, { getState: () => Record<string, unknown> }>;
+        const store = Object.values(module).find(value => typeof value?.getState === 'function');
+        const state = store?.getState();
+        if (state && stateKey in state) {
+            return state[stateKey];
+        }
+    }
+    return undefined;
+}, key);
+
+const seedApp = async (page: import('@playwright/test').Page, openPlayerOnLaunch: boolean) => {
+    await page.addInitScript(([version, guideKey, onLaunch]) => {
+        localStorage.clear();
+        localStorage.setItem('library_suite_prompt_seen', 'true');
+        localStorage.setItem('i18nextLng', 'zh-CN');
+        localStorage.setItem('open_player_on_launch', String(onLaunch));
+        localStorage.setItem('visualizer_mode', 'classic');
+        localStorage.setItem('static_mode', 'true');
+        localStorage.setItem('auto_use_best_lyric', 'false');
+        localStorage.setItem(guideKey, version);
+    }, [APP_VERSION, GUIDE_VERSION_STORAGE_KEY, openPlayerOnLaunch] as const);
+    await page.route('**/__mock_netease__/**', async (route) => {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
+    });
+};
+
+const openPlayerPage = async (page: import('@playwright/test').Page) => {
+    await seedApp(page, true);
+
+    await page.goto('/');
+    await waitForAppMounted(page);
+    // 种数据要等模块图和 IndexedDB 都就绪。定长 sleep 只是在赌，改成重试到真的写进去为止。
+    await expect.poll(async () => page.evaluate(async (songs) => {
+        try {
+            const dbModulePath = '/src/services/db.ts';
+            const { saveToCache } = await import(dbModulePath);
+            await saveToCache('last_song', songs[0]);
+            await saveToCache('last_queue', songs);
+            return true;
+        } catch {
+            return false;
+        }
+    }, QUEUE_FIXTURE)).toBe(true);
+    await page.reload();
+    await waitForAppMounted(page);
+    // 重载后不再定长等待：下面每个入口要么轮询按键，要么轮询 store，自己会等。
+};
+
+const palette = (page: import('@playwright/test').Page) => page.getByTestId('command-palette-panel');
+const paletteInput = (page: import('@playwright/test').Page) => palette(page).getByRole('combobox');
+
+// 首页没有可播放的曲目，也不需要——这几条只关心面板本身在首页能不能开、开出什么。
+const openHomePage = async (page: import('@playwright/test').Page) => {
+    await seedApp(page, false);
+    await page.goto('/');
+    await waitForAppMounted(page);
+    // 不定长等待：紧接着的 pressUntilPaletteOpens 会一直敲到面板真的响应为止。
+};
+
+/**

@@ -1,0 +1,85 @@
+import type { SongResult, UnifiedSong } from '../../../types';
+import type { MediaId } from '../../../types/onlineMusic';
+import type { LibraryCollectionDescriptor } from '../contracts/collection';
+import type { CollectionResourceKind } from '../contracts/resource';
+import type { LibraryCapability } from '../contracts/capability';
+import type { LibraryMutationPort } from '../contracts/ports';
+import type {
+    CollectionMutationBranches,
+    CollectionMutationCapabilities,
+    CollectionMutationSnapshot,
+} from '../contracts/mutations';
+
+// src/library/core/model/collectionMutationCapabilities.ts
+// 变更动作的可用性：集合属于哪个来源分支、哪些动作能做、此刻能不能点。分支布尔逐字搬自 GridView
+// （isLocalPlaylistCollection、canEditOwnedPlaylist、showSubscribeButton……），网格、TUI 与命令面板
+// 都问这里，同一个集合给出同一个答案。纯函数：要问 provider 的（能不能改歌单、能不能订阅、是不是云盘）
+// 由调用方算好传进来。
+
+export type CollectionMutationBranchInput = {
+    descriptor: LibraryCollectionDescriptor | null;
+    /** 资源的种类：在线歌单只有拿到在线资源时才能编辑（与 GridView 的 isOnlineResource 一致）。 */
+    resourceKind: CollectionResourceKind | null;
+    currentUserId?: MediaId | null;
+    /** omni.canEditCollectionTracks(descriptor)；非在线集合传 false。 */
+    canEditCollectionTracks: boolean;
+    /** omni.canSubscribeCollection(descriptor)；非在线集合传 false。 */
+    canSubscribeCollection: boolean;
+    /** isCloudDriveCollection(descriptor)。 */
+    isCloudDrive: boolean;
+    /** 每日推荐当前看的日期，'' 表示今天；看历史时不能编辑。 */
+    dailyDate: string;
+    port: LibraryMutationPort;
+};
+
+/** 来源分支。每一行都对应 GridView 里的同名布尔，改这里要同时核对网格的按钮条件。 */
+export const resolveCollectionMutationBranches = (input: CollectionMutationBranchInput): CollectionMutationBranches => {
+    const collection = input.descriptor;
+    const local = collection?.source === 'local' ? collection : null;
+    const navidrome = collection?.source === 'navidrome' ? collection : null;
+    const online = collection?.source === 'online' ? collection : null;
+
+    const isLocalCollection = Boolean(local);
+    const isNavidromeCollection = Boolean(navidrome);
+    const isDailyRecommendationsCollection = Boolean(online && online.type === 'daily_recommendations');
+    const isLocalFolderCollection = Boolean(local && local.type === 'folder' && !local.isVirtual);
+    const isLocalAllSongsCollection = Boolean(local && local.type === 'folder' && local.isVirtual);
+    const isLocalPlaylistCollection = Boolean(local && local.type === 'playlist' && local.playlistId && !local.isVirtual);
+    const isLocalEntityCollection = Boolean(local && local.entityId);
+    const isNavidromePlaylistCollection = Boolean(navidrome && navidrome.type === 'playlist' && navidrome.editable);
+    const canAddNavidromeToPlaylist = Boolean(
+        navidrome
+        && navidrome.type !== 'playlist'
+        && (input.port.navidrome?.addToPlaylist || input.port.navidrome?.createPlaylist),
+    );
+
+    const isOnlineResource = input.resourceKind === 'online';
+    const canEditOnlineCollectionTracks = Boolean(online && input.canEditCollectionTracks);
+    const canEditOwnedPlaylist = Boolean(
+        isOnlineResource
+        && online
+        && online.type === 'playlist'
+        && input.currentUserId != null
+        && online.creator?.id === input.currentUserId
+        && canEditOnlineCollectionTracks,
+    );
+    const canEditProviderPlaylist = Boolean(
+        isOnlineResource
+        && online
+        && online.type === 'playlist'
+        && online.isOwned === true
+        && canEditOnlineCollectionTracks,
+    );
+    const canEditPlaylist = Boolean(
+        canEditOwnedPlaylist
+        || canEditProviderPlaylist
+        || (isDailyRecommendationsCollection && !input.dailyDate)
+        || isLocalPlaylistCollection
+        || isNavidromePlaylistCollection,
+    );
+
+    const isCloudDrive = Boolean(collection && input.isCloudDrive);
+    const isOnlinePlaylist = Boolean(online && online.type === 'playlist' && !isCloudDrive);
+    const isOnlineAlbum = Boolean(online && online.type === 'album' && !isCloudDrive);
+    const showSubscribeButton = Boolean(
+        collection

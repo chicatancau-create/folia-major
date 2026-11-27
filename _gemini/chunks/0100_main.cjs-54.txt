@@ -1,0 +1,100 @@
+    key === CLOSE_TO_TRAY_SETTING_KEY ||
+    key === HIDE_TASKBAR_ICON_SETTING_KEY ||
+    key === REMOTE_CONTROL_ALWAYS_ON_TOP_SETTING_KEY ||
+    key === REMOTE_CONTROL_SKIP_TASKBAR_SETTING_KEY ||
+    key === REMOTE_CONTROL_HIDE_TITLEBAR_SETTING_KEY ||
+    key === REMOTE_CONTROL_CLICK_THROUGH_SETTING_KEY ||
+    key === TRANSPARENT_PLAYER_BACKGROUND_SETTING_KEY ||
+    key === DISCORD_RICH_PRESENCE_ENABLED_SETTING_KEY ||
+    key === VOICE_INPUT_PAUSE_ENABLED_SETTING_KEY ||
+    key === PREVENT_DISPLAY_SLEEP_DURING_PLAYBACK_SETTING_KEY ||
+    key === MOD_SYSTEM_ENABLED_SETTING_KEY ||
+    key === WALLPAPER_MODE_SETTING_KEY ||
+    key === WALLPAPER_FORWARD_MOUSE_SETTING_KEY ||
+    key === WALLPAPER_ZGUARD_SETTING_KEY ||
+    key === WALLPAPER_MAC_AUTOHIDE_DOCK_SETTING_KEY
+  ) {
+    nextValue = Boolean(value);
+  }
+  store.set(key, nextValue);
+
+  if (key === MOD_SYSTEM_ENABLED_SETTING_KEY && modSystem) {
+    // Turning the switch off deactivates every running mod immediately rather
+    // than only hiding the UI; turning it on discovers and activates whatever
+    // the user had already confirmed.
+    try {
+      modSystem.loadAll();
+    } catch (error) {
+      console.error('[Mods] Failed to apply the mod system switch', error);
+    }
+  }
+
+  if (key === WALLPAPER_MODE_SETTING_KEY) {
+    // Let the renderer receive its save-settings response before the process relaunches, while
+    // coalescing rapid toggles into one handoff/relaunch operation.
+    scheduleWallpaperModeRelaunch(Boolean(nextValue));
+  }
+
+  // Windows helper flags are process launch arguments: restart the helper in place so the new
+  // switch takes effect. Kill + re-attach keeps the window welded to the WorkerW throughout
+  // (a graceful detach would race the fresh attach over the same window).
+  if (
+    process.platform === 'win32' &&
+    (key === WALLPAPER_FORWARD_MOUSE_SETTING_KEY || key === WALLPAPER_ZGUARD_SETTING_KEY) &&
+    isWindowsWallpaperMode()
+  ) {
+    windowsWallpaper.killHelper();
+    windowsWallpaper.attach();
+  }
+
+  // macOS: the forward-mouse switch is the in-place interactivity toggle — start/stop the tap on
+  // the live wallpaper session (no helper to restart).
+  if (
+    process.platform === 'darwin' &&
+    key === WALLPAPER_FORWARD_MOUSE_SETTING_KEY &&
+    isMacWallpaperMode()
+  ) {
+    if (isMacWallpaperActive) {
+      isMacWallpaperInteractionEnabled = Boolean(nextValue);
+      if (isMacWallpaperInteractionEnabled) {
+        startMacWallpaperInteraction();
+      } else {
+        stopMacWallpaperInteraction();
+      }
+    }
+  }
+
+  // macOS: the Dock auto-hide switch applies live to the wallpaper session. Turning it off always
+  // restores the Dock; turning it on hides only while the Dock is at the bottom edge (same rule the
+  // wallpaper entry uses — a side Dock is never touched).
+  if (
+    process.platform === 'darwin' &&
+    key === WALLPAPER_MAC_AUTOHIDE_DOCK_SETTING_KEY &&
+    isMacWallpaperMode()
+  ) {
+    if (isMacWallpaperActive) {
+      const macController = getMacWallpaperController();
+      if (macController) {
+        if (Boolean(nextValue)) {
+          try {
+            if (macController.isDockAtBottom()) {
+              void macController.setDockAutohide(true);
+            }
+          } catch (error) {
+            // ignore
+          }
+        } else {
+          void macController.restoreDock();
+        }
+      }
+    }
+  }
+
+  if (key === 'enable_player_page_native_blur') {
+    if (!isTransparentPlayerBackgroundEnabled()) {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        const enableNativeBlur = Boolean(nextValue);
+        mainWindow.setBackgroundColor(enableNativeBlur ? '#00000000' : '#09090b');
+        if (process.platform === 'darwin') {
+          // A wallpaper session holds the window at the desktop layer, where vibrancy renders
+          // behind the icons (the "wallpaper stuck" AppKit trap the entry path clears). The

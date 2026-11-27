@@ -1,0 +1,77 @@
+import { settledBpm, tempoMatch, TEMPO_LENGTH_SCALE, type TempoMatch } from './musicalTime';
+import { toneTilt } from './signalAnalysis';
+import type { KeyEstimate, TrackProfile } from './trackProfile';
+
+// src/services/automix/transitionChooser.ts
+// Which KIND of transition two songs should get, and what that kind turns into on the audio clock.
+// Pure - profiles and numbers in, a description of a schedule out.
+//
+// Why this file exists: with only one transition, every song change was a crossfade and the only
+// choice was how long. A crossfade is the right answer for maybe a third of song changes and the
+// least wrong for the rest - which is what "it leans on fading too much" describes. Four kinds and a
+// chooser is the fix; a better curve is not.
+//
+// What is deliberately NOT here is a fifth kind that did nothing. Consecutive tracks off a run-
+// together album used to get a splice too short to hear, on the grounds that the record already joins
+// them - correct about the record, wrong about the switch. On a continuous album it fired on two
+// thirds of song changes, so the listener turned blending on and heard none. A heuristic may choose
+// HOW two songs are joined; it may not decide the feature does not apply.
+
+export type TransitionStyle =
+    /** The incoming track starts at full tilt, so the outgoing one is cut rather than faded. */
+    | 'beatCut'
+    /** Overlapped, but only one track holds the low end at a time. The default when two overlap. */
+    | 'bassSwap'
+    /** A long overlap that lifts the incoming track out from under a decaying tail. */
+    | 'tailRide'
+    /** A plain crossfade. What everything used to be; now only what is left when nothing is known. */
+    | 'plainBlend';
+
+export type KeyRelation = 'compatible' | 'adjacent' | 'neutral' | 'clashing' | 'unknown';
+
+/** Below this the key estimate is a coin flip and is treated as no answer at all. */
+const MIN_KEY_CONFIDENCE = 0.25;
+/** Steeper than this over the last ten seconds is a produced fade-out, not a musical ending. */
+const FADE_OUT_SLOPE_DB_PER_SEC = -1.5;
+/** A lead-in shorter than this is not an intro, it is the file's own leading silence. */
+const INTRO_SILENCE_SEC = 0.3;
+
+/** A cut is not instant either - a step in the waveform is a click on every system. */
+export const BEAT_CUT_SEC = 0.04;
+/** How much of the outgoing track a cut may occupy, and it is spent: what is not waited is cut. */
+export const CUT_LEAD_SEC = 1.5;
+/**
+ * How much of the incoming track's own beginning may be swallowed while waiting.
+ *
+ * Waiting is the only way to place a handover, because the incoming deck starts when the media element
+ * manages to, not when we ask. Anything waited beyond the incoming track's leading silence comes out
+ * of its first notes, and a missing downbeat is far more audible than a handover slightly off the grid
+ * - so the budget is tight.
+ */
+export const HEAD_BUDGET_SEC = 0.05;
+
+/** Length multipliers by how well the two keys sit together. Unknown must not be a penalty. */
+const LENGTH_SCALE: Record<KeyRelation, number> = {
+    compatible: 1,
+    adjacent: 0.85,
+    neutral: 0.7,
+    clashing: 0.4,
+    unknown: 1,
+};
+
+/**
+ * How far apart the two ends can be in level before the overlap wants stretching to cover it.
+ *
+ * A hushed outro into a track that opens on its chorus is a step up; the reverse is a hole. Either
+ * way the ear wants a ramp rather than an edge, and the only thing a transition has to give it is
+ * time. Twelve decibels is about the widest step a real library produces once loudness matching has
+ * done its part.
+ */
+const ENERGY_STEP_CEILING_DB = 12;
+/** Longest an energy step alone may make a blend. A ramp, not a different transition. */
+const ENERGY_STEP_SCALE = 0.4;
+
+/**
+ * How much shorter an overlap gets when the incoming track opens at full level.
+ *
+ * A track with no intro gives the blend nothing to hide under, so the overlap wants to be brief -

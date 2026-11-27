@@ -1,0 +1,91 @@
+import { describe, expect, it } from 'vitest';
+import { isReservedSlot } from '@/components/wall/blockReservedSlots';
+import { getBlockSlots, getWallSlot, parseWallSlotKey } from '@/components/wall/wallSlots';
+import type { BravaisItem, BravaisLayer } from '@/library/suites/bravais/bravaisLayer';
+import {
+    createBravaisDisplay,
+    diffDisplays,
+    isDisplayedWallLook,
+    resolveSlotFace,
+    resolveSlotItem,
+} from '@/library/suites/bravais/bravaisDisplay';
+import {
+    bravaisFaceKey,
+    isPlateHole,
+    isSeeThroughFace,
+    nextWallLook,
+    occludesPlayerFor,
+    opensBackdropFor,
+    backdropReportFor,
+    resolveEmptySlotKind,
+    resolveReservedPerBlock,
+    resolveStartSlotKey,
+    stepWindowsPerBlock,
+} from '@/library/suites/bravais/bravaisLook';
+
+// test/unit/library/bravais/bravaisLook.test.ts
+// 透光（B6b③，设计稿 §11）的纯规则：三档下 slot 是什么、窗是插入的结构位（rank→slot 跳过它、k 单调、起点不落在窗上）、
+// 换挡只翻开窗 / 关窗与内容挪了的 slot、外观动作的换挡、遮挡上报的取值。
+
+const metrics = { cellSize: 128, gap: 8 };
+const items = (prefix: string, count: number): BravaisItem[] => Array.from({ length: count }, (_, index) => ({
+    key: `${prefix}${index}`,
+    kind: 'track',
+    title: `${prefix}${index}`,
+    subtitle: '',
+    badge: String(index + 1),
+}));
+const layer = (key: string, entries: BravaisItem[], mode: BravaisLayer['mode'] = 'infinite'): BravaisLayer => ({
+    key,
+    sessionKey: key,
+    surface: 'collection',
+    mode,
+    items: entries,
+    seam: { title: key, crumb: key, meta: '' },
+    isInteractive: true,
+    focusedEntryKey: null,
+    nowPlayingKey: null,
+    queuedKeys: new Set(),
+});
+const field = () => [0, 1].flatMap(column => [0, 1].flatMap(row => getBlockSlots(column, row, metrics)));
+const partial = (windowsPerBlock: number) => ({ look: 'partial' as const, windowsPerBlock });
+
+describe('look rules', () => {
+    it('reserves structural windows only in the partial look', () => {
+        expect(resolveReservedPerBlock({ look: 'solid', windowsPerBlock: 3 })).toBe(0);
+        expect(resolveReservedPerBlock(partial(3))).toBe(3);
+        expect(resolveReservedPerBlock(partial(9))).toBe(6);
+        expect(resolveReservedPerBlock({ look: 'clear', windowsPerBlock: 3 })).toBe(0);
+    });
+
+    it('tells windows from bare wall for empty slots', () => {
+        expect(resolveEmptySlotKind('partial', true, 'infinite')).toBe('window');
+        // 无限墙没有内容只会是还没加载到：画空画框，免得整面墙透成一片。
+        expect(resolveEmptySlotKind('partial', false, 'infinite')).toBe('wall');
+        expect(resolveEmptySlotKind('clear', false, 'infinite')).toBe('wall');
+        // 有限墙剩下的空 slot 在透明档也是窗。
+        expect(resolveEmptySlotKind('partial', false, 'finite')).toBe('window');
+        expect(resolveEmptySlotKind('clear', false, 'finite')).toBe('window');
+        expect(resolveEmptySlotKind('solid', false, 'finite')).toBe('wall');
+    });
+
+    it('lets content see through only in the clear look, and never on the focus card', () => {
+        expect(isSeeThroughFace('clear', 'content', false)).toBe(true);
+        expect(isSeeThroughFace('clear', 'content', true)).toBe(false);
+        expect(isSeeThroughFace('partial', 'content', false)).toBe(false);
+        expect(isSeeThroughFace('clear', 'window', false)).toBe(false);
+        expect(isPlateHole('window', false)).toBe(true);
+        expect(isPlateHole('content', true)).toBe(true);
+        expect(isPlateHole('content', false)).toBe(false);
+        expect(isPlateHole('wall', false)).toBe(false);
+    });
+
+    it('gives faces an identity that changes when a slot opens, closes or turns see-through', () => {
+        expect(bravaisFaceKey('a', 'content', false)).toBe('a');
+        expect(bravaisFaceKey('a', 'content', true)).toBe('~a');
+        expect(bravaisFaceKey(null, 'window', false)).toBe('window');
+        expect(bravaisFaceKey(null, 'wall', false)).toBeNull();
+    });
+
+    it('cycles the look and steps windows only inside 1–6 on the partial look', () => {
+        expect(nextWallLook('solid')).toBe('partial');

@@ -1,0 +1,80 @@
+    const slotOf = (index: number, current: number, kind: WindowTypography): Slot => {
+        const key = `${index}|${current}|${kind}`;
+        const cached = slotCache.get(key);
+        if (cached) return cached;
+        const view = lineOf(index);
+        const clamped = Math.max(-2, Math.min(2, index - current));
+        const shift = windowShift(current, kind);
+        let slot: Slot;
+        let wrap: number | null = null;
+        if (kind === 'crossed' && clamped !== 0) {
+            // 纵横交错：自由落点在当前行的上半圈 / 下半圈，但要让开当前行（折成两行时更高）：邻行整块的上下边
+            // 与当前行之间至少留一段空隙。竖着的邻行很长，当前行与画框之间放不下时先折成两列，还放不下再缩小。
+            const base = view.placements.get(clamped)!;
+            const baseOrient = base.orient >= 0.5 ? 1 : 0;
+            const sign = base.dy < 0 ? -1 : 1;
+            const currentHalf = current >= 0 && current < lineCount
+                ? (() => {
+                    const settled = settle(current, kind, 0, 1);
+                    return (settled.variant.inkHeight / height) * settled.scale / 2;
+                })()
+                : fontH / 2;
+            const gap = fontH * CROSSED_CLEARANCE;
+            const centerY = region.cy + shift.y;
+            const room = sign < 0 ? centerY - currentHalf - gap - band.top : band.bottom - (centerY + currentHalf + gap);
+            const flow = view.flow[baseOrient];
+            const budget = baseOrient === 1 ? columnCap : maxWidthOf(kind);
+            /** 在缩放 s、折法 w 下这一行整块（含落点的倾斜）的高度（高度单位）。 */
+            const tilt = Math.abs(base.rotation) + 0.03;
+            const heightOf = (w: 0 | 1, s: number) => (
+                ((flow[w].inkHeight * Math.cos(tilt) + flow[w].inkWidth * Math.sin(tilt)) / height) * s * fitScale(flow[w].along, budget, s)
+            );
+            let scale = base.scale;
+            let w: 0 | 1 = settle(index, kind, baseOrient, scale).wrap ? 1 : 0;
+            if (baseOrient === 1 && room > 0) {
+                if (w === 0 && flow[1].lines > 1 && heightOf(0, scale) > room) w = 1;
+                const tall = heightOf(w, scale);
+                if (tall > room) scale = Math.max(base.scale * 0.5, scale * (room / tall));
+            }
+            wrap = w;
+            const clearance = currentHalf + gap + heightOf(w, scale) / 2;
+            const dy = sign * Math.max(Math.abs(base.dy), clearance);
+            // 竖着的邻行折成两列时更宽，沿原来的方向再推开多出来的那一半。
+            const wider = baseOrient === 1 ? Math.max(0, acrossOf(index, kind, 1, scale) - fontH * scale) / 2 : 0;
+            slot = { ...base, scale, dy, dx: base.dx + Math.sign(base.dx) * wider };
+        } else {
+            const orient = kind === 'vertical' ? 1 : 0;
+            slot = fixedSlot(kind === 'crossed' ? 'horizontal' : kind, clamped, region, fontH, nextAlpha, (offset, scale) => (
+                acrossOf(offset === clamped ? index : current + offset, kind, orient, scale)
+            ));
+        }
+        const result: Slot = {
+            ...slot,
+            dx: slot.dx + shift.x,
+            dy: slot.dy + shift.y,
+            wrap: wrap ?? settle(index, kind, slot.orient >= 0.5 ? 1 : 0, slot.scale).wrap,
+        };
+        slotCache.set(key, result);
+        return result;
+    };
+
+    /**
+     * 时刻 time 起还没「走完多时」的第一次换行（current + 1 = 全都走完了）：更早的换行对每一行都已滑完、径迹也已收拢
+     * （按最晚的起步 SLIDE_LAG 估，保守）。行的开始时刻是升序的，从当前行往回找几步就到。
+     */
+    const firstLiveChange = (time: number, current: number) => {
+        let c = current;
+        while (c >= 0 && options.lines[c]!.startTime - LEAD + MAX_LAG + SLIDE + TRACK_TIME > time) c -= 1;
+        return c + 1;
+    };
+
+    /**
+     * 第 index 行在时刻 time 的位置（逻辑像素）、缩放、转角、透明度与槽位切换信息。纯函数，径迹与爆闪也用它。
+     *
+     * 叠加式：位置 = 第一行开始前的槽位 + Σ 每次换行带来的槽位差 × 这次换行对这一行的缓动进度。
+     * 每次换行对各行错开起步（离场的先走），两行间隔很短、上一次还没走完时也连续，不会跳。
+     * 已经走完多时的换行进度都是 1，前后相消（槽位差首尾相接），所以直接从它们之后的槽位起叠：
+     * 与从头叠加结果相同，只用到当前行附近几行的排版（整首歌一个单元时不用构建前面所有的行）。
+     */
+    const lineTransform = (index: number, time: number): LineTransform => {
+        const view = lineOf(index);

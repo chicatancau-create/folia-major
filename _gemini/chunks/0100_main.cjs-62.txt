@@ -1,0 +1,125 @@
+    throw new Error('Untrusted renderer attempted to resize the main window for export.');
+  }
+
+  const exportSize = sanitizeVideoExportSize(size);
+  if (!mainWindow || mainWindow.isDestroyed() || !exportSize) {
+    return false;
+  }
+
+  if (!videoExportWindowRestoreState) {
+    videoExportWindowRestoreState = {
+      bounds: mainWindow.__transparentFullscreen === true
+        ? (mainWindow.__transparentFullscreenRestoreBounds || mainWindow.getBounds())
+        : mainWindow.getBounds(),
+      isMaximized: mainWindow.isMaximized(),
+      isFullScreen: isMainWindowFullscreen(mainWindow),
+    };
+  }
+
+  if (isMainWindowFullscreen(mainWindow)) {
+    setMainWindowFullscreen(mainWindow, false);
+  }
+
+  if (mainWindow.isMaximized()) {
+    mainWindow.unmaximize();
+  }
+
+  const fit = fitMainWindowBoundsToExportSize(exportSize);
+  if (!fit) {
+    return false;
+  }
+  const { exportDpr } = fit;
+  mainWindow.focus();
+  return {
+    success: true,
+    dpr: exportDpr,
+  };
+});
+
+ipcMain.handle('video-export-restore-window', (event) => {
+  if (!isTrustedMainWindowContents(event.sender)) {
+    throw new Error('Untrusted renderer attempted to restore the main window after export.');
+  }
+
+  if (!mainWindow || mainWindow.isDestroyed() || !videoExportWindowRestoreState) {
+    videoExportWindowRestoreState = null;
+    return false;
+  }
+
+  const restoreState = videoExportWindowRestoreState;
+  videoExportWindowRestoreState = null;
+  mainWindow.setBounds(restoreState.bounds, true);
+
+  if (restoreState.isFullScreen) {
+    setMainWindowFullscreen(mainWindow, true);
+  } else if (restoreState.isMaximized) {
+    mainWindow.maximize();
+  }
+
+  return true;
+});
+
+ipcMain.handle('video-export-write-file', async (event, filePath, data) => {
+  if (!isTrustedMainWindowContents(event.sender)) {
+    throw new Error('Untrusted renderer attempted to write a video export file.');
+  }
+
+  if (typeof filePath !== 'string' || !filePath) {
+    throw new Error('Missing video export path.');
+  }
+
+  await fsp.writeFile(filePath, Buffer.from(data));
+  return true;
+});
+
+ipcMain.handle('debug-get-rendered-fonts', async (event, selector) => {
+  if (!isTrustedMainWindowContents(event.sender)) {
+    throw new Error('Untrusted renderer attempted to read rendered font data.');
+  }
+
+  return getRenderedFontReport(selector);
+});
+
+ipcMain.handle('lyric-proxy-fetch', async (event, url, init) => {
+  if (!isTrustedMainWindowContents(event.sender)) {
+    throw new Error('Untrusted renderer attempted to fetch lyric proxy data.');
+  }
+
+  if (typeof url !== 'string' || !url) {
+    throw new Error('Missing lyric proxy url.');
+  }
+
+  return proxyLyricRequest(url, init);
+});
+
+// Integrate AI logic locally into Electron
+ipcMain.handle('generate-theme', async (event, lyricsText, options = {}) => {
+  try {
+    const { isPureMusic = false, songTitle } = options;
+    const provider = store.get('AI_PROVIDER') || 'gemini';
+    const useSystemProxy = store.get('USE_SYSTEM_PROXY_FOR_AI') || false;
+    const customFetch = (url, options) => fetchWithOptionalSystemProxy(url, options, useSystemProxy);
+    const snippet = lyricsText.slice(0, 2000);
+
+    let dualTheme = null;
+
+    if (provider === 'openai') {
+      const systemPrompt = buildThemeSystemPrompt(true);
+      const sourcePrompt = buildThemeSourcePrompt(snippet, isPureMusic, songTitle);
+      const apiUrl = normalizeOpenAIChatCompletionsUrl(store.get('OPENAI_API_URL'));
+      const content = await runAiJsonCompletion({
+        store: aiCredentials.settingsView,
+        systemPrompt,
+        sourcePrompt,
+        schema: THEME_JSON_SCHEMA,
+        schemaName: THEME_JSON_SCHEMA_NAME,
+        customFetch,
+        maxTokens: detectOpenAICompatibleProvider(apiUrl) === 'openai'
+          ? THEME_MAX_OUTPUT_TOKENS
+          : 8192,
+      });
+
+      let jsonStr = content.trim();
+      if (jsonStr.startsWith('```')) {
+        jsonStr = jsonStr.replace(/^```(json)?\n/, '').replace(/\n```$/, '');
+      }

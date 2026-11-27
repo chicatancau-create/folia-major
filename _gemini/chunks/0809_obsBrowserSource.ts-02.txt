@@ -1,0 +1,115 @@
+    if (cached !== undefined) return cached;
+
+    const fingerprint = foldNode(node);
+    nodeFingerprints.set(node, fingerprint);
+    return fingerprint;
+}
+
+// Builds a deterministic identity for visual configuration while ignoring transport metadata.
+export const buildObsBrowserSourceConfigSignature = (config: ObsBrowserSourceConfig) => {
+    let hash = FINGERPRINT_SEED;
+    for (const key of Object.keys(config).sort()) {
+        if (key === 'updatedAt') continue;
+        const value = (config as unknown as Record<string, unknown>)[key];
+        if (value === undefined) continue;
+        hash = foldValue(foldString(hash, key), value);
+    }
+    return (hash >>> 0).toString(36);
+};
+
+export interface ObsBrowserSourceConfigPublication {
+    config: ObsBrowserSourceConfig;
+    signature: string;
+}
+
+// Prevents equivalent or already in-flight visual configurations from being published repeatedly.
+export class ObsBrowserSourceConfigPublicationTracker {
+    private lastPublishedSignature: string | null = null;
+    private pendingSignature: string | null = null;
+
+    prepare(enabled: boolean, config: ObsBrowserSourceConfig): ObsBrowserSourceConfigPublication | null {
+        if (!enabled) {
+            this.reset();
+            return null;
+        }
+
+        const signature = buildObsBrowserSourceConfigSignature(config);
+        if (signature === this.lastPublishedSignature || signature === this.pendingSignature) {
+            return null;
+        }
+
+        this.pendingSignature = signature;
+        return { config, signature };
+    }
+
+    markPublished(signature: string) {
+        if (this.pendingSignature !== signature) return;
+        this.pendingSignature = null;
+        this.lastPublishedSignature = signature;
+    }
+
+    markFailed(signature: string) {
+        if (this.pendingSignature === signature) this.pendingSignature = null;
+    }
+
+    reset() {
+        this.lastPublishedSignature = null;
+        this.pendingSignature = null;
+    }
+}
+
+// Keeps pre-background-registry OBS pages responsive until their browser source is refreshed.
+export const buildLegacyObsBrowserSourceBackgroundConfig = (
+    background: VisualizerBackgroundConfig,
+) => ({
+    visualizerBackgroundMode: background.mode,
+    backgroundOpacity: background.common?.opacity,
+    transparentBackground: background.transparent,
+    useCoverColorBg: background.common?.useCoverColorBg,
+    disableGeometricBackground: background.common?.disableGeometricBackground,
+    disableVignette: background.common?.disableVignette,
+    monetBackgroundTuning: background.monet?.tuning,
+    monetBackgroundImage: background.customImage,
+    urlBackgroundList: background.url?.items,
+    urlBackgroundSelectedId: background.url?.selectedId,
+});
+
+export const resolveObsBrowserSourceClockTime = (
+    clock: ObsBrowserSourceClock | null,
+    nowMs = Date.now(),
+) => {
+    if (!clock) {
+        return 0;
+    }
+
+    const offsetSec = (clock.lyricOffsetMs || 0) / 1000;
+
+    if (clock.playerState !== PlayerState.PLAYING) {
+        return clock.currentTime - offsetSec;
+    }
+
+    const elapsed = Math.max(0, (nowMs - clock.sentAtMs) / 1000);
+    const nextTime = clock.currentTime + elapsed * (clock.playbackRate || 1);
+    return (clock.duration > 0 ? Math.min(clock.duration, nextTime) : nextTime) - offsetSec;
+};
+
+/**
+ * Decides which visualizer mode the main window renders: while an OBS client is rendering, the
+ * main window drops to the lightweight 'still' mode unless the user opted to keep its animation.
+ */
+export const resolveMainWindowVisualizerMode = <TMode extends string>(
+    visualizerMode: TMode,
+    isObsBrowserSourceRendering: boolean,
+    keepMainWindowAnimation: boolean,
+): TMode | 'still' => (
+    isObsBrowserSourceRendering && !keepMainWindowAnimation ? 'still' : visualizerMode
+);
+
+export const downsampleObsSpectrum = (
+    value: Uint8Array | undefined,
+    limit = OBS_SPECTRUM_BIN_LIMIT,
+) => {
+    if (!value || value.length === 0) {
+        return [];
+    }
+

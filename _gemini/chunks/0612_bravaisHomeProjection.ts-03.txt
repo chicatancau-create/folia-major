@@ -1,0 +1,83 @@
+ * （本地文件夹）就排成树（筛选时只留匹配的文件夹与上层、压缩单子链、collapsedIds 里的不展开），树节点的三态按子树下
+ * 显示着的卡片算；专辑 / 歌手（没有树）是平铺的条目，只有选中与没选中。
+ */
+export const projectDirectoryRows = ({
+    displayItems,
+    trees,
+    query,
+    collapsedIds,
+    selectedIds,
+    labels,
+}: {
+    displayItems: readonly LibraryDirectoryItem[];
+    trees?: readonly LibraryDirectoryNode[];
+    query: string;
+    collapsedIds: ReadonlySet<string>;
+    selectedIds: ReadonlySet<string>;
+    labels: BravaisDirectoryRowLabels;
+}): { rows: BravaisDirectoryRow[]; targets: ReadonlyMap<string, BravaisDirectoryRowTarget> } => {
+    const targets = new Map<string, BravaisDirectoryRowTarget>();
+    const rows = resolveDirectoryRows({ displayItems, trees, query, collapsedIds }).map((row): BravaisDirectoryRow => {
+        const node = row.node;
+        if (!node) {
+            // 平铺的条目（专辑、歌手、树外的「全部歌曲」）：选中与没选中。
+            const item = row.kind === 'item' ? row.item : null;
+            const id = item ? String(item.id) : '';
+            const selected = selectedIds.has(id);
+            targets.set(row.key, { ids: [id], selected: !selected });
+            return {
+                key: row.key,
+                label: item?.name ?? '',
+                detail: typeof item?.trackCount === 'number' ? labels.tracks(item.trackCount) : item?.description ?? '',
+                depth: row.depth,
+                selection: selected ? 'all' : 'none',
+                selectable: Boolean(item),
+                expandable: false,
+                expanded: false,
+                ignored: false,
+            };
+        }
+        const selection = resolveDirectoryNodeSelection(node.path, displayItems, selectedIds);
+        targets.set(row.key, rowSelectionTarget(selection));
+        const ignored = Boolean(node.ignored);
+        return {
+            key: row.key,
+            label: node.name,
+            detail: ignored
+                ? labels.ignored
+                : selection.state === 'direct'
+                    ? labels.direct(node.directTrackCount)
+                    : selection.itemIds.length > 0 && selection.selectedCount > 0
+                        ? labels.selection(selection.selectedCount, selection.itemIds.length)
+                        : labels.tracks(node.totalTrackCount),
+            depth: row.depth,
+            selection: selection.state,
+            selectable: selection.itemIds.length > 0,
+            expandable: row.expandable,
+            expanded: row.expanded,
+            nodeId: node.id,
+            ignored,
+            ...(row.depth === 0 && !ignored ? { rootPath: node.rootPath } : {}),
+            ...(ignored ? { ignoredPath: node.path } : {}),
+        };
+    });
+    return { rows, targets };
+};
+
+/** 全选框的三态：一个没选 / 显示着的全选了 / 部分。 */
+export const resolveSelectAllState = (selectedCount: number, displayCount: number): 'none' | 'partial' | 'all' => (
+    selectedCount === 0 ? 'none' : selectedCount >= displayCount ? 'all' : 'partial'
+);
+
+/**
+ * F6 / Shift+F6：从当前页签往前 / 往后找下一个可用的（绕回）；只有它自己可用时为 null。
+ * 走 core 的 cycleIndex，与网格 / TUI 的 Tab 循环同一套规则（当前页签被隐藏、不在列表里时，往前从最后一个找起）。
+ */
+export const cycleHomeTab = (
+    tabs: readonly Pick<LibraryHomeTabView, 'key' | 'disabledReason'>[],
+    active: string,
+    delta: 1 | -1,
+): string | null => {
+    const index = cycleIndex(tabs, tabs.findIndex(tab => tab.key === active), delta, tab => !tab.disabledReason);
+    return index < 0 || tabs[index].key === active ? null : tabs[index].key;
+};

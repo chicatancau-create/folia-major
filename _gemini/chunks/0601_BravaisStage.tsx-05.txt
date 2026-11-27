@@ -1,0 +1,82 @@
+        fold: () => useBravaisSeamStore.getState().setLevel('hidden'),
+        locate: itemKey => {
+            const current = displayRef.current;
+            const { anchorX, center } = frameRef.current;
+            const slot = findDisplayItemSlot(current, itemKey, { x: anchorX ?? center.x, y: center.y });
+            if (!current || !slot) return;
+            const item = resolveSlotItem(current, slot);
+            focus.focusSlot(slot, { reveal: item?.kind !== 'track' });
+            if (item?.kind === 'track') focus.expand(slot);
+        },
+        play: itemKey => displayRef.current?.layer.onPlayItem?.(itemKey),
+    }), [displayRef, focus.expand, focus.focusSlot, frameRef]);
+    // 浏览器后退 / 前进：面板开合跟着 history 记录上的标记走。回到首页（导航栈空了）时面板一定收起。
+    useEffect(() => {
+        window.addEventListener('popstate', syncPanelWithHistory);
+        return () => window.removeEventListener('popstate', syncPanelWithHistory);
+    }, []);
+    useEffect(() => {
+        // 首页层自己的面板（B9 的目录树）不在此列：它跟着首页层与 history 记录走。
+        const open = useBravaisUiStore.getState().panelFor;
+        if (navigation.depth === 0 && open !== null && open !== useBravaisStageStore.getState().home?.layer.key) {
+            useBravaisUiStore.setState({ panelFor: null });
+        }
+    }, [navigation.depth]);
+    // 过滤输入：换了层（push、返回、换页签）或 stage 卸载时结束（过滤词留在各层的会话里）。
+    const layerKey = layer?.key ?? null;
+    useEffect(() => {
+        setBravaisFilterEditing(false);
+    }, [layerKey]);
+    useEffect(() => () => setBravaisFilterEditing(false), []);
+    // B9 全局搜索框：折叠缝、离开首页层（打开了集合）时关上；stage 卸载（离开首页、换 suite）时也关上。
+    useEffect(() => {
+        if (seamLevel === 'hidden' || navigation.depth > 0) setBravaisSearchOpen(false);
+    }, [navigation.depth, seamLevel]);
+    useEffect(() => () => setBravaisSearchOpen(false), []);
+    // 过滤输入位里按 ↓ / Enter（或命令面板浮层过滤框里按 ↓）：结束输入（过滤词保留，缝缩回原等级），键盘焦点交给墙上的
+    // 第 1 项（有限拼贴的 rank 0）。
+    const { handleAction, focusWall } = interactions;
+    useEffect(() => {
+        if (!active) return;
+        const focusFirst = () => {
+            closeCommandFilter();
+            setBravaisFilterEditing(false);
+            focusWall();
+            return handleAction({ type: 'first' }, null);
+        };
+        useBravaisUiStore.setState({ focusFirst });
+        return () => {
+            if (useBravaisUiStore.getState().focusFirst === focusFirst) useBravaisUiStore.setState({ focusFirst: null });
+        };
+    }, [active, focusWall, handleAction]);
+
+    const chromeHandlers = useBravaisChromeActions({
+        active,
+        displayRef,
+        frameRef,
+        isCollapsed: seam.isCollapsed,
+        reopenHere: seam.reopenHere,
+        focusSlot: focus.focusSlot,
+        openList,
+    });
+
+    const setLevel = useCallback((level: BravaisSeamLevel) => useBravaisSeamStore.getState().setLevel(level), []);
+    // 边缘标签：折叠时恢复，出屏收起时在这里裂开。键盘激活（Enter / Space，click 的 detail 为 0）时标签随即藏起，
+    // 焦点不落空：等缝张开后交进缝里（落点同 Tab 进缝）。
+    const { focusSeamWhenOpen } = interactions;
+    const onSeamTab = useCallback((event?: MouseEvent<HTMLButtonElement>) => {
+        if (useBravaisSeamStore.getState().level === 'hidden') useBravaisSeamStore.getState().restore();
+        else seam.reopenHere();
+        if (event?.detail === 0) focusSeamWhenOpen();
+    }, [focusSeamWhenOpen, seam.reopenHere]);
+
+    // 左上角返回（bravaisBack）：渲染时判一次（显不显示、可访问名），点击时按最新的层、面板与播放状态再判一次。
+    const hasCurrentSong = usePlaybackStore(selectBravaisHasCurrentSong);
+    const backToPlayerRef = useRef(onBackToPlayer);
+    backToPlayerRef.current = onBackToPlayer;
+    const resolveBackStep = useCallback((target: BravaisLayer | null, openPanel: string | null, songLoaded: boolean): BravaisBackStep | null => {
+        const hasPlayer = songLoaded && Boolean(backToPlayerRef.current);
+        if (!target) return hasPlayer ? 'player' : null;
+        return resolveBravaisBackStep({
+            hasPanel: openPanel !== null && openPanel === target.key,
+            hasForm: Boolean(target.entries?.hasForm),

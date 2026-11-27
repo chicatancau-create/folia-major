@@ -1,0 +1,114 @@
+                cx + inner * c1, cy + inner * s1,
+                cx + outer * c1, cy + outer * s1,
+                r, g, b, a,
+            );
+        }
+    }
+
+    appendFilledPolygonFromCenter(
+        cx: number,
+        cy: number,
+        points: Array<{ x: number; y: number }>,
+        rgba: [number, number, number, number],
+    ) {
+        if (points.length < 3) return;
+        const [r, g, b, a] = rgba;
+        for (let i = 0; i < points.length; i++) {
+            const p0 = points[i];
+            const p1 = points[(i + 1) % points.length];
+            this.pushTri(cx, cy, p0.x, p0.y, p1.x, p1.y, r, g, b, a);
+        }
+    }
+
+    appendArrowHead(tipX: number, tipY: number, rgba: [number, number, number, number]) {
+        const [r, g, b, a] = rgba;
+        this.pushTri(tipX, tipY - 4, tipX + 8, tipY, tipX, tipY + 4, r, g, b, a);
+    }
+}
+
+/** Parses CSS color strings into RGBA 0..1. */
+const parseRgba = (color: string): [number, number, number, number] => {
+    const rgbaMatch = color.match(
+        /rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*(?:,\s*([\d.]+)\s*)?\)/i,
+    );
+    if (rgbaMatch) {
+        return [
+            Number(rgbaMatch[1]) / 255,
+            Number(rgbaMatch[2]) / 255,
+            Number(rgbaMatch[3]) / 255,
+            rgbaMatch[4] === undefined ? 1 : Number(rgbaMatch[4]),
+        ];
+    }
+    const ch = parseColorChannels(color);
+    if (!ch) return [1, 1, 1, 1];
+    return [ch.r / 255, ch.g / 255, ch.b / 255, 1];
+};
+
+/** Cache key for layout + palette; motion angles are applied as uniforms. */
+export const buildPendoloClockworkCacheKey = (input: PendoloClockworkFrameInput) => (
+    [
+        // Exact, not rounded: the mesh bakes the centre in, so any move must rebuild it.
+        input.centerX,
+        input.centerY,
+        Math.round(input.baseRadius * 10),
+        Math.round(input.lyricRingRadius * 10),
+        input.showGearDecor,
+        input.primaryTextColor,
+        input.accentTextColor,
+    ].join('|')
+);
+
+const gearTeethPointsLocal = (radius: number, teethCount: number, toothDepth: number) => {
+    const innerR = radius - toothDepth;
+    const outerR = radius;
+    const anglePerTooth = (Math.PI * 2) / teethCount;
+    const pts: Array<{ x: number; y: number }> = [];
+    for (let i = 0; i < teethCount; i++) {
+        const baseAngle = i * anglePerTooth;
+        const angles = [
+            baseAngle - anglePerTooth * 0.22,
+            baseAngle - anglePerTooth * 0.12,
+            baseAngle + anglePerTooth * 0.12,
+            baseAngle + anglePerTooth * 0.22,
+        ];
+        const radii = [innerR, outerR, outerR, innerR];
+        for (let k = 0; k < 4; k++) {
+            pts.push({
+                x: radii[k] * Math.cos(angles[k]),
+                y: radii[k] * Math.sin(angles[k]),
+            });
+        }
+    }
+    return pts;
+};
+
+const appendGearLocal = (
+    mesh: PendoloMeshBuilder,
+    radius: number, teethCount: number, toothDepth: number,
+    stroke: string, lineWidth: number, fill?: string,
+) => {
+    const pts = gearTeethPointsLocal(radius, teethCount, toothDepth);
+    if (fill) mesh.appendFilledPolygonFromCenter(0, 0, pts, parseRgba(fill));
+    mesh.appendPolyline(pts, lineWidth, parseRgba(stroke), true);
+};
+
+const appendSpokedWheelLocal = (
+    mesh: PendoloMeshBuilder,
+    hubR: number, rimR: number, spokeCount: number,
+    stroke: string, lineWidth: number,
+) => {
+    const rgba = parseRgba(stroke);
+    mesh.appendCircleStroke(0, 0, hubR, lineWidth, rgba);
+    mesh.appendCircleStroke(0, 0, rimR, lineWidth, rgba);
+    const angleStep = (Math.PI * 2) / spokeCount;
+    for (let i = 0; i < spokeCount; i++) {
+        const a = i * angleStep;
+        mesh.appendLine(
+            hubR * Math.cos(a), hubR * Math.sin(a),
+            rimR * Math.cos(a), rimR * Math.sin(a),
+            lineWidth, rgba,
+        );
+    }
+    const midR = (hubR + rimR) * 0.5;
+    const holeR = (rimR - hubR) * 0.22;
+    for (let i = 0; i < spokeCount; i++) {

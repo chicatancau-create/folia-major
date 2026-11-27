@@ -1,0 +1,76 @@
+        const parsed = parseLRC('[00:01.00]第一行\n[00:05.00]第二行');
+        expect(inferLyricWordTiming(parsed)).toBe('line');
+
+        const text = serializeEnhancedLrc(parsed);
+        expect(text).toContain('[00:01.00]第一行\n');
+        expect(text).not.toContain('<');
+    });
+
+    it('exports unflagged lyrics line by line rather than guessing', () => {
+        const lyrics = wordTimedLyrics();
+        delete lyrics.isWordByWord;
+        expect(inferLyricWordTiming(lyrics)).toBe('line');
+        expect(serializeEnhancedLrc(lyrics)).not.toContain('<');
+    });
+
+    it('never fabricates word tags for punctuated Chinese line-timed LRC', () => {
+        // Trailing full-width punctuation used to throw off the old placeholder-timing fingerprint.
+        const parsed = parseLRC('[00:01.00]天空好想下雨，\n[00:05.00]我好想住你隔壁！\n[00:09.00]傻站在你家楼下？\n[00:13.00]end');
+        expect(parsed.isWordByWord).toBe(false);
+        expect(serializeEnhancedLrc(parsed)).not.toContain('<');
+    });
+
+    it('keeps two lines that start within the same 10ms apart', () => {
+        const lyrics: LyricData = {
+            isWordByWord: false,
+            lines: [
+                { startTime: 10.001, endTime: 12, fullText: 'Lead', translation: '主唱', words: [] },
+                { startTime: 10.004, endTime: 12, fullText: 'Backing', words: [] },
+                { startTime: 13, endTime: 14, fullText: 'Next', words: [] },
+            ],
+        };
+        const text = serializeEnhancedLrc(lyrics);
+        expect(text).toContain('[00:10.00]Lead\n[00:10.00]主唱\n[00:10.01]Backing\n');
+        expect(lyricLinesOf(reimport(text)).map(line => [line.fullText, line.translation]))
+            .toEqual([['Lead', '主唱'], ['Backing', undefined], ['Next', undefined]]);
+    });
+
+    it('keeps each duet line\'s own translation when both start together', () => {
+        const lyrics: LyricData = {
+            isWordByWord: true,
+            lines: [
+                { startTime: 10, endTime: 11, fullText: 'A', translation: '甲乙', words: [{ text: 'A', startTime: 10, endTime: 11 }] },
+                { startTime: 10, endTime: 11, fullText: 'C', translation: '丙丁', words: [{ text: 'C', startTime: 10, endTime: 11 }] },
+            ],
+        };
+        expect(lyricLinesOf(reimport(serializeEnhancedLrc(lyrics))).map(line => [line.fullText, line.translation]))
+            .toEqual([['A', '甲乙'], ['C', '丙丁']]);
+    });
+
+    it('round-trips a Chinese translation of an English song', () => {
+        const lyrics: LyricData = {
+            isWordByWord: false,
+            lines: [{ startTime: 1, endTime: 3, fullText: 'Hello world', translation: '你好世界', words: [] }],
+        };
+        const [line] = lyricLinesOf(reimport(serializeEnhancedLrc(lyrics)));
+        expect(line.translation).toBe('你好世界');
+        expect(line.romanization).toBeUndefined();
+    });
+
+    it('does not let an arrow in the lyrics turn the file into VTT', () => {
+        const lyrics: LyricData = {
+            isWordByWord: false,
+            lines: [{ startTime: 1, endTime: 3, fullText: 'go --> there', words: [] }],
+        };
+        const text = serializeEnhancedLrc(lyrics, { metadata: { title: 'A --> B' } });
+        expect(detectTimedLyricFormat(text)).toBe('lrc');
+        expect(lyricLinesOf(reimport(text)).map(line => line.fullText)).toEqual(['go --> there']);
+    });
+
+    it('has every parser say whether its word timing is real', () => {
+        expect(parseLRC('[00:01.00]a').isWordByWord).toBe(false);
+        expect(parseVTT('WEBVTT\n\n00:01.000 --> 00:02.000\na').isWordByWord).toBe(false);
+        expect(parseYRC('[1000,1000](1000,500,0)a(1500,500,0)b').isWordByWord).toBe(true);
+        expect(parseQRC('[1000,1000]a(1000,500)b(1500,500)').isWordByWord).toBe(true);
+        expect(parseKRC('[1000,1000]<0,500,0>a<500,500,0>b').isWordByWord).toBe(true);
+        expect(parseEnhancedLRC('[00:01.00]<00:01.00>a<00:01.50>b<00:02.00>').isWordByWord).toBe(true);

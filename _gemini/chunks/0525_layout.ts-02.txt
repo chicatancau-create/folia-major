@@ -1,0 +1,96 @@
+        // Cells hold whole blocks, so they seat more posters than the queue has songs. Wrapping
+        // fills the remainder instead of leaving a gap that would recur in every cell.
+        queueIndex: cellSlot % totalEntries,
+        cellSlot,
+        repeatX,
+        repeatY,
+        x: repeatX * geometry.cellWidth + localColumn * geometry.blockWidth + slot.x * pitch,
+        y: repeatY * geometry.cellHeight + localRow * geometry.blockHeight + slot.y * pitch,
+        width: slot.cols * pitch - metrics.gap,
+        height: slot.rows * pitch - metrics.gap,
+    };
+};
+
+/** Absolute block coordinates an instance sits in; the unit directional navigation steps over. */
+export const getInstanceBlock = (geometry: LatticeGeometry, instance: QueueInstance) => {
+    const blockInCell = Math.floor(instance.cellSlot / SLOTS_PER_BLOCK);
+    return {
+        column: instance.repeatX * geometry.blocksPerRow + (blockInCell % geometry.blocksPerRow),
+        row: instance.repeatY * geometry.blockRows + Math.floor(blockInCell / geometry.blocksPerRow),
+        slotIndex: instance.cellSlot % SLOTS_PER_BLOCK,
+    };
+};
+
+/** Resolves the poster in a given block slot; block coordinates may be negative. */
+export const locateInstanceAt = (
+    geometry: LatticeGeometry,
+    totalEntries: number,
+    absoluteColumn: number,
+    absoluteRow: number,
+    slotIndex: number,
+    metrics: WallMetrics,
+): QueueInstance | null => {
+    if (totalEntries <= 0 || slotIndex < 0 || slotIndex >= SLOTS_PER_BLOCK) return null;
+    return buildInstance(geometry, totalEntries, absoluteColumn, absoluteRow, slotIndex, metrics);
+};
+
+/**
+ * Copy of one song closest to a world point. A song can seat more than once per cell, so every
+ * seat is checked, each snapped to its nearest repeat.
+ */
+export const locateNearestInstance = (
+    geometry: LatticeGeometry,
+    totalEntries: number,
+    queueIndex: number,
+    point: { x: number; y: number },
+    metrics: WallMetrics,
+): QueueInstance | null => {
+    if (totalEntries <= 0 || queueIndex < 0 || queueIndex >= totalEntries) return null;
+
+    let best: QueueInstance | null = null;
+    let bestDistance = Number.POSITIVE_INFINITY;
+
+    for (let cellSlot = queueIndex; cellSlot < geometry.cellSlots; cellSlot += totalEntries) {
+        const blockInCell = Math.floor(cellSlot / SLOTS_PER_BLOCK);
+        const localColumn = blockInCell % geometry.blocksPerRow;
+        const localRow = Math.floor(blockInCell / geometry.blocksPerRow);
+        const slotIndex = cellSlot % SLOTS_PER_BLOCK;
+        const base = buildInstance(geometry, totalEntries, localColumn, localRow, slotIndex, metrics);
+        const repeatX = Math.round((point.x - base.x - base.width / 2) / geometry.cellWidth);
+        const repeatY = Math.round((point.y - base.y - base.height / 2) / geometry.cellHeight);
+        const candidate = buildInstance(
+            geometry,
+            totalEntries,
+            repeatX * geometry.blocksPerRow + localColumn,
+            repeatY * geometry.blockRows + localRow,
+            slotIndex,
+            metrics,
+        );
+        const dx = candidate.x + candidate.width / 2 - point.x;
+        const dy = candidate.y + candidate.height / 2 - point.y;
+        const distance = dx * dx + dy * dy;
+        if (distance < bestDistance) {
+            bestDistance = distance;
+            best = candidate;
+        }
+    }
+
+    return best;
+};
+
+/** Posters intersecting the viewport. Cost scales with what is on screen, never with queue length. */
+export const layoutLattice = (
+    geometry: LatticeGeometry,
+    totalEntries: number,
+    bounds: Bounds,
+    overscan: number,
+    metrics: WallMetrics,
+): QueueInstance[] => {
+    if (totalEntries <= 0 || geometry.blockWidth <= 0 || geometry.blockHeight <= 0) return [];
+
+    const view = {
+        left: bounds.left - overscan,
+        right: bounds.right + overscan,
+        top: bounds.top - overscan,
+        bottom: bounds.bottom + overscan,
+    };

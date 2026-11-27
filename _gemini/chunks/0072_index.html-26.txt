@@ -1,0 +1,64 @@
+            ${sortable ? `<select class="pnl-sort" data-sort>${SORT_FIELDS.map(([k, l]) => `<option value="${k}" ${listSort.field === k ? 'selected' : ''}>${l}</option>`).join('')}</select>
+            <button class="pnl-dir" data-act="sort-dir" title="升降序">${listSort.dir > 0 ? '↑' : '↓'}</button>` : ''}</div>
+        <div class="pnl-list" id="pnlList"></div>
+        ${kind === 'tree' ? `<div class="pnl-foot" id="pnlFoot"></div>` : ''}`;
+    attachInput(kind === 'tree' ? '过滤本地文件…' : '过滤…', layer.query);
+    renderSeamMeta();
+    renderPanelBody();
+}
+function renderPanelBody() {
+    const layer = cur(), list = $('pnlList');
+    if (!list) return;
+    if (panelKind(layer) === 'tree') { renderTree(list); renderFoot(); return; }
+    const rows = layerItems(layer);
+    list.innerHTML = rows.map(it => `<div class="row ${it.key === state.nowKey ? 'playing' : ''}" data-key="${it.key}">
+        <span class="r-idx">${String(layer.items.indexOf(it) + 1).padStart(2, '0')}</span>
+        <span class="r-main"><span class="r-t">${it.kind !== 'track' ? KIND_LABEL[it.kind] + ' · ' : ''}${it.title}</span><span class="r-a">${it.artist || it.roman || ''}</span></span>
+        <span class="r-d">${it.kind === 'track' ? fmtDur(it.dur) : it.tracks ? it.tracks.length + ' 首' : ''}</span></div>`).join('') || '<div class="pnl-empty">没有匹配的条目</div>';
+}
+// 换排序：重排层的条目顺序后整面翻牌（无限态保持起点偏移，起点磁贴变成新的第 1 项；有限态按新顺序重新 rank）
+function applySort() {
+    const layer = cur();
+    if (layer.kind !== 'collection') return;
+    const base = layer.source.tracks;
+    const key = { title: t => t.title, artist: t => t.artist, dur: t => t.dur }[listSort.field];
+    layer.items = key ? base.slice().sort((a, b) => (key(a) > key(b) ? 1 : key(a) < key(b) ? -1 : 0) * listSort.dir)
+        : listSort.dir > 0 ? base.slice() : base.slice().reverse();
+    if (layer.mode === 'finite') { layer.positions = null; assignFinite(layer); }
+    flipWall({ x: seamWorldX(), y: state.cam.y });
+    renderSeam();
+}
+/* 目录树：三态勾选（全选 / 部分 / 未选），点选整棵子树；勾选即多选 → 首页退化为有限拼贴 */
+const treeOpen = new Set(localTree.map(n => n.id));
+const isBatchMode = (layer = cur()) => !!layer && layer.kind === 'home' && layer.tab === 'local' && !!layer.panelOpen;
+// 勾选单位是文件夹卡片：节点状态 = 子树下文件夹卡片的选中情况
+function treeState(node) {
+    const n = node.folderKeys.filter(k => state.selected.has(k)).length;
+    return n === 0 ? 'none' : n === node.folderKeys.length ? 'all' : 'partial';
+}
+function renderTree(list) {
+    const q = cur().query, rows = [];
+    const walk = (node) => {
+        if (q && !node.folderKeys.some(k => matches(localFolders.find(f => f.key === k), q))) return;
+        rows.push(node);
+        if (treeOpen.has(node.id) || q) node.children.forEach(walk);
+    };
+    localTree.forEach(walk);
+    list.innerHTML = rows.map(node => {
+        const st = treeState(node);
+        return `<div class="trow" data-node="${node.id}" style="padding-left:${8 + node.depth * 16}px">
+            <span class="t-caret" data-caret="${node.id}">${node.children.length ? (treeOpen.has(node.id) || q ? '▾' : '▸') : ''}</span>
+            <span class="t-box ${st}" data-check="${node.id}">${st === 'all' ? '✓' : st === 'partial' ? '–' : ''}</span>
+            <span class="t-name">${node.name}</span><span class="t-count">${node.trackKeys.length}</span></div>`;
+    }).join('');
+}
+function renderFoot() {
+    const foot = $('pnlFoot');
+    if (!foot) return;
+    const n = state.selected.size, tracks = selectedTracks();
+    foot.innerHTML = n ? `<div class="meta"><strong>${n}</strong> 个文件夹 · ${tracks.length} 首已选</div><div class="actions">
+        <button class="primary" data-act="sel-play">▶ 播放所选</button><button data-act="sel-enqueue">加入队列</button>
+        <button data-act="sel-playlist">建歌单</button><button data-act="sel-remove">移除</button><button data-act="sel-clear">清空</button></div>
+        <div class="meta" id="pnlToast"></div>` : '<div class="meta">勾选文件夹，或点击墙上的文件夹卡片来多选</div>';
+}
+function findNode(id, nodes = localTree) {

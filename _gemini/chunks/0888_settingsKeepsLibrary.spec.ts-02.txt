@@ -1,0 +1,73 @@
+        if (fade) w.__keepSamples.minOpacity = Math.min(w.__keepSamples.minOpacity, Number(getComputedStyle(fade).opacity));
+        if (document.querySelector('[data-library-stage][data-bravais-settling]')) w.__keepSamples.settling = true;
+        if ((document.querySelector('[data-testid="player-visual-surface"]')?.childElementCount ?? 0) > 0) w.__keepSamples.visualizer = true;
+        if (!w.__keepNode || !document.contains(w.__keepNode) || document.querySelector(markSelector) !== w.__keepNode) w.__keepSamples.detached = true;
+        requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+}, selector);
+
+const stopSampling = (page: Page) => page.evaluate(() => {
+    const w = window as unknown as { __keepSamples: unknown; __keepStop: boolean };
+    w.__keepStop = true;
+    return w.__keepSamples as { minOpacity: number; settling: boolean; visualizer: boolean; detached: boolean };
+});
+
+test('the grid home stays mounted and visible under the settings dialog and comes back untouched', async ({ page }) => {
+    await boot(page, 'grid');
+    await expect(focusedTitle(page)).toHaveText('Daily Mix');
+    // 换到第二张卡：关掉设置后应该还停在这张。
+    await page.locator('[data-grid3d-index="1"]').click();
+    await expect(focusedTitle(page)).not.toHaveText('Daily Mix');
+    await page.waitForTimeout(500);
+    const title = (await focusedTitle(page).textContent()) ?? '';
+    const requests = countHomeRequests(page);
+    await startSampling(page, '[data-grid3d-slider]');
+
+    await setSettingsOpen(page, true);
+    await expect(settingsDialog(page)).toBeVisible();
+    // 遮罩下面照常显示，只是不接指针。
+    await page.waitForTimeout(600);
+    expect(await homeLayerState(page)).toEqual({ visibility: 'visible', display: 'block', pointerEvents: 'none', opacity: 1 });
+    await expect(page.locator('[data-grid3d-slider]')).toBeVisible();
+    // 键盘让给设置：方向键不换卡。
+    await page.keyboard.press('ArrowRight');
+    await page.waitForTimeout(300);
+    await expect(focusedTitle(page)).toHaveText(title);
+
+    await setSettingsOpen(page, false);
+    await expect(settingsDialog(page)).toHaveCount(0);
+    await page.waitForTimeout(600);
+    const samples = await stopSampling(page);
+    expect(samples.detached).toBe(false);
+    expect(samples.minOpacity).toBe(1);
+    expect(await homeLayerState(page)).toEqual({ visibility: 'visible', display: 'block', pointerEvents: 'auto', opacity: 1 });
+    await expect(focusedTitle(page)).toHaveText(title);
+    expect(requests).toEqual([]);
+});
+
+test('the bravais wall stays mounted under the settings dialog: no re-entry, same camera and focus, no visualizer', async ({ page }) => {
+    await boot(page, 'bravais');
+    await expect(stage(page)).toHaveAttribute('data-bravais-layer', /^home:/, { timeout: 20_000 });
+    await expect(page.locator('.bravais-tile').first()).toBeAttached();
+    await expect(stage(page)).not.toHaveAttribute('data-bravais-settling', /.*/, { timeout: 15_000 });
+    await expect(stage(page)).toHaveAttribute('data-bravais-look', 'solid');
+    await expect.poll(() => visualizerMounted(page)).toBe(false);
+
+    // 挪一下相机、用键盘聚焦一块磁贴：关掉设置后它们都该原地不变。
+    await page.mouse.move(720, 560);
+    await page.mouse.down();
+    await page.mouse.move(640, 520, { steps: 6 });
+    await page.mouse.up();
+    await expect.poll(async () => {
+        await page.keyboard.press('ArrowRight');
+        return page.locator('.bravais-tile[data-bravais-focused]').count();
+    }).toBe(1);
+    await expect(stage(page)).not.toHaveAttribute('data-bravais-settling', /.*/, { timeout: 15_000 });
+    await page.waitForTimeout(800);
+    const camera = () => page.locator('[data-bravais-half="left"]').evaluate(node => (node as HTMLElement).style.transform);
+    const focusedSlot = () => page.locator('.bravais-tile[data-bravais-focused]').getAttribute('data-bravais-slot');
+    const cameraBefore = await camera();
+    const slotBefore = await focusedSlot();
+    expect(slotBefore).not.toBeNull();
+    const requests = countHomeRequests(page);

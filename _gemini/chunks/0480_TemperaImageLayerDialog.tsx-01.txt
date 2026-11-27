@@ -1,0 +1,87 @@
+import React, { useCallback, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { Download, ImagePlus, Loader2, Trash2 } from 'lucide-react';
+import type { TFunction } from 'i18next';
+import type { TemperaLayerImage } from '../../../types';
+import ThemedDialog from '../../shared/ThemedDialog';
+import TemperaImageImportMenu from './TemperaImageImportMenu';
+import TemperaImagePlacementEditor from './TemperaImagePlacementEditor';
+import { TemperaRangeControl } from './TemperaSettingsControls';
+import type { TemperaDialogTokens } from './temperaDialogTokens';
+import { temperaDialogTextVars, temperaDialogTokens } from './temperaDialogTokens';
+
+// src/components/visualizer/tempera/TemperaImageLayerDialog.tsx
+// The one place canvas images are managed: upload, preview, per-image tendency and size, and
+// the two pool-wide settings. Split out of the settings panel because a list of filenames with
+// two sliders each is unreadable inline - the picture is the thing being chosen.
+//
+// Every control here edits the caller's draft, never the live tuning; the caller commits on
+// close. Per-image placement lives in TemperaImagePlacementEditor so this dialog stays focused
+// on pool-wide actions and composition.
+
+interface TemperaImageLayerDialogProps {
+    isOpen: boolean;
+    onClose: () => void;
+    isDaylight: boolean;
+    t: TFunction;
+    images: TemperaLayerImage[];
+    thumbnails: Map<string, string>;
+    depth: 'back' | 'front';
+    frequency: number;
+    maxImages: number;
+    rangeInputClass: string;
+    onAddFiles: (files: File[]) => void;
+    onPatch: (id: string, next: Partial<TemperaLayerImage>) => void;
+    onRemove: (id: string) => void;
+    onClearAll: () => void;
+    onDepthChange: (depth: 'back' | 'front') => void;
+    onFrequencyChange: (frequency: number) => void;
+    /** Whole-pool zip backup. `mode` decides whether incoming images replace the pool or join it. */
+    onImportPool: (file: File, mode: 'replace' | 'append') => void;
+    onExportPool: () => void;
+    busy: TemperaPoolBusyAction;
+}
+
+/**
+ * Which pool-wide file action is in flight. `adding` is a state of its own rather than an import
+ * in miniature - it appends artwork the user picked, not rows of a backup - but it locks the
+ * dialog all the same: both it and `importing` write the draft after their last await.
+ */
+export type TemperaPoolBusyAction = 'idle' | 'adding' | 'exporting' | 'importing';
+
+/**
+ * What the footer says while a run is in flight. The count it replaces is the one thing in the
+ * footer that never dims, so it is also where an import that outlived its button has to show.
+ */
+const BUSY_LABELS: Record<Exclude<TemperaPoolBusyAction, 'idle'>, { key: string; fallback: string }> = {
+    adding: { key: 'options.temperaPoolBusyAdd', fallback: '正在添加…' },
+    exporting: { key: 'options.temperaPoolBusyExport', fallback: '正在导出…' },
+    importing: { key: 'options.temperaPoolBusyImport', fallback: '正在导入…' },
+};
+
+/**
+ * Whether the run in flight is one a close would corrupt. `exporting` is deliberately excluded:
+ * it reads the draft and writes nothing, so the download landing or not leaves the pool intact.
+ * `adding` and `importing` both touch the draft *after* their last await, so a close in between
+ * commits the pre-run pool and strands the tail in a draft nobody is looking at.
+ */
+export const isTemperaPoolWriteLocked = (busy: TemperaPoolBusyAction): boolean => (
+    busy === 'adding' || busy === 'importing'
+);
+
+interface ChipProps {
+    label: string;
+    active: boolean;
+    tokens: TemperaDialogTokens;
+    onClick: () => void;
+}
+
+const Chip: React.FC<ChipProps> = ({ label, active, tokens, onClick }) => (
+    <button
+        type="button"
+        onClick={onClick}
+        aria-pressed={active}
+        className="rounded-full border px-3 py-1.5 text-xs transition-colors"
+        style={{
+            borderColor: active ? tokens.textPrimary : tokens.line,
+            color: tokens.textPrimary,

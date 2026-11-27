@@ -1,0 +1,63 @@
+ * STARTS, leaving `endsHot` and `outroSlope` null and taking three of the five transition styles off
+ * the table. But those bytes are not missing: they pass the deck on the way to the speakers, and the
+ * analyser tap reads a level off every frame. So the half a download cannot reach is measured on the
+ * first listen instead, and the couple of hundred bytes it produces are kept - the audio itself is not.
+ *
+ * It converges over a rotation rather than working first time, which is inherent: nothing can know how
+ * a song ends before hearing it end.
+ */
+export const recordPlayedTail = (
+    song: SongResult,
+    levels: readonly number[],
+    hopSec: number,
+    /** The track's real length, to check these readings actually span it. */
+    duration: number,
+): void => {
+    const songKey = getPlaybackSongKey(song);
+    const known = profiles.get(songKey);
+    if (!known || !known.partial) return;
+    // One test for both ways this can be the wrong track's shape: too little played means it was
+    // skipped or seeked forward, too much means it was seeked back and some of it counted twice.
+    // Either way a level series that does not span the file describes an ending it never had.
+    if (!Number.isFinite(duration) || duration <= 0) return;
+    if (Math.abs(levels.length * hopSec - duration) > TAIL_MISS_TOLERANCE_SEC) return;
+
+    const edges = measureEdges(levels, hopSec);
+    if (!edges) return;
+
+    const profile: TrackProfile = {
+        ...known,
+        partial: false,
+        duration,
+        leadOut: Math.max(0, duration - edges.soundingEnd),
+        bodyOut: Math.max(0, duration - edges.bodyEnd),
+        endsHot: edges.endsHot,
+        outroSlope: edges.outroSlope,
+        // Measured over the whole track rather than the head, so it supersedes the stored one.
+        loudness: edges.loudness,
+        tailDb: edges.tailDb,
+        // Everything the tap cannot answer stays null rather than being filled with the head's
+        // value. A level series says how loud the end was; it says nothing about what key it is in,
+        // how bright it is or whether it slowed down, and a head-shaped guess at those would be
+        // indistinguishable from a measurement to everything downstream.
+        outroTone: null,
+        outroKey: null,
+        outroBpm: null,
+    };
+    remember(songKey, profile);
+    void saveToCache(storageKey(songKey), profile);
+    console.log(
+        `[Automix] heard out "${song.name}": ${edges.loudness.toFixed(1)} dBFS,`
+        + ` lead-out ${profile.leadOut?.toFixed(2)}s, body ends ${profile.bodyOut?.toFixed(2)}s early,`
+        + ` ${edges.endsHot ? 'ends hot' : 'decays out'} (${edges.outroSlope.toFixed(2)} dB/s)`,
+    );
+};
+
+/** Drops the in-memory side. The stored profiles stay: they describe the file, not the session. */
+export const clearTrackProfileRuntime = () => {
+    profiles.clear();
+    inFlight.clear();
+    skipped.clear();
+    // Nothing is in range until a prefetch pass says so again, which is what a cleared session means.
+    wanted = new Set();
+};

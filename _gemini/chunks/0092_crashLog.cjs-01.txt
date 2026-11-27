@@ -1,0 +1,91 @@
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+// electron/debug/crashLog.cjs
+// Writes a file when the app falls over, and tells the user where it went.
+//
+// Deliberately separate from debugHost's runtime log: that one is opt-in, buffered, and off by
+// default, which is exactly wrong for the one event nobody gets a second chance to record. This
+// writes synchronously, always, and only when something has actually gone wrong.
+
+/** How many crash files to keep. Old ones go when a new one is written. */
+const KEEP_FILES = 20;
+/** A crash while reporting a crash must not loop; the second one is written but not announced. */
+let isReporting = false;
+
+const stamp = (at = new Date()) => at.toISOString().replace(/[:.]/g, '-');
+
+/** Confirms a directory can actually be written to, rather than trusting that it exists. */
+const isWritableDir = (dir) => {
+    try {
+        fs.mkdirSync(dir, { recursive: true });
+        const probe = path.join(dir, `.write-probe-${process.pid}`);
+        fs.writeFileSync(probe, '');
+        fs.unlinkSync(probe);
+        return true;
+    } catch {
+        return false;
+    }
+};
+
+/**
+ * Where crash files go: `logs` beside the executable, falling back to `<userData>/logs`.
+ *
+ * The install directory is what a user can find without being told a platform-specific path, and
+ * on Windows the per-user NSIS install is writable. It often is not anywhere else — a `.deb` lands
+ * under root-owned `/opt`, an AppImage mount is read only — so the fallback is not an edge case.
+ *
+ * macOS never uses the install directory. `app.getPath('exe')` there is inside `Folia.app`, and
+ * writing into a signed bundle invalidates its signature: the crash report would cost the user
+ * their next launch. Its crashes go to userData.
+ */
+const resolveCrashLogDir = (app) => {
+    if (process.platform !== 'darwin') {
+        try {
+            const beside = path.join(path.dirname(app.getPath('exe')), 'logs');
+            if (isWritableDir(beside)) {
+                return beside;
+            }
+        } catch { /* no exe path before ready on some platforms; fall through */ }
+    }
+
+    const fallback = path.join(app.getPath('userData'), 'logs');
+    return isWritableDir(fallback) ? fallback : null;
+};
+
+/** `crash-<stamp ending in Z>[-<n>].log`. The stamp's trailing Z is what separates it from the suffix. */
+const CRASH_FILE = /^crash-(.+Z)(?:-(\d+))?\.log$/;
+
+/**
+ * Crash file names, oldest first.
+ *
+ * Not a plain lexicographic sort. The timestamps are ISO, so those order correctly as text, but a
+ * burst inside one millisecond shares a timestamp and is told apart by a numeric suffix — and as
+ * text `-10` comes before `-2`, and `-2` before the unsuffixed first file. That put the newest
+ * report at the head of the list, which is the end `prune` deletes from.
+ */
+const orderedCrashFiles = (dir) => fs.readdirSync(dir)
+    .filter(name => name.startsWith('crash-') && name.endsWith('.log'))
+    .map(name => {
+        const match = CRASH_FILE.exec(name);
+        // An unparseable name sorts oldest, so a file an earlier build left behind is cleaned up
+        // rather than sitting outside the cap forever.
+        return { name, stamp: match ? match[1] : '', suffix: match ? Number(match[2] ?? 1) : 0 };
+    })
+    .sort((a, b) => (a.stamp === b.stamp ? a.suffix - b.suffix : (a.stamp < b.stamp ? -1 : 1)))
+    .map(entry => entry.name);
+
+/** Keeps the newest KEEP_FILES crash files, so a crash loop cannot fill a disk. */
+const prune = (dir) => {
+    try {
+        const files = orderedCrashFiles(dir);
+        for (const name of files.slice(0, Math.max(0, files.length - KEEP_FILES))) {
+            try { fs.unlinkSync(path.join(dir, name)); } catch { /* in use, or already gone */ }
+        }
+    } catch { /* unreadable directory is not worth failing over */ }
+};
+
+/** Everything that is worth knowing before reading the stack. */
+const describeEnvironment = (app) => [
+    `Folia      ${app.getVersion()}`,

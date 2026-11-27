@@ -1,0 +1,69 @@
+        await expect.poll(async () => (await batchScope(page))?.itemIds).toEqual([homeFolderId('Music/Beta')]);
+        await clearLog(page);
+
+        expect(await runDirectoryCommand(page, 'directory-remove-selection')).toBe(true);
+        await page.waitForTimeout(300);
+        expect(await serviceCalls(page)).toEqual([]);
+        await page.getByRole('button', { name: 'Remove from library' }).last().click();
+        await expect.poll(() => serviceCalls(page)).toEqual([
+            { name: 'deleteFolderSongs', args: ['Music/Beta'] },
+            { name: 'deleteSongsByIds', args: [homeLocalSongIds(homeLocalSongsIn('Music/Beta'))] },
+        ]);
+    });
+
+    test('the eye button on a card hides it while the hide editor is on', async ({ mount, page }) => {
+        await mountHome(mount, page);
+        await showMap(page);
+        expect(await setHiddenView(page, 'manage')).toBe(true);
+        await page.locator('.theme-polaroid-card', { hasText: 'Owned Playlist' }).getByTitle('Hide playlist').click();
+        await expect.poll(() => storedHidden(page)).toEqual({ [`online:${A}`]: ['owned'] });
+        await expect.poll(async () => (await mapItems(page)).find(item => item.id === 'owned')?.hidden).toBe(true);
+        expect(await visibleIds(page)).not.toContain('owned');
+    });
+});
+
+// ---- 在两套 suite 之间切换（P3.4） ----
+// 首页数据与目录会话的寿命跟语义走：换 suite 不重新请求；目录会话（筛选词、选择、管理隐藏视图）跟着
+// 「目录打开 / 关闭」，换 suite 不丢，关闭目录在两套里都丢掉会话。
+const tuiHome = (page: Page) => page.locator('[data-library-home="tui"]');
+const tuiRows = (page: Page) => tuiHome(page).locator('[data-tui-home-row]');
+const tuiRowOf = (page: Page, itemId: string) => tuiHome(page).locator(`[data-library-entry="${itemId}"]`);
+const focusedTuiRow = (page: Page) => tuiHome(page).locator('[data-tui-home-row][aria-selected="true"]');
+const blur = (page: Page) => page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+const playAllIds = async (page: Page) => (await calls(page, 'playAll')).map(call => call.ids);
+const ALPHA = homeFolderId('Music/Alpha');
+const LIVE = homeFolderId('Music/Alpha/Live');
+const BETA = homeFolderId('Music/Beta');
+const EXTRA = homeFolderId('Extra');
+
+test.describe('[switch] grid and TUI share the home', () => {
+    test('filter and selection made in GridMap carry over to the TUI and back; batch play is the same; nothing is refetched', async ({ mount, page }) => {
+        await mountHome(mount, page);
+        await showList(page, 'local');
+        await showMap(page);
+        expect(await setQuery(page, 'music')).toBe(true);
+        await expect.poll(() => mapIds(page)).toEqual([ALPHA, LIVE, BETA]);
+        expect(await openPanel(page)).toBe(true);
+        await batchSelect(page, [BETA, ALPHA]);
+        await expect.poll(async () => (await batchScope(page))?.itemIds).toEqual([ALPHA, BETA]);
+        await clearLog(page);
+        expect(await runBatch(page, 'play')).toBe(true);
+        const gridPlay = await playAllIds(page);
+        expect(gridPlay).toEqual([localKeys([...homeLocalSongsIn('Music/Alpha'), ...homeLocalSongsIn('Music/Beta')])]);
+        await clearLog(page);
+
+        await setSuite(page, 'tui');
+        await expect.poll(() => getQuery(page)).toBe('music');
+        await expect.poll(async () => (await batchScope(page))?.itemIds).toEqual([ALPHA, BETA]);
+        expect(await mapIds(page)).toEqual([ALPHA, LIVE, BETA]);
+        await expect(tuiHome(page).locator('[data-tui-filter]')).toContainText('music');
+        expect(await runBatch(page, 'play')).toBe(true);
+        // TUI 的键：Ctrl+Enter 播放选中的范围，与网格的面板按钮同一份歌。
+        await blur(page);
+        await page.keyboard.press('Control+Enter');
+        await expect.poll(() => playAllIds(page)).toEqual([...gridPlay, ...gridPlay]);
+        expect(await page.evaluate(() => window.__homeProbe!.requests())).toEqual([]);
+        expect(await serviceCalls(page)).toEqual([]);
+
+        await setSuite(page, 'grid');
+        // 网格挂载时目录还开着、会话有筛选与选择：GridMap 与批量面板直接开着把它们显示出来。

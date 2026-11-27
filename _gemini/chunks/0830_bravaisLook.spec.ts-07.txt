@@ -1,0 +1,62 @@
+        expect(dragged.worlds).not.toEqual(before.worlds);
+        expect({ ...dragged, worlds: before.worlds }).toEqual(before);
+
+        // 残余点击已经吞掉：接下来点别的歌照常展开（拖动标记没有残留在窗上）。
+        const other = await topmostSlot(page, '.bravais-tile[data-library-entry]:not([data-bravais-expanded])', blockOf(track!));
+        expect(other).not.toBeNull();
+        await tile(page, other!).locator('article').click();
+        await expect(tile(page, other!)).toHaveAttribute('data-bravais-expanded', 'true');
+    });
+
+    test('folding the card back redraws only that block plate, with the holes riding on the returning windows', async ({ page }) => {
+        await openCollection(page);
+        await expect(stage(page)).not.toHaveAttribute('data-bravais-settling', /.*/, { timeout: 10_000 });
+        const track = await topmostSlot(page, '.bravais-tile[data-library-entry]');
+        expect(track).not.toBeNull();
+        await tile(page, track!).locator('article').click();
+        await expect(tile(page, track!)).toHaveAttribute('data-bravais-expanded', 'true');
+        await reflowSettled(page);
+        await expect(page.locator('[data-bravais-plate-live]')).toHaveCount(0, { timeout: 3_000 });
+        const blockKey = blockOf(track!);
+        await watchPlateWrites(page, blockKey);
+        // Esc 的第一级收起聚焦卡：这一块沿同一条弹簧归位，期间块底板与磁贴同一帧逐帧重画，放完摘掉 live。
+        await page.keyboard.press('Escape');
+        await expect(expanded(page)).toHaveCount(0);
+        await expect(page.locator('[data-bravais-plate-live]')).toHaveAttribute('data-bravais-plate-block', blockKey);
+        await expect(page.locator('[data-bravais-plate-live]')).toHaveCount(0, { timeout: 3_000 });
+        await reflowSettled(page);
+        const result = await page.evaluate(() => ({
+            writes: (window as CountWindow).__plateWrites ?? [],
+            error: (window as CountWindow).__reflowError ?? [],
+        }));
+        expect(new Set(result.writes)).toEqual(new Set([blockKey]));
+        expect(result.writes.length).toBeGreaterThan(5);
+        expect(Math.max(...result.error)).toBeLessThan(1.5);
+    });
+
+    test('a solid empty frame folds the focus card back with the reflow transition', async ({ page }) => {
+        // 实色档：partial → clear → solid。
+        expect(await runChrome(page, 'wall-look')).toBe(true);
+        expect(await runChrome(page, 'wall-look')).toBe(true);
+        await expect(stage(page)).toHaveAttribute('data-bravais-look', 'solid');
+        await openCollection(page);
+        await expect(stage(page)).not.toHaveAttribute('data-bravais-settling', /.*/, { timeout: 10_000 });
+        // 过滤成有限拼贴：结果之外的 slot 是实色空画框。
+        const title = await page.locator('.bravais-tile[data-library-entry] .lattice-poster-copy strong').first().textContent();
+        await expect.poll(() => page.evaluate(query => window.__homeProbe!.setQuery(query), title!.trim())).toBe(true);
+        await expect(page.locator('.bravais-tile[data-bravais-kind="wall"]').first()).toBeAttached();
+        await expect(stage(page)).not.toHaveAttribute('data-bravais-settling', /.*/, { timeout: 10_000 });
+        await expect(page.locator('.bravais-tile[data-bravais-kind="window"]')).toHaveCount(0);
+
+        const track = await topmostSlot(page, '.bravais-tile[data-library-entry]');
+        expect(track).not.toBeNull();
+        await tile(page, track!).locator('article').click();
+        await expect(tile(page, track!)).toHaveAttribute('data-bravais-expanded', 'true');
+        await reflowSettled(page);
+        const frame = await topmostSlot(page, '.bravais-tile[data-bravais-kind="wall"]', blockOf(track!));
+        expect(frame).not.toBeNull();
+        await tile(page, frame!).locator('article').click();
+        await expect(expanded(page)).toHaveCount(0);
+        // 收起的那一刻：原来展开的那张正在缩回原位（挂着 data-bravais-reflowing，宽度还在 6×6 与原位之间）。
+        const returning = await tile(page, track!).evaluate(element => ({
+            reflowing: element.hasAttribute('data-bravais-reflowing'),

@@ -1,0 +1,63 @@
+            if (!isLatestPlaybackRequest()) return;
+            fmModeBeforePendingPlayRef.current = null;
+            if (usePlaybackStore.getState().isFmMode !== fmModeToRestore) setIsFmMode(fmModeToRestore);
+        };
+        const isLocal = isLocalPlaybackSong(song);
+        const isNavidrome = isNavidromePlaybackSong(song);
+        let prefetched: ReturnType<typeof getPrefetchedData> = null;
+        let preloadedOnlineAudioResult: Awaited<ReturnType<typeof loadOnlineSongAudioSource>> | null = null;
+        const queueContext = queue.length > 0 ? queue : playQueue.length === 0 ? [song] : playQueue;
+        const newQueue = getPlayableOnlineQueue(queueContext);
+        const skipCount = options.unavailableSkipCount ?? 0;
+        playbackAutoSkipCountRef.current = skipCount;
+        // For the plays this one defers (the replacement dialog, the timed skip): they start after a
+        // prompt or a countdown, so they are not the blend's advance even when this call was.
+        const deferredPlayOptions: PlaybackNavigationOptions = { ...options, isAutomixAdvance: undefined };
+        const providerId = getOnlineProviderIdForSong(song) ?? undefined;
+
+        // 按策略表展示这次点歌的失败；“跳过”只在有下一首可播歌曲时提供，只有 taken-down 才累计连跳次数。
+        const presentOnlineFailure = (failure: PlaybackFailure) => {
+            restoreFmModeIfNotLanded();
+            const nextSong = getNextPlayableQueueSong(queueContext, song);
+            // 按钮可能很久以后才被点：队列跟着 store 走时，读点击那一刻的主队列（Stage 期间主队列在 mainPlaybackSnapshotRef 里）。
+            const readClickTimeQueue = (): SongResult[] | null => {
+                if (!queueFollowsStore) return null;
+                const live = usePlaybackStore.getState();
+                const liveQueue = live.activePlaybackContext === 'stage' ? mainPlaybackSnapshotRef.current?.playQueue ?? [] : live.playQueue;
+                return liveQueue.length > 0 ? liveQueue : null;
+            };
+            // 两个按钮都经 latestQueueActionsRef 调用最新一次渲染的 playSong，用的是点击时的音质、Stage 中断和队列。
+            presentPlaybackFailure({
+                failure, context: 'play', isCurrent: isLatestPlaybackRequest, skipCount,
+                // 原本没传队列时仍传空队列，保持“不改写 store 队列”的语义；队列已被清空时同样交给 playSong 自己处理。
+                retry: () => void latestQueueActionsRef.current.playSong(
+                    song, queue.length > 0 && queueFollowsStore ? readClickTimeQueue() ?? [] : queue, isFmCall,
+                    { ...deferredPlayOptions, unavailableSkipCount: 0 },
+                ),
+                skip: nextSong ? () => {
+                    if (!isLatestPlaybackRequest()) return;
+                    // 显式传入的队列还没写进 store，用快照；否则读最新队列，期间的编辑不被旧快照覆盖。
+                    // 传入的就是 store 队列时同样读最新队列（见 queueFollowsStore），只有从未写进 store 的队列才用快照。
+                    const targetQueue = readClickTimeQueue() ?? newQueue;
+                    void latestQueueActionsRef.current.playSong(getNextPlayableQueueSong(targetQueue, song) ?? nextSong, targetQueue, isFmCall, {
+                        ...deferredPlayOptions,
+                        unavailableSkipCount: failure.reason === 'taken-down' ? skipCount + 1 : 0,
+                    });
+                } : undefined,
+            }, presenterDeps);
+        };
+
+        // 下架：先查替代版本；查询本身暂时失败时只提示该失败、不倒计时，查不到才进入下架倒计时。
+        const presentTakenDown = async (failure: PlaybackFailure) => {
+            setIsLyricsLoading(false);
+            setStatusMsg({ type: 'info', text: t('status.loadingSong') });
+            let replacement: Awaited<ReturnType<typeof getSongReplacement>> = null;
+            let lookupFailure: PlaybackFailure | null = null;
+            try {
+                replacement = await getSongReplacement(song);
+            } catch (error) {
+                console.error('[App] Failed to load replacement song before dialog:', error);
+                lookupFailure = classifyPlaybackError(error, { stage: 'replacement', providerId });
+            }
+            if (!isLatestPlaybackRequest()) return;
+

@@ -1,0 +1,65 @@
+ * clearly right, and the last one is the fallback. A scoring function over the same inputs would
+ * be harder to argue with when a transition sounds wrong.
+ */
+export const chooseTransitionStyle = (input: {
+    from: TrackProfile | null;
+    to: TrackProfile | null;
+}): StyleChoice => {
+    const { from, to } = input;
+    const relation = keyRelation(from, to);
+    // The tail's own tempo where the two measurements of it agree. A track that slows into its last
+    // chorus has two tempos and only one is what a transition is laid against; a track whose two
+    // readings are a third apart has no measured tempo at all, and `settledBpm` is the difference
+    // between those cases. Null lands on `unknown`, which bends nothing.
+    const tempo = tempoMatch(settledBpm(from?.bpm, from?.outroBpm), to?.bpm);
+    const tilt = toneTilt(from?.outroTone, to?.introTone);
+
+    // How far apart the two ends sit in level, in either direction. Both directions want the same
+    // answer - more time - so only the size of the step matters.
+    const step = from?.tailDb !== null && from?.tailDb !== undefined && to
+        ? Math.min(ENERGY_STEP_CEILING_DB, Math.abs(from.tailDb - to.headDb))
+        : 0;
+    const energyScale = 1 + (step / ENERGY_STEP_CEILING_DB) * ENERGY_STEP_SCALE;
+
+    const decide = (style: TransitionStyle, reason: string, extraScale = 1): StyleChoice => ({
+        style,
+        relation,
+        tempo,
+        // Floored, because these five numbers were each reasoned about ALONE and are applied together.
+        // Clashing keys say 0.4, tempos too far apart 0.5, an incoming track at full level 0.6 - each a
+        // defensible "make this shorter" - and multiplied they say 0.12, which is not shorter but a
+        // hard cut arrived at by arithmetic no one wrote down. The gapless mistake in a different
+        // costume: a heuristic may choose HOW two songs join, not decide the feature does not apply. A
+        // quarter of a phrase is one bar, the shortest span that still reads as a join not a stop.
+        lengthScale: Math.max(0.25, LENGTH_SCALE[relation] * STYLE_SCALE[style] * extraScale
+            * TEMPO_LENGTH_SCALE[tempo.relation] * (style === 'beatCut' ? 1 : energyScale)),
+        // Nothing to match against on a cut: the two tracks are never both sounding.
+        tiltDb: style === 'beatCut' || style === 'plainBlend' ? [0, 0] : tilt,
+        // A track that stops at full level has an edge on it either way; a delay is what turns that
+        // edge into something that sounds chosen.
+        echoThrow: style === 'beatCut' || from?.endsHot === true,
+        reason,
+    });
+
+    // Every test below reads the tail fields strictly against true/false, never for truthiness:
+    // on a partial profile they are null, meaning "not knowable without downloading the file",
+    // and treating that as "no" would silently pick the same transition a real "no" picks.
+
+    // Nothing to fade into: the incoming track is at full level from its first bar.
+    if (to?.startsHot === true && from?.bpm) {
+        // A cut is only worth having if it lands somewhere musical, and landing it means waiting for a
+        // beat of the outgoing track - a wait paid for only out of the incoming track's leading
+        // silence, because the incoming deck starts when it starts. Without at least a beat of silence
+        // to spend, the "cut" is an arbitrary chop a fraction of a second from the end, the feature
+        // appearing to do nothing.
+        if (to.leadIn >= 60 / from.bpm) {
+            return decide('beatCut', 'the next track starts at full level, so this one is cut');
+        }
+        return decide(
+            'bassSwap',
+            'the next track starts at full level, so the overlap is kept short',
+            HOT_START_SCALE,
+        );
+    }
+
+    // Two tempos too far apart to be held against each other. Over a four second overlap a quarter of

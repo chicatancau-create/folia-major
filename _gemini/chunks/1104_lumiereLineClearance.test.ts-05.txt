@@ -1,0 +1,80 @@
+        it.each(TYPOGRAPHIES)('%s：换行交接时透明度连续（换行瞬间不跳，60fps 相邻两帧的变化不比改动前大多少）', typography => {
+            for (const profileIndex of [0, 40]) {
+                const { window } = buildWindow(profileIndex, typography, MIXED);
+                for (const item of MIXED) {
+                    // 光标换行的瞬间与各槽位起步的瞬间（离场的先走，当前行晚 0.3 秒，新来的晚 0.5–0.6 秒）。
+                    for (const lag of [0, 0.15, 0.3, 0.5, 0.6]) {
+                        const t0 = item.startTime - 1.2 + lag;
+                        window.update(frameAt(t0 - 1e-4));
+                        const before = readAlphas(window);
+                        window.update(frameAt(t0 + 1e-4));
+                        const after = readAlphas(window);
+                        expect(alphaDelta(before, after), `${typography} ${t0}`).toBeLessThan(0.01);
+                    }
+                }
+                window.destroy();
+            }
+            expect(maxAlphaStep(typography)).toBeLessThanOrEqual(Math.max(BEFORE[typography].alphaStep * 1.6, 0.075));
+        }, 60_000);
+
+        it.each(TYPOGRAPHIES)('%s：仍然一直在动（几乎静止的帧不比改动前多多少）', typography => {
+            expect(stillFraction(typography)).toBeLessThan(BEFORE[typography].still + 0.02);
+        }, 60_000);
+
+        it('透明度只由时刻决定（与之前画过哪些时刻无关）', () => {
+            const { window } = buildWindow(0, 'crossed', MIXED);
+            window.update(frameAt(21.3));
+            const first = readAlphas(window);
+            [30, 7.7, 2, 21.25].forEach(time => window.update(frameAt(time)));
+            window.update(frameAt(21.3));
+            expect(readAlphas(window)).toEqual(first);
+            window.destroy();
+        });
+    });
+});
+
+describe('间隙的纯函数', () => {
+    it('awayDrift：朝当前行的一份翻成背离，背离的不变，换向处连续', () => {
+        expect(awayDrift(-0.1, 1)).toBeGreaterThan(0.09);
+        expect(awayDrift(0.1, 1)).toBeCloseTo(awayDrift(-0.1, 1));
+        expect(awayDrift(-0.1, -1)).toBeCloseTo(-0.1 + 0.005, 3);
+        expect(awayDrift(0.1, -1)).toBeLessThan(-0.09);
+        expect(awayDrift(0.07, 0)).toBe(0.07);
+        // 权重一半时在原样与翻转之间。
+        expect(awayDrift(-0.1, 0.5)).toBeCloseTo((awayDrift(-0.1, 1) - 0.1) / 2);
+        for (let d = -0.05; d < 0.05; d += 0.0005) {
+            expect(Math.abs(awayDrift(d + 0.0005, 1) - awayDrift(d, 1))).toBeLessThanOrEqual(0.0005 + 1e-9);
+            expect(awayDrift(d, 1)).toBeGreaterThanOrEqual(0);
+        }
+    });
+
+    it('heldDrift：起步沿自己的方向，之后绕小圆，离原点不超过 2 × HOLD，速度不变', () => {
+        const vx = 0.012, vy = -0.009;
+        const speed = Math.hypot(vx, vy);
+        expect(heldDrift(vx, vy, 0.05, 0)).toBeCloseTo(vx * 0.05, 4);
+        expect(heldDrift(vx, vy, 0.05, 1)).toBeCloseTo(vy * 0.05, 4);
+        for (let age = -3; age < 30; age += 0.1) {
+            const x = heldDrift(vx, vy, age, 0), y = heldDrift(vx, vy, age, 1);
+            expect(Math.hypot(x, y)).toBeLessThanOrEqual(2 * HOLD + 1e-9);
+            const step = Math.hypot(heldDrift(vx, vy, age + 0.01, 0) - x, heldDrift(vx, vy, age + 0.01, 1) - y) / 0.01;
+            expect(step).toBeCloseTo(speed, 3);
+        }
+        expect(heldDrift(0, 0, 5, 0)).toBe(0);
+    });
+
+    it('protectionAt：框里为 1，渐变边外为 0，按那一行的转角看，自己那一行不算，权重相加封顶 1', () => {
+        const box = { ...createProtectBox(), line: 2, x: 100, y: 50, cos: 1, sin: 0, halfW: 80, halfH: 20, margin: 10, weight: 1 };
+        expect(protectionAt([box], 1, 1, 100, 50, 5)).toBe(1);
+        // 字的方块碰到墨迹框就算在里面：x = 100 + 80 + 5。
+        expect(protectionAt([box], 1, 1, 185, 50, 5)).toBe(1);
+        expect(protectionAt([box], 1, 1, 190, 50, 5)).toBeCloseTo(0.5);
+        expect(protectionAt([box], 1, 1, 195, 50, 5)).toBe(0);
+        expect(protectionAt([box], 1, 2, 100, 50, 5)).toBe(0);
+        // 渐变单调、连续。
+        let previous = 1;
+        for (let x = 180; x <= 200; x += 0.5) {
+            const value = protectionAt([box], 1, 1, x, 50, 5);
+            expect(value).toBeLessThanOrEqual(previous + 1e-12);
+            expect(previous - value).toBeLessThan(0.1);
+            previous = value;
+        }

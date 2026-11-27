@@ -1,0 +1,68 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { Dispatch, MutableRefObject, RefObject, SetStateAction } from 'react';
+import type { MotionValue } from 'framer-motion';
+import { restorePlaybackSourceForSong } from '../components/app/playback/restorePlaybackSource';
+import { PlayerState } from '../types';
+import type { LyricData, SongResult, StageSource, StageStatus, StatusMessage } from '../types';
+import type { AudioQualityPreference, MediaId } from '../types/onlineMusic';
+import type { RestorePlaybackSourceOutcome } from '../types/playbackFailure';
+import type { ThemeCacheSongKey } from '../services/themeCache';
+import { getPlaybackSongKey, isStagePlaybackSong } from '../utils/appPlaybackGuards';
+import type {
+    PlaybackSnapshot,
+    StageLyricsClockState,
+    WindowPlaybackHandoff,
+} from '../types/appPlayback';
+import { setStatusMessage as setStatusMsg } from '../stores/useStatusMessageStore';
+import { setActivePlaybackContext, setAudioSrc, setCachedCoverUrl, setCurrentLineIndex, setCurrentSong, setDuration, setIsFmMode, setPlayQueue, setPlayerState } from '../stores/usePlaybackStore';
+import { useStableActionSurface } from './useStableCallbacks';
+import { usePlaybackStore } from '../stores/usePlaybackStore';
+import { useAppViewStore } from '../stores/useAppViewStore';
+import { useAppChromeStore } from '../stores/useAppChromeStore';
+import { useAudioSettingsStore } from '../stores/useAudioSettingsStore';
+import { usePlayerChromeSettingsStore } from '../stores/usePlayerChromeSettingsStore';
+import { currentTime } from '../stores/motionSignals';
+import { untransformedLyrics } from '../services/hostExtensionHooks';
+
+// src/hooks/useElectronWindowPlaybackHandoff.ts
+// Captures and restores renderer playback state across Electron BrowserWindow rebuilds.
+
+// Snapshots cross IPC, so transformed lyrics arrive as a new object the new window's pipeline
+// cannot recognise and would transform again. Hand off the pre-transform lyrics instead; the
+// restore goes through setLyrics, which applies the extension transform once. Without an
+// extension transform in play this returns the snapshot unchanged.
+const withUntransformedLyrics = <Snapshot extends PlaybackSnapshot | null>(snapshot: Snapshot): Snapshot => {
+    if (!snapshot) return snapshot;
+    const lyrics = untransformedLyrics(snapshot.lyrics);
+    return lyrics === snapshot.lyrics ? snapshot : { ...snapshot, lyrics };
+};
+
+type SetState<T> = Dispatch<SetStateAction<T>>;
+export type WindowPlaybackHandoffRestoreStatus = 'checking' | 'none' | 'restored';
+
+type UseElectronWindowPlaybackHandoffParams = {
+
+    isElectronWindow: boolean;
+    userId?: MediaId;
+    navigateToPlayer: () => void;
+    audioRef: RefObject<HTMLAudioElement | null>;
+    mainPlaybackSnapshotRef: MutableRefObject<PlaybackSnapshot | null>;
+    stageStatus: StageStatus | null;
+    stageSource: StageSource | null;
+    stageLyricsClockRef: MutableRefObject<StageLyricsClockState>;
+    nowPlayingTrack: WindowPlaybackHandoff['nowPlaying']['track'];
+    nowPlayingLyricPayload: WindowPlaybackHandoff['nowPlaying']['lyricPayload'];
+    nowPlayingPaused: boolean;
+    nowPlayingProgressMs: number;
+    nowPlayingProgressQuality: 'precise' | 'coarse';
+    getNowPlayingDisplayTime: () => number;
+    restoreStagePlaybackHandoff: (handoff: WindowPlaybackHandoff) => Promise<void>;
+    setLyrics: (nextLyrics: LyricData | null) => void;
+    setIsLyricsLoading: SetState<boolean>;
+    blobUrlRef: MutableRefObject<string | null>;
+    shouldAutoPlayRef: MutableRefObject<boolean>;
+    /** The playing song's key that recovery and failure handling gate on; the handoff commits to a song like playSong does. */
+    currentSongRef: MutableRefObject<string | number | null>;
+    /** Bumped with each commit of the current song (see usePlaybackRuntimeRefs). */
+    playbackGenerationRef: MutableRefObject<number>;
+    pendingResumeTimeRef: MutableRefObject<number | null>;

@@ -1,0 +1,68 @@
+        const suites = await page.evaluate(() => window.__libraryProbe!.suites());
+        expect([...suites].sort()).toEqual([...RENDERERS].sort());
+        await open(page, 'local-all');
+        await waitForRenderer(page, 'grid');
+        await page.evaluate(() => window.__libraryProbe!.setRenderer('tui'));
+        await waitForRenderer(page, 'tui');
+        expect(await page.evaluate(() => window.__libraryProbe!.renderer())).toBe('tui');
+        expect(await page.evaluate(() => window.__libraryProbe!.suite())).toBe('tui');
+    });
+
+    // P4.3 起 TUI 自己渲染歌手页（回退规则本身由 test/unit/library/registry.test.ts 用一套没有歌手页的假 suite 守着）。
+    test('[tui] the TUI renders the artist page itself, and going back returns to the TUI collection', async ({ mount, page }) => {
+        await mountProbe(mount, page, 'tui');
+        await open(page, 'local-all');
+        await waitForRenderer(page, 'tui');
+        await waitForScope(page, 8);
+        expect(await page.evaluate(() => window.__libraryProbe!.resolveSurface('artist'))).toMatchObject({ suiteId: 'tui', isFallback: false });
+
+        expect(await page.evaluate(() => window.__libraryProbe!.pushArtist())).toBe(true);
+        await expect(page.locator('[data-library-surface="artist"][data-library-renderer="tui"]')).toHaveCount(1);
+        await expect(page.locator('[data-library-surface="artist"][data-library-renderer="grid"]')).toHaveCount(0);
+        await expect(page.locator('[data-library-surface="collection"]')).toHaveCount(0);
+        expect(await page.evaluate(() => window.__libraryProbe!.suite())).toBe('tui');
+
+        await back(page);
+        await waitForRenderer(page, 'tui');
+        await expect(page.locator('[data-library-surface="artist"]')).toHaveCount(0);
+        await waitForScope(page, 8);
+        expect(await playFilteredIds(page)).toHaveLength(8);
+    });
+
+    // 上一条用例自 R3 起偶发失败（约 1/3）：返回之后歌手页停在 0 透明度、计数仍为 1。根因与 P3.5 修掉的
+    // 「打开集合后马上关掉」相同——本地歌手页的专辑在退场开始之后才到，列表按钮在退场中途挂上，宿主的
+    // AnimatePresence 等不到它完成。这里把时机固定下来：压入歌手页后不等它的数据，立刻返回。
+    for (const renderer of RENDERERS) {
+        test(`[${renderer}] going back from an artist page right after it opened leaves no artist layer behind`, async ({ mount, page }) => {
+            await mountProbe(mount, page, renderer);
+            await open(page, 'local-all');
+            await waitForRenderer(page, renderer);
+            await waitForScope(page, 8);
+            for (let round = 0; round < 3; round += 1) {
+                expect(await page.evaluate(() => window.__libraryProbe!.pushArtist())).toBe(true);
+                await back(page);
+                await expect(page.locator('[data-library-surface="artist"]'), `round ${round}`).toHaveCount(0);
+                await waitForRenderer(page, renderer);
+            }
+            await waitForScope(page, 8);
+            expect(await playFilteredIds(page)).toHaveLength(8);
+        });
+    }
+
+    for (const renderer of RENDERERS) {
+        test(`[${renderer}] the command surface offers only actions the suite declares`, async ({ mount, page }) => {
+            await mountProbe(mount, page, renderer);
+            await open(page, 'local-folder');
+            await waitForRenderer(page, renderer);
+            await expect.poll(async () => (await surface(page))?.availableActions.length ?? 0).toBeGreaterThan(0);
+
+            const { declaredActions } = await page.evaluate(() => window.__libraryProbe!.resolveSurface('collection'));
+            const available = (await surface(page))!.availableActions;
+            const undeclared = available.filter(action => {
+                const source = GRID_SURFACE_ACTION_SOURCES[action];
+                return 'action' in source
+                    ? !declaredActions.actions.includes(source.action)
+                    : !declaredActions.extraActions.includes(source.extra);
+            });
+            expect(undeclared).toEqual([]);
+            expect(available).toEqual(expect.arrayContaining(['play-filtered', 'enqueue-filtered', 'sort-file-name']));

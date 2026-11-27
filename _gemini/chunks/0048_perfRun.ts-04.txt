@@ -1,0 +1,73 @@
+        const tick = (now: number) => {
+            if (signal.aborted) return;
+            const root = driver.root();
+            frames.push(now - last);
+            last = now;
+            if (firstTileMs < 0 && hasContentTile(root)) firstTileMs = now - mountedAt;
+            const elapsed = now - phaseStart;
+            if (root && sampleFramesLeft > 0) {
+                sampleAnimatedTiles(root, animated, job.scenario);
+                sampleFramesLeft -= 1;
+                if (sampleFramesLeft === 0) closeAnimationSample();
+            }
+            if (phase === 'warmup' && elapsed >= job.warmupMs && root && firstTileMs >= 0) {
+                startMotion(now, root);
+            } else if (phase === 'motion') {
+                const progress = Math.min(1, elapsed / (job.seconds * 1000));
+                drive(elapsed, progress);
+                if (root && frames.length % 8 === 0) {
+                    tilesPeak = Math.max(tilesPeak, root.querySelectorAll('.bravais-tile').length);
+                    windowsPeak = Math.max(windowsPeak, root.querySelectorAll('.bravais-tile[data-bravais-kind="window"]').length);
+                }
+                if (progress === 1) {
+                    if (sampleFramesLeft > 0) closeAnimationSample();
+                    sampleFramesLeft = 0;
+                    motion = summarizePhase(frames, loafs);
+                    const renderCounts = readCounts();
+                    counts = {
+                        tileRenders: renderCounts.BravaisTile ?? 0,
+                        plateRedraws,
+                        plateRedrawBlocks: redrawnBlocks.size,
+                        strayPlateRedraws: [...redrawnBlocks].filter(block => !expandedBlocks.has(block)).length,
+                        platesAdded,
+                        stageCommits: counters.commits,
+                        stageCommitMs: counters.commitMs,
+                        tilesAdded,
+                    };
+                    mutation?.disconnect();
+                    mutation = null;
+                    visualizerMounted = Boolean(document.querySelector('[data-perf-visualizer] canvas'));
+                    phase = 'settle';
+                    phaseStart = now;
+                    frames = [];
+                    loafs.length = 0;
+                    onPhase('settle');
+                }
+            } else if (phase === 'settle' && elapsed >= job.settleMs) {
+                const memory = (performance as Performance & { memory?: { usedJSHeapSize: number; totalJSHeapSize: number } }).memory;
+                const result: PerfResult = {
+                    job,
+                    mount: mountStats!,
+                    motion: motion!,
+                    settle: summarizePhase(frames, loafs),
+                    counts: counts!,
+                    animation: { triggers, peakAnimated, maxOffscreen, offscreenExample },
+                    tiles: { peak: tilesPeak, windows: windowsPeak },
+                    memory: memory ? { usedMB: memory.usedJSHeapSize / 1048576, totalMB: memory.totalJSHeapSize / 1048576 } : null,
+                    visualizerMounted,
+                    viewport: `${width}×${height}@${window.devicePixelRatio}`,
+                };
+                signal.removeEventListener('abort', abort);
+                cleanup();
+                resolve(result);
+                return;
+            }
+            raf = nativeRaf(tick);
+        };
+        raf = nativeRaf(tick);
+    }, (error) => {
+        signal.removeEventListener('abort', abort);
+        cleanup();
+        reject(error);
+    });
+});

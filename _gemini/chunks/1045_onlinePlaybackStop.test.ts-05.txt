@@ -1,0 +1,76 @@
+        const fm = [makeSong('f1'), makeSong('f2')];
+        const first = deferred<OnlineAudioSourceResult>();
+        loader.mockReturnValueOnce(first.promise).mockResolvedValueOnce(failed('unknown'));
+        const queue = controller();
+        const a = queue.playSong(fm[0], fm, true);
+        await vi.waitFor(() => expect(loader).toHaveBeenCalledOnce());
+        await queue.playSong(songs[2], songs, false);
+        expect(usePlaybackStore.getState().isFmMode).toBe(false);
+        first.resolve(failed('network'));
+        await a;
+        expect(usePlaybackStore.getState().isFmMode).toBe(false);
+
+        // The reverse: FM was on, an FM-off request and then an FM request both fail.
+        usePlaybackStore.setState({ isFmMode: true });
+        loader.mockReset();
+        const second = deferred<OnlineAudioSourceResult>();
+        loader.mockReturnValueOnce(second.promise).mockResolvedValueOnce(failed('unknown'));
+        const b = queue.playSong(songs[1], songs, false);
+        await vi.waitFor(() => expect(loader).toHaveBeenCalledOnce());
+        await queue.playSong(fm[0], fm, true);
+        expect(usePlaybackStore.getState().isFmMode).toBe(true);
+        second.resolve(failed('network'));
+        await b;
+        expect(usePlaybackStore.getState().isFmMode).toBe(true);
+    });
+
+    it('turns a thrown loader error into a classified failure', async () => {
+        loader.mockRejectedValue(new TypeError('Failed to fetch'));
+        const queue = controller();
+        await queue.playSong(songs[1], songs);
+        expect(message()).toMatchObject({ text: 'status.songNetworkFailed', actionLabel: 'ui.retry' });
+        expect(window.setTimeout).not.toHaveBeenCalled();
+    });
+});
+
+describe('taken-down songs', () => {
+    it('looks up a replacement and then counts down without pausing at runtime', async () => {
+        loader.mockResolvedValueOnce(failed('taken-down')).mockResolvedValueOnce(failed('unknown'));
+        const queue = controller();
+        await queue.playSong(songs[1], songs);
+        expect(getSongReplacement).toHaveBeenCalledWith(songs[1]);
+        expect(window.setTimeout).toHaveBeenCalledOnce();
+        expect(queue.pause).not.toHaveBeenCalled();
+        expect(message()).toMatchObject({ text: 'status.songUnavailablePrompt', persistent: true });
+
+        const countdownSkip = vi.mocked(window.setTimeout).mock.calls[0][0] as () => void;
+        countdownSkip();
+        await vi.waitFor(() => expect(loader).toHaveBeenCalledTimes(2));
+        expect(loader.mock.calls[1][0]).toBe(songs[2]);
+        expect(queue.playbackAutoSkipCountRef.current).toBe(1);
+    });
+
+    it('opens the replacement dialog instead of counting down when one exists', async () => {
+        const replacement = makeSong('7');
+        loader.mockResolvedValue(failed('taken-down'));
+        vi.mocked(getSongReplacement).mockResolvedValue({ song: replacement, label: 'Live' });
+        const queue = controller();
+        await queue.playSong(songs[1], songs);
+        expect(queue.setPendingUnavailableReplacement).toHaveBeenLastCalledWith(expect.objectContaining({
+            originalSong: songs[1], replacementSong: replacement, typeDesc: 'Live', queue: songs,
+        }));
+        expect(window.setTimeout).not.toHaveBeenCalled();
+        expect(message()).toBeNull();
+    });
+
+    it('counts down for a statically taken-down song without asking the loader', async () => {
+        vi.mocked(isSongUnavailable).mockImplementation(song => song === songs[1]);
+        const queue = controller();
+        await queue.playSong(songs[1], songs);
+        expect(loader).not.toHaveBeenCalled();
+        expect(window.setTimeout).toHaveBeenCalledOnce();
+        expect(message()).toMatchObject({ text: 'status.songUnavailablePrompt' });
+    });
+
+    it('reports a failed replacement lookup as a connection problem without counting down', async () => {
+        vi.mocked(isSongUnavailable).mockImplementation(song => song === songs[1]);

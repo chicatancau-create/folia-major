@@ -1,0 +1,88 @@
+            image.onload = () => resolve({ url, width: image.naturalWidth, height: image.naturalHeight });
+            image.onerror = () => resolve({ url, width: 0, height: 0 });
+            image.src = url;
+        }))).then(loaded => ({
+            requests: entries.length,
+            posters: document.querySelectorAll('.lattice-poster').length,
+            loaded,
+        }));
+    });
+
+    await context.close();
+
+    const decodedBytes = assets.loaded.reduce((sum, asset) => sum + asset.width * asset.height * 4, 0);
+    const transferBytes = wireBytes;
+    const steps = {};
+    for (const asset of assets.loaded) {
+        steps[asset.width] = (steps[asset.width] ?? 0) + 1;
+    }
+
+    const sortedFrames = [...frames].sort((left, right) => left - right);
+    const frameStats = {
+        count: frames.length,
+        p95: sortedFrames[Math.floor(sortedFrames.length * 0.95)] ?? 0,
+        max: sortedFrames.at(-1) ?? 0,
+        janky: frames.filter(interval => interval > 33.3).length,
+    };
+
+    return { mode, memory, atRest, decodedBytes, transferBytes, steps, frameStats, ...assets };
+};
+
+console.log(`[lattice-cover-memory] ${options.width}x${options.height} @ dpr ${options.dpr}, `
+    + `queue ${options.queue}, original ${options.original}px, ${options.repeat}x each, `
+    + `${options.headed ? 'headed' : 'headless'}`);
+
+const MODES = ['off', 'original', 'stepped'];
+const runs = [];
+// Modes rotate rather than running all repeats of one before the next, so a machine that warms up
+// or throttles during the session cannot line that drift up with a single mode.
+for (let round = 0; round < options.repeat; round += 1) {
+    for (const mode of MODES) {
+        process.stdout.write(`[lattice-cover-memory] round ${round + 1} ${mode} ... `);
+        const result = await runMode(mode);
+        runs.push(result);
+        console.log(`renderer ${(result.memory.byType.renderer ?? 0).toFixed(0)}MB`);
+    }
+}
+
+const mb = (bytes) => (bytes / 1048576).toFixed(1);
+/** Median, not mean: one launch that happens to land next to a GC or a compositor flush skews a mean. */
+const median = (values) => {
+    const sorted = [...values].sort((left, right) => left - right);
+    if (sorted.length === 0) return 0;
+    const middle = Math.floor(sorted.length / 2);
+    return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+};
+
+const summary = MODES.map(mode => {
+    const forMode = runs.filter(run => run.mode === mode);
+    const pick = (read) => median(forMode.map(read));
+    return {
+        mode,
+        runs: forMode.length,
+        posters: forMode[0].posters,
+        requests: pick(run => run.requests),
+        assets: pick(run => run.loaded.length),
+        decoded: pick(run => run.decodedBytes),
+        transfer: pick(run => run.transferBytes),
+        restGpu: pick(run => run.atRest.byType['gpu-process'] ?? 0),
+        renderer: pick(run => run.memory.byType.renderer ?? 0),
+        gpuSpread: Math.max(...forMode.map(run => run.memory.byType['gpu-process'] ?? 0))
+            - Math.min(...forMode.map(run => run.memory.byType['gpu-process'] ?? 0)),
+        rendererSpread: Math.max(...forMode.map(run => run.memory.byType.renderer ?? 0))
+            - Math.min(...forMode.map(run => run.memory.byType.renderer ?? 0)),
+        gpu: pick(run => run.memory.byType['gpu-process'] ?? 0),
+        total: pick(run => run.memory.total),
+        framesP95: pick(run => run.frameStats.p95),
+        framesMax: pick(run => run.frameStats.max),
+        janky: pick(run => run.frameStats.janky),
+        frameCount: pick(run => run.frameStats.count),
+        steps: forMode[0].steps,
+    };
+});
+
+console.log();
+console.log('median of each column across runs; renderer/gpu are OS working set, not DevTools figures');
+console.log('mode      posters  reqs  assets  decoded(MB)  wire(MB)  rest-gpu  gpu  renderer  spread  total');
+for (const row of summary) {
+    console.log(

@@ -1,0 +1,105 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { OnlineMusicProvider, ProviderCapabilities } from '@/types/onlineMusic';
+import {
+    canPlayOnlineMusicSong,
+    getOnlineMusicProvider,
+    getOnlineMusicProviderRegistryVersion,
+    providerSupports,
+    registerOnlineMusicProvider,
+    requireOnlineMusicProvider,
+    subscribeOnlineMusicProviderRegistry,
+    unregisterOnlineMusicProvider,
+} from '@/services/onlineMusic/providerRegistry';
+import { OnlineProviderError } from '@/types/onlineMusic';
+import { getSongResourceCacheKey } from '@/services/onlineMusic/resourceKeys';
+import { getSongAvailability, getSongReplacement, isSongUnavailable } from '@/services/onlineMusic/songAvailability';
+import { getPlaybackSongKey, normalizePlaybackSongSource } from '@/utils/appPlaybackGuards';
+
+// test/unit/onlineMusic/providerRegistry.test.ts
+
+const capabilities = (patch: Partial<ProviderCapabilities> = {}): ProviderCapabilities => ({
+    search: false,
+    playback: false,
+    lyrics: false,
+    auth: false,
+    userLibrary: false,
+    playlists: false,
+    albums: false,
+    artists: false,
+    recommendations: false,
+    mutations: false,
+    wordByWordLyrics: false,
+    ...patch,
+});
+
+const partialProvider: OnlineMusicProvider = {
+    id: 'partial-test',
+    displayName: 'Partial Test',
+    capabilities: capabilities({ search: true }),
+    normalizeSong: raw => ({
+        id: String((raw as { id?: string }).id || ''),
+        name: 'Partial',
+        artists: [],
+        album: { id: '', name: '' },
+        durationMs: 0,
+        sourceRef: { kind: 'online', providerId: 'partial-test', mediaId: String((raw as { id?: string }).id || '') },
+    }),
+    search: {
+        async searchSongs() { return { items: [], hasMore: false, nextOffset: 0 }; },
+    },
+};
+
+const availabilitySong = (blocked = false) => ({
+    id: blocked ? 'blocked' : 'replacement',
+    name: blocked ? 'Blocked' : 'Replacement',
+    artists: [],
+    album: { id: '', name: '' },
+    durationMs: 1000,
+    sourceRef: {
+        kind: 'online' as const,
+        providerId: 'availability-test',
+        mediaId: blocked ? 'blocked' : 'replacement',
+        providerData: { blocked },
+    },
+});
+
+const availabilityProvider: OnlineMusicProvider = {
+    id: 'availability-test',
+    displayName: 'Availability Test',
+    capabilities: capabilities({ playback: true }),
+    normalizeSong: () => availabilitySong(),
+    playback: {
+        async getSongDetail() { return availabilitySong(); },
+        async getAudioSource() { return null; },
+        getAvailability(song) {
+            return song.sourceRef?.kind === 'online' && song.sourceRef.providerData?.blocked === true
+                ? { state: 'unavailable', label: 'Blocked by provider' }
+                : { state: 'playable' };
+        },
+        async getReplacement() {
+            return { song: availabilitySong(), label: 'Provider replacement' };
+        },
+    },
+};
+
+afterEach(() => {
+    unregisterOnlineMusicProvider('partial-test');
+    unregisterOnlineMusicProvider('availability-test');
+});
+
+describe('online music provider registry', () => {
+    it('accepts providers that implement only declared capabilities', () => {
+        registerOnlineMusicProvider(partialProvider);
+        expect(getOnlineMusicProvider('partial-test')).toBe(partialProvider);
+        expect(providerSupports(partialProvider, 'search')).toBe(true);
+        expect(providerSupports(partialProvider, 'playback')).toBe(false);
+        expect(canPlayOnlineMusicSong(partialProvider.normalizeSong({ id: 'HASH' }))).toBe(false);
+    });
+
+    it('announces registrations and removals to subscribers until they unsubscribe', () => {
+        const listener = vi.fn();
+        const unsubscribe = subscribeOnlineMusicProviderRegistry(listener);
+        const before = getOnlineMusicProviderRegistryVersion();
+
+        registerOnlineMusicProvider(partialProvider);
+        unregisterOnlineMusicProvider('partial-test');

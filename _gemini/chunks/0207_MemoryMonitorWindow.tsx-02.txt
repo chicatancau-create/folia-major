@@ -1,0 +1,80 @@
+    const { t } = useTranslation();
+    const history = useSyncExternalStore(subscribeToMemoryHistory, getMemoryHistory);
+    const debug = useSyncExternalStore(subscribeToDebugModule, getDebugModuleSnapshot);
+    const [hidden, setHidden] = useState<ReadonlySet<SeriesKey>>(() => new Set());
+
+    const shown = useMemo(() => SERIES.filter(series => !hidden.has(series.key)), [hidden]);
+
+    /**
+     * Which series this platform has no numbers for at all.
+     *
+     * A line that is simply not drawn is indistinguishable from one somebody switched off, and the
+     * reader is then left deciding whether "no private memory curve" means a bug, a setting, or the
+     * platform. Named in the legend, it stops being a question.
+     */
+    const unavailable = useMemo(() => new Set(SERIES
+        .filter(series => history.points.length > 0 && history.points.every(point => point[series.key] === null))
+        .map(series => series.key)), [history.points]);
+
+    // The ceiling only ever comes from series that are DRAWN. Scaling to a hidden one leaves the
+    // visible curve pressed flat against the floor for no reason the reader can see.
+    const max = useMemo(() => {
+        let peak = 0;
+        for (const point of history.points) {
+            for (const series of shown) {
+                const value = point[series.key];
+                if (value !== null && value > peak) peak = value;
+            }
+        }
+        return Math.max(peak * 1.08, 1);
+    }, [history.points, shown]);
+
+    const fdMax = useMemo(() => {
+        let peak = 0;
+        for (const point of history.points) {
+            for (const series of FD_SERIES) {
+                const value = point[series.key];
+                if (value !== null && value > peak) peak = value;
+            }
+        }
+        return peak;
+    }, [history.points]);
+
+    // The shortcut owns visibility outside this component. Clear that state when sampling is off;
+    // otherwise a keypress while this component returns null leaves an invisible "open" window
+    // that appears later when sampling is enabled, and the next keypress closes instead of opens it.
+    useEffect(() => {
+        if (!debug.memoryMonitorEnabled) onClose();
+    }, [debug.memoryMonitorEnabled, onClose]);
+
+    // The sampling switch in Settings > Developer governs this whole window, not just its numbers:
+    // off means the chord opens nothing, because there is no history to draw and never will be while
+    // it stays off. Same rule as the session log's switch over the Alt+Shift+D overlay. Placed after
+    // the hooks rather than at the top - the rule is unconditional hooks, not unconditional work.
+    if (!debug.memoryMonitorEnabled) return null;
+
+    const latest = history.latest;
+    const panelClass = isDaylight
+        ? 'rounded-xl border border-black/10 bg-black/[0.04]'
+        : 'rounded-xl border border-white/10 bg-black/15';
+
+    return (
+        <DraggableDebugWindow
+            id="memory"
+            title={t('options.memoryMonitor') || 'Memory monitor'}
+            shortcutLabel={shortcutLabel}
+            isDaylight={isDaylight}
+            onClose={onClose}
+            widthClass="w-[min(32rem,calc(100vw-2rem))]"
+            defaultOffset={{ x: -32, y: 56 }}
+        >
+            <div className="grid gap-3">
+                <section className={panelClass}>
+                    <div className="grid grid-cols-4 gap-2 px-3 pt-3">
+                        <Stat label={t('options.memoryCurrent') || 'Current'} value={latest ? `${latest.totalWorkingSetMB} MB` : '—'} />
+                        <Stat label={t('options.memoryPeak') || 'Peak'} value={latest ? `${latest.peakMB} MB` : '—'} />
+                        <Stat label={t('options.memoryFloor') || 'Floor'} value={latest ? `${latest.floorMB} MB` : '—'} />
+                        <Stat label={t('options.memoryAverage') || 'Average'} value={latest ? `${latest.avgMB} MB` : '—'} />
+                    </div>
+
+                    <div className="px-3 pt-3">

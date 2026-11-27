@@ -1,0 +1,100 @@
+import type { SongResult, UnifiedSong } from '../../types';
+import type {
+    AudioQualityPreference,
+    MediaId,
+    OmniAudioSource,
+    OmniChorusRange,
+    OmniCollection,
+    OmniHistoryEntry,
+    OmniLyricsResult,
+    OmniPage,
+    OmniPlaybackReport,
+    OmniProviderCapabilities,
+    OmniProviderId,
+    OmniProviderSummary,
+    OmniSongAvailability,
+    OmniSongReplacement,
+    OmniUser,
+    OnlineMusicProvider,
+    PersonalFmRequestOptions,
+    ProviderCatalogEntityKind,
+    LoginSelfCheckResult,
+    QrLoginMethod,
+    QrLoginState,
+} from '../../types/onlineMusic';
+import { resolveProviderLyricsChorus } from '../../utils/lyrics/chorusResolver';
+import { OnlineProviderError } from '../../types/onlineMusic';
+import { useOnlineProviderAccountStore } from '../../stores/useOnlineProviderAccountStore';
+import { getPlaybackSourceRef } from '../../utils/appPlaybackGuards';
+import { saveSongReplayGain } from './resourceCache';
+import {
+    getOnlineMusicProvider,
+    getOnlineMusicProviderForSong,
+    getOnlineMusicProviderRegistryVersion,
+    listOnlineMusicProviders,
+    providerSupports,
+    requireOnlineMusicProvider,
+    subscribeOnlineMusicProviderRegistry,
+} from './providerRegistry';
+import { saveProviderAccountSnapshot } from './providerAccountCache';
+import { applyOmniAudioHook, applyOmniLyricsHook } from '../hostExtensionHooks';
+
+// src/services/onlineMusic/omni.ts
+// Online Music Network Interface (Omni) - a unified interface for interacting with multiple online music providers.
+
+
+type PageInput = { limit: number; offset: number };
+
+const activeProviderId = (): OmniProviderId => {
+    const storedProviderId = useOnlineProviderAccountStore.getState().activeProviderId;
+    // A persisted selection can outlive its provider when switching builds or branches.
+    return getOnlineMusicProvider(storedProviderId) ? storedProviderId : 'netease';
+};
+
+const activeProvider = () => requireOnlineMusicProvider(activeProviderId());
+
+const providerForSong = (song: SongResult) => {
+    const provider = getOnlineMusicProviderForSong(song);
+    if (!provider) throw new OnlineProviderError('unsupported', 'Song is not owned by an online provider');
+    return provider;
+};
+
+const providerForCollection = (collection: OmniCollection) => requireOnlineMusicProvider(collection.providerId);
+
+const unsupported = (providerId: OmniProviderId, capability: string): never => {
+    throw new OnlineProviderError('unsupported', `${capability} is not supported by ${providerId}`, providerId);
+};
+
+const emptyPage = <T>(offset: number): OmniPage<T> => ({ items: [], hasMore: false, nextOffset: offset });
+
+// 点赞状态改完要落盘：只更内存的话，重启后靠快照 hydration 的那一帧会恢复旧心形，
+// 后台刷新再失败就一直是旧的。行号是会话级的，不进快照。
+const persistProviderLikedSongIds = async (providerId: OmniProviderId): Promise<void> => {
+    const account = useOnlineProviderAccountStore.getState().accounts[providerId];
+    if (!account?.user) return;
+    try {
+        await saveProviderAccountSnapshot(providerId, {
+            user: account.user,
+            collections: account.collections || [],
+            likedSongIds: account.likedSongIds || [],
+        });
+    } catch (error) {
+        // 落盘失败不能把一次成功的 mutation 变成失败，下一次刷新会补上。
+        console.warn('[Omni] Failed to persist liked songs after a like mutation', {
+            providerId,
+            name: error instanceof Error ? error.name : 'Error',
+        });
+    }
+};
+
+// 歌单内的行号（KuGou fileid）只在解析它的那一刻有效，失败后必须丢掉，下次重新解析。
+const dropProviderLikedFileId = (providerId: OmniProviderId, songKey: string): void => {
+    const account = useOnlineProviderAccountStore.getState().accounts[providerId];
+    if (!account?.likedSongFileIds || account.likedSongFileIds[songKey] === undefined) return;
+    const likedSongFileIds = { ...account.likedSongFileIds };
+    delete likedSongFileIds[songKey];
+    useOnlineProviderAccountStore.getState().updateAccount(providerId, { likedSongFileIds });
+};
+
+let activeRequestGeneration = 0;
+

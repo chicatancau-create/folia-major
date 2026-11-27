@@ -1,0 +1,97 @@
+    const session = liveSession ?? lastSessionRef.current;
+    const isLeaving = liveSession === null;
+
+    const target = session ? findPonderTarget(session.targetId) : null;
+
+    // 章节按「此刻讲不讲得通」过滤：目标是按组件划分的，一个组件里却不是每件事都始终存在 ——
+    // 两个槽位可以放十个动作中的任意两个，没放随机时就不该有「随机其实是洗一次牌」这一章。
+    // 只在进入或换目标时求值一次，教程跑着的时候章节数不会变。
+    const scenes = useMemo(
+        () => (target ? target.scenes.filter(candidate => candidate.isAvailable?.() !== false) : []),
+        [target],
+    );
+    const scene = scenes[session?.sceneIndex ?? 0] ?? null;
+
+    const nodesRef = useRef(createPonderStageNodes());
+    const [rects, setRects] = useState<Record<string, PonderRect>>({});
+    const [sampleToken, setSampleToken] = useState(0);
+    const domRectSnapshotRef = useRef<PonderDomRectSnapshot>({});
+    const snapshotTargetIdRef = useRef<string | null>(null);
+    const sampledTokenRef = useRef(-1);
+
+    // 换场景或换目标时，节点表必须先清空 —— 上一场景的字幕节点已经卸载，留着会让
+    // 时间线对着 detached 节点写属性。
+    useLayoutEffect(() => {
+        nodesRef.current = createPonderStageNodes();
+    }, [session?.targetId, session?.sceneIndex]);
+
+    useLayoutEffect(() => {
+        if (!scene || !target || !session) {
+            return;
+        }
+        const viewport = { width: window.innerWidth, height: window.innerHeight };
+        const targetChanged = snapshotTargetIdRef.current !== session.targetId;
+        if (targetChanged) {
+            // A different target has unrelated selectors and geometry; never mix both snapshots.
+            domRectSnapshotRef.current = {};
+            snapshotTargetIdRef.current = session.targetId;
+            sampledTokenRef.current = -1;
+        }
+        if (sampledTokenRef.current !== sampleToken) {
+            // Capture every chapter now, while hover-only controls are still mounted. On resize,
+            // update what is measurable and retain the last good rect for anything now collapsed.
+            domRectSnapshotRef.current = refreshPonderDomRectSnapshot(
+                target.scenes,
+                readRect,
+                domRectSnapshotRef.current,
+            );
+            sampledTokenRef.current = sampleToken;
+        }
+        // 先按真实位置解析，再把整幅图等比装进教程外框之间那条带子。
+        // 必须在这里一次性做完：骨架、字幕、指向线、光标全都消费这同一份 rects，
+        // 任何一处单独变换都会让它们互相错位。
+        setRects(fitRectsToStage({
+            rects: resolvePonderAnchors(scene.anchors, {
+                readRect: selector => domRectSnapshotRef.current[selector] ?? null,
+                viewport,
+            }),
+            viewport,
+            // 列了相关组件就要给那张浮层卡让开右边一条，否则它正压在页面右上角的控件上。
+            chrome: { ...CHROME_BANDS, right: target.relatedTargetIds ? RELATED_PANEL_GUTTER_PX : 0 },
+        }));
+    }, [scene, sampleToken, session, target]);
+
+    useEffect(() => {
+        if (!scene) {
+            return;
+        }
+        let timer: number | null = null;
+        const handleResize = () => {
+            if (timer !== null) window.clearTimeout(timer);
+            timer = window.setTimeout(() => {
+                timer = null;
+                setSampleToken(token => token + 1);
+            }, RESAMPLE_DEBOUNCE_MS);
+        };
+        window.addEventListener('resize', handleResize);
+        return () => {
+            window.removeEventListener('resize', handleResize);
+            if (timer !== null) window.clearTimeout(timer);
+        };
+    }, [scene]);
+
+    const plan = useMemo(() => (scene ? compilePonderScene(scene) : null), [scene]);
+    // 骨架层只给本章讲到的锚点标名字；surface 始终留着，它的名字就是「你正看着哪一页」。
+    const activeAnchors = useMemo(() => {
+        const names = scene ? sceneAnchorNames(scene) : new Set<string>();
+        if (scene) {
+            Object.entries(scene.anchors).forEach(([name, source]) => {
+                if (source.role === 'surface') names.add(name);
+            });
+        }
+        return names;
+    }, [scene]);
+    const ticks = useMemo(() => (plan ? keyframeTicks(plan) : []), [plan]);
+
+    // 一章播完停下，由卡片接手。isFinished 是离散事实，可以进 state。
+    const [isFinished, setIsFinished] = useState(false);

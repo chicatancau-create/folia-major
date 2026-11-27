@@ -1,0 +1,120 @@
+import { getShaderColorFromString, getShaderNoiseTexture, pulsingBorderMeta, ShaderFitOptions } from '@paper-design/shaders';
+// src/components/app/overlays/now-playing-toast/pulsingBorderProgressShader.ts
+
+/*
+ * 本文件的片元着色器改自 Paper Shaders 的 pulsing-border。
+ * 原始代码 Copyright 2026 Paper，Apache License 2.0，见 node_modules/@paper-design/shaders/LICENSE。
+ * https://github.com/paper-design/shaders
+ *
+ * 相对原版的修改：
+ * 1. 新增 u_progress / u_progressFade / u_progressHead：描边只画到进度处，端点按世界距离羽化，
+ *    所以收尾是一个贴着描边衰减的软端点，而不是从圆心切下去的那条直线。
+ * 2. 光斑的定位参数从极角换成沿边框周长的弧长，圆角矩形上的光斑和进度都是匀速走的。
+ * 3. 新增 u_colorTrack / u_colorBase：整圈轨道底色 + 已完成段常亮底色，
+ *    避免光斑绕到别处时整段弧暗下去（看起来像坏了）。
+ */
+
+export const pulsingBorderProgressFragmentShader = `#version 300 es
+precision lowp float;
+
+uniform float u_time;
+
+uniform vec4 u_colorBack;
+uniform vec4 u_colorTrack;
+uniform vec4 u_colorBase;
+uniform vec4 u_colors[${pulsingBorderMeta.maxColorCount}];
+uniform float u_colorsCount;
+uniform float u_roundness;
+uniform float u_thickness;
+uniform float u_marginLeft;
+uniform float u_marginRight;
+uniform float u_marginTop;
+uniform float u_marginBottom;
+uniform float u_softness;
+uniform float u_intensity;
+uniform float u_bloom;
+uniform float u_spotSize;
+uniform float u_spots;
+uniform float u_pulse;
+uniform float u_smoke;
+uniform float u_smokeSize;
+uniform float u_progress;
+uniform float u_progressFade;
+uniform float u_progressHead;
+
+uniform sampler2D u_noiseTexture;
+
+in vec2 v_responsiveUV;
+in vec2 v_responsiveBoxGivenSize;
+in vec2 v_patternUV;
+
+out vec4 fragColor;
+
+#define TWO_PI 6.28318530718
+#define PI 3.14159265358979323846
+
+float beat(float time) {
+  float first = pow(abs(sin(time * TWO_PI)), 10.);
+  float second = pow(abs(sin((time - .15) * TWO_PI)), 10.);
+
+  return clamp(first + 0.6 * second, 0.0, 1.0);
+}
+
+float sst(float edge0, float edge1, float x) {
+  return smoothstep(edge0, edge1, x);
+}
+
+float roundedBox(vec2 uv, vec2 halfSize, float distance, float cornerDistance, float thickness, float softness) {
+  float borderDistance = abs(distance);
+  float aa = 2. * fwidth(distance);
+  float border = 1. - sst(min(mix(thickness, -thickness, softness), thickness + aa), max(mix(thickness, -thickness, softness), thickness + aa), borderDistance);
+  float cornerFadeCircles = 0.;
+  cornerFadeCircles = mix(1., cornerFadeCircles, sst(0., 1., length((uv + halfSize) / thickness)));
+  cornerFadeCircles = mix(1., cornerFadeCircles, sst(0., 1., length((uv - vec2(-halfSize.x, halfSize.y)) / thickness)));
+  cornerFadeCircles = mix(1., cornerFadeCircles, sst(0., 1., length((uv - vec2(halfSize.x, -halfSize.y)) / thickness)));
+  cornerFadeCircles = mix(1., cornerFadeCircles, sst(0., 1., length((uv - halfSize) / thickness)));
+  aa = fwidth(cornerDistance);
+  float cornerFade = sst(0., mix(aa, thickness, softness), cornerDistance);
+  cornerFade *= cornerFadeCircles;
+  border += cornerFade;
+  return border;
+}
+
+/**
+ * 把边框附近的点映射成「从 12 点方向顺时针走过的周长」，单位与 UV 一致。
+ * 圆角矩形拆成 4 段直边 + 4 段圆角弧逐段累加，所以长边和圆角上的推进速度一致；
+ * 圆角吃满时退化成圆，等价于极角。out 参数返回整圈周长，调用方用它归一化。
+ */
+float perimeterCoord(vec2 p, vec2 halfSize, float radius, out float perimeter) {
+  float rx = max(halfSize.x - radius, 0.);
+  float ry = max(halfSize.y - radius, 0.);
+  float arc = .5 * PI * radius;
+  float edgeX = 2. * rx;
+  float edgeY = 2. * ry;
+  perimeter = 2. * (edgeX + edgeY) + 4. * arc;
+
+  float c0 = rx;
+  float c1 = c0 + arc;
+  float c2 = c1 + edgeY;
+  float c3 = c2 + arc;
+  float c4 = c3 + edgeX;
+  float c5 = c4 + arc;
+  float c6 = c5 + edgeY;
+  float c7 = c6 + arc;
+
+  vec2 q = abs(p) - vec2(rx, ry);
+
+  if (q.x > 0. && q.y > 0.) {
+    if (p.x >= 0. && p.y >= 0.) return c0 + radius * atan(q.x, q.y);
+    if (p.x >= 0.) return c2 + radius * atan(q.y, q.x);
+    if (p.y < 0.) return c4 + radius * atan(q.x, q.y);
+    return c6 + radius * atan(q.y, q.x);
+  }
+  if (q.x > q.y) {
+    return (p.x >= 0.) ? c1 + (ry - p.y) : c5 + (p.y + ry);
+  }
+  if (p.y < 0.) return c3 + (rx - p.x);
+  return (p.x >= 0.) ? p.x : c7 + (p.x + rx);
+}
+
+vec2 randomGB(vec2 p) {

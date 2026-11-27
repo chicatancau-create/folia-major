@@ -1,0 +1,86 @@
+    let discoveredNeteaseChorusRanges: NeteaseChorusRange[] = [];
+    let neteaseCandidateSongs: SongResult[] | null = null;
+    let qqBestCandidate: SongResult | null | undefined;
+    let kugouBestCandidate: SongResult | null | undefined;
+    let lineByLineFallback: AutoMatchBestLyricMatch | null = null;
+
+    const searchOrder = options.exactMatchOnly && options.metadataCandidate
+        ? [options.metadataCandidate.source]
+        : buildLyricSourceOrder(options.preferredSource);
+
+    const getNeteaseCandidateSongs = async (): Promise<SongResult[]> => {
+        if (neteaseCandidateSongs) {
+            return neteaseCandidateSongs;
+        }
+        if (providerCandidate?.providerId === 'netease') {
+            neteaseCandidateSongs = [providerCandidate.song];
+            return neteaseCandidateSongs;
+        }
+        if (options.metadataCandidate?.source === 'netease') {
+            const songId = getNumericNeteaseId(options.metadataCandidate.songId);
+            neteaseCandidateSongs = songId ? [{
+                id: songId,
+                name: title,
+                artists: artist ? [{ id: 0, name: artist }] : [],
+                album: { id: 0, name: options.album || '' },
+                durationMs: normalizedDurationMs,
+                sourceRef: { kind: 'online', providerId: 'netease', mediaId: String(songId) },
+            }] : [];
+            return neteaseCandidateSongs;
+        }
+
+        const neteaseSearchRes = await withTimeout(
+            getOnlineMusicProvider('netease')?.search?.searchSongs(searchQuery, AUTO_MATCH_SEARCH_LIMIT, 0)
+                || Promise.resolve({ items: [], hasMore: false, nextOffset: 0 }),
+            PROVIDER_SEARCH_TIMEOUT_MS,
+            'NetEase search',
+            { items: [], hasMore: false, nextOffset: 0 }
+        );
+        const neteaseSongs = neteaseSearchRes.items;
+        const bestCandidate = selectBestCandidate('netease', neteaseSongs, targetSong);
+        neteaseCandidateSongs = bestCandidate ? [bestCandidate] : [];
+        return neteaseCandidateSongs;
+    };
+
+    const getQqBestCandidate = async (): Promise<SongResult | null> => {
+        if (qqBestCandidate !== undefined) {
+            return qqBestCandidate;
+        }
+        if (providerCandidate?.providerId === 'qq') {
+            qqBestCandidate = providerCandidate.song;
+            return qqBestCandidate;
+        }
+        const qqSongs = (await withTimeout(
+            searchQQLyrics(searchQuery, 1, AUTO_MATCH_SEARCH_LIMIT),
+            PROVIDER_SEARCH_TIMEOUT_MS,
+            'QQ search',
+            []
+        )) ?? [];
+        if (options.metadataCandidate?.source === 'qq') {
+            const exactCandidate = qqSongs.find(song => isSelectedMetadataCandidate('qq', song, options.metadataCandidate));
+            if (exactCandidate || options.exactMatchOnly) {
+                qqBestCandidate = exactCandidate ?? null;
+                return qqBestCandidate;
+            }
+        }
+        qqBestCandidate = selectBestCandidate('qq', qqSongs, targetSong);
+        return qqBestCandidate;
+    };
+
+    const getKugouBestCandidate = async (): Promise<SongResult | null> => {
+        if (kugouBestCandidate !== undefined) return kugouBestCandidate;
+        if (providerCandidate?.providerId === 'kugou') {
+            kugouBestCandidate = providerCandidate.song;
+            return kugouBestCandidate;
+        }
+
+        const page = await withTimeout(
+            getOnlineMusicProvider('kugou')?.search?.searchSongs(searchQuery, AUTO_MATCH_SEARCH_LIMIT, 0)
+                || Promise.resolve({ items: [], hasMore: false, nextOffset: 0 }),
+            PROVIDER_SEARCH_TIMEOUT_MS,
+            'Kugou search',
+            { items: [], hasMore: false, nextOffset: 0 },
+        );
+        if (options.metadataCandidate?.source === 'kugou') {
+            const exactCandidate = page.items.find(song => isSelectedMetadataCandidate('kugou', song, options.metadataCandidate));
+            if (exactCandidate || options.exactMatchOnly) {

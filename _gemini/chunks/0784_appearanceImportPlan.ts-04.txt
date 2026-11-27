@@ -1,0 +1,79 @@
+    // Whether this machine has an uploaded Monet portrait image.
+    hasMonetPortraitImage?: boolean;
+}
+
+// Leaves that will not hold whatever the config says, either because the setter overwrites them or
+// because an app-level effect puts them straight back. Listing one promises a change that cannot
+// land, and because the value never converges the same config reports it again on every re-import —
+// the same trap animationIntensity sets on a theme side.
+const isPinnedLeaf = (
+    ownerField: string,
+    leafPath: string,
+    to: unknown,
+    assets: LocalAssetAvailability,
+): boolean => {
+    const leaf = leafPath.split('.').pop();
+
+    // handleSetCadenzaTuning writes beamIntensity: 0 after the patch; the beam is disabled and its
+    // slider was removed, so no value other than 0 can survive.
+    if (leaf === 'beamIntensity' && leafBelongsTo(ownerField, leafPath, 'cadenza')) return true;
+
+    // handleSetCappellaTuning falls back to 'builtin' unless this machine has an emoji pack.
+    if (leaf === 'emojiPackSource' && to === 'custom' && !assets.hasCappellaEmojiPack
+        && leafBelongsTo(ownerField, leafPath, 'cappella')) return true;
+
+    // These two are not clamped by their setters — resolveMonetBackgroundSource and
+    // resolveMonetPortraitSource pass them through — but useAppPreferences reverts each on the next
+    // tick when the image it names is not stored here. The write lands and is then undone.
+    //
+    // monetBackgroundTuning is neither `monetTuning` nor part of the bundle, so it only ever arrives
+    // as a top-level field with a bare leaf; leafBelongsTo would not match it.
+    if (leaf === 'backgroundSource' && to === 'uploaded-global' && !assets.hasMonetBackgroundImage
+        && ownerField === 'monetBackgroundTuning') return true;
+
+    if (leaf === 'portraitSource' && to === 'custom' && !assets.hasMonetPortraitImage
+        && leafBelongsTo(ownerField, leafPath, 'monet')) return true;
+
+    return false;
+};
+
+// Every leaf that differs between two settings objects, keyed by its dotted path. Recursing keeps
+// nested groups (a renderer's geometryVisibility, say) readable instead of collapsing to "changed".
+const diffLeaves = (from: unknown, to: unknown, group: ImportGroup, prefix = ''): ImportChange[] => {
+    if (!isPlainObject(to)) return [];
+    const base = isPlainObject(from) ? from : {};
+    const leaves: ImportChange[] = [];
+
+    for (const key of Object.keys(to)) {
+        const path = prefix ? `${prefix}.${key}` : key;
+        const left = base[key];
+        const right = to[key];
+        if (isSameValue(left, right)) continue;
+        if (isPlainObject(right)) {
+            leaves.push(...diffLeaves(left, right, group, path));
+            continue;
+        }
+        leaves.push({ group, key: path, from: left, to: right });
+    }
+
+    return leaves;
+};
+
+export interface ImportPlanInput {
+    // decompressConfig output.
+    incoming: Record<string, unknown>;
+    // Same field names, read from the live settings (buildVisualSettingsConfig plus the theme).
+    current: Record<string, unknown>;
+    // Drives the derived song-theme changes; isCustomThemePreferred is not a config field.
+    switches: ThemePreferenceSwitchState;
+    // Only a system font family is portable, so an uploaded font is never in the config — but
+    // accepting a family replaces it and deletes the stored file. Pass the current source so that
+    // loss can be shown rather than discovered afterwards.
+    customFontSource?: 'system' | 'uploaded' | null;
+    // What the user sees named in the font picker. An uploaded font exports as null, so without this
+    // the row would claim the user currently has no font at all.
+    customFontLabel?: string | null;
+    // From isFontFamilyAvailable. Undefined means it was not measured, which stays quiet.
+    incomingFontAvailable?: boolean;
+    // Whether the custom theme is the mode on screen right now. Drives the activate row.
+    isCustomThemeActive?: boolean;

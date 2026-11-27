@@ -1,0 +1,52 @@
+                let targetY = track.offset < 0 ? anchorY - contextHeight * tone.scale - gap
+                    : track.offset > 0 ? anchorY + activeHeight + gap : anchorY;
+                if (track.offset === 0 && track.status === 'active') targetY -= resolveLatticeLongLineOffset(track.view.layout, time, room, typography.lineHeight);
+                if (track.leaving) targetY += track.offset < 0 || track.status === 'passed' ? -38 : 38;
+                const sy = stepLatticeSpring(track.y, track.vy, targetY, delta, MONET_SCROLL_SPRING);
+                const ss = stepLatticeSpring(track.scale, track.vs, tone.scale, delta, MONET_SCALE_SPRING);
+                track.y = quiet ? targetY : sy.value; track.vy = quiet ? 0 : sy.velocity;
+                track.scale = quiet ? tone.scale : ss.value; track.vs = quiet ? 0 : ss.velocity;
+                track.elapsed += delta;
+                const targetAlpha = track.leaving ? 0 : tone.alpha;
+                const fade = quiet ? 1 : ease(Math.min(1, track.elapsed / 0.28));
+                const blurFade = quiet ? 1 : ease(Math.min(1, track.elapsed / 0.32));
+                track.alpha = track.fromAlpha + (targetAlpha - track.fromAlpha) * fade;
+                track.blur = track.fromBlur + (tone.blur - track.fromBlur) * blurFade;
+                if (track.leaving && fade === 1) { track.view.destroy(); tracks.delete(key); continue; }
+                moving ||= !quiet && (!sy.settled || !ss.settled || track.elapsed < 0.32);
+                track.view.container.position.set(typography.padding, track.y);
+                track.view.container.scale.set(track.scale); track.view.container.alpha = track.alpha;
+                track.view.container.zIndex = track.status === 'active' ? 4 : track.status === 'waiting' ? 2 : 1;
+                track.view.blur.strength = quiet ? 0 : track.blur;
+                track.view.blur.enabled = !quiet && track.blur > 0.05;
+                track.view.update(time, track.status, tone.baseAlpha, height, track.y, track.scale, quiet);
+            }
+            app.render();
+            return moving;
+        } catch (error) { reportError(error); return false; }
+    };
+    const loop = createLatticeLyricFrameLoop(draw);
+    let unsubscribe = input.currentTime.on('change', loop.wake);
+    const runtime: LatticeLyricRuntime = {
+        attach(nextHost) {
+            if (!destroyed && app.canvas.parentElement !== nextHost) nextHost.appendChild(app.canvas);
+        },
+        setErrorHandler(handler) { reportError = handler; },
+        update(next) {
+            if (destroyed) return;
+            const rebuild = next.songKey !== input.songKey || next.lines !== input.lines || next.theme !== input.theme
+                || next.subtitleTheme !== input.subtitleTheme || next.fontsEpoch !== input.fontsEpoch
+                || next.keywordColoringEnabled !== input.keywordColoringEnabled || next.showSubtitleTranslation !== input.showSubtitleTranslation
+                || next.hideTranslationSubtitle !== input.hideTranslationSubtitle || next.subtitleContentMode !== input.subtitleContentMode;
+            if (next.currentTime !== input.currentTime) { unsubscribe(); unsubscribe = next.currentTime.on('change', loop.wake); }
+            if (next.fontsEpoch !== input.fontsEpoch) { clearMonetMeasurementCaches(); raster.clearMeasureCache(); }
+            input = next;
+            if (rebuild) { clear(); timeline = createLatticeTimeline(input.lines); typography = resolveLatticeTypography(input, width, height, raster.measure); }
+            loop.wake();
+        },
+        resize(w, h, devicePixelRatio) {
+            const nextResolution = latticeLyricResolution(devicePixelRatio);
+            if (destroyed || (w === width && h === height && nextResolution === resolution)) return;
+            width = w; height = h; resolution = nextResolution;
+            app.renderer.resize(Math.max(1, width), Math.max(1, height), resolution);
+            edge.filter.resolution = resolution;

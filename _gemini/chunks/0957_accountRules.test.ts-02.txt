@@ -1,0 +1,72 @@
+        expect(resolveProviderSelection(summary({ availability: { configured: false, reason: 'not-configured' } })))
+            .toEqual({ kind: 'unavailable', reason: 'not-configured' });
+        // 已登录或无账户也一样：界面上那一项本就是禁用的。
+        expect(resolveProviderSelection(summary({ status: 'authenticated', availability: { configured: false } })))
+            .toEqual({ kind: 'unavailable', reason: 'not-configured' });
+        expect(resolveProviderSelection(modSource({ availability: { configured: false, reason: 'runtime-unavailable' } })))
+            .toEqual({ kind: 'unavailable', reason: 'not-configured' });
+    });
+
+    it('treats a provider missing from the list as unavailable', () => {
+        expect(resolveProviderSelection(undefined)).toEqual({ kind: 'unavailable', reason: 'unknown-provider' });
+    });
+
+    it('labels the action by the branch it will take', () => {
+        expect(resolveProviderSelectLabel(summary({ providerId: 'kugou', shortName: 'KuGou', status: 'authenticated' })))
+            .toEqual({ key: 'home.switchToProvider', values: { provider: 'KuGou' } });
+        expect(resolveProviderSelectLabel(summary({ providerId: 'qq', shortName: 'QQ' })))
+            .toEqual({ key: 'home.loginToProvider', values: { provider: 'QQ' } });
+        // shortName 为空时用 displayName。
+        expect(resolveProviderSelectLabel(modSource())).toEqual({ key: 'home.switchToProvider', values: { provider: 'Mod Source' } });
+        expectKey('home.switchToProvider');
+        expectKey('home.loginToProvider');
+    });
+});
+
+describe('active provider fallback', () => {
+    const providers = [summary(), summary({ providerId: 'kugou' }), modSource()];
+
+    it('keeps the stored provider while it is listed', () => {
+        expect(resolveActiveProviderId(providers, 'kugou')).toBe('kugou');
+        expect(resolveActiveProviderId(providers, 'folium.mod-a.source')).toBe('folium.mod-a.source');
+    });
+
+    it('falls back to netease when the stored provider went away', () => {
+        expect(resolveActiveProviderId(providers, 'folium.mod-gone.source')).toBe('netease');
+        expect(resolveActiveProviderId([], 'kugou')).toBe('netease');
+    });
+
+    it('finds the active summary, or the first provider when even netease is missing', () => {
+        expect(resolveActiveProviderSummary(providers, 'kugou')?.providerId).toBe('kugou');
+        const withoutNetease = [summary({ providerId: 'kugou' }), summary({ providerId: 'qq' })];
+        expect(resolveActiveProviderSummary(withoutNetease, 'netease')?.providerId).toBe('kugou');
+        expect(resolveActiveProviderSummary([], 'netease')).toBeUndefined();
+    });
+});
+
+describe('switch confirmation copy', () => {
+    it('names the target provider', () => {
+        expect(resolveProviderSwitchCopy('KuGou')).toEqual({
+            title: { key: 'home.switchOnlineProvider' },
+            description: { key: 'home.confirmOnlineProviderSwitch', values: { provider: 'KuGou' } },
+        });
+        expectKey('home.switchOnlineProvider');
+        expectKey('home.confirmOnlineProviderSwitch');
+    });
+});
+
+describe('logout eligibility', () => {
+    it('allows only the active, signed-in provider', () => {
+        const kugou = summary({ providerId: 'kugou', status: 'authenticated' });
+        expect(resolveLogoutEligibility(kugou, 'kugou')).toEqual({ allowed: true });
+        expect(canLogoutProvider(kugou, 'kugou')).toBe(true);
+    });
+
+    it('rejects a signed-in provider that is not the active one', () => {
+        const kugou = summary({ providerId: 'kugou', status: 'authenticated' });
+        expect(resolveLogoutEligibility(kugou, 'netease')).toEqual({ allowed: false, reason: 'not-active' });
+        expect(canLogoutProvider(kugou, 'netease')).toBe(false);
+    });
+
+    it('rejects the active provider unless it is authenticated', () => {
+        for (const status of ['unknown', 'anonymous', 'error'] as const) {

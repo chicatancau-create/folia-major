@@ -1,0 +1,90 @@
+): { start: TemperaCameraKey; end: TemperaCameraKey } => {
+    const jitterX = (temperaHash01(seed, 1, 11) - 0.5) * 0.02;
+    const jitterY = (temperaHash01(seed, 2, 23) - 0.5) * 0.02;
+    const jitterZoom = temperaHash01(seed, 3, 37) * 0.025;
+    const jitterRotation = (temperaHash01(seed, 4, 51) - 0.5) * 0.012;
+    const { camera } = resolveTemperaShotProfile(kind);
+    const travelX = Math.cos(flowAngle) * camera.travel;
+    const travelY = Math.sin(flowAngle) * camera.travel;
+    return {
+        start: {
+            x: -travelX / 2 + jitterX,
+            y: -travelY / 2 + jitterY,
+            zoom: camera.zoomStart + jitterZoom,
+            rotation: jitterRotation,
+        },
+        end: {
+            x: travelX / 2 + jitterX,
+            y: travelY / 2 + jitterY,
+            zoom: camera.zoomEnd + jitterZoom,
+            rotation: -jitterRotation,
+        },
+    };
+};
+
+// Picks the stray glyphs that drift in the margins of sparse compositions; they are drawn from
+// lyrics this shot is not setting, so the fragments always belong to the song without doubling
+// what is already on screen. An empty pool simply yields no fragments.
+const buildDecorFragments = (
+    pool: string,
+    count: number,
+    seed: number,
+): TemperaDecorFragment[] => {
+    const chars = Array.from(pool).filter(char => char.trim().length > 0 && !PUNCTUATION_ONLY.test(char));
+    if (chars.length === 0 || count <= 0) return [];
+    return Array.from({ length: count }, (_, index) => {
+        const char = chars[Math.floor(temperaHash01(seed, index, 13) * chars.length) % chars.length];
+        const onLeft = temperaHash01(seed, index, 29) > 0.5;
+        const edge = 0.03 + temperaHash01(seed, index, 41) * 0.13;
+        return {
+            char,
+            x: onLeft ? edge : 1 - edge,
+            y: 0.08 + temperaHash01(seed, index, 53) * 0.84,
+            rotation: (temperaHash01(seed, index, 67) - 0.5) * 0.5,
+            scale: 0.26 + temperaHash01(seed, index, 71) * 0.2,
+        };
+    });
+};
+
+/**
+ * Picks the oversized decorative word for a shot. It is drawn from the words this shot is
+ * *not* setting, so the watermark reads as the phrase around the line rather than as a
+ * duplicate of it. Loud compositions skip it: they already carry a dominant shape.
+ */
+const buildDecorWatermark = (
+    pool: string[],
+    seed: number,
+    allowed: boolean,
+): TemperaDecorWatermark | null => {
+    const words = pool.map(word => word.trim()).filter(word => word.length > 0 && word.length <= 12);
+    if (!allowed || words.length === 0 || temperaHash01(seed, 4, 107) > 0.62) return null;
+    return {
+        text: words[Math.floor(temperaHash01(seed, 5, 109) * words.length) % words.length],
+        x: 0.28 + temperaHash01(seed, 6, 113) * 0.44,
+        y: 0.26 + temperaHash01(seed, 7, 127) * 0.48,
+        rotation: (temperaHash01(seed, 8, 131) - 0.5) * 0.5,
+        scale: 2.6 + temperaHash01(seed, 9, 137) * 1.9,
+    };
+};
+
+// Resolves the screentone decor for one shot at compile time: motif, hatch angle, crossing
+// line count and margin fragments are all seed-derived, so the renderer stays deterministic.
+const buildDecorSpec = (
+    paragraphKind: TemperaParagraphKind,
+    shotKind: TemperaShotKind,
+    seedKey: string,
+    fragmentPool: string,
+    watermarkPool: string[],
+    previousMotif: TemperaDecorMotif | null,
+): TemperaDecorSpec => {
+    const seed = hashTemperaSeed(seedKey);
+    const motif = chooseWithoutRepeat(TEMPERA_DECOR_MOTIFS, seedKey, previousMotif);
+    const sparse = resolveTemperaShotProfile(shotKind).mood === 'quiet'
+        || paragraphKind === 'break'
+        || paragraphKind === 'outro';
+    return {
+        motif,
+        // Shallow diagonals only; steep hatch reads as noise once the post-process grain lands.
+        hatchAngle: (temperaHash01(seed, 1, 83) - 0.5) * (Math.PI / 2),
+        crossCount: 1 + Math.floor(temperaHash01(seed, 2, 89) * 3),
+        scribbleSeed: mixTemperaSeed(seed, 97),

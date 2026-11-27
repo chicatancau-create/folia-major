@@ -1,0 +1,119 @@
+        $databaseListJson = & npx wrangler d1 list --json 2>$null
+        if ($LASTEXITCODE -eq 0 -and $databaseListJson) {
+            $databaseList = $databaseListJson | ConvertFrom-Json
+            $match = $databaseList | Where-Object { $_.name -eq 'folia-sync' } | Select-Object -First 1
+            if ($match -and $match.uuid) {
+                return $match.uuid
+            }
+        }
+    }
+
+    $uuidMatch = [regex]::Match($d1Output, '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}')
+    if ($uuidMatch.Success) {
+        return $uuidMatch.Value
+    }
+
+    $manualId = Read-Host "无法自动提取 D1 database_id，请手动粘贴"
+    if ([string]::IsNullOrWhiteSpace($manualId)) {
+        throw "database_id 不能为空。"
+    }
+    return $manualId.Trim()
+}
+
+function New-WranglerLocalConfig {
+    param([Parameter(Mandatory = $true)][string]$DatabaseId)
+
+    $templatePath = Join-Path $PSScriptRoot 'wrangler.toml'
+    $localPath = Join-Path $PSScriptRoot 'wrangler.local.toml'
+    $template = Get-Content -Path $templatePath -Raw
+    $template.Replace('replace-with-your-d1-database-id', $DatabaseId) | Set-Content -Path $localPath -Encoding UTF8
+    return $localPath
+}
+
+function Set-CloudflareSecret {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$Value,
+        [Parameter(Mandatory = $true)][string]$ConfigPath
+    )
+
+    $Value | & npx wrangler secret put $Name --config $ConfigPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "注入 Secret 失败: $Name"
+    }
+}
+
+function Deploy-NodeWithPm2 {
+    Write-Step "开始进行 Node (PM2) 部署..."
+    Ensure-NodeAndNpm
+    Ensure-Pm2
+
+    Invoke-Tool -FilePath 'npm' -ArgumentList @('install')
+    Invoke-Tool -FilePath 'npm' -ArgumentList @('run', 'build:node')
+    Ensure-EnvFile | Out-Null
+
+    Write-Step "正在使用 PM2 启动服务..."
+    & pm2 delete folia-sync-server 2>$null
+    & pm2 start dist/node.js --name folia-sync-server
+    if ($LASTEXITCODE -ne 0) {
+        throw "PM2 启动失败。"
+    }
+
+    Write-Step "正在配置 PM2 日志轮转..."
+    & pm2 install pm2-logrotate
+    & pm2 set pm2-logrotate:max_size 10M
+    & pm2 set pm2-logrotate:retain 3
+
+    Write-Step "正在保存 PM2 进程列表..."
+    & pm2 save
+    if ($LASTEXITCODE -ne 0) {
+        throw "PM2 保存进程列表失败。"
+    }
+
+    Write-SuccessLine "=========================================="
+    Write-SuccessLine "    部署完成！"
+    Write-SuccessLine "=========================================="
+    Write-Section "你的同步服务端已在 3000 端口运行。"
+    Write-Host "使用此命令查看日志： pm2 logs folia-sync-server"
+    Write-Host "若要设置开机自启，请运行： pm2 startup"
+
+    $envPath = Join-Path $PSScriptRoot '.env'
+    $loadedSyncToken = ""
+    if (Test-Path $envPath) {
+        $envContent = Get-Content -Path $envPath
+        foreach ($line in $envContent) {
+            if ($line -match '^SYNC_TOKEN=(.*)$') {
+                $loadedSyncToken = $matches[1]
+                break
+            }
+        }
+    }
+    Write-SyncTokenReminder -Token $loadedSyncToken
+}
+
+function Deploy-Docker {
+    Write-Step "开始进行 Docker 部署..."
+    if (-not (Test-CommandExists 'docker')) {
+        throw "未检测到 Docker 环境，请先手动安装 Docker Desktop。"
+    }
+
+    Ensure-EnvFile | Out-Null
+
+    Write-Step "正在构建并启动 Docker 容器..."
+    & docker compose version 1>$null 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        Invoke-Tool -FilePath 'docker' -ArgumentList @('compose', '-f', '../deploy/docker/compose.sync.yaml', 'up', '-d', '--build')
+    }
+    elseif (Test-CommandExists 'docker-compose') {
+        Invoke-Tool -FilePath 'docker-compose' -ArgumentList @('-f', '../deploy/docker/compose.sync.yaml', 'up', '-d', '--build')
+    }
+    else {
+        throw "未检测到 docker compose 或 docker-compose。"
+    }
+
+    Write-SuccessLine "=========================================="
+    Write-SuccessLine "    部署完成！"
+    Write-SuccessLine "=========================================="
+    Write-Section "你的同步服务端已映射到本地 13000 端口（容器内 3000）。"
+    Write-Host "使用此命令查看日志： docker logs -f folia-sync"
+

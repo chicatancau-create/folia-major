@@ -1,0 +1,72 @@
+import {
+    resolveSongThemeAutoGenerateChange,
+    resolveSongThemeAutoSwitchChange,
+    type ThemePreferenceSwitchState,
+} from '../services/themePreferences';
+import { mergeUrlBackgroundList } from './urlBackground';
+import { normalizeFontWeight } from './fontStacks';
+import type { UrlBackgroundItem } from '../types';
+
+// src/utils/appearanceImportPlan.ts
+// What an imported config would actually change, computed before anything is applied. Pure: the
+// caller passes the incoming config and a snapshot of the current one, both in the shape
+// decompressConfig/buildVisualSettingsConfig already speak, so the diff is a field-by-field compare.
+//
+// The point of doing this up front is the derived changes. The three song-theme switches are
+// mutually exclusive by construction (see themePreferences resolvers), so accepting an incoming
+// auto-switch value can also flip "prefer custom theme" — a setting that is not in the config at
+// all and would otherwise change with no warning.
+
+export type ImportGroup = 'theme' | 'visualizer' | 'fonts' | 'background' | 'songTheme' | 'trackCard' | 'libraryWall';
+
+export const IMPORT_GROUPS: ImportGroup[] = ['theme', 'visualizer', 'fonts', 'background', 'songTheme', 'trackCard', 'libraryWall'];
+
+export interface ImportChange {
+    group: ImportGroup;
+    // Config field name, or the state field for a derived change.
+    key: string;
+    from: unknown;
+    to: unknown;
+    // True when the config never mentioned this field and the change follows from a resolver rule.
+    derived?: boolean;
+    // For a derived change, the picked fields that would cause it. A derived row is only real while
+    // one of them is still selected, so declining the cause must also retract the warning.
+    causedBy?: string[];
+    // Rows this one drags along: accepting it necessarily accepts them too, because the setter that
+    // applies it also writes theirs. Declining any of them therefore has to decline this one.
+    forces?: string[];
+    // Informational, does not block the row: `fontUnavailable` means the incoming font is not
+    // installed here and will render through the fallback stack; `listMerged` means the row's
+    // "after" value is the merge of both lists rather than the incoming one on its own.
+    note?: 'fontUnavailable' | 'listMerged';
+    // Leaf-level differences inside a nested settings object. A tuning bundle changes as a whole,
+    // but saying so is useless when one slider moved — these let the row be opened and read.
+    children?: ImportChange[];
+}
+
+export interface ImportPlan {
+    changes: ImportChange[];
+    // Fields the config carries that already match — shown so "not listed" never has to mean two
+    // different things, but not selectable: applying them would be a no-op either way.
+    unchanged: ImportChange[];
+    // Groups with at least one change, in display order.
+    groups: ImportGroup[];
+}
+
+// The theme is offered per side. Wanting someone's night colours while keeping your own day ones is
+// the common case, and a single theme row cannot express it.
+export const THEME_LIGHT_KEY = 'themeLight';
+export const THEME_DARK_KEY = 'themeDark';
+
+// Switching to the custom theme is its own change: a config carries a theme, but taking it says
+// nothing about whether the app should stop showing the default or AI theme and display it. Offered
+// whenever the config has a theme and custom is not already the active mode, so importing a theme
+// that happens to match the saved one still has a way to activate it.
+export const ACTIVATE_CUSTOM_THEME_KEY = 'activateCustomTheme';
+
+// Every config field the import path actually applies, mapped to the group it is presented under.
+// Fields the codec round-trips but the import path does not apply are deliberately absent, so the
+// plan can never promise a change that will not happen.
+const FIELD_GROUPS: Record<string, ImportGroup> = {
+    visualizerMode: 'visualizer',
+    randomVisualizerModePerSong: 'visualizer',

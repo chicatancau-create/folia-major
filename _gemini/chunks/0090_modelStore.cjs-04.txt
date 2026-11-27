@@ -1,0 +1,80 @@
+        const controller = running.get(name);
+        controller?.abort(new Error('canceled'));
+        return controller !== undefined;
+    };
+
+    /**
+     * The places a file the listener already has might be sitting, searched one level deep.
+     *
+     * Aimed at the netdisk route specifically: the file lands in Downloads, on the Desktop, or in
+     * whatever folder the netdisk client made under Documents. Depth one covers
+     * "Documents/BaiduNetdiskDownload/..." without turning this into a scan of the whole disk,
+     * which would be slow, invasive, and no more likely to find anything.
+     */
+    const scanRoots = (extraDirs) => [...extraDirs, ...dirs(), getDownloadDir()].filter(Boolean);
+
+    const filesUnder = async (root) => {
+        const entries = await fsp.readdir(root, { withFileTypes: true }).catch(() => []);
+        const files = [];
+        for (const entry of entries) {
+            const full = path.join(root, entry.name);
+            if (entry.isFile()) { files.push(full); continue; }
+            if (!entry.isDirectory()) continue;
+            const nested = await fsp.readdir(full, { withFileTypes: true }).catch(() => []);
+            for (const child of nested) if (child.isFile()) files.push(path.join(full, child.name));
+        }
+        return files;
+    };
+
+    /**
+     * Looks for models the listener already has on this machine.
+     *
+     * Matched by CONTENT, never by name - see the note at the top of this file. Only files whose
+     * size is exactly a model's size are hashed, so a scan costs a stat per file plus a hash for
+     * the one or two that could possibly be it.
+     */
+    const scan = async (extraDirs = []) => {
+        // Asked per entry rather than off modelsPresent, which answers the different question of
+        // whether a FEATURE can run - it reports htdemucs missing when the runtime is missing, and
+        // scanning for a file that is already on disk finds nothing and says so, which reads as the
+        // scan being broken. The runtime is in this list too: its archive is on the netdisk beside
+        // the models, and someone who carried it over deserves the same install-from-disk route.
+        const wanted = ENTRIES.filter(entry => entry.supported && !installedPath(entry));
+        if (!wanted.length) return { found: [], scanned: 0 };
+
+        const seen = new Set();
+        const found = [];
+        let scanned = 0;
+        for (const root of scanRoots(extraDirs)) {
+            const key = path.resolve(root);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            for (const file of await filesUnder(root)) {
+                scanned += 1;
+                const stat = await fsp.stat(file).catch(() => null);
+                if (!stat?.isFile()) continue;
+                const model = wanted.find(candidate => candidate.bytes === stat.size);
+                if (!model || found.some(hit => hit.name === model.name)) continue;
+                if (await hashFile(file).catch(() => null) !== model.sha256) continue;
+                found.push({ name: model.name, file: model.file, path: file, bytes: stat.size });
+            }
+        }
+        return { found, scanned };
+    };
+
+    /**
+     * Copies a verified local file into the models directory. Copy, never move.
+     *
+     * The listener downloaded it and may well want it again - for another machine, or after they
+     * change the model directory. Taking their file away as a side effect of installing it is a
+     * surprise, and disk is cheaper than that surprise.
+     */
+    const installLocal = async (name, source) => {
+        const model = modelBy(name);
+        if (!model) return { ok: false, reason: `unknown model ${name}` };
+        if (!await fileIsModel(source, model)) {
+            return { ok: false, reason: 'that file is not this model, or is damaged' };
+        }
+
+        const dir = getDownloadDir();
+        await fsp.mkdir(dir, { recursive: true });

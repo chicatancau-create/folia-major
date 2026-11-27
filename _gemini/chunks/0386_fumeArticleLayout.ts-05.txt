@@ -1,0 +1,98 @@
+    const articleHeight = Math.max(0, ...columnHeights) + verticalMargin;
+
+    const metrics = {
+        width: paperWidth + horizontalMargin * 2,
+        height: articleHeight,
+        viewportHeight,
+        columns,
+        gap,
+        paperBounds: {
+            left: horizontalMargin,
+            top: verticalMargin,
+            right: horizontalMargin + paperWidth,
+            bottom: Math.max(articleHeight - verticalMargin, verticalMargin),
+        },
+    };
+
+    if (!shouldBuildRenderDetails) {
+        return metrics;
+    }
+
+    const chronologicalBlocks = [...blocks].sort((left, right) => left.sourceLineIndex - right.sourceLineIndex);
+    const blockBySourceLineIndex = new Map<number, FumeBlock>();
+    for (const block of chronologicalBlocks) {
+        blockBySourceLineIndex.set(block.sourceLineIndex, block);
+    }
+    const firstRenderableStartTime = chronologicalBlocks[0]?.line.startTime ?? Number.POSITIVE_INFINITY;
+    const lastChronologicalRenderEndTime = chronologicalBlocks.length > 0
+        ? getLineRenderEndTime(chronologicalBlocks[chronologicalBlocks.length - 1]!.line)
+        : Number.NEGATIVE_INFINITY;
+
+    return {
+        ...metrics,
+        blocks,
+        blockBySourceLineIndex,
+        chronologicalBlocks,
+        firstRenderableStartTime,
+        lastChronologicalRenderEndTime,
+    };
+}
+
+export const buildArticleLayout = (
+    lines: Line[],
+    viewport: ViewportSize,
+    layoutTheme: Pick<Theme, 'name' | 'fontStyle' | 'fontFamily' | 'fontFamilyStack' | 'fontWeight'>,
+    lyricsFontScale: number,
+    fumeTuning: FumeTuning,
+): FumeArticleLayout | null => {
+    if (viewport.width <= 0 || viewport.height <= 0 || lines.length === 0) {
+        return null;
+    }
+
+    const paperWidth = clamp(Math.max(viewport.width * 1.95, viewport.width + 520), 920, 2400);
+    const viewportHeight = Math.max(viewport.height, 240);
+    const maxColumns = paperWidth >= 1120 ? 4 : paperWidth >= 760 ? 3 : paperWidth >= 500 ? 2 : 1;
+    const targetHeight = viewportHeight * 2.45;
+    const layoutSeedKey = layoutTheme.name;
+
+    let bestOptions: (FumeLayoutAttemptOptions & { mode: 'render' }) | null = null;
+    let bestScore = Number.POSITIVE_INFINITY;
+    let bestHeight = 0;
+    const totalStart = nowMs();
+    const measureTiming = createFumeLayoutTiming();
+    const renderTiming = createFumeLayoutTiming();
+    const measureColumnTimings = new Map<number, FumeLayoutAttemptTiming>();
+    let measureAttemptCount = 0;
+
+    // Try a few column counts and density scales, then keep the article that lands closest to the target height.
+    // This is why the mode feels "composed" instead of hardcoding one layout recipe for every song.
+    for (let columns = maxColumns; columns >= 1; columns -= 1) {
+        let low = 0.82;
+        let high = 1.42;
+        const gap = clamp(Math.round(paperWidth * (columns >= 4 ? 0.0065 : columns === 3 ? 0.0085 : 0.0115)), 6, 14);
+        const columnTiming = createFumeLayoutTiming();
+        measureColumnTimings.set(columns, columnTiming);
+
+        for (let iteration = 0; iteration < 8; iteration += 1) {
+            const densityScale = (low + high) / 2;
+            measureAttemptCount += 1;
+            const attemptOptions: FumeLayoutAttemptOptions & { mode: 'measure' } = {
+                paperWidth,
+                viewportHeight,
+                columns,
+                gap,
+                densityScale,
+                seedKey: `${layoutSeedKey}:${columns}:${paperWidth}`,
+                mode: 'measure',
+                timing: columnTiming,
+            };
+            const layout = buildArticleLayoutAttempt(lines, viewport, layoutTheme, lyricsFontScale, fumeTuning, attemptOptions);
+
+            if (!layout) {
+                continue;
+            }
+
+            const coveragePenalty = Math.abs(layout.height - targetHeight);
+            const overflowPenalty = layout.height < targetHeight ? 0 : (layout.height - targetHeight) * 0.14;
+            const score = coveragePenalty + overflowPenalty;
+

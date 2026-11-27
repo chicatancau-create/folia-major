@@ -1,0 +1,81 @@
+        } finally {
+            if (activeWriteAbortRef.current === abortController) activeWriteAbortRef.current = null;
+            if (isMountedRef.current) setBusy('idle');
+        }
+    }, [busy, draft.layerImages.length, reportPoolResult]);
+
+    const patch = useCallback((id: string, next: Partial<TemperaLayerImage>) => {
+        setDraft(current => ({
+            ...current,
+            layerImages: current.layerImages.map(image => (image.id === id ? { ...image, ...next } : image)),
+        }));
+    }, []);
+
+    const remove = useCallback((id: string) => {
+        setDraft(current => ({
+            ...current,
+            layerImages: current.layerImages.filter(image => image.id !== id),
+        }));
+        setRemovedIds(current => (current.includes(id) ? current : [...current, id]));
+    }, []);
+
+    const clearAll = useCallback(() => {
+        setDraft(current => ({ ...current, layerImages: [] }));
+        setRemovedIds(current => Array.from(new Set([
+            ...current,
+            ...draft.layerImages.map(image => image.id),
+        ])));
+    }, [draft.layerImages]);
+
+    const exportPool = useCallback(async () => {
+        // Not a live path - the button's `disabled` already blocks this - but all three write
+        // `busy`, and an asymmetry here is a second run waiting to be found.
+        if (busy !== 'idle') return;
+        setBusy('exporting');
+        try {
+            const archive = await createTemperaImageArchive({ layerImages: draft.layerImages });
+            if (archive.exported === 0) throw new Error('Tempera pool export held no image');
+            const url = createSafeObjectUrl(archive.blob);
+            if (!url) throw new TypeError('Tempera pool export must produce a Blob');
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = `${sanitizeDownloadFileName(
+                // Falls back to the shipped Chinese name: the key is new and a stale locale
+                // file would otherwise name the file after the raw key.
+                t('options.temperaExportBaseName') || '凝彩参数-画布图片备份',
+            )}-${formatLocalDateStamp()}.zip`;
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+            window.setTimeout(() => URL.revokeObjectURL(url), 0);
+
+            // A picture whose file has gone missing is left out of the zip, so the count the
+            // pool shows and the one the backup holds can differ; say so instead of letting the
+            // user discover it on a restore.
+            const notes = [t('options.temperaPoolExported', {
+                defaultValue: '已导出 {{count}} 张图片',
+                count: archive.exported,
+            })];
+            if (archive.skipped > 0) {
+                notes.push(t('options.temperaPoolExportSkipped', {
+                    defaultValue: '{{count}} 张的原文件已丢失，未写入备份',
+                    count: archive.skipped,
+                }));
+            }
+            setStatusMessage({ type: 'success', text: notes.join(' · ') });
+        } catch (error) {
+            console.error('[Tempera] canvas image pool export failed:', error);
+            setStatusMessage({ type: 'error', text: t('options.temperaPoolExportFailed') || '导出失败' });
+        } finally {
+            setBusy('idle');
+        }
+    }, [busy, draft.layerImages, t]);
+
+    // Same single-gate shape as `handleFiles`, and the native picker is why the guard cannot live
+    // in the dialog: it stays open after the click that opened it, so a drop can start an import
+    // while a picker is still waiting, and both resolve into the same draft.
+    const importPool = useCallback(async (file: File, mode: 'replace' | 'append') => {
+        if (busy !== 'idle') return;
+        // Replacement is destructive once the resulting draft is committed, so confirm the mode
+        // before reading or writing the selected archive.
+        if (mode === 'replace' && draft.layerImages.length > 0

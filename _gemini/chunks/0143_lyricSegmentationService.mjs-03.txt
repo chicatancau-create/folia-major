@@ -1,0 +1,115 @@
+      json_schema: { name: SEGMENTATION_SCHEMA_NAME, strict: true, schema: SEGMENTATION_JSON_SCHEMA },
+    }
+    : { type: 'json_object' };
+
+  const cacheKey = `${apiUrl}|${model}`;
+  const learned = reasoningAttemptCache.get(cacheKey);
+  const firstIndex = typeof learned === 'number' ? learned : 0;
+
+  let lastEmpty = null;
+  for (let index = firstIndex; index < REASONING_SUPPRESSION_ATTEMPTS.length; index += 1) {
+    const { params } = REASONING_SUPPRESSION_ATTEMPTS[index];
+    const isLastAttempt = index === REASONING_SUPPRESSION_ATTEMPTS.length - 1;
+    const budget = isLastAttempt ? SEGMENTATION_MAX_OUTPUT_TOKENS * 4 : SEGMENTATION_MAX_OUTPUT_TOKENS;
+    // DeepSeek's official switch belongs to segmentation policy, not the generic HTTP transport.
+    const reasoningParams = provider === 'deepseek'
+      ? { thinking: { type: 'disabled' }, ...params }
+      : params;
+
+    const result = await sendOpenAICompatible(apiUrl, env.OPENAI_API_KEY, {
+      model,
+      messages,
+      temperature,
+      [provider === 'openai' ? 'max_completion_tokens' : 'max_tokens']: budget,
+      ...reasoningParams,
+      response_format: responseFormat,
+    }, fetchImpl);
+
+    if (!result.ok) {
+      if (!isLastAttempt
+        && Object.keys(params).some((key) => rejectsOpenAICompatibleParameter(result.status, result.errorText, key))) {
+        continue;
+      }
+      throw new SegmentationRequestError(result.errorText, 502);
+    }
+
+    if (result.content) {
+      reasoningAttemptCache.set(cacheKey, index);
+      return result.content;
+    }
+
+    lastEmpty = result;
+    if (!isLastAttempt && exhaustedByReasoning(result.choice, result.usage)) {
+      continue;
+    }
+    break;
+  }
+
+  throw new SegmentationRequestError(
+    describeEmpty(lastEmpty?.choice, lastEmpty?.usage, model),
+    502,
+  );
+};
+
+const runGemini = async (lines, env, fetchImpl) => {
+  let response;
+  try {
+    response = await fetchImpl(GEMINI_ENDPOINT, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': env.GEMINI_API_KEY,
+      },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: buildSegmentationSystemPrompt() }] },
+        contents: [{ parts: [{ text: buildSegmentationSourcePrompt(lines) }] }],
+        generationConfig: SEGMENTATION_GEMINI_GENERATION_CONFIG,
+      }),
+      signal: timeoutSignal(DEFAULT_AI_TIMEOUT_MS),
+    });
+  } catch (error) {
+    if (isAbort(error)) {
+      throw new SegmentationRequestError('Request to Gemini timed out', 504);
+    }
+    throw error;
+  }
+
+  if (!response.ok) {
+    const detail = await readErrorDetail(response);
+    throw new SegmentationRequestError(
+      `Gemini API error (${response.status})${detail ? `: ${detail}` : ''}`,
+      502,
+    );
+  }
+
+  const data = await response.json();
+  const parts = data?.candidates?.[0]?.content?.parts;
+  const jsonText = Array.isArray(parts)
+    ? parts.find((part) => part && typeof part.text === 'string')?.text
+    : null;
+  if (!jsonText) {
+    throw new SegmentationRequestError('Model returned an empty response', 502);
+  }
+  return jsonText;
+};
+
+/** Guards the request body before any credential or network work happens. */
+export const readSegmentationLines = (body) => {
+  const lines = body && body.lines;
+  if (!Array.isArray(lines) || lines.length === 0) {
+    throw new SegmentationRequestError('Missing lines', 400);
+  }
+  if (lines.length > 400) {
+    throw new SegmentationRequestError('Too many lines', 400);
+  }
+  return lines.map((line) => String(line ?? ''));
+};
+
+/**
+ * Segments the lines with whichever provider the deployment configured. Returns one boundary array
+ * per input line, already validated to reproduce the input exactly.
+ */
+export const segmentLyricLines = async (lines, env, fetchImpl = fetch) => {
+  const preferOpenAI = env.AI_PROVIDER === 'openai' || (!env.GEMINI_API_KEY && env.OPENAI_API_KEY);
+
+  if (preferOpenAI && !env.OPENAI_API_KEY) {

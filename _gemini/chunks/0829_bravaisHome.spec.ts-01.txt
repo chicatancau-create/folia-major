@@ -1,0 +1,66 @@
+import type { Page } from '@playwright/test';
+import { expect, test } from './fixtures';
+import type { ProbeCallKind } from '../../dev/probes/libraryBehavior/probeLog';
+import { HOME_FM_COUNT, HOME_FM_PREFIX, homeUserName, onlinePlaybackKey, onlineSongId, PROBE_PROVIDER_A, PROBE_PROVIDER_B } from '../../dev/probes/libraryBehavior/fixtureRules';
+import { HOME_LOCAL_FOLDER_IDS, homeFolderId } from '../../dev/probes/homeBehavior/homeFixtureRules';
+import { buildServiceStubModule, LOCAL_MUSIC_SERVICE_ROUTE } from '../../dev/probes/homeBehavior/serviceStubModule';
+import '../../dev/probes/homeBehavior/probeApi';
+
+// test/component/bravaisHome.spec.ts
+// B9 bravais 首页的组件用例（homeBehavior 探针 + setSuite('bravais')），覆盖参数化用例（homeBehavior.spec）摸不到的
+// bravais 专属界面：换页签的整墙出场 / 入场与 F6、私人 FM 直接播放、本地四行是缝里的二级切换（不换层）、目录树面板
+// （批量模式：墙退化为有限拼贴、点卡片只切换选中、批量按键、确认态、关面板丢掉选择）、管理隐藏视图与眼睛按钮、
+// 缝里的全局搜索（提交走 onSearchCommitted）、本地「⋯」与 Navidrome 刷新。
+// 墙是虚拟化的：只找此刻在 DOM 里的磁贴；探针左下角的 DEV 浮层可能盖住磁贴，点磁贴用派发点击（同一个 onClick）。
+
+const stage = (page: Page) => page.locator('[data-library-stage="bravais"]');
+const seam = (page: Page) => page.locator('[data-bravais-seam]');
+const calls = (page: Page, kind: ProbeCallKind) => (
+    page.evaluate(callKind => window.__homeProbe!.calls().filter(call => call.kind === callKind), kind)
+);
+const stack = (page: Page) => page.evaluate(() => window.__homeProbe!.stack());
+const batchScope = (page: Page) => page.evaluate(() => window.__homeProbe!.batchScope());
+const card = (page: Page, itemKey: string) => page.locator(`.bravais-tile[data-library-card="${itemKey}"]`).first();
+const settled = (page: Page) => expect(stage(page)).not.toHaveAttribute('data-bravais-settling', /.*/, { timeout: 10_000 });
+
+const mountBravais = async (mount: (id: string) => Promise<unknown>, page: Page) => {
+    await page.route(LOCAL_MUSIC_SERVICE_ROUTE, route => route.fulfill({ contentType: 'text/javascript', body: buildServiceStubModule() }));
+    await mount('homeBehavior');
+    await expect.poll(() => page.evaluate(() => window.__homeProbe?.ready() ?? false), { timeout: 30_000 }).toBe(true);
+    await page.evaluate(() => window.__homeProbe!.setSuite('bravais'));
+    await expect(stage(page)).toHaveAttribute('data-bravais-layer', 'home:playlist', { timeout: 15_000 });
+    await expect(page.locator('[data-library-card]').first()).toBeAttached();
+    await settled(page);
+};
+
+/** fb3：二级切换（本地四行、Navidrome 的 section）只有激活项有文字，按 role / 可访问名（全名）找；只在中段里找，
+ * 免得撞上同名的一级页签（Albums）。 */
+const section = (page: Page, name: string) => seam(page).locator('[data-bravais-home-body]').getByRole('tab', { name, exact: true });
+
+/** fb3：工具格固定四格，目录、管理隐藏、Navidrome 刷新等都在「⋯」菜单里：打开菜单、点那一项。 */
+const runMenuItem = async (page: Page, id: string) => {
+    await seam(page).locator('.bravais-seam-tools [data-bravais-seam-action="more"]').click();
+    await seam(page).locator(`[data-bravais-seam-menu] [data-bravais-seam-action="${id}"]`).click();
+};
+
+const showLocal = async (page: Page) => {
+    await seam(page).locator('[data-bravais-tab="local"]').click();
+    await expect(stage(page)).toHaveAttribute('data-bravais-layer', 'home:local');
+    await settled(page);
+    await expect(page.locator('.bravais-tile[data-library-card^="card:folder:"]').first()).toBeAttached();
+};
+
+test.describe('[bravais-only] home', () => {
+    test.beforeEach(async ({ mount, page }) => {
+        await mountBravais(mount, page);
+    });
+
+    test('switching tabs lifts the whole wall off and lands the next one; F6 cycles the tabs', async ({ page }) => {
+        // 整墙出场 / 入场：内容层先抬起（出场的 WAAPI 动画往上抬 90 个世界单位），翻牌期间 stage 挂着 settling。
+        // 点之前先装一个逐帧计数（记下同时在跑的「抬起」动画最多有几个）。
+        await page.evaluate(() => {
+            const probe = window as unknown as { __b9Lifted: number };
+            probe.__b9Lifted = 0;
+            const started = performance.now();
+            const count = () => {
+                const lifted = document.getAnimations().filter(animation => {

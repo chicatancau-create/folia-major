@@ -1,0 +1,77 @@
+        expect(saveLocalLibrarySnapshot).toHaveBeenCalledWith(expect.objectContaining({ rootFolderName: 'Music' }));
+        expect(saveLocalSongs).toHaveBeenCalledWith([
+            expect.objectContaining<Partial<LocalSong>>({
+                filePath: 'Music/Disc 1/Track 01.mp3',
+                folderName: 'Music/Disc 1',
+            }),
+        ]);
+    });
+
+    it.each([
+        ['Track 01.ttml', '<tt xmlns="http://www.w3.org/ns/ttml"></tt>', 'ttml'],
+        ['Track 01.qrc', '[1000,500](1000,500)Hi', 'qrc'],
+        ['Track 01.yrc', '[1000,500](1000,500,0)Hi', 'yrc'],
+        ['Track 01.krc', '[1000,500]<0,500,0>Hi', 'krc'],
+    ] as const)('indexes %s sidecar lyrics with an explicit format', async (lyricName, lyricContent, expectedFormat) => {
+        const selectedHandle = createLibraryHandleWithLyric(lyricName, lyricContent);
+        vi.mocked((window as any).showDirectoryPicker).mockResolvedValue(selectedHandle as unknown as FileSystemDirectoryHandle);
+
+        const importedSongs = await importFolder();
+
+        expect(importedSongs).toHaveLength(1);
+        expect(saveLocalSongs).toHaveBeenCalledWith([
+            expect.objectContaining<Partial<LocalSong>>({
+                filePath: 'Music/Disc 1/Track 01.mp3',
+                hasLocalLyrics: true,
+                localLyricsContent: lyricContent,
+                localLyricsFormat: expectedFormat,
+            }),
+        ]);
+    });
+
+    it('prefers a Folia .fia sidecar over an .lrc of the same name', async () => {
+        const fiaContent = '{"format":"folia-lyricdata","version":1,"song":{},"lyrics":{"lines":[]}}';
+        const selectedHandle = new FakeDirectoryHandle('Music', [
+            new FakeDirectoryHandle('Disc 1', [
+                new FakeFileHandle('Track 01.mp3'),
+                new FakeFileHandle('Track 01.lrc', { content: '[00:00.00]plain', type: 'text/plain' }),
+                new FakeFileHandle('Track 01.fia', { content: fiaContent, type: 'application/json' }),
+            ], 'library-root:disc-1'),
+        ], 'library-root');
+        vi.mocked((window as any).showDirectoryPicker).mockResolvedValue(selectedHandle as unknown as FileSystemDirectoryHandle);
+
+        await importFolder();
+
+        expect(saveLocalSongs).toHaveBeenCalledWith([
+            expect.objectContaining<Partial<LocalSong>>({
+                filePath: 'Music/Disc 1/Track 01.mp3',
+                hasLocalLyrics: true,
+                localLyricsContent: fiaContent,
+            }),
+        ]);
+    });
+
+    describe('lyric format order', () => {
+        const lrcContent = '[00:00.00]plain';
+        const ttmlContent = '<tt xmlns="http://www.w3.org/ns/ttml"></tt>';
+        const TTML_FIRST = ['ttml', 'lrc', 'vtt', 'qrc', 'yrc', 'krc'] as const;
+        type FileSpec = { name: string; content?: string; lastModified?: number; };
+        const DEFAULT_FILES: FileSpec[] = [
+            { name: 'Track 01.mp3' },
+            { name: 'Track 01.lrc', content: lrcContent },
+            { name: 'Track 01.ttml', content: ttmlContent },
+            { name: 'Track 02.mp3' },
+            { name: 'Track 02.lrc', content: lrcContent },
+        ];
+        const createHandle = (files: FileSpec[]) => new FakeDirectoryHandle('Music', [
+            new FakeDirectoryHandle('Disc 1', files.map(file => new FakeFileHandle(file.name, {
+                content: file.content,
+                lastModified: file.lastModified,
+                type: file.content === undefined ? undefined : 'text/plain',
+            })), 'library-root:disc-1'),
+        ], 'library-root');
+        const byName = (songs: LocalSong[], fileName: string) => songs.find(song => song.fileName === fileName)!;
+
+        // Imports once with the current order and returns the persisted songs and snapshot.
+        const importOnce = async (files = DEFAULT_FILES) => {
+            vi.mocked((window as any).showDirectoryPicker).mockResolvedValue(createHandle(files) as unknown as FileSystemDirectoryHandle);

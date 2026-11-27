@@ -1,0 +1,65 @@
+        // to -26 dBFS, because the silence floor sits about thirty dB under the music: a blend
+        // flush against it runs its whole length in the decay. Starting at the top of the decay
+        // instead means the outgoing track is still carrying the song when the handover begins,
+        // and the fade then plays out underneath the incoming one.
+        const from: TransitionTrack = {
+            duration: 100,
+            // No lyrics, which is what makes this a test of the decay and nothing else: `anchor`
+            // reads `min(latest, max(body, lastSung, at))`, so a sung line in here would be a
+            // second thing setting the floor and the assertion could no longer say which one did.
+            // It also keeps the blend short - an unmeasured outro is what the incoming window is
+            // still allowed to bound - and a short blend is the only case the ride exists for. A
+            // long one already begins in front of the decay, which is the same goal by other means.
+            lines: null,
+            profile: makeProfile({ duration: 100, leadOut: 1, bodyOut: 8 }),
+        };
+        const plan = planTransition(from, track(100, null, 6), 120);
+        expect(plan.outStart).toBeCloseTo(92, 6);
+        expect(plan.reason).toContain('to ride the fade-out');
+    });
+
+    // The requirement is that two VOICES never stack, and for a long time the code enforced a
+    // proxy for it instead: the blend may not start before the outgoing track stops singing, full
+    // stop. That is strictly stronger, and the difference is audible - it is what makes a
+    // transition wait for the last song to finish and then hurry, because a track whose last line
+    // ends two seconds before the file does had a two-second blend and nothing could lengthen it.
+    //
+    // These two pin the requirement itself, from both sides.
+    it('blends back over the outgoing singing when the next track is provably silent', () => {
+        const from: TransitionTrack = {
+            duration: 100,
+            lines: [line(10, 94)],
+            profile: makeProfile({ duration: 100, leadOut: 0, bodyOut: 9 }),
+        };
+        // Six seconds of outro against a ten-second intro. The old rule took the smaller and gave
+        // a six-second blend flush against 94s; the intro is what can actually vouch here.
+        const plan = planTransition(from, track(100, null, 10), 120);
+
+        expect(plan.outStart).toBeCloseTo(92, 6);
+        // The assertion that matters, and the reason the one above is allowed to be 92: the whole
+        // blend is over before the incoming track sings a note, so the outgoing voice inside it is
+        // the ONLY voice inside it.
+        expect(plan.inStart + plan.overlap).toBeLessThanOrEqual(10);
+        expect(plan.reason).toContain('the outgoing track sings over');
+    });
+
+    it('never moves the blend back over the singing when neither track can vouch', () => {
+        // Same outgoing track, but now the next one opens singing almost immediately. Nothing can
+        // cover a longer blend, so the outgoing vocal is back to being the floor - which is the
+        // case the old rule was right about, and it still holds.
+        const from: TransitionTrack = {
+            duration: 100,
+            lines: [line(10, 94)],
+            profile: makeProfile({ duration: 100, leadOut: 0, bodyOut: 9 }),
+        };
+        const plan = planTransition(from, track(100, null, 1), 120);
+
+        expect(plan.outStart).toBeGreaterThanOrEqual(94);
+        expect(plan.reason).not.toContain('BOTH tracks sing');
+    });
+
+    it('leaves a decay too long to be an ending where it is', () => {
+        // A two-minute ambient outro is not how the song ends, it is the song. Riding all of it
+        // would start the next track while this one still had a third of itself to play.
+        const from: TransitionTrack = {
+            // No lyrics, so the clamp is the only thing holding the anchor up. With a sung line at

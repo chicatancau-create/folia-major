@@ -1,0 +1,113 @@
+    const finalLines: Line[] = [];
+
+    const createInterlude = (start: number, end: number): Line => {
+        const duration = end - start;
+        const words: Word[] = [];
+        const wordDuration = duration / 6;
+
+        for (let index = 0; index < 6; index += 1) {
+            words.push({
+                text: '.',
+                startTime: start + (index * wordDuration),
+                endTime: start + ((index + 1) * wordDuration)
+            });
+        }
+
+        return {
+            startTime: start,
+            endTime: end,
+            fullText: INTERLUDE_FULL_TEXT,
+            words
+        };
+    };
+
+    if (lines.length > 0 && lines[0].startTime > 3) {
+        finalLines.push(createInterlude(0.5, lines[0].startTime - 0.5));
+    }
+
+    for (let index = 0; index < lines.length; index += 1) {
+        const current = lines[index];
+        finalLines.push(current);
+
+        const next = lines[index + 1];
+        if (next) {
+            const gap = next.startTime - current.endTime;
+            if (gap > 3) {
+                finalLines.push(createInterlude(current.endTime + 0.05, next.startTime - 0.05));
+            }
+        }
+    }
+
+    return finalLines;
+};
+
+export const finalizeParsedLyricLines = (
+    lines: Line[],
+    options: Pick<LyricProcessingOptions, 'includeInterludes'> = {}
+): Line[] => {
+    const withOptionalInterludes = options.includeInterludes === false
+        ? lines
+        : attachInterludes(lines);
+
+    return annotateLyricLines(withOptionalInterludes);
+};
+
+const sortByStartTimeIfNeeded = <T extends { startTime: number }>(items: T[], isSorted: boolean): T[] => {
+    if (isSorted) {
+        return items;
+    }
+
+    return [...items].sort((left, right) => left.startTime - right.startTime);
+};
+
+const ALTERNATE_TRACK_MATCH_WINDOW = 1.0;
+
+/** First index whose startTime is >= `time`; `entries` is sorted by startTime. */
+const lowerBoundByStartTime = (entries: TimedTextEntry[], time: number): number => {
+    let low = 0;
+    let high = entries.length;
+    while (low < high) {
+        const middle = (low + high) >> 1;
+        if (entries[middle].startTime < time) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    return low;
+};
+
+/**
+ * Pairs each lyric line with the translation (or romanization) entry that belongs to it.
+ *
+ * Every line and every entry is used at most once, and the closest pairs are settled first:
+ * all candidate pairs within the ±1s window are ranked by time difference and taken greedily.
+ * Exact timestamp matches therefore always win, and a line with no entry of its own no longer
+ * borrows its neighbour's — the old nearest-neighbour lookup let one entry serve every line within
+ * a second of it, so a line sung right after a translated one showed that translation twice, and
+ * two lines starting together (a duet) both got the first line's translation.
+ */
+export const findTranslationsForSortedStartTimes = (
+    startTimes: number[],
+    entries: TimedTextEntry[]
+): Array<string | undefined> => {
+    const translations: Array<string | undefined> = startTimes.map(() => undefined);
+    if (startTimes.length === 0 || entries.length === 0) {
+        return translations;
+    }
+
+    const candidates: Array<{ line: number; entry: number; diff: number }> = [];
+    startTimes.forEach((startTime, line) => {
+        for (
+            let entry = lowerBoundByStartTime(entries, startTime - ALTERNATE_TRACK_MATCH_WINDOW);
+            entry < entries.length && entries[entry].startTime < startTime + ALTERNATE_TRACK_MATCH_WINDOW;
+            entry += 1
+        ) {
+            const diff = Math.abs(entries[entry].startTime - startTime);
+            if (diff < ALTERNATE_TRACK_MATCH_WINDOW) {
+                candidates.push({ line, entry, diff });
+            }
+        }
+    });
+
+    // Ties go to the earlier line, then the earlier entry, so equal timestamps pair up in order.

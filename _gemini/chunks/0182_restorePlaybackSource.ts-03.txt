@@ -1,0 +1,89 @@
+    const legacyLocalData = (song as SongResult & { localData?: LocalSong }).localData;
+    if (isLocalPlaybackSong(song) || legacyLocalData?.id) {
+        const localSongId = isLocalPlaybackSong(song) ? song.localRef.songId : legacyLocalData?.id;
+        let songToRestore: LocalSong | undefined;
+        const songs = await getLocalSongs();
+
+        if (localSongId) {
+            songToRestore = songs.find(candidate => candidate.id === localSongId);
+        }
+
+        if (!songToRestore) {
+            songToRestore = songs.find(candidate =>
+                (candidate.title || candidate.fileName) === song.name &&
+                Math.abs(candidate.duration - song.durationMs) < 1000,
+            );
+        }
+
+        if (!songToRestore) {
+            console.warn('[restorePlaybackSourceForSong] Could not find local song in library');
+            setStatusMsg({
+                type: 'info',
+                text: i18n.t('status.localSongNotInLibrary'),
+            });
+            return 'failed';
+        }
+
+        const blobUrl = await getAudioFromLocalSong(songToRestore);
+        if (!blobUrl) {
+            console.warn('[restorePlaybackSourceForSong] Local song file not accessible - needs resync');
+            setStatusMsg({
+                type: 'info',
+                text: i18n.t('status.localFileReauthorize'),
+            });
+            return 'failed';
+        }
+
+        songToRestore = await ensureLocalSongCoverAsset(songToRestore);
+        const localCoverUrl = getLocalCoverAssetUrl(songToRestore.localCoverAssetId, 1024);
+        const catalog = await getLocalLibraryCatalogSnapshot();
+        const restoredSong = applyLocalLibraryEntityDisplay(buildUnifiedLocalSong({
+            localSong: songToRestore,
+            matchedSong: null,
+            coverUrl: songToRestore.useOnlineCover
+                ? songToRestore.onlineMetadata?.coverUrl || localCoverUrl
+                : localCoverUrl,
+            preferOnlineMetadata: false,
+        }), catalog);
+        setCurrentSong(restoredSong);
+        replaceBlobUrl(blobUrlRef, blobUrl);
+        currentOnlineAudioUrlFetchedAtRef.current = null;
+        setAudioSrc(blobUrl);
+
+        const resolvedLyrics = await resolveLocalSongLyrics(
+            songToRestore,
+            useLyricSettingsStore.getState().localLyricsPriority,
+        );
+        setLyrics(resolvedLyrics.lyrics);
+        setActiveLocalLyricsSource(resolvedLyrics.source);
+
+        const cacheKey = `cover_local_${songToRestore.id}`;
+        const cachedCoverUrl = songToRestore.useOnlineCover
+            ? await getCachedCoverUrl(cacheKey)
+            : null;
+        if (cachedCoverUrl) setCachedCoverUrl(cachedCoverUrl);
+        else if (songToRestore.useOnlineCover && songToRestore.onlineMetadata?.coverUrl) {
+            setCachedCoverUrl(await loadCachedOrFetchCover(cacheKey, songToRestore.onlineMetadata.coverUrl));
+        } else if (localCoverUrl) {
+            setCachedCoverUrl(localCoverUrl);
+        } else {
+            setCachedCoverUrl(null);
+        }
+        const restoredQueue = replacePlaybackSongInQueue(queue || [restoredSong], restoredSong);
+        void persistLastPlaybackCache?.(restoredSong, restoredQueue);
+        return 'restored';
+    }
+
+    // Every await below can outlive the restore: the listener may pick another song meanwhile, and
+    // a late write would put this song's status, source or lyrics over theirs.
+    const isCurrent = () => isSamePlaybackSong(usePlaybackStore.getState().currentSong, song);
+    const providerId = getOnlineProviderIdForSong(song) ?? undefined;
+    const reportFailure = (failure: PlaybackFailure) => {
+        if (hasFallbackSource) console.warn('[restorePlaybackSourceForSong] Source not refreshed; the caller falls back to its own', failure);
+        else showRestoreFailure(failure);
+    };
+
+    const onlineLyricsState = await loadOnlineLyricsState(song);
+    if (!isCurrent()) return 'stale';
+    if (onlineLyricsState) {
+        setCurrentSong(prev => {

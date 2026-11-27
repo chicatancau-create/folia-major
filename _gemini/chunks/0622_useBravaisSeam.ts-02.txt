@@ -1,0 +1,77 @@
+    }, [frameRef]);
+
+    /** 开口补间到目标宽度（每帧只写帧状态与 DOM；途中快到裁剪边缘时补裁剪，落定时按含开口的可见范围裁剪一次）。 */
+    const tweenWidth = useCallback((to: number, from = frameRef.current.openWidth) => {
+        widthAnimationRef.current?.stop();
+        frameRef.current.targetOpenWidth = to;
+        if (reducedMotion || Math.abs(to - from) < 0.5) {
+            widthAnimationRef.current = null;
+            const changed = Math.abs(to - frameRef.current.openWidth) >= 0.5;
+            frameRef.current.openWidth = to;
+            renderFrame();
+            checkCull(changed);
+            return;
+        }
+        frameRef.current.openWidth = from;
+        widthAnimationRef.current = animate(from, to, {
+            duration: BRAVAIS_SEAM_TWEEN_S,
+            ease: [0.65, 0, 0.35, 1],
+            onUpdate: value => {
+                frameRef.current.openWidth = value;
+                renderFrame();
+                checkCull();
+            },
+            onComplete: () => {
+                widthAnimationRef.current = null;
+                checkCull(true);
+            },
+        });
+    }, [checkCull, frameRef, reducedMotion, renderFrame]);
+
+    // 目标宽度变了（换层、换等级）就补间过去；折叠等级也写进帧状态（悬浮按钮常驻）。
+    const hasLayer = Boolean(layer);
+    // 「折叠」看的是生效的内容（过滤框、面板、表单开着时折叠等级暂不生效）。
+    const isFolded = hasLayer && targetVariant === 'none';
+    useEffect(() => {
+        frameRef.current.hidden = isFolded;
+        tweenWidth(targetWidth);
+    }, [frameRef, isFolded, targetWidth, tweenWidth]);
+
+    // 同一层换了开口（换等级、开合列表面板、表单态、过滤框的临时展开）且要张开：锚点在屏内就沿用、相机最小让位；
+    // 不在屏内就另取一条块边界。换层时的开口由换层编排（useBravaisDisplay）一起算，这里不重复让位。
+    const layerKey = layer?.key ?? null;
+    const previousOpeningRef = useRef({ layerKey, width: targetWidth });
+    useEffect(() => {
+        const previous = previousOpeningRef.current;
+        previousOpeningRef.current = { layerKey, width: targetWidth };
+        if (previous.layerKey !== layerKey || previous.width === targetWidth) return;
+        if (!layer || targetWidth <= 0) return;
+        const plan = planOpening(frameRef.current.center, targetWidth, isAnchorOnScreen());
+        if (plan.anchorX !== frameRef.current.anchorX) setAnchor(plan.anchorX);
+        tweenCamera(plan.center);
+    }, [frameRef, isAnchorOnScreen, layer, layerKey, planOpening, setAnchor, targetWidth, tweenCamera]);
+
+    // 缝里的内容：换层（首页换页签也是换层，2026-10-09 起整条翻）或换形态时翻转（转到 90° 换内容与排版宽度），同一层的
+    // 数据更新就地刷新（渲染时取最新的层）。
+    const renderedLayer = rendered.layer && layer && resolveSeamContentIdentity(rendered.layer) === resolveSeamContentIdentity(layer) ? layer : rendered.layer;
+    const renderedKey = `${rendered.variant}|${rendered.layer ? resolveSeamContentIdentity(rendered.layer) : ''}`;
+    const targetKey = `${targetVariant}|${layer ? resolveSeamContentIdentity(layer) : ''}`;
+    const latestTargetRef = useRef({ layer, targetVariant });
+    latestTargetRef.current = { layer, targetVariant };
+    const pendingInRef = useRef<{ fromNone: boolean; reduced: boolean; focused: HTMLElement | null; toggleByKeyboard: boolean } | null>(null);
+    const inAnimationRef = useRef<Animation | null>(null);
+    /** 放完的转出段停在 90°，等新内容渲染出来、转进段开始时才取消（中间不露出转正的旧内容）。 */
+    const outAnimationRef = useRef<Animation | null>(null);
+    // 翻转途中目标又换了（A → B → C）不重来：转到 90° 时换成最新的目标（latestTargetRef）。只有「要不要翻、怎么翻」变了
+    // 才重跑（目标回到了正画着的内容、或换成了折叠）。
+    const fromNone = renderedKey.startsWith('none|');
+    const toNone = targetKey.startsWith('none|');
+    const flipMode = renderedKey === targetKey ? 'none' : fromNone || toNone ? `swap|${targetKey}` : 'flip';
+    useLayoutEffect(() => {
+        if (flipMode === 'none') return undefined;
+        const element = contentRef.current;
+        // 转出的半圈里旧内容 inert（BravaisSeam），焦点会被浏览器移走：记下此刻聚焦的元素，换完内容它还在（同一种内容
+        // 换了形态，React 复用了这个节点，例如书脊的「⋯」展开成窄缝）就把焦点还给它。
+        const active = document.activeElement;
+        const focused = element && active instanceof HTMLElement && element.contains(active) ? active : null;
+        // 焦点在标题（切换开口的那个）上且是键盘焦点（:focus-visible）：换完内容把焦点交给新内容里的标题。

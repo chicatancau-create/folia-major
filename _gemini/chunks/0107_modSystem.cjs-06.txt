@@ -1,0 +1,84 @@
+     * confirmed, later edits rebind the approval to the new bytes instead of
+     * revoking it. Mods under userData or resources never qualify: that is where
+     * files arrive from elsewhere, which is what binding trust to bytes guards
+     * against. A packaged app never scans the repository directory at all.
+     */
+    const isDevSourceMod = (dirPath) => {
+        if (app.isPackaged || typeof dirPath !== 'string') {
+            return false;
+        }
+        const relative = path.relative(path.join(app.getAppPath(), 'mods'), dirPath);
+        return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
+    };
+
+    /*
+     * Decides whether a discovered mod may run. Trust is granted to bytes, not
+     * to a mod id: when the digest moved (an upgrade dropped in over the old
+     * copy, an edited file, or a legacy record with no digest at all) the
+     * approval is revoked on the spot and the mod stays off until the user
+     * confirms the new code. The one exception is a development source mod
+     * (isDevSourceMod) that was already confirmed: its approval follows the edit.
+     */
+    const resolveTrust = (modId, digest, { devSource = false } = {}) => {
+        const stored = readTrust(modId);
+        if (!stored || !stored.enabled) {
+            return { enabled: false, trustStale: false };
+        }
+        if (!digest || stored.digest !== digest) {
+            if (devSource && digest && stored.digest) {
+                writeTrust(modId, true, digest);
+                console.info(`[ModSystem] ${modId}: files changed in the development source tree; approval kept`);
+                return { enabled: true, trustStale: false };
+            }
+            writeTrust(modId, false, null);
+            return { enabled: false, trustStale: true };
+        }
+        return { enabled: true, trustStale: false };
+    };
+
+    // folia-mod:// URL for a mod's client entry. The digest is carried as a
+    // version query so the renderer's ES module map treats a changed mod as a
+    // different module instead of replaying the code it already imported.
+    const clientUrl = (runtime) => (
+        runtime.manifest.client
+            ? `folia-mod://${runtime.manifest.id}/${runtime.manifest.client}?v=${shortDigest(runtime.digest)}`
+            : null
+    );
+
+    const publicModState = (runtime) => {
+        const entry = mods.get(runtime.manifest.id);
+        if (!entry) {
+            return null;
+        }
+        return {
+            id: entry.manifest.id,
+            name: entry.manifest.name,
+            version: entry.manifest.version,
+            author: entry.manifest.author,
+            description: entry.manifest.description,
+            permissions: entry.manifest.permissions,
+            experimental: entry.manifest.experimental ?? [],
+            embedOrigins: entry.manifest.embedOrigins ?? [],
+            folia: entry.manifest.folia ?? null,
+            hasMain: Boolean(entry.manifest.main),
+            // Client entries are only exposed for mods that are enabled and
+            // loaded; the protocol handler enforces the same rule per request.
+            clientUrl: entry.status === 'loaded' ? clientUrl(entry) : null,
+            status: entry.status,
+            error: entry.error,
+            enabled: entry.enabled,
+            trustStale: Boolean(entry.trustStale),
+            signature: publicSignatureState(entry.signature),
+            devSource: Boolean(entry.devSource),
+            // Position in the dependency-resolved load plan; clients activate in this order.
+            loadOrder: typeof entry.loadOrder === 'number' ? entry.loadOrder : null,
+        };
+    };
+
+    /*
+     * Client entries of every loaded mod, for the export window: it runs without
+     * a preload, so it is handed these descriptors inside its render config and
+     * activates the clients in its own ('export') context.
+     */
+    const listClientDescriptors = () => listMods().filter((mod) => mod.clientUrl);
+

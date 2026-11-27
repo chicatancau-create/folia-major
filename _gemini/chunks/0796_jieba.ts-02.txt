@@ -1,0 +1,84 @@
+        .filter(piece => piece.text.length > 0)
+);
+
+export const createJieba = (data: JiebaData, options: JiebaOptions = {}): Jieba => {
+    const maxHmmWordLength = options.maxHmmWordLength ?? Number.POSITIVE_INFINITY;
+
+    // ---- dictionary: binary search over the sorted word string ----
+    const { words } = data;
+    let count = words.length > 0 ? 1 : 0;
+    for (let index = 0; index < words.length; index += 1) if (words.charCodeAt(index) === 10) count += 1;
+    const starts = new Int32Array(count + 1);
+    for (let index = 0, word = 1; index < words.length; index += 1) {
+        if (words.charCodeAt(index) === 10) starts[word++] = index + 1;
+    }
+    starts[count] = words.length + 1;
+    const freqs = decodeVarints(data.freqs, count);
+
+    // Lookups compare text[from, to) against the dictionary in place, character code by character
+    // code. Slicing out a key per comparison made hundreds of short-lived strings per line, and the
+    // garbage alone grew the renderer's heap by tens of MB that V8 then kept.
+
+    /** Dictionary word `index` against text[from, to): negative, zero or positive, by code unit. */
+    const compareAt = (index: number, text: string, from: number, to: number) => {
+        const wordStart = starts[index];
+        const wordLength = starts[index + 1] - 1 - wordStart;
+        const keyLength = to - from;
+        const shared = Math.min(wordLength, keyLength);
+        for (let offset = 0; offset < shared; offset += 1) {
+            const diff = words.charCodeAt(wordStart + offset) - text.charCodeAt(from + offset);
+            if (diff !== 0) return diff;
+        }
+        return wordLength - keyLength;
+    };
+
+    /** First dictionary index whose word is >= text[from, to). */
+    const lowerBound = (text: string, from: number, to: number) => {
+        let low = 0;
+        let high = count;
+        while (low < high) {
+            const mid = (low + high) >>> 1;
+            if (compareAt(mid, text, from, to) < 0) low = mid + 1;
+            else high = mid;
+        }
+        return low;
+    };
+
+    // Words added at runtime (add_word) sit in an overlay, so the sorted string never changes. The
+    // overlay is only consulted (and a key only sliced out) for text starting with one of its letters.
+    const added = new Map<string, number>();
+    const addedPrefixes = new Set<string>();
+    const addedFirstCodes = new Set<number>();
+    let total = data.total;
+    let logTotal = Math.log(total);
+
+    /** The frequency of text[from, to) as a word, or 0 when it is not one. */
+    const freqAt = (text: string, from: number, to: number) => {
+        if (addedFirstCodes.has(text.charCodeAt(from))) {
+            const extra = added.get(text.slice(from, to));
+            if (extra !== undefined) return extra;
+        }
+        const index = lowerBound(text, from, to);
+        return index < count && compareAt(index, text, from, to) === 0 ? freqs[index] : 0;
+    };
+
+    /** Whether some word starts with text[from, to) (jieba's "frag in FREQ" over its prefix dict). */
+    const isPrefixAt = (text: string, from: number, to: number) => {
+        if (addedFirstCodes.has(text.charCodeAt(from)) && addedPrefixes.has(text.slice(from, to))) return true;
+        const index = lowerBound(text, from, to);
+        if (index >= count) return false;
+        const wordStart = starts[index];
+        if (starts[index + 1] - 1 - wordStart < to - from) return false;
+        for (let offset = 0; offset < to - from; offset += 1) {
+            if (words.charCodeAt(wordStart + offset) !== text.charCodeAt(from + offset)) return false;
+        }
+        return true;
+    };
+
+    const freqOf = (word: string) => freqAt(word, 0, word.length);
+
+    // ---- HMM tables ----
+    const start = STATES.map(state => data.hmm.start[state]);
+    const trans = STATES.map(from => STATES.map(to => data.hmm.trans[from][to] ?? MIN_FLOAT));
+    const emit = STATES.map(state => {
+        const [chars, logsBase64] = data.hmm.emit[state];

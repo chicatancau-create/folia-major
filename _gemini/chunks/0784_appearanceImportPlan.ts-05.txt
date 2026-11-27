@@ -1,0 +1,77 @@
+    // Which browser-local assets exist here. A source that names one this machine does not have is
+    // reverted, so offering it would promise a change that cannot land.
+    assets?: LocalAssetAvailability;
+}
+
+export function buildImportPlan({
+    incoming,
+    current,
+    switches,
+    customFontSource,
+    customFontLabel,
+    incomingFontAvailable,
+    isCustomThemeActive,
+    assets = {},
+}: ImportPlanInput): ImportPlan {
+    const changes: ImportChange[] = [];
+    const unchanged: ImportChange[] = [];
+    const record = (change: ImportChange, same: boolean) => (same ? unchanged : changes).push(change);
+
+    if (incoming.theme) {
+        const incomingTheme = incoming.theme as { light?: unknown; dark?: unknown; };
+        const currentTheme = (current.theme ?? null) as { light?: unknown; dark?: unknown; } | null;
+        for (const [key, side] of [[THEME_LIGHT_KEY, 'light'], [THEME_DARK_KEY, 'dark']] as const) {
+            const from = currentTheme?.[side] ?? null;
+            const to = incomingTheme[side];
+            if (to === undefined) continue;
+            record({ group: 'theme', key, from, to }, isSameThemeSide(from, to));
+        }
+
+        // Switching to the custom theme is its own row, because a config whose theme already matches
+        // the saved one has no side to pick and would otherwise offer no way to switch to it.
+        //
+        // It is not a free choice alongside a side, though: saveCustomDualTheme sets the mode to
+        // custom as part of saving, so taking someone's colours necessarily shows them. The rows are
+        // linked rather than left to promise a combination the setter cannot produce.
+        if (!isCustomThemeActive) {
+            changes.push({ group: 'theme', key: ACTIVATE_CUSTOM_THEME_KEY, from: false, to: true });
+            for (const change of changes) {
+                if (change.key === THEME_LIGHT_KEY || change.key === THEME_DARK_KEY) {
+                    change.forces = [ACTIVATE_CUSTOM_THEME_KEY];
+                }
+            }
+        }
+    }
+
+    // The import applies the per-renderer tunings only when the bundle is absent, so listing them
+    // alongside a bundle would promise changes that never happen.
+    const bundled = incoming.visualizerTunings !== undefined;
+
+    // The list is merged rather than replaced, so the incoming array is not what ends up stored.
+    // Diff against the merge instead, or the row would count items that never appear.
+    const mergedUrlList = incoming.urlBackgroundList !== undefined
+        ? mergeUrlBackgroundList((current.urlBackgroundList as UrlBackgroundItem[] | undefined) ?? [], incoming.urlBackgroundList)
+        : null;
+
+    for (const [key, group] of Object.entries(FIELD_GROUPS)) {
+        if (incoming[key] === undefined) continue;
+        if (bundled && BUNDLED_TUNING_FIELDS.has(key)) continue;
+        if (TRUTHY_GUARDED_FIELDS.has(key) && !incoming[key]) continue;
+
+        if (key === 'urlBackgroundList' && mergedUrlList) {
+            const change: ImportChange = { group, key, from: current[key], to: mergedUrlList };
+            const same = isSameValue(mergedUrlList, current[key]);
+            if (!same) change.note = 'listMerged';
+            record(change, same);
+            continue;
+        }
+
+        // Applying a selection that is not in the merged list is skipped, so offering it would
+        // promise a change that cannot happen.
+        if (key === 'urlBackgroundSelectedId') {
+            const currentList = (current.urlBackgroundList as UrlBackgroundItem[] | undefined) ?? [];
+            const inCurrent = currentList.some(item => item.id === incoming[key]);
+            if (!(mergedUrlList ?? currentList).some(item => item.id === incoming[key])) continue;
+
+            const change: ImportChange = { group, key, from: current[key], to: incoming[key] };
+            // The apply path only merges the list when its row was taken, and validates the id

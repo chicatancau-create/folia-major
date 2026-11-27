@@ -1,0 +1,81 @@
+        vi.stubGlobal('fetch', vi.fn(async () => Response.json({ error: 'QQ login is not configured' }, { status: 501 })));
+        const { requestQq } = await import('@/services/onlineMusic/qqTransport');
+
+        await expect(requestQq('music_play', { songmid: 'song-mid' })).rejects.toMatchObject({
+            code: 'network',
+            httpStatus: 501,
+            details: { stage: 'config', transient: false },
+        });
+    });
+
+    it('builds the documented endpoint URL with params and a cache-busting timestamp', async () => {
+        const fetchMock = vi.fn().mockResolvedValue(Response.json({
+            code: 200,
+            data: { qrimg: 'data:image/png;base64,fixture' },
+        }));
+        vi.stubGlobal('fetch', fetchMock);
+        const { getQqTransportAvailability, requestQq } = await import('@/services/onlineMusic/qqTransport');
+
+        expect(getQqTransportAvailability()).toEqual({ configured: true });
+        await expect(requestQq('login_qr_create', { key: 'qr-key' })).resolves.toEqual({
+            code: 200,
+            data: { qrimg: 'data:image/png;base64,fixture' },
+        });
+
+        const requestUrl = new URL(fetchMock.mock.calls[0][0]);
+        expect(requestUrl.origin).toBe('https://qq.example.test');
+        expect(requestUrl.pathname).toBe('/login/qr/create');
+        expect(requestUrl.searchParams.get('key')).toBe('qr-key');
+        expect(Number(requestUrl.searchParams.get('timestamp'))).toBeGreaterThan(0);
+        expect(requestUrl.searchParams.get('cookie')).toBeNull();
+    });
+
+    it('carries the login channel the caller passed and never invents one', async () => {
+        const fetchMock = vi.fn().mockImplementation(async () => Response.json({ code: 200 }));
+        vi.stubGlobal('fetch', fetchMock);
+        const { requestQq } = await import('@/services/onlineMusic/qqTransport');
+
+        await requestQq('login_qr_key', { channel: 'qq' });
+        await requestQq('login_qr_key', { channel: 'wechat' });
+        // No module-level default: an unspecified channel stays unspecified, so a stale choice
+        // can never leak from one login dialog into the next.
+        await requestQq('login_qr_key');
+        await requestQq('login_status');
+
+        const urls = fetchMock.mock.calls.map(call => new URL(call[0]));
+        expect(urls[0].searchParams.get('channel')).toBe('qq');
+        expect(urls[1].searchParams.get('channel')).toBe('wechat');
+        expect(urls[2].searchParams.get('channel')).toBeNull();
+        expect(urls[3].searchParams.get('channel')).toBeNull();
+    });
+
+    it('cancels a QR session on the documented keyed route', async () => {
+        const fetchMock = vi.fn().mockResolvedValue(Response.json({ code: 200 }));
+        vi.stubGlobal('fetch', fetchMock);
+        const { requestQq } = await import('@/services/onlineMusic/qqTransport');
+
+        await expect(requestQq('login_qr_cancel', { key: 'qr-key' })).resolves.toEqual({ code: 200 });
+
+        const requestUrl = new URL(fetchMock.mock.calls[0][0]);
+        expect(requestUrl.pathname).toBe('/login/qr/cancel');
+        // 取消必须是 keyed 的：后端没有、也不该有全局清空的入口。
+        expect(requestUrl.searchParams.get('key')).toBe('qr-key');
+    });
+
+    it('stores the opaque cookie verbatim on 803 and replays it as a query parameter', async () => {
+        const fetchMock = vi.fn()
+            .mockResolvedValueOnce(Response.json({
+                code: 803,
+                message: 'Authorization login successful',
+                cookie: CONFIRMED_COOKIE,
+            }))
+            .mockResolvedValueOnce(Response.json({
+                code: 200,
+                playlist: [{ tid: 7, dirName: '我喜欢' }],
+                total: 1,
+                more: false,
+            }));
+        vi.stubGlobal('fetch', fetchMock);
+        const { hasQqSession, requestQq } = await import('@/services/onlineMusic/qqTransport');
+
+        await requestQq('login_qr_check', { key: 'qr-key' });

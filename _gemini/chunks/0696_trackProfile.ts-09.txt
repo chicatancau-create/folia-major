@@ -1,0 +1,78 @@
+        loudness: counted ? 10 * Math.log10(energy / counted) + LUFS_OFFSET_DB : SILENCE_DB,
+        headDb: integrated(head(edgeFrames)),
+        tailDb: integrated(tail(edgeFrames)),
+    };
+};
+
+/**
+ * Measures one decoded track.
+ *
+ * Async because of where it USED to run. A four-minute track is about ten thousand transforms,
+ * which is a second or two of work and an obvious stutter if it happens in one block while lyrics
+ * are animating - so the scan lets go of the thread every YIELD_BUDGET_MS. It normally runs in a
+ * worker now, where `yieldToUi` is a no-op and this is one long synchronous block, but the main
+ * thread is still where every environment without workers puts it.
+ */
+export const analyseTrack = async (
+    mono: Float32Array,
+    sampleRate: number,
+    options: {
+        /** Set when these samples are the head of a longer file, so the tail fields must stay null. */
+        partial?: boolean;
+        /** (L-R)/2, the off-centre half of the mix. Null for a mono file; then no voice is findable. */
+        side?: Float32Array | null;
+        /**
+         * Beats and downbeats from Beat This!, when the model was able to run.
+         *
+         * Replaces the six grid fields outright rather than correcting them. The autocorrelation and the
+         * downbeat vote below stay as the fallback for every environment the model is not in - the
+         * browser build, a missing weights file, an inference error - and are still the ONLY answer for
+         * those. Two estimates are not blended: a phase is meaningful against the grid it was measured
+         * on, and half of one grid with half of another is neither.
+         */
+        grid?: BeatGrid | null;
+        /**
+         * The model was not run at all, as opposed to run and unable to answer.
+         *
+         * Passed in rather than inferred from `grid` being null because only the caller knows
+         * which of the two happened, and the profile has to be able to say. See the field.
+         */
+        gridless?: boolean;
+    } = {},
+): Promise<TrackProfile | null> => {
+    const duration = mono.length / sampleRate;
+    if (!(duration > 1) || !(sampleRate > 0)) return null;
+
+    const hopSec = HOP / sampleRate;
+    const bins = FFT_SIZE / 2;
+    const binHz = sampleRate / FFT_SIZE;
+    const fluxBins = Math.max(8, Math.round(FLUX_CEILING_HZ / binHz));
+    const lowFluxBins = Math.max(4, Math.round(DOWNBEAT_CEILING_HZ / binHz));
+    const toneEdgeBins = TONE_EDGE_HZ.map(hz => Math.min(bins, Math.round(hz / binHz)));
+    // Levels only. The weighting is a statement about how loud something SOUNDS, which is the
+    // question every level here is asked; chroma, flux and the vocal ratio are asked different
+    // questions and are measured off the signal as it is.
+    const weighted = kWeight(mono, sampleRate);
+    const real = new Float64Array(FFT_SIZE);
+    const imag = new Float64Array(FFT_SIZE);
+    const spectrum = new Float32Array(bins);
+    const previous = new Float32Array(bins);
+    const frame = new Float32Array(FFT_SIZE);
+
+    // Hann, precomputed: a rectangular window smears every partial across neighbouring bins, which
+    // is fatal for chroma - the leakage from one note lands squarely on its neighbours.
+    const window = new Float64Array(FFT_SIZE);
+    for (let index = 0; index < FFT_SIZE; index += 1) {
+        window[index] = 0.5 - 0.5 * Math.cos((2 * Math.PI * index) / (FFT_SIZE - 1));
+    }
+
+    // Which pitch class each bin belongs to, or -1 for the bins chroma ignores.
+    const binPitchClass = new Int8Array(bins);
+    for (let index = 0; index < bins; index += 1) {
+        const hz = index * binHz;
+        binPitchClass[index] = hz >= CHROMA_MIN_HZ && hz <= CHROMA_MAX_HZ
+            ? ((Math.round(12 * Math.log2(hz / 440) + 69) % 12) + 12) % 12
+            : -1;
+    }
+    const chromaBinList: number[] = [];
+    for (let index = 0; index < bins; index += 1) if (binPitchClass[index] >= 0) chromaBinList.push(index);

@@ -1,0 +1,119 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+    consumeProgrammaticPause,
+    createPlaybackFadeController,
+    markProgrammaticPause,
+    PAUSE_DRAIN_MS,
+    PLAYBACK_FADE_SECONDS,
+} from '@/services/playbackFade';
+import { useAudioSettingsStore } from '@/stores/useAudioSettingsStore';
+import { createFakeFadeGraph, type FakeFadeGraph } from './fakeFadeGraph';
+
+// test/unit/services/playbackFade.test.ts
+// Scheduling, cancellation and generation-token behaviour of the pause/resume fade. The gain curve
+// is read off a fake AudioParam that models linear ramps, so "no step when turning around" is an
+// assertion on values rather than on which calls were made.
+
+const D = PLAYBACK_FADE_SECONDS;
+/** Silence held after the element is paused, plus the short ramp back to unity. */
+const DRAIN = PAUSE_DRAIN_MS / 1000;
+const DRAIN_AND_RESTORE = DRAIN + 0.05;
+
+let graph: FakeFadeGraph;
+let enabled: boolean;
+let hasGraph: boolean;
+
+const makeController = () => createPlaybackFadeController({
+    getGraph: () => (hasGraph ? graph : null),
+    isEnabled: () => enabled,
+});
+
+/** Moves the audio clock and the timer clock together, as one wall-clock second does in the app. */
+const advance = (seconds: number) => {
+    // In 1ms steps, so a timer that schedules a ramp sees the audio clock at its own firing time.
+    let remainingMs = Math.round(seconds * 1000);
+    while (remainingMs > 0) {
+        const stepMs = Math.min(1, remainingMs);
+        graph.clock.now += stepMs / 1000;
+        vi.advanceTimersByTime(stepMs);
+        remainingMs -= stepMs;
+    }
+};
+
+const gain = () => graph.param.value;
+
+beforeEach(() => {
+    vi.useFakeTimers();
+    graph = createFakeFadeGraph();
+    enabled = true;
+    hasGraph = true;
+});
+
+afterEach(() => {
+    vi.useRealTimers();
+});
+
+describe('fadeOutThen', () => {
+    it('ramps to silence and only then runs the pause, restoring unity afterwards', () => {
+        const fade = makeController();
+        const pause = vi.fn();
+
+        expect(fade.fadeOutThen(pause)).toBe(true);
+        expect(fade.isFadingOut()).toBe(true);
+        expect(pause).not.toHaveBeenCalled();
+
+        advance(D / 2);
+        expect(gain()).toBeCloseTo(0.5, 5);
+        expect(pause).not.toHaveBeenCalled();
+
+        advance(D / 2 + 0.02);
+        expect(pause).toHaveBeenCalledTimes(1);
+        expect(fade.isFadingOut()).toBe(false);
+        // Still silent: the paused element may still be emptying its buffer into the graph.
+        expect(gain()).toBe(0);
+
+        // Unity again once that tail is gone, so whatever plays next is not silent.
+        advance(DRAIN_AND_RESTORE);
+        expect(gain()).toBe(1);
+    });
+
+    it('holds silence through the drain, so the tail of the paused element is never heard at full level', () => {
+        const fade = makeController();
+        fade.fadeOutThen(vi.fn());
+        advance(D + 0.02);
+
+        // Sample the whole window right after pause() - the gain must not move off zero.
+        for (let elapsed = 0; elapsed < DRAIN - 0.01; elapsed += 0.01) {
+            expect(gain()).toBe(0);
+            advance(0.01);
+        }
+        advance(0.06);
+        expect(gain()).toBe(1);
+    });
+
+    it('refuses, leaving the caller to pause directly, when there is nothing to fade', () => {
+        const pause = vi.fn();
+
+        enabled = false;
+        expect(makeController().fadeOutThen(pause)).toBe(false);
+
+        enabled = true;
+        hasGraph = false;
+        expect(makeController().fadeOutThen(pause)).toBe(false);
+
+        hasGraph = true;
+        graph.setState('suspended');
+        expect(makeController().fadeOutThen(pause)).toBe(false);
+
+        advance(1);
+        expect(pause).not.toHaveBeenCalled();
+        expect(gain()).toBe(1);
+    });
+
+    it('is idempotent while a fade-out is pending', () => {
+        const fade = makeController();
+        const first = vi.fn();
+        const second = vi.fn();
+
+        fade.fadeOutThen(first);
+        advance(D / 2);

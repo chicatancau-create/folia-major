@@ -1,0 +1,68 @@
+    await pressOnPage(page, 'Enter');
+};
+
+for (const suite of SUITES) {
+    test.describe(`[${suite}] online artist`, () => {
+        test('loads the detail, the top songs and every album page', async ({ mount, page }) => {
+            await mountProbe(mount, page, suite);
+            await openArtist(page, 'artist-main');
+            await waitForArtist(page, main.albumCount);
+            await waitForSuite(page, suite);
+
+            const view = (await artist(page))!;
+            expect(view.detail).toEqual({ name: main.name, cover: main.coverUrl, hasBio: true });
+            expect(view.topSongIds).toEqual(topKeys(main));
+            expect(view.playableTopSongIds).toEqual(topKeys(main, true));
+            expect(view.albumIds).toEqual(artistAlbumIds(main));
+            expect(await distinctAlbumOffsets(page, mainTarget)).toEqual(
+                range(Math.ceil(main.albumCount / ARTIST_ALBUM_PAGE_SIZE)).map(index => `${index * ARTIST_ALBUM_PAGE_SIZE}+${ARTIST_ALBUM_PAGE_SIZE}`),
+            );
+            expect((await requests(page, 'artistSongs', mainTarget)).every(request => request.offset === 0 && request.limit === 10)).toBe(true);
+            expect(await stack(page)).toEqual([main.name]);
+        });
+
+        test('an album page that fails shows a retry that resumes from the failed offset', async ({ mount, page }) => {
+            await mountProbe(mount, page, suite);
+            await addFault(page, { op: 'artistAlbums', target: mainTarget, offset: ARTIST_ALBUM_PAGE_SIZE, remaining: 99 });
+            await openArtist(page, 'artist-main');
+            await expect.poll(async () => {
+                const view = await artist(page);
+                return view ? `${view.status}:${view.albumIds.length}` : 'none';
+            }).toBe(`interrupted:${ARTIST_ALBUM_PAGE_SIZE}`);
+
+            await clearFaults(page, mainTarget);
+            await clearLog(page);
+            await artistScreen(page, suite).getByRole('button', { name: 'Retry' }).click();
+            await waitForArtist(page, main.albumCount);
+            expect(await distinctAlbumOffsets(page, mainTarget)).toEqual([`${ARTIST_ALBUM_PAGE_SIZE}+50`, `${ARTIST_ALBUM_PAGE_SIZE * 2}+50`]);
+            expect((await artist(page))!.albumIds).toEqual(artistAlbumIds(main));
+            // 重试只续专辑：详情与热门歌曲不重新请求。
+            expect(await requests(page, 'artistDetail')).toEqual([]);
+            expect(await requests(page, 'artistSongs')).toEqual([]);
+        });
+
+        test('a slow artist that was left never lands in the next one', async ({ mount, page }) => {
+            await mountProbe(mount, page, suite);
+            await page.evaluate(target => window.__libraryProbe!.setLatency(target, { first: 1500, rest: 1500 }), mainTarget);
+            await openArtist(page, 'artist-main');
+            await page.waitForTimeout(100);
+            await openArtist(page, 'artist-guest');
+            await waitForArtist(page, guest.albumCount);
+
+            // 等 A 的应答真的回来（请求在延迟之后才记账），再看 B 有没有被它改写。
+            await expect.poll(() => requests(page, 'artistDetail', mainTarget), { timeout: 10_000 }).not.toEqual([]);
+            await page.waitForTimeout(500);
+            const view = (await artist(page))!;
+            expect(view.detail?.name).toBe(guest.name);
+            expect(view.topSongIds).toEqual(topKeys(guest));
+            expect(view.albumIds).toEqual(artistAlbumIds(guest));
+            expect(await stack(page)).toEqual([guest.name]);
+            // 离开的歌手不再翻专辑页：它的资源在离开时被暂停，晚到的应答被丢掉，没有续页。
+            expect((await requests(page, 'artistAlbums', mainTarget)).filter(request => (request.offset ?? 0) > 0)).toEqual([]);
+
+            // 重开 A：被暂停时首屏还没到，宿主不复用那个资源，从头加载，内容完整且是 A 的。
+            await clearLog(page);
+            await openArtist(page, 'artist-main');
+            await waitForArtist(page, main.albumCount, 30_000);
+            const reopened = (await artist(page))!;
+            expect(reopened.detail?.name).toBe(main.name);

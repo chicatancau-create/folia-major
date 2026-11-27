@@ -1,0 +1,91 @@
+                matchedAlbumName: matchData?.matchedAlbumName,
+                matchedLyricsSource: mutableSong.matchedLyricsSource || matchData?.matchedLyricsSource,
+                matchedLyricsProviderPlatform: mutableSong.matchedLyricsProviderPlatform || matchData?.matchedLyricsProviderPlatform,
+            });
+            const unifiedSongKey = getPlaybackSongKey(unifiedSong);
+            const recoveredRepresentation = getPlaybackRepresentationForRevision(
+                unifiedSongKey,
+                buildNavidromeSourceRevision(unifiedSong, streamUrl),
+            );
+
+            shouldAutoPlayRef.current = true;
+            currentSongRef.current = unifiedSongKey;
+            setLyrics(nextLyrics);
+            setCurrentLineIndex(-1);
+            currentTime.set(0);
+            setCurrentSong(unifiedSong);
+            setManagedCachedCoverUrl(coverUrl ?? null);
+            setAudioSrc(recoveredRepresentation?.url ?? streamUrl);
+            setIsLyricsLoading(false);
+
+            const finalQueue = options.unifiedQueue
+                ? replacePlaybackSongInQueue(options.unifiedQueue, unifiedSong)
+                : queue.length > 0
+                    ? buildNavidromeQueue(queue, unifiedSong)
+                    : [unifiedSong];
+            setPlayQueue(finalQueue);
+            void persistLastPlaybackCache(unifiedSong, finalQueue);
+
+            if (shouldNavigateToPlayer) {
+                navigateToPlaybackView();
+            }
+            setPlayerState(PlayerState.IDLE);
+            setStatusMsg({ type: 'success', text: t('status.navidromeSongLoaded')});
+            void restoreCachedThemeForSong(unifiedSong).catch((error) => {
+                console.warn('Theme load error', error);
+            });
+        } catch (error) {
+            console.error('[App] Failed to play Navidrome song:', error);
+            setStatusMsg({ type: 'error', text: t('status.playbackFailed')});
+            setIsLyricsLoading(false);
+        }
+    }, [
+        currentSongRef,
+        currentTime,
+        interruptStagePlaybackForMainTransition,
+        navigateToPlaybackView,
+        persistLastPlaybackCache,
+        restoreCachedThemeForSong,
+        setAudioSrc,
+        setManagedCachedCoverUrl,
+        setCurrentLineIndex,
+        setCurrentSong,
+        setIsLyricsLoading,
+        setLyrics,
+        setPlayQueue,
+        setPlayerState,
+        setStatusMsg,
+        shouldAutoPlayRef,
+        t,
+    ]);
+
+    const onMatchNavidromeSong = useCallback(async () => {
+        setStatusMsg({ type: 'info', text: t('navidrome.fetchingLyrics')});
+    }, [setStatusMsg, t]);
+
+    const handleUpdateLocalLyrics = useCallback(async (content: string, isTranslation: boolean, fileName?: string) => {
+        if (!isLocalPlaybackSong(currentSong)) return;
+
+        const localData = await resolveLatestLocalSongRecord(currentSong);
+        if (!localData) return;
+
+        const updatedLocalSong = applyUploadedLocalLyrics(localData, { content, isTranslation, fileName });
+
+        try {
+            const { saveLocalSong } = await import('../services/db');
+            await saveLocalSong(updatedLocalSong);
+            await loadLocalSongs();
+            void onPlayLocalSong(updatedLocalSong, localSongs, { unifiedQueue: playQueue });
+            setStatusMsg({ type: 'success', text: isTranslation ? 'Translation lyrics updated' : 'Lyrics updated' });
+        } catch (error) {
+            console.error('Failed to save local lyrics', error);
+            setStatusMsg({ type: 'error', text: 'Failed to save lyrics' });
+        }
+    }, [currentSong, loadLocalSongs, localSongs, onPlayLocalSong, playQueue, resolveLatestLocalSongRecord, setStatusMsg]);
+
+    const handleChangeLyricsSource = useCallback(async (source: 'local' | 'embedded' | 'online') => {
+        if (!isLocalPlaybackSong(currentSong)) return;
+
+        const localData = await resolveLatestLocalSongRecord(currentSong);
+        if (!localData) return;
+

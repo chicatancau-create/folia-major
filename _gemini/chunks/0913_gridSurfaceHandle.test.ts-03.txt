@@ -1,0 +1,78 @@
+            isTrackListOpen: false,
+            isEditMode: false,
+            toggleInfoPanel: vi.fn(),
+            toggleTrackList: vi.fn(),
+            toggleEditMode: vi.fn(),
+        },
+    )).availableActions;
+    const tui = buildGridSurfaceState(buildCoreSurfaceParams(
+        { ...inputs, declaredActions: resolveLibrarySurfaceActions('collection', 'tui') },
+    )).availableActions;
+    return { grid, tui };
+};
+
+const GRID_LOCAL_ACTIONS = ['toggle-info-panel', 'toggle-track-list', 'toggle-edit-mode'];
+
+describe('core surface actions across suites', () => {
+    it('publishes the same core actions from the same snapshot where both suites declare them', () => {
+        const snapshot = snapshotWith({ subscribe: READY });
+        const { grid, tui } = publishBoth(coreInputs(snapshot, fakeController(snapshot), { supportsLocalTrackSorting: true }));
+
+        const gridCore = grid.filter(action => !GRID_LOCAL_ACTIONS.includes(action));
+        expect(gridCore).toEqual([
+            'play-filtered',
+            'enqueue-filtered',
+            'sort-file-name',
+            'sort-modified-date',
+            'sort-album-track',
+            'sort-toggle-direction',
+            'reload-online-collection',
+            'toggle-subscribe',
+        ]);
+        // TUI 声明了全部 core 命令：同一份快照下两边发布的 core 动作完全相同，差的只是网格的局部动作。
+        expect(tui).toEqual(gridCore);
+    });
+
+    it('takes the source maintenance commands from the controller capabilities, gated by its pending flag', () => {
+        const snapshot = snapshotWith({
+            resyncFolder: READY,
+            organizeSongInfo: READY,
+            exportPlaylist: READY,
+            editEntity: READY,
+        });
+        const { grid, tui } = publishBoth(coreInputs(snapshot, fakeController(snapshot), { canReloadOnlineCollection: false }));
+        expect(grid).toEqual(expect.arrayContaining(['resync-folder', 'organize-song-info', 'export-playlist', 'edit-entity']));
+        expect(tui).toEqual(grid.filter(action => !GRID_LOCAL_ACTIONS.includes(action)));
+        expect(tui).toEqual(expect.arrayContaining(['resync-folder', 'organize-song-info', 'export-playlist', 'edit-entity']));
+
+        const busy = snapshotWith(snapshot.capabilities, { sourceActionPending: true });
+        const whileBusy = publishBoth(coreInputs(busy, fakeController(busy), { canReloadOnlineCollection: false })).grid;
+        // 与按钮一致：重扫、导出在进行中禁用；整理、编辑实体只是打开对话框，不禁用。
+        expect(whileBusy).not.toContain('resync-folder');
+        expect(whileBusy).not.toContain('export-playlist');
+        expect(whileBusy).toEqual(expect.arrayContaining(['organize-song-info', 'edit-entity']));
+    });
+
+    it('follows capabilities.subscribe for toggle-subscribe', () => {
+        const unsupported = EMPTY_COLLECTION_MUTATION_SNAPSHOT;
+        expect(publishBoth(coreInputs(unsupported, fakeController(unsupported))).grid).not.toContain('toggle-subscribe');
+
+        const subscribing = snapshotWith({ subscribe: { supported: true, enabled: false, pending: true, reason: 'pending' } }, { subscribing: true });
+        expect(publishBoth(coreInputs(subscribing, fakeController(subscribing))).grid).not.toContain('toggle-subscribe');
+
+        const ready = snapshotWith({ subscribe: READY });
+        const { grid, tui } = publishBoth(coreInputs(ready, fakeController(ready)));
+        expect(grid).toContain('toggle-subscribe');
+        // TUI 自 P2.4 起声明 subscribe：与网格一样发布。
+        expect(tui).toContain('toggle-subscribe');
+    });
+
+    it('publishes no mutation command without a controller, whatever the snapshot says', () => {
+        const snapshot = snapshotWith({ subscribe: READY, resyncFolder: READY, exportPlaylist: READY });
+        const { grid } = publishBoth(coreInputs(snapshot, null));
+        expect(grid).not.toContain('toggle-subscribe');
+        expect(grid).not.toContain('resync-folder');
+        expect(grid).not.toContain('export-playlist');
+    });
+
+    it('runs the published mutation commands on the controller', () => {

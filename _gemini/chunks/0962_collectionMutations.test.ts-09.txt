@@ -1,0 +1,64 @@
+        controller.update({ descriptor: { ...naviPlaylist, name: 'Third' } });
+        expect(controller.getSnapshot().renamedTo).toBeNull();
+        controller.update({ descriptor: { ...naviPlaylist, name: 'Navi' } });
+        expect(controller.getSnapshot().renamedTo).toBeNull();
+    });
+
+    it('keeps the old name when the rename fails', async () => {
+        const resource = createStaticCollectionResource('k', [localSong('a')]);
+        const port = fakePort();
+        port.local.renamePlaylist = vi.fn(async () => { throw new Error('nope'); });
+        const { controller } = setup({ descriptor: localPlaylist, resource, port });
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+
+        expect(await controller.rename('Other')).toEqual({ ok: false, reason: 'failed', message: 'nope' });
+        expect(controller.getSnapshot().renamedTo).toBeNull();
+    });
+
+    it('renames a Navidrome playlist through its own port', async () => {
+        const resource = await navidromeResource([naviSong('a')]);
+        const { controller, port } = setup({ descriptor: naviPlaylist, resource });
+        expect(await controller.rename('Renamed')).toEqual({ ok: true });
+        expect(port.navidrome.renamePlaylist).toHaveBeenCalledWith('np', 'Renamed');
+    });
+
+    it('reports a failure with its message and clears the pending flag', async () => {
+        const resource = createStaticCollectionResource('k', [localSong('a')]);
+        const port = fakePort();
+        port.local.deletePlaylist = vi.fn(async () => { throw new Error('nope'); });
+        const { controller } = setup({ descriptor: localPlaylist, resource, port });
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+
+        expect(await controller.deleteCollection()).toEqual({ ok: false, reason: 'failed', message: 'nope' });
+        expect(controller.getSnapshot().sourceActionPending).toBe(false);
+    });
+
+    it('deletes along the branch the collection belongs to', async () => {
+        const folder = setup({ descriptor: localFolder, resource: createStaticCollectionResource('k', []) });
+        expect(await folder.controller.deleteCollection()).toEqual({ ok: true });
+        expect(folder.port.local.deleteFolder).toHaveBeenCalledWith(localFolder);
+
+        const playlist = setup({ descriptor: localPlaylist, resource: createStaticCollectionResource('k', []) });
+        expect(await playlist.controller.deleteCollection()).toEqual({ ok: true });
+        expect(playlist.port.local.deletePlaylist).toHaveBeenCalledWith('pl-1');
+
+        const navi = setup({ descriptor: naviPlaylist, resource: await navidromeResource([]) });
+        expect(await navi.controller.deleteCollection()).toEqual({ ok: true });
+        expect(navi.port.navidrome.deletePlaylist).toHaveBeenCalledWith('np');
+    });
+
+    it('resyncs, organizes and exports only where GridView offered them', async () => {
+        const folder = setup({ descriptor: localFolder, resource: createStaticCollectionResource('k', []) });
+        expect(await folder.controller.resyncFolder()).toEqual({ ok: true });
+        expect(folder.port.local.resyncFolder).toHaveBeenCalledWith(localFolder);
+        expect(await folder.controller.organizeSongInfo()).toEqual({ ok: true });
+        expect(folder.port.local.organizeFolder).toHaveBeenCalledWith(localFolder);
+        expect(await folder.controller.exportPlaylist()).toEqual({ ok: false, reason: 'unsupported' });
+        expect(await folder.controller.resyncAllFolders()).toEqual({ ok: false, reason: 'unsupported' });
+
+        const playlist = setup({ descriptor: localPlaylist, resource: createStaticCollectionResource('k', []) });
+        expect(await playlist.controller.exportPlaylist()).toEqual({ ok: true });
+        expect(playlist.port.local.exportPlaylist).toHaveBeenCalledWith('pl-1');
+        expect(await playlist.controller.resyncFolder()).toEqual({ ok: false, reason: 'unsupported' });
+        expect(playlist.port.local.resyncFolder).not.toHaveBeenCalled();
+

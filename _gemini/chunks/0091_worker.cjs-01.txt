@@ -1,0 +1,68 @@
+const { resolveModelFile, resolveRuntime } = require('./modelPaths.cjs');
+const sidecar = require('./sidecar.cjs');
+const os = require('os');
+
+// electron/analysis/worker.cjs
+// Both ONNX models, in a process that owns no window.
+//
+// This file exists because of one measured fact about onnxruntime-node: its `run()` LOOKS async and is
+// not. The JS wrapper is `new Promise(resolve => setImmediate(() => resolve(session.run(...))))`, and
+// `session.run` there is a synchronous N-API call - so `setImmediate` only decides which tick the block
+// starts on, never that it is a block. Measured with a 10ms interval timer around one htdemucs segment:
+// 1 tick fired where 150 were due, and 0 of 361 during the model load.
+//
+// In the main process that is fatal rather than slow. The main process owns the window's message loop and
+// every ipcMain handler, so a blocked event loop is a window Windows paints as "not responding" and a
+// renderer whose every `invoke` is queued behind the transformer. A 30s window is six segments, a
+// transition needs two windows, and the session reloads between tracks: about twenty seconds of frozen UI
+// per track, the symptom that sent us looking.
+//
+// So the models live here, reached over `utilityProcess`. Nothing in this file may require 'electron' -
+// it is plain Node, and the model directories arrive as argv.
+//
+// The second measured fact is in THREADS below, the third in PROVIDERS.
+
+/**
+ * Every directory a model may live in, best first: the user's own folder, then what the app
+ * downloaded, then what the installer shipped. Handed over as argv by host.cjs, because nothing in
+ * this file may require 'electron' to ask.
+ */
+const MODEL_DIRS = process.argv.slice(2);
+
+/**
+ * How many cores inference may use.
+ *
+ * Not a timidity knob - the default is measured to be SLOWER. onnxruntime's default intra-op pool is one
+ * thread per logical core, and on this 24-core machine that ran a segment in 3547ms against 1438ms at
+ * twelve threads: the pool spends its time contending with itself. Measured, per segment:
+ *
+ *   default(24)  3547ms  51% of the machine        4  1873ms  32%
+ *   12           1438ms  66%                       2  2908ms  19%
+ *   6            1602ms  42%
+ *
+ * A quarter of the cores, because the number that matters is the FRACTION of the machine left for the
+ * renderer's frames and the audio thread, and that fraction should not depend on how big the machine is.
+ * Separation has minutes of lead time and no deadline; it does not need to be fast, it needs to be invisible.
+ */
+const THREADS = Math.max(1, Math.floor(os.cpus().length / 4));
+
+/**
+ * Which execution providers each model may try, in order, before the CPU.
+ *
+ * Per model rather than one list, and the split is not about which graph the GPU runs faster - it runs
+ * both faster. It is about what each model is FOR. Measured on an RTX 4090 against a 24-core CPU at
+ * THREADS, per call, through this same utilityProcess:
+ *
+ *                    CPU      DirectML    WebGPU     VRAM      GPU busy
+ *   beat_this      447ms      41ms(*)     92ms       ~580MB      22%
+ *   htdemucs      3040ms   212301ms      553ms       ~4GB       100%
+ *   (*) bare node; DirectML was never given a place here - see below.
+ *
+ * beat_this goes to the GPU because its answer is on a deadline. The beat grid is half of what a
+ * transition is planned from, and a profile arriving after the transition it was for is the same as no
+ * profile - measured happening, three seconds late. Twelve chunks of a real track go from 3.6s to 0.74s,
+ * and 580MB at a fifth of the card is a load a visualiser does not feel.
+ *
+ * htdemucs stays on the CPU, and the reason is at the top of STEM_WINDOW_SEC: separation has minutes of
+ * lead time and no deadline, so "it does not need to be fast, it needs to be invisible". Four gigabytes
+ * of VRAM at a hundred percent of the card for half a second is not invisible on this app in particular -

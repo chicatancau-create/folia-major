@@ -1,0 +1,88 @@
+    start: number;
+    end: number;
+    /** 决定字体的那段文字（词本身，不含黏着的标点）与字号。 */
+    text: string;
+    px: number;
+}
+
+/** 前置标点黏后一个词，其余标点黏前一个词。 */
+const OPENING = /^[([{（【《「『〈〔［“‘]+$/u;
+
+type Span = { start: number; end: number; kind: 'word' | 'punct' | 'space' };
+
+/** 把分词切成段：词两端的空白单独成段（rich-inline 会把它们收成词间距），没被分词覆盖的字各成一段。 */
+const spansOf = (glyphs: readonly FlowGlyph[], words: readonly WordSpan[]): Span[] => {
+    const isSpace = (index: number) => glyphs[index]!.char.trim().length === 0;
+    const ranges: Array<{ start: number; end: number; word: boolean }> = [];
+    let cursor = 0;
+    for (const word of words) {
+        const start = Math.max(cursor, Math.min(glyphs.length, word.start));
+        const end = Math.min(glyphs.length, word.end);
+        for (let index = cursor; index < start; index += 1) ranges.push({ start: index, end: index + 1, word: false });
+        if (end > start) ranges.push({ start, end, word: !word.blank });
+        cursor = Math.max(cursor, end);
+    }
+    for (let index = cursor; index < glyphs.length; index += 1) ranges.push({ start: index, end: index + 1, word: false });
+    const spans: Span[] = [];
+    for (const range of ranges) {
+        let { start, end } = range;
+        const lead: Span[] = [];
+        const tail: Span[] = [];
+        while (start < end && isSpace(start)) lead.push({ start, end: ++start, kind: 'space' });
+        while (end > start && isSpace(end - 1)) tail.unshift({ start: end - 1, end: end--, kind: 'space' });
+        spans.push(...lead);
+        if (end > start) spans.push({ start, end, kind: range.word ? 'word' : 'punct' });
+        spans.push(...tail);
+    }
+    return spans;
+};
+
+const textOf = (glyphs: readonly FlowGlyph[], start: number, end: number) => glyphs.slice(start, end).map(glyph => glyph.char).join('');
+
+/**
+ * 断行单位：词黏上紧挨着的标点（中间没有空白），标点不会落到行首或与它的词分开。
+ * 返回单位与夹在中间的空白段（给 rich-inline 当词间距）。
+ */
+const unitsOf = (glyphs: readonly FlowGlyph[], spans: readonly Span[], heroPx: number) => {
+    type Piece = { kind: 'unit'; unit: Unit } | { kind: 'space'; span: Span };
+    const pieces: Piece[] = [];
+    const pxOf = (index: number) => heroPx * glyphs[index]!.scale;
+    let pendingOpen: Span | null = null;
+    spans.forEach((span, index) => {
+        if (span.kind === 'space') {
+            if (pendingOpen) pieces.push({ kind: 'unit', unit: { start: pendingOpen.start, end: pendingOpen.end, text: textOf(glyphs, pendingOpen.start, pendingOpen.end), px: pxOf(pendingOpen.start) } });
+            pendingOpen = null;
+            pieces.push({ kind: 'space', span });
+            return;
+        }
+        const previous = pieces[pieces.length - 1];
+        const next = spans[index + 1];
+        if (span.kind === 'punct') {
+            const text = textOf(glyphs, span.start, span.end);
+            if (OPENING.test(text) && next && next.kind !== 'space') {
+                pendingOpen = pendingOpen ? { ...pendingOpen, end: span.end } : span;
+                return;
+            }
+            if (!pendingOpen && previous?.kind === 'unit' && previous.unit.end === span.start) {
+                previous.unit.end = span.end;
+                return;
+            }
+        }
+        const start = pendingOpen ? pendingOpen.start : span.start;
+        pendingOpen = null;
+        pieces.push({ kind: 'unit', unit: { start, end: span.end, text: textOf(glyphs, span.start, span.end), px: pxOf(span.start) } });
+    });
+    const open = pendingOpen as Span | null;
+    if (open) pieces.push({ kind: 'unit', unit: { start: open.start, end: open.end, text: textOf(glyphs, open.start, open.end), px: pxOf(open.start) } });
+    return pieces;
+};
+
+/**
+ * 按行（列）排一行：units 的沿行长度来自 advances（逐字），rich-inline 断行（extraWidth 把 pretext 自己量的
+ * 宽度补成这里的长度），maxWidth 为 Infinity 时不折行。返回每个字所在的行、在行内的起点偏移与每行长度。
+ */
+const breakLines = (
+    measurer: TextMeasurer,
+    glyphs: readonly FlowGlyph[],
+    pieces: ReadonlyArray<{ kind: 'unit'; unit: Unit } | { kind: 'space'; span: Span }>,
+    advances: readonly number[],

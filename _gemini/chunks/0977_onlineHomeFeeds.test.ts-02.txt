@@ -1,0 +1,93 @@
+        resource.setOwner({ providerId: 'a', userId: '1' });
+        expect(resource.getSnapshot().data).toEqual(['a']);
+
+        resource.setOwner({ providerId: 'b', userId: 1 });
+        expect(resource.getSnapshot()).toMatchObject({ owner: { providerId: 'b' }, status: 'idle', loaded: false, data: [] });
+        await resource.ensure();
+        expect(resource.getSnapshot().data).toEqual(['b']);
+
+        resource.setOwner(null);
+        expect(resource.getSnapshot()).toMatchObject({ owner: null, status: 'idle', data: [] });
+    });
+
+    it('drops a late response for the previous owner (provider switch race)', async () => {
+        const pending = new Map<string, ReturnType<typeof deferred<string[]>>>();
+        const resource = createHomeFeedResource<string[]>({
+            label: 'test',
+            empty: [],
+            load: owner => {
+                const next = deferred<string[]>();
+                pending.set(owner.providerId, next);
+                return next.promise;
+            },
+        });
+        resource.setOwner({ providerId: 'a', userId: 1 });
+        const loadA = resource.ensure();
+        resource.setOwner({ providerId: 'b', userId: 2 });
+        const loadB = resource.ensure();
+
+        pending.get('b')!.resolve(['b-1']);
+        await loadB;
+        pending.get('a')!.resolve(['a-1']);
+        await loadA;
+        expect(resource.getSnapshot()).toMatchObject({ owner: { providerId: 'b' }, status: 'ready', data: ['b-1'] });
+    });
+
+    it('a reload supersedes the read in flight: the older result never lands', async () => {
+        const reads: ReturnType<typeof deferred<string[]>>[] = [];
+        const resource = createHomeFeedResource<string[]>({
+            label: 'test',
+            empty: [],
+            load: () => {
+                const next = deferred<string[]>();
+                reads.push(next);
+                return next.promise;
+            },
+        });
+        resource.setOwner({ providerId: 'a', userId: 1 });
+        const first = resource.ensure();
+        const second = resource.reload();
+        reads[1].resolve(['new']);
+        await second;
+        reads[0].resolve(['old']);
+        await first;
+        expect(resource.getSnapshot().data).toEqual(['new']);
+    });
+
+    it('reload keeps the current data while it reads, and reports loading', async () => {
+        const reads: ReturnType<typeof deferred<string[]>>[] = [];
+        const resource = createHomeFeedResource<string[]>({
+            label: 'test',
+            empty: [],
+            load: () => {
+                const next = deferred<string[]>();
+                reads.push(next);
+                return next.promise;
+            },
+        });
+        resource.setOwner({ providerId: 'a', userId: 1 });
+        const first = resource.ensure();
+        reads[0].resolve(['one']);
+        await first;
+
+        const listener = vi.fn();
+        resource.subscribe(listener);
+        const again = resource.reload();
+        expect(resource.getSnapshot()).toMatchObject({ status: 'loading', data: ['one'] });
+        reads[1].resolve(['two']);
+        await again;
+        expect(resource.getSnapshot()).toMatchObject({ status: 'ready', data: ['two'] });
+        expect(listener).toHaveBeenCalledTimes(2);
+    });
+
+    it('a failure keeps the data and lets ensure retry until a read succeeds', async () => {
+        const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const load = vi.fn()
+            .mockRejectedValueOnce(new Error('offline'))
+            .mockResolvedValueOnce(['ok']);
+        const resource = createHomeFeedResource<string[]>({ label: 'test', empty: [], load });
+        resource.setOwner({ providerId: 'a', userId: 1 });
+        await resource.ensure();
+        expect(resource.getSnapshot()).toMatchObject({ status: 'error', loaded: false, data: [] });
+        await resource.ensure();
+        expect(resource.getSnapshot()).toMatchObject({ status: 'ready', loaded: true, data: ['ok'] });

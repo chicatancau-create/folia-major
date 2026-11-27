@@ -1,0 +1,116 @@
+    }, [openCommand]);
+
+    /** Uses the palette's platform, scope and availability gates for buttons outside the palette. */
+    const canInvokeCommandById = useCallback((commandId: string) => {
+        const command = enabledCommands.find(entry => entry.id === commandId);
+        if (!command) {
+            return false;
+        }
+        return command.surface ? !isBlocked && !isExecuting : true;
+    }, [enabledCommands, isBlocked, isExecuting]);
+
+    /** Opens surface commands in the palette and directly executes commands without a surface. */
+    // Re-asks availability against the live context at click time; `openCommand` applies the
+    // blocked / executing gate for surface commands.
+    const invokeCommandById = useCallback((commandId: string) => {
+        const liveContext = contextRef.current;
+        const command = COMMAND_PALETTE_COMMANDS.find(entry => entry.id === commandId);
+        if (!command || !isCommandPaletteCommandEnabled(command, liveContext)) {
+            return;
+        }
+
+        if (command.surface) {
+            openCommand(command);
+            return;
+        }
+
+        recordRecentCommand(command);
+        void command.execute('', liveContext);
+    }, [openCommand, recordRecentCommand]);
+
+    const executeMatch = useCallback(async (index: number) => {
+        if (isExecuting) {
+            return false;
+        }
+
+        const match = matches[index];
+        if (!match) {
+            return false;
+        }
+
+        const input = match.input;
+        if (match.command.requiresInput && !activeCommand) {
+            if (!input) {
+                activateInputCommand(match.command);
+                return false;
+            }
+        }
+
+        if (match.command.requiresInput && !input) {
+            return false;
+        }
+
+        setIsExecuting(true);
+        try {
+            const didExecute = await match.command.execute(input, context);
+            if (didExecute) {
+                recordRecentCommand(resolveRecentCommandToRecord(match.command, activeCommand));
+                if (match.command.closeAfterExecute !== false) {
+                    close();
+                }
+            }
+            return didExecute;
+        } finally {
+            setIsExecuting(false);
+        }
+    }, [activateInputCommand, close, context, activeCommand, matches, isExecuting, recordRecentCommand]);
+
+    const executeCommand = useCallback(async (command: CommandPaletteCommand) => {
+        if (isExecuting) {
+            return false;
+        }
+        if (command.requiresInput) {
+            activateInputCommand(command);
+            return false;
+        }
+
+        setIsExecuting(true);
+        try {
+            const didExecute = await command.execute('', context);
+            if (didExecute) {
+                recordRecentCommand(command);
+                if (command.closeAfterExecute !== false) {
+                    close();
+                }
+            }
+            return didExecute;
+        } finally {
+            setIsExecuting(false);
+        }
+    }, [activateInputCommand, close, context, isExecuting, recordRecentCommand]);
+
+    /**
+     * Runs one command from outside the palette. A command that takes input or draws its own panel
+     * needs the palette on screen to do either; everything else should just happen, without an
+     * overlay opening and closing around it.
+     */
+    const invokeCommand = useCallback((command: CommandPaletteCommand) => {
+        if (command.requiresInput || command.surface) {
+            openCommand(command);
+            return;
+        }
+        void executeCommand(command);
+    }, [executeCommand, openCommand]);
+
+    const executeActive = useCallback(async () => {
+        const handled = await surface?.onSubmit?.({
+            context,
+            query,
+            setQuery: commitQuery,
+            matches,
+            activeIndex,
+            setActiveIndex,
+            isExecuting,
+            executeMatch,
+            executeCommand,
+            close,

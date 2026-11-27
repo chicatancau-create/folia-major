@@ -1,0 +1,84 @@
+import { describe, expect, it } from 'vitest';
+import { buildImportPlan } from '@/utils/appearanceImportPlan';
+import type { ThemePreferenceSwitchState } from '@/services/themePreferences';
+
+// test/unit/utils/appearanceImportPlan.test.ts
+// The diff an import would apply, computed before anything is applied. The derived cases matter
+// most: accepting a song-theme switch can also unpin a custom theme, which the config never names.
+
+const pinned: ThemePreferenceSwitchState = {
+    isCustomThemePreferred: true,
+    songThemeAutoSwitchEnabled: false,
+    songThemeAutoGenerateEnabled: false,
+};
+const unpinned: ThemePreferenceSwitchState = {
+    isCustomThemePreferred: false,
+    songThemeAutoSwitchEnabled: true,
+    songThemeAutoGenerateEnabled: false,
+};
+
+// Custom is the active mode unless a test says otherwise, so the activate row stays out of the way
+// of the cases that are about the theme sides themselves.
+const plan = (incoming: Record<string, unknown>, current: Record<string, unknown> = {}, switches = pinned) =>
+    buildImportPlan({ incoming, current, switches, isCustomThemeActive: true });
+
+const keys = (p: ReturnType<typeof plan>) => p.changes.map(c => c.key);
+
+describe('buildImportPlan', () => {
+    it('reports nothing when the incoming config matches the current one', () => {
+        const same = { visualizerMode: 'monet', backgroundOpacity: 0.75, lyricsFontScale: 1 };
+        const p = plan(same, same, unpinned);
+        expect(p.changes).toEqual([]);
+        expect(p.groups).toEqual([]);
+    });
+
+    it('ignores fields the incoming config does not mention', () => {
+        const p = plan({ visualizerMode: 'monet' }, { visualizerMode: 'classic', backgroundOpacity: 0.5 }, unpinned);
+        expect(keys(p)).toEqual(['visualizerMode']);
+    });
+
+    it('plans the system theme preference as a theme setting', () => {
+        const p = plan({ followSystemTheme: true }, { followSystemTheme: false }, unpinned);
+        expect(p.changes).toContainEqual(expect.objectContaining({
+            key: 'followSystemTheme',
+            group: 'theme',
+            from: false,
+            to: true,
+        }));
+    });
+
+    it('sorts changes into the group they are presented under', () => {
+        const p = plan({
+            theme: { light: { name: 'X' }, dark: { name: 'Y' } },
+            visualizerMode: 'monet',
+            lyricsFontScale: 1.25,
+            backgroundOpacity: 0.3,
+        }, { visualizerMode: 'classic', lyricsFontScale: 1, backgroundOpacity: 0.75 }, unpinned);
+        expect(p.groups).toEqual(['theme', 'visualizer', 'fonts', 'background']);
+    });
+
+    // Regression: applyImportedConfig applies these dev-merge fields, so buildImportPlan must diff
+    // them too. Left out of FIELD_GROUPS the plan emits no row, the plan-gated apply never sees the
+    // key, and the exported value is silently dropped on import with no warning.
+    it('plans the subtitle and harmony fields the apply path writes', () => {
+        const p = plan({
+            subtitleContentMode: 'romanization',
+            showHarmonySubtitle: true,
+            harmonySubtitleBackground: true,
+            subtitleFontScale: 1.4,
+        }, {
+            subtitleContentMode: 'translation',
+            showHarmonySubtitle: false,
+            harmonySubtitleBackground: false,
+            subtitleFontScale: 1,
+        }, unpinned);
+        expect(keys(p)).toEqual(expect.arrayContaining([
+            'subtitleContentMode', 'showHarmonySubtitle', 'harmonySubtitleBackground', 'subtitleFontScale',
+        ]));
+        expect(p.changes.find(c => c.key === 'subtitleContentMode')?.group).toBe('visualizer');
+        expect(p.changes.find(c => c.key === 'subtitleFontScale')?.group).toBe('fonts');
+    });
+
+    // The harmony toggles are diffed both ways: false is a real value, not "the exporter had none",
+    // so turning one off must still be offered.
+    it('plans a harmony toggle turning off', () => {

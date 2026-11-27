@@ -1,0 +1,127 @@
+# Folium 模组开发与贡献指南
+
+这份指南面向想为 Folia 写模组的开发者：从零写出第一个模组、在本地调试，到把它发布到 [模组市场](https://folium-compound.cielaniska.top) 并获得官方认证。
+
+三份文档分工如下：
+
+| 文档 | 内容 |
+| --- | --- |
+| 本指南 | 怎么做：开发环境、示例、编写要点、发布流程 |
+| [Folium API 参考](api.md) | 查什么：每个接口、成员和类型（由契约自动生成） |
+| [Folium 规范](../../mods/README.md) | 规则是什么：清单字段、权限、注册表语义、事件、安全模型、版本策略 |
+
+## 1. 开始之前
+
+- **先确认接口边界。** Folium 1.3 是首个稳定版本，稳定扩展接口目前只有 UI 相关部分，以及 1.4 起的歌词原文解析（`folium.lyrics.parse` 与 `getLyrics` 的返回形状）。其余部分，尤其是 `omni.providers` 等 Omni provider 接口，仍属实验接口，能力尚不能与应用内置 Omni provider 对等。在 Folium v2 发布前，请绝对不要尝试制作超出当前实验接口能力的完整音源模组；这类实现必然遇到接口缺口，浪费开发者和维护者的时间。
+- **原始音频导出模组不得上架。** 任何尝试导出 provider 的原始音频流或解密之后的原始音频文件的模组，都有极高的平台法律风险。无论采用何种实现方式，此类模组都不会上架官方模组市场。
+- **模组是可信代码，不是沙箱。** `client` 入口运行在主界面的渲染进程里，`main` 入口运行在主进程里、拥有完整的 Node.js 权限。`mod.json` 里的权限是功能开关，不是安全边界。
+- **只在桌面版可用。** 网页版和 PWA 没有模组系统。
+- **默认关闭。** 需要在「设置 → 实验室 → 模组系统」里开启；开启后每个模组仍默认禁用，启用时会弹出主进程的原生确认窗口。
+- **确认绑定到文件内容。** 模组目录里任何文件变化都会让确认失效，模组被自动禁用，需要重新确认。唯一的例外是开发版里仓库 `mods/` 目录中的模组，见[调试循环](#调试循环)。
+- **签名只是标识。** 发布到模组市场的模组带有 Folium 签名，安装后显示「官方认证」，但启用时同样要确认，权限也不会因此变少。
+
+当前契约版本是 Folium 1.4，运行时通过 `folium.host.folium.minor` 判断宿主支持哪些功能（见[兼容与版本](#兼容与版本)）。
+
+## 2. 准备开发环境
+
+**用源码运行桌面版（推荐）**
+
+```bash
+npm install
+npm run dev:electron
+```
+
+开发版会先扫描仓库根目录的 `mods/`，再扫描用户目录下的 `mods/`，所以把模组放进仓库的 `mods/<你的模组>/` 就能直接加载。仓库里的示范模组也在这里，可以对照着看。
+
+**用已安装的桌面版**
+
+把模组放进用户模组目录：打开模组面板，点右上角的「打开模组目录」（Windows 上是 `%APPDATA%\Folia\mods`）。也可以把模组的 zip 包拖到模组面板上安装。手动解压 zip 时多出来的一层文件夹不影响加载，直接把解压结果放进模组目录即可。
+
+**打开模组面板**
+
+开启「设置 → 实验室 → 模组系统」后，在命令面板里执行「模组」命令。面板列出所有发现的模组、它们的状态、签名标识、权限、设置分区和命令，出错时也会在这里显示。
+
+### 调试循环
+
+**在开发版里（`npm run dev:electron`），模组放在仓库的 `mods/` 目录中：**
+
+1. 第一次启用时照常确认（确认窗口会注明「开发模式」）。
+2. 修改模组文件后，在模组面板里点「重载」即可，不需要重新确认。
+
+这是只给开发者源码目录的豁免：加载器发现文件变了，会把确认直接更新到新内容。面板里这类模组会标注「开发目录中的模组」。
+
+**在安装版里，或模组放在用户模组目录时：**
+
+1. 修改模组文件。
+2. 在模组面板里点「重载」。内容指纹变了，加载器会撤销之前的确认并把模组禁用（面板提示「文件在你上次确认之后发生了变化」）。
+3. 点模组行上的电源按钮重新启用，并确认。
+
+`client` 入口按内容指纹带版本号导入，所以重载后加载的一定是最新代码。修改已签名的模组（比如仓库里的示范模组）后，它会显示「签名不匹配」，这是预期的。调试渲染端代码时可以直接打开开发者工具；模组调用 `folium.log.error()` 或抛出的错误会显示在模组面板里该模组的「界面代码出错」下。
+
+## 3. 第一个模组：一个歌词动画
+
+新建目录 `mods/hello-lyrics/`，放三个文件。
+
+`mod.json`：
+
+```json
+{
+  "folium": 1,
+  "id": "hello-lyrics",
+  "name": "你好歌词",
+  "version": "1.0.0",
+  "author": "你的名字",
+  "description": "居中显示当前歌词，跟随主题与歌词字号。",
+  "client": "client.mjs",
+  "preview": "preview.png"
+}
+```
+
+`client.mjs`：
+
+```js
+// mods/hello-lyrics/client.mjs
+// 一个最小的歌词动画：居中显示当前行，跟随主题、字体与用户的歌词字号。
+
+export default function activate(folium) {
+  folium.registries.visualizers.register({
+    id: 'hello',
+    label: { 'zh-CN': '你好歌词', en: 'Hello lyrics' },
+    mount: (container, ctx) => mountHello(folium, container, ctx),
+  });
+}
+
+// 挂载一次；换行、暂停、换主题、改显示设置都通过 ctx.subscribe 得知，不需要重新挂载。
+function mountHello(folium, container, ctx) {
+  const box = document.createElement('div');
+  box.style.cssText = 'position:absolute;inset:0;display:grid;place-items:center;padding:0 8%;text-align:center;line-height:1.3;';
+  container.appendChild(box);
+
+  const render = () => {
+    const theme = ctx.getTheme();
+    const index = ctx.staticMode ? ctx.staticLineIndex : ctx.getLineIndex();
+    const line = index !== null && index >= 0 ? ctx.lines[index] : null;
+    box.textContent = line ? line.fullText : '';
+    box.style.color = theme.primaryColor;
+    box.style.fontFamily = folium.theme.resolveFontStack(theme);
+    box.style.fontWeight = String(folium.theme.resolveFontWeight(theme, 600));
+    box.style.fontSize = `${48 * ctx.getDisplay().lyricsFontScale}px`;
+  };
+
+  render();
+  const unsubscribe = ctx.subscribe(render);
+  return () => {
+    unsubscribe();
+    box.remove();
+  };
+}
+```
+
+`preview.png`：一张 1280×720 的截图，发布到模组市场时必需，本地开发可以先随便放一张。
+
+然后：在模组面板点「重载」，启用「你好歌词」并确认，再到歌词样式设置的「歌词动画」里选择「你好歌词」。
+
+这个例子用到的接口：[FoliumVisualizerDef](api.md#foliumvisualizerdef)、[FoliumStageContext](api.md#foliumstagecontext)、[FoliumThemeHelpers](api.md#foliumthemehelpers)、[FoliumDisplay](api.md#foliumdisplay)。完整的示范见仓库里的 `mods/sample-aurora-visualizer`（逐字扫光）和 `mods/visualizer52hz`（PixiJS、音频分析、设置、思索教程）。
+
+## 4. 能做什么：速查
+

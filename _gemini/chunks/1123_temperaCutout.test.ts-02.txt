@@ -1,0 +1,88 @@
+        seed: 4242,
+        showDecor: true,
+        flowAngle,
+        bleed: 120,
+        gradient: null,
+        add: (node, _options, parent) => {
+            const offset = (parent && offsets.get(parent)) || { x: 0, y: 0 };
+            (node as unknown as { fills: Fill[] }).fills.forEach(fill => {
+                collected.push({
+                    polygon: translate(fill.polygon, offset.x, offset.y),
+                    holes: fill.holes.map(hole => translate(hole, offset.x, offset.y)),
+                    alpha: fill.alpha,
+                });
+            });
+        },
+        createGroup: (_rotation, x, y) => {
+            const group = {} as never;
+            offsets.set(group, { x, y });
+            return group;
+        },
+    };
+    resolveTemperaComposition(kind)(ctx);
+    return collected;
+};
+
+/** Ray casting; the openings are not all convex, so a half-plane test would not do. */
+const containsPoint = (polygon: number[], x: number, y: number) => {
+    let inside = false;
+    const count = polygon.length / 2;
+    for (let index = 0, previous = count - 1; index < count; previous = index, index += 1) {
+        const ax = polygon[index * 2];
+        const ay = polygon[index * 2 + 1];
+        const bx = polygon[previous * 2];
+        const by = polygon[previous * 2 + 1];
+        if ((ay > y) !== (by > y) && x < ((bx - ax) * (y - ay)) / (by - ay) + ax) inside = !inside;
+    }
+    return inside;
+};
+
+const isCovered = (fills: Fill[], x: number, y: number) => fills.some(fill => (
+    fill.alpha >= OPAQUE
+    && containsPoint(fill.polygon, x, y)
+    && !fill.holes.some(hole => containsPoint(hole, x, y))
+));
+
+describe('Tempera cutouts', () => {
+    it('keeps the flow-normal on one side of the frame however the flow points', () => {
+        // Flow is vertical-dominant but points up in some shots and down in others; layout
+        // regions are fixed data, so "offset by +n" has to mean the same side either way.
+        [Math.PI / 2, Math.PI / 2 + 0.25, -Math.PI / 2, -Math.PI / 2 - 0.25].forEach(angle => {
+            expect(acrossFlow(angle).x, `${angle}`).toBeGreaterThan(0);
+        });
+    });
+
+    it('leaves no layout region see-through', () => {
+        // Sampled rather than clipped: openings include concave crosses, wedges and ring
+        // segments, and a sample grid states the actual requirement - no part of the type's box
+        // has bare background behind it.
+        const flowAngles = [Math.PI / 2, Math.PI / 2 + 0.25, Math.PI / 2 - 0.25, -Math.PI / 2, -Math.PI / 2 + 0.25];
+        TEMPERA_SHOT_KINDS.forEach(kind => {
+            const { region } = TEMPERA_SHOT_PROFILES[kind];
+            const left = (region.cx - region.w / 2) * WIDTH;
+            const top = (region.cy - region.h / 2) * HEIGHT;
+            flowAngles.forEach(flowAngle => {
+                const fills = runComposition(kind, flowAngle);
+                if (!fills.some(fill => fill.holes.length > 0)) return;
+                for (let column = 0; column <= 10; column += 1) {
+                    for (let row = 0; row <= 6; row += 1) {
+                        const x = left + (region.w * WIDTH * column) / 10;
+                        const y = top + (region.h * HEIGHT * row) / 6;
+                        expect(
+                            isCovered(fills, x, y),
+                            `${kind} @ ${flowAngle.toFixed(2)} (${Math.round(x)}, ${Math.round(y)})`,
+                        ).toBe(true);
+                    }
+                }
+            });
+        });
+    });
+
+    it('cuts openings in the families that promise them', () => {
+        const cutting = TEMPERA_SHOT_KINDS.filter(kind => (
+            runComposition(kind, Math.PI / 2).some(fill => fill.holes.length > 0)
+        ));
+        // Both punched families plus the corridors; a silent regression to solid fields would
+        // take the background layer out of the mode entirely.
+        expect(cutting).toContain('iris-hole');
+        expect(cutting).toContain('grid-focus');

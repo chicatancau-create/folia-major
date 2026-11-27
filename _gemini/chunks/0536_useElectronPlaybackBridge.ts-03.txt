@@ -1,0 +1,93 @@
+    }, [publishTrackTransition, isTrackTransitionAudible]);
+    const currentSongSource = currentSong ? getPlaybackSourceRef(currentSong) : null;
+    const canLikeCurrentSong = Boolean(
+        currentSong
+        && !isNowPlayingStageActive
+        && (
+            currentSongSource?.kind === 'local'
+            || currentSongSource?.kind === 'navidrome'
+            || (currentSongSource?.kind === 'online' && omni.canLikeSong(currentSong))
+        ),
+    );
+    const likeUnavailableProvider = currentSongSource?.kind === 'online' && !canLikeCurrentSong
+        ? omni.getProviderLabel(currentSongSource.providerId)
+        : undefined;
+
+    // The cue is event-shaped in the main renderer. Keep only the current low-frequency snapshot
+    // in a ref so the Remote's existing 500ms publisher can carry it without a React render loop.
+    useEffect(() => subscribeToTransitionCue(cue => {
+        // 设置面板的演示 cue 既不是交接的开始也不是结束：真实混音正跑到一半时把它当成
+        // cue 结束会直接取消遥控窗口的交接，所以这里整条忽略。
+        if (cue?.preview) {
+            return;
+        }
+
+        if (
+            cue === null
+            || !publishTrackTransitionRef.current
+            || !isTrackTransitionAudibleRef.current()
+        ) {
+            remoteTrackTransitionRef.current = null;
+            return;
+        }
+
+        remoteTrackTransitionRef.current = {
+            startedAtMs: Date.now(),
+            durationSec: cue.seconds,
+            crossover: cue.crossover,
+        };
+    }), []);
+    const stageSnapshotCacheRef = useRef<{
+        playQueue: SongResult[];
+        currentSong: SongResult | null;
+        activePlaybackContext: 'main' | 'stage';
+        isStageActive: boolean;
+        canGoPrevious: boolean;
+        canGoNext: boolean;
+        coverUrl: string | null;
+        snapshot: ReturnType<typeof buildStagePlayerSnapshotFromPlaybackSyncBridge>;
+    } | null>(null);
+
+    const resolveAudioSourceHref = (source: string | null | undefined) => {
+        if (!source) {
+            return '';
+        }
+
+        try {
+            return new URL(source, window.location.href).href;
+        } catch {
+            return source;
+        }
+    };
+
+    const isAudioElementUsingCurrentSource = () => {
+        const audioElement = audioRef.current;
+        if (!audioElement || !audioSrc) {
+            return false;
+        }
+
+        const expectedSource = resolveAudioSourceHref(audioSrc);
+        const currentSource = resolveAudioSourceHref(audioElement.currentSrc || audioElement.src);
+        return Boolean(expectedSource && currentSource && expectedSource === currentSource);
+    };
+
+    const buildPlaybackSyncBridgeModelFromCurrentState = () => {
+        // The clock the picture belongs to: the outgoing deck during a blend, the active deck the
+        // rest of the time. The metadata below is already the held picture (the caller passes
+        // `currentSong`/`duration`/`coverUrl` as the displayed track), so reading the active deck's
+        // position here would show the outgoing song's title against the incoming song's clock.
+        const audioElement = getDisplayAudioElement?.() ?? audioRef.current;
+        const isCurrentAudioSource = isAudioElementUsingCurrentSource();
+        const currentTimeSec = audioElement?.currentTime ?? currentTime.get();
+        const stagePositionSec = resolveStagePlayerPositionSec({
+            activePlaybackContext,
+            isExternalPlaybackSourceActive: isNowPlayingStageActive,
+            audioCurrentTimeSec: isCurrentAudioSource ? audioElement?.currentTime : undefined,
+            motionCurrentTimeSec: currentTime.get(),
+            syntheticStageLyricsTimeSec: getSyntheticStageLyricsTime?.(),
+        });
+        const audioDurationSec = isCurrentAudioSource && Number.isFinite(audioElement?.duration) && (audioElement?.duration ?? 0) > 0
+            ? audioElement?.duration ?? 0
+            : 0;
+        const stageDurationSec = audioDurationSec > 0 || activePlaybackContext === 'main'
+            ? audioDurationSec

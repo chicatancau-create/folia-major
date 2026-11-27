@@ -1,0 +1,109 @@
+  const normalizeStageSearchResult = (song = {}) => {
+    const artists = Array.isArray(song.ar)
+      ? song.ar.map((artist) => normalizeStageText(artist?.name)).filter(Boolean)
+      : Array.isArray(song.artists)
+        ? song.artists.map((artist) => normalizeStageText(artist?.name)).filter(Boolean)
+        : [];
+    const coverUrl = normalizeStageText(
+      song?.al?.picUrl ||
+      song?.album?.picUrl ||
+      song?.simpleSong?.al?.picUrl ||
+      song?.simpleSong?.album?.picUrl,
+    ) || null;
+
+    return {
+      songId: Number(song.id),
+      title: normalizeStageText(song.name) || 'Unknown Song',
+      artists,
+      album: normalizeStageText(song?.al?.name || song?.album?.name) || '',
+      durationMs: Number.isFinite(song.dt) ? Math.max(0, Math.floor(song.dt)) : null,
+      coverUrl,
+    };
+  };
+
+  const defaultSearchStageSongs = async (query, limit) => {
+    const port = typeof getNeteasePort === 'function' ? Number(getNeteasePort()) : null;
+    if (!Number.isInteger(port) || port <= 0) {
+      throw new StageApiError('Local Netease API is unavailable.', {
+        statusCode: 503,
+        code: 'NETEASE_API_UNAVAILABLE',
+      });
+    }
+
+    const endpoint = `http://127.0.0.1:${port}/cloudsearch?keywords=${encodeURIComponent(query)}&limit=${limit}&offset=0`;
+    const response = await fetch(endpoint, { method: 'GET' });
+    if (!response.ok) {
+      throw new StageApiError('Failed to search songs through the local Netease API.', {
+        statusCode: 502,
+        code: 'NETEASE_SEARCH_FAILED',
+        details: {
+          status: response.status,
+          endpoint,
+        },
+      });
+    }
+
+    const payload = await response.json();
+    const songs = Array.isArray(payload?.result?.songs) ? payload.result.songs : [];
+    return songs.map(normalizeStageSearchResult).filter((song) => Number.isFinite(song.songId) && song.songId > 0);
+  };
+
+  const requestStageSongPlay = async (songId, options = {}) => {
+    const mainWindow = getMainWindow();
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      throw new StageApiError('Folia main window is unavailable for external play requests.', {
+        statusCode: 503,
+        code: 'STAGE_PLAY_UNAVAILABLE',
+      });
+    }
+
+    const requestId = `stage-play-${Date.now()}-${crypto.randomUUID()}`;
+
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingExternalPlayRequests.delete(requestId);
+        reject(new StageApiError('Stage external play request timed out.', {
+          statusCode: 504,
+          code: 'STAGE_PLAY_TIMEOUT',
+          details: { requestId, songId },
+        }));
+      }, STAGE_PLAY_REQUEST_TIMEOUT_MS);
+
+      pendingExternalPlayRequests.set(requestId, { resolve, reject, timer });
+      mainWindow.webContents.send('stage-external-play-request', {
+        requestId,
+        songId,
+        appendToQueue: options.appendToQueue === true,
+      });
+    });
+  };
+
+  const requestStagePlayerRendererAction = async (channel, pendingRequests, requestPrefix, payload, unavailableCode) => {
+    const mainWindow = getMainWindow();
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      throw new StageApiError('Folia main window is unavailable for Stage player requests.', {
+        statusCode: 503,
+        code: unavailableCode,
+      });
+    }
+
+    const requestId = `${requestPrefix}-${Date.now()}-${crypto.randomUUID()}`;
+
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingRequests.delete(requestId);
+        reject(new StageApiError('Stage player request timed out.', {
+          statusCode: 504,
+          code: 'STAGE_PLAYER_REQUEST_TIMEOUT',
+          details: { requestId },
+        }));
+      }, STAGE_PLAYER_REQUEST_TIMEOUT_MS);
+
+      pendingRequests.set(requestId, { resolve, reject, timer });
+      mainWindow.webContents.send(channel, {
+        requestId,
+        ...payload,
+      });
+    });
+  };
+

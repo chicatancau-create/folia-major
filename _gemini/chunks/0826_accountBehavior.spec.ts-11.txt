@@ -1,0 +1,81 @@
+        expect(await countCalls(page, 'self-check', ACCOUNT_GAMMA)).toBe(1);
+
+        // 报告里带着同一个结论与逐层的结果。
+        await page.evaluate(() => {
+            Object.defineProperty(navigator, 'clipboard', {
+                configurable: true,
+                value: { writeText: async (text: string) => { (window as unknown as { __copied?: string }).__copied = text; } },
+            });
+        });
+        if (foldsDiagnostics) {
+            // 诊断一开始收着：展开之后才有复制与反馈。
+            await expect(diagnosticsButton(page)).toHaveCount(0);
+            await failureHelpEntry(page).click();
+            await diagnosticsButton(page).click();
+        } else {
+            await page.keyboard.press('F4');
+        }
+        await expect.poll(() => page.evaluate(() => (window as unknown as { __copied?: string }).__copied ?? '')).toContain('verdict: tls-reset');
+        const copied = await page.evaluate(() => (window as unknown as { __copied?: string }).__copied ?? '');
+        expect(copied).toContain('v4 203.0.113.7: tcp 10ms → ECONNRESET at tls: read ECONNRESET');
+        expect(copied).toContain('probe: acct-gamma diagnostics');
+    });
+
+    test(`[${suite}] no automatic check for a login canceled on the phone, and a check that fails says so`, async ({ page }) => {
+        await setSelfCheck(page, ACCOUNT_GAMMA, 'network-ok');
+        await scriptQr(page, ACCOUNT_GAMMA, ['canceled']);
+        await driver.selectProvider(page, ACCOUNT_GAMMA);
+        await expect(loginDialog(page).getByText(/^Login was canceled on your phone\./)).toBeVisible();
+        await page.waitForTimeout(300);
+        expect(await countCalls(page, 'self-check', ACCOUNT_GAMMA)).toBe(0);
+        await driver.closeLogin(page);
+        await expect(loginDialog(page)).toHaveCount(0);
+
+        await setSelfCheck(page, ACCOUNT_QQ, 'error');
+        await scriptQr(page, ACCOUNT_QQ, ['error']);
+        await driver.selectProvider(page, ACCOUNT_QQ);
+        await expect(statusText(page, 'error')).toBeVisible();
+        await expect(loginDialog(page).getByText('The automatic check could not finish: probe: self-check unavailable')).toBeVisible();
+        await expect(failureHelpEntry(page)).toBeVisible();
+    });
+});
+
+test.describe(`[${suite}] closing`, () => {
+    test.beforeEach(async ({ page, mount }) => {
+        await mountAccount(mount, page, suite);
+    });
+
+    test(`[${suite}] closing the login cancels the session and stops polling`, async ({ page }) => {
+        await driver.selectProvider(page, ACCOUNT_GAMMA);
+        await expect(statusText(page, 'waiting')).toBeVisible();
+        const key = await lastKey(page, ACCOUNT_GAMMA);
+        await driver.closeLogin(page);
+        await expect(loginDialog(page)).toHaveCount(0);
+        await expect.poll(() => calls(page, 'cancel')).toEqual([expect.objectContaining({ providerId: ACCOUNT_GAMMA, key })]);
+        const checks = await countCalls(page, 'check');
+        await page.waitForTimeout(2_500);
+        expect(await countCalls(page, 'check')).toBe(checks);
+        expect(await activeProvider(page)).toBe(ACCOUNT_ALPHA);
+    });
+});
+
+test.describe(`[${suite}] NetEase backend`, () => {
+    test.beforeEach(async ({ page, mount }) => {
+        await mountAccount(mount, page, suite);
+    });
+
+    test(`[${suite}] a backend failure shows the cause and restart instead of retry; a successful restart asks for a code`, async ({ page }) => {
+        await page.evaluate(() => window.__accountProbe!.setNeteaseBackend({
+            supported: true,
+            status: 'error',
+            error: 'probe: xeapi key missing',
+        }));
+
+        // 只有网易读后端状态：别的平台照常出码。
+        await driver.selectProvider(page, ACCOUNT_GAMMA);
+        await expect(statusText(page, 'waiting')).toBeVisible();
+        await expect(restartButton(page)).toHaveCount(0);
+        await driver.closeLogin(page);
+        await expect(loginDialog(page)).toHaveCount(0);
+
+        await driver.selectProvider(page, ACCOUNT_NETEASE);

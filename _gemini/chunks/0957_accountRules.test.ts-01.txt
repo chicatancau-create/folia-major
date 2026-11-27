@@ -1,0 +1,103 @@
+import { describe, expect, it } from 'vitest';
+import en from '@/i18n/locales/en';
+import type { LibraryLoginPhase, LibraryNeteaseBackendHealth } from '@/library/core/contracts/account';
+import {
+    LOGIN_FAILURE_TIPS,
+    resolveLoginFailureTips,
+    LOGIN_METHOD_STEP_COPY,
+    canLogoutProvider,
+    canRetryLogin,
+    canShowLoginDiagnostics,
+    isLoginRetryCoolingDown,
+    describeLoginError,
+    isAwaitingLoginMethod,
+    isLoginDialogVisible,
+    resolveActiveProviderId,
+    resolveActiveProviderSummary,
+    resolveLoginBackendState,
+    resolveLoginCopy,
+    resolveLoginDiagnosticsPrompt,
+    resolveLoginReportRoute,
+    resolveLoginSessionCopy,
+    retryAfterMsOf,
+    resolveLoginStatusMessage,
+    resolveLogoutEligibility,
+    resolveProviderSelectLabel,
+    resolveProviderSelection,
+    resolveProviderSwitchCopy,
+    shouldResumeLoginAfterBackendRestart,
+} from '@/library/core/model/accountRules';
+import { OnlineProviderError, type ProviderAccountSummary, type QrLoginMethod } from '@/types/onlineMusic';
+
+// test/unit/library/accountRules.test.ts
+// 在线账户的纯规则：选平台的三支（未配置 / 直接切 / 扫码）、当前平台回落、登录文案与状态 key（未知 provider 回落网易）、
+// 选方式 / 重试 / 诊断 / 登录界面可见性的派生、网易后端故障、只能登出当前已登录平台。每个 key 都要在英文语言包里存在。
+
+const summary = (patch: Partial<ProviderAccountSummary> = {}): ProviderAccountSummary => ({
+    providerId: 'netease',
+    displayName: 'NetEase Cloud Music',
+    shortName: 'NetEase',
+    availability: { configured: true },
+    status: 'anonymous',
+    user: null,
+    collections: [],
+    ...patch,
+});
+
+// Folium mod 源：capabilities.auth=false，永远没有账户条目（status 一直是 unknown）。
+const modSource = (patch: Partial<ProviderAccountSummary> = {}) => summary({
+    providerId: 'folium.mod-a.source',
+    displayName: 'Mod Source',
+    shortName: '',
+    requiresAccount: false,
+    status: 'unknown',
+    hydration: 'loading',
+    ...patch,
+});
+
+const QQ_METHODS: QrLoginMethod[] = [
+    { id: 'qq', labelKey: 'home.qqLoginMethodQq', iconKey: 'qq' },
+    { id: 'wechat', labelKey: 'home.qqLoginMethodWechat', iconKey: 'wechat' },
+];
+
+const health = (patch: Partial<LibraryNeteaseBackendHealth> = {}): LibraryNeteaseBackendHealth => ({
+    supported: true,
+    status: 'running',
+    error: null,
+    restarting: false,
+    ...patch,
+});
+
+const OK_BACKEND = { failed: false };
+const FAILED_BACKEND = { failed: true };
+
+/** 'home.loginTitle' → en.home.loginTitle，确认 key 真的存在。 */
+const translate = (key: string): unknown => key.split('.').reduce<unknown>(
+    (node, part) => (node && typeof node === 'object' ? (node as Record<string, unknown>)[part] : undefined),
+    en,
+);
+const expectKey = (key: string) => expect(typeof translate(key), key).toBe('string');
+
+describe('provider selection', () => {
+    it('logs in to a configured provider that is not signed in', () => {
+        expect(resolveProviderSelection(summary({ status: 'anonymous' }))).toEqual({ kind: 'login' });
+    });
+
+    it('logs in while the account is still unknown or errored (nothing to switch to yet)', () => {
+        expect(resolveProviderSelection(summary({ status: 'unknown', hydration: 'loading' }))).toEqual({ kind: 'login' });
+        expect(resolveProviderSelection(summary({ status: 'error' }))).toEqual({ kind: 'login' });
+    });
+
+    it('logs in again when the stored session expired (needsRelogin: error auth-required)', () => {
+        expect(resolveProviderSelection(summary({ status: 'anonymous', error: 'auth-required' }))).toEqual({ kind: 'login' });
+    });
+
+    it('switches directly to a signed-in provider', () => {
+        expect(resolveProviderSelection(summary({ providerId: 'kugou', status: 'authenticated' }))).toEqual({ kind: 'switch' });
+    });
+
+    it('switches directly to a mod source, which has no account at all', () => {
+        expect(resolveProviderSelection(modSource())).toEqual({ kind: 'switch' });
+    });
+
+    it('treats an unconfigured provider as unavailable before anything else', () => {

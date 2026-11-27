@@ -1,0 +1,86 @@
+        getCloudCollection: () => run(providerId, 'cloudCollection', `${providerId}:cloud`, {}, () => homeCloudCollection(providerId)),
+    },
+    getCloudTracks: (limit: number, offset: number) => run(
+        providerId, 'cloudTracks', cloudTarget(providerId), { offset, limit },
+        () => pageOf(collections.get(cloudTarget(providerId))?.songs ?? [], limit, offset),
+    ),
+    getPersonalFm: () => run(providerId, 'personalFm', `${providerId}:fm`, {}, () => (
+        range(HOME_FM_COUNT).map(index => makeOnlineSong(providerId, HOME_FM_PREFIX, index))
+    )),
+    getRecommendedCollections: (limit: number) => run(
+        providerId, 'recommendedCollections', `${providerId}:recommended`, { limit },
+        () => homeRecommended(providerId).slice(0, limit),
+    ),
+});
+
+const createFakeProvider = (providerId: string, profile: FakeProviderProfile = 'collection'): OnlineMusicProvider => {
+    const base = createCollectionProvider(providerId);
+    if (profile === 'collection') return base;
+    const home = createHomeExtensions(providerId);
+    return {
+        ...base,
+        capabilities: { ...base.capabilities, auth: true, userLibrary: true, userAlbums: true },
+        library: home.library,
+        catalog: { ...base.catalog, getCloudTracks: home.getCloudTracks },
+        recommendations: {
+            ...base.recommendations,
+            getPersonalFm: home.getPersonalFm,
+            getRecommendedCollections: home.getRecommendedCollections,
+        },
+    };
+};
+
+// 歌手页的三个接口（omni.getArtistDetail / getArtistSongs / getArtistAlbums 直通到这里）。三种请求的 target
+// 都是 `${providerId}:artist:${id}`，延迟与故障按 op（artistDetail / artistSongs / artistAlbums）区分。
+const createArtistCatalog = (providerId: string) => ({
+    getArtistDetail: (id: MediaId) => {
+        const target = targetKey(providerId, 'artist', id);
+        return run(providerId, 'artistDetail', target, {}, (): ProviderCollection | null => {
+            const rule = artistRuleOf(providerId, id);
+            return rule
+                ? {
+                    providerId,
+                    id: rule.artistId,
+                    name: rule.name,
+                    type: 'artist',
+                    coverUrl: rule.coverUrl,
+                    description: rule.description,
+                    trackCount: rule.topSongIndexes.length,
+                    albumCount: rule.albumCount,
+                }
+                : null;
+        });
+    },
+    getArtistSongs: (id: MediaId, limit: number, offset: number) => {
+        const target = targetKey(providerId, 'artist', id);
+        return run(providerId, 'artistSongs', target, { offset, limit }, () => {
+            const rule = artistRuleOf(providerId, id);
+            const songs = rule ? rule.topSongIndexes.map(index => makeOnlineSong(providerId, rule.topSongPrefix, index)) : [];
+            return pageOf(songs, limit, offset);
+        });
+    },
+    getArtistAlbums: (id: MediaId, limit: number, offset: number) => {
+        const target = targetKey(providerId, 'artist', id);
+        return run(providerId, 'artistAlbums', target, { offset, limit }, () => {
+            const rule = artistRuleOf(providerId, id);
+            const albums: ProviderCollection[] = rule
+                ? range(rule.albumCount).map(index => ({
+                    providerId,
+                    id: artistAlbumId(rule.albumPrefix, index),
+                    name: artistAlbumName(index),
+                    type: 'album',
+                    trackCount: 10,
+                    artists: [{ id: rule.artistId, name: rule.name }],
+                }))
+                : [];
+            return pageOf(albums, limit, offset);
+        });
+    },
+});
+
+/** 歌手 fixture 在请求账里的 target（导出给探针 API 用）。 */
+export const onlineArtistFixtureTarget = (fixtureId: keyof typeof ONLINE_ARTISTS): string => onlineArtistTarget(ONLINE_ARTISTS[fixtureId]);
+
+const createCollectionProvider = (providerId: string): OnlineMusicProvider => ({
+    id: providerId,
+    displayName: `Probe ${providerId}`,

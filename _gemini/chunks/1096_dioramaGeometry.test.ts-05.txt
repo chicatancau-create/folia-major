@@ -1,0 +1,72 @@
+        // The tetrahedron's four faces deliberately land on the SAME coordinates along their six shared
+        // edges. Those twins are only safe because every displacement is a pure function of position: same
+        // position + same normal => same movement, forever. A per-face normal gave the twins different
+        // directions and pulled the edge open, which is the whole bug.
+        const tetra = buildDioramaStructuredSurface('cone', 576, 1);
+        const byPosition = new Map<string, [number, number, number]>();
+        let twins = 0;
+        for (let i = 0; i < tetra.count; i += 1) {
+            const key = [0, 1, 2].map((a) => Math.round(tetra.positions[i * 3 + a] * 1e4)).join(',');
+            const normal: [number, number, number] = [
+                tetra.normals[i * 3], tetra.normals[i * 3 + 1], tetra.normals[i * 3 + 2],
+            ];
+            const existing = byPosition.get(key);
+            if (!existing) {
+                byPosition.set(key, normal);
+                continue;
+            }
+            twins += 1;
+            normal.forEach((value, axis) => expect(value).toBeCloseTo(existing[axis], 6));
+        }
+        // The edges really are shared, or the assertion above never ran.
+        expect(twins).toBeGreaterThan(0);
+    });
+
+    it('keeps a stretched pillar evenly sampled instead of stacking slats', () => {
+        // stretchY multiplies the lattice's Y spacing in the shader. A stretch-blind grid spaced a 3.4x
+        // pillar's rows 5.3x further apart than its columns, which is what read as detached planes.
+        const spacingRatio = (stretchY: number): number => {
+            const box = buildDioramaStructuredSurface('box', 576, stretchY);
+            const xs = new Set<number>();
+            const ys = new Set<number>();
+            for (let i = 0; i < box.count; i += 1) {
+                xs.add(Math.round(box.positions[i * 3] * 1e4));
+                ys.add(Math.round(box.positions[i * 3 + 1] * 1e4));
+            }
+            const step = (set: Set<number>): number => {
+                const sorted = [...set].map((v) => v / 1e4).sort((a, b) => a - b);
+                return sorted.length > 1 ? sorted[1] - sorted[0] : 1;
+            };
+            return (step(ys) * stretchY) / step(xs);
+        };
+
+        for (const stretchY of [1, 2, 3.4]) {
+            const ratio = spacingRatio(stretchY);
+            expect(ratio, `stretchY ${stretchY} => ${ratio.toFixed(2)}x anisotropy`).toBeGreaterThan(0.6);
+            expect(ratio, `stretchY ${stretchY} => ${ratio.toFixed(2)}x anisotropy`).toBeLessThan(1.7);
+        }
+    });
+});
+
+describe('Diorama cloud buffers', () => {
+    it('builds the same base positions and phases for the same stable song seed', () => {
+        const clusters = [makeCluster('box', 3, 4), makeCluster('torus', 3, -4)];
+        const randomSpy = vi.spyOn(Math, 'random');
+        const first = buildDioramaCloudGeometryData(clusters, 64);
+        const replayed = clusters.map((cluster) => ({
+            ...cluster,
+            key: `loop-${cluster.key}`,
+            sourceLine: cluster.sourceLine + 100,
+        }));
+        const second = buildDioramaCloudGeometryData(replayed, 64);
+        const randomCallCount = randomSpy.mock.calls.length;
+        randomSpy.mockRestore();
+
+        // Welding and shell topology mean a lattice lands on its own honest count UNDER the budget, so
+        // this asserts the invariant (every cluster fits its budget) rather than an incidental number.
+        expect(first.pointCount).toBeGreaterThan(0);
+        expect(first.pointCount).toBeLessThanOrEqual(clusters.length * 96);
+        expect(Array.from(first.positions)).toEqual(Array.from(second.positions));
+        expect(Array.from(first.normals)).toEqual(Array.from(second.normals));
+        expect(Array.from(first.phases)).toEqual(Array.from(second.phases));
+        expect(Array.from(first.waves)).toEqual(Array.from(second.waves));

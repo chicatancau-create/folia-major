@@ -1,0 +1,19 @@
+- 设计对照 Mineradio-macOS 上游（`macupstream/main`）`desktop/` 三文件：`mac-window-level.js`（`CGWindowLevelForKey(kCGDesktopIconWindowLevelKey) - 1` 沉/浮 level、`setCollectionBehavior`、occlusion、全程 fail-soft）、`mac-event-tap.js`（listen-only session tap、`isDesktopPoint()`、move 节流、tap-disabled 重武装、Input Monitoring 权限流）、`main.js`（Dock 自动隐藏/恢复、simple-fullscreen 满幅、交互默认开启等语义来源）。
+- `package.json` 新增 `koffi`（^3.2.0，仅 darwin 运行时使用；N-API 预编译，无需 electron-rebuild）。原生 `.node` 经 OS 门控可选包 `@koromix/koffi-<platform>-<arch>` 分发，`build.asarUnpack` 已含 `node_modules/@koromix/koffi-*/**/*.node`。
+- 新增 `electron/macWallpaperController.cjs`（darwin-only、依赖注入、无 Electron 硬依赖），与 Windows 控制器同为「纯逻辑 + `main.cjs` 接线」结构；`main.cjs` 顶部无条件 require（模块自身按 darwin 门控 FFI，非 darwin 不加载原生依赖）。职责：
+  - **level**：`isAvailable()/desktopLevel()/normalLevel()/setLevel(win,level)/setCollectionBehavior(win,mask)/getLevel(win)/getOcclusionState(win)`；FFI 失败一律 no-op 返回；`objc_msgSend` 按具体签名声明多个原型（arm64 要求）。collection behavior 优先走 Electron `setVisibleOnAllWorkspaces(true,{visibleOnFullScreen:true})`，不用裸 `setCollectionBehavior(81)`（会丢掉 FullScreenAuxiliary 位）。
+  - **presentation**：`clearAutoHidePresentationOptions()`——经 `objc_getClass('NSApplication')`/`sharedApplication` 清除 NSApp **应用级** AutoHideDock|AutoHideMenuBar 位。背景：Electron simple-FS 进入时以 `[NSApp setPresentationOptions:]` 设置这两位、退出时恢复「进入时捕获的值」；若窗口在 simple-FS 中被直接销毁（窗口关闭/透明切换重建），无退出恢复，位会残留并被下一次进入捕获为脏值，之后每次退出「恢复」的仍是脏值——表现为聚焦本应用即隐藏菜单栏/Dock（实测）。**只清 AutoHide 两位，绝不碰 FullScreen 位**（原生全屏过渡期由系统持有；旧修复连 FullScreen 一起清导致死循环，已移除）。仅在壁纸会话完全拆除后调用。
+  - **tap**：`hasPermission()/requestPermission()/start(forward)/stop()/isRunning()`；mask 覆盖 left/right down/up/dragged、mouseMoved、scroll。`CGEventType` 必须按 `uint32` 声明（tap-disabled 哨兵 0xFFFFFFFE/0xFFFFFFFF 若按 int 会变 -2/-1 而失配）；tap 被系统禁用收到哨兵后自动 `CGEventTapEnable` 重武装。权限探测抽为闭包 `listenAccessGranted()`，`start()` 与对外 `hasPermission()` 共用。
+  - **桌面点过滤** `isDesktopPoint(x,y)`：枚举 `CGWindowListCopyWindowInfo(onScreenOnly)`，只读 `kCGWindowLayer`/`kCGWindowBounds`/`kCGWindowOwnerPID`（不读 window name，避免触发屏幕录制权限）。除「任何层高于 Finder 桌面层且覆盖该点的窗口 → 非桌面」外，还排除两类会把整屏「盖住」的窗口（实测所得，否则所有点都会被判 covered）：本进程的全屏呈现窗口（simple-fullscreen 下 WindowServer 按 layer≥101 报告，尽管 NSWindow 逻辑 level 是桌面层，按 `ownerPID === process.pid && layer >= 101` 跳过）与 Dock 进程的追踪窗口（自动隐藏态 layer≈20、bounds 铺满全屏，Dock pid 用 `pgrep -x Dock` 惰性解析并缓存、失效自动刷新）。
+  - **Dock 自动隐藏**：`setDockAutohide(on)/restoreDock()/restoreDockSync()/recoverStrandedDock()/configureDockRecovery()`，配合 marker 文件 `.wallpaper-dock-autohidden` 做崩溃恢复。
+- 单元测试 `test/unit/electron/macWallpaperController.test.ts`：覆盖纯逻辑（事件 kind 归一化、level 换算、test-mode 判定）与 Dock 状态机（注入 `defaults`/`killall`/fs 假件），FFI 层留真机验证。
+
+### 2. 主进程接入（`electron/main.cjs`）
+
+- **平台门**：`isWallpaperModeSupportedPlatform()` 已含 `darwin`，托盘「Wallpaper Mode」项、设置卡片与命令面板随之出现。
+- **开关路径**：`relaunchForWallpaperModeChange()`/`scheduleWallpaperModeRelaunch()` 增加 darwin 分支——与 Windows 重建窗口、Linux relaunch 不同，**原地切换**：
+  - 开（`enterMacWallpaperMode`，姿态收在 `applyMacWallpaperPosture`）：
+    - 记录 bounds/resizable/movable/maximizable/native-blur → `isMacWallpaperActive = true`、click-through 复位、always-on-top 只翻存储状态位（**不调** Electron `setAlwaysOnTop`——它会毒化本窗口后续的 simple-FS 呈现，实测内容被呈现为下移菜单栏高度、顶部空条露出系统壁纸，且对窗口生命周期粘性）；
+    - 若窗口带 `__macAlwaysOnTopElectronTouched` 标记（曾被 Electron `setAlwaysOnTop` 碰过，含托盘开启路径的历史调用）→ 先重建窗口（`windowPlaybackHandoff` 保音频）再进入，保证壁纸永远跑在「从未被毒化」的新窗口上（启动路径天然满足）；
+    - 若在原生/simple 全屏中：**推迟整个姿态**到退出动画落地（`leave-full-screen` 一次性触发 + 有界轮询兜底，超时回滚模式而非强行下沉；旧实现「边退边铺 + 事后重断言」会在竞态下把窗口卡在 visibleFrame，顶部菜单栏条外露）；
+    - 铺满：**先** `setSimpleFullScreen(true)`（Electron 一步动画到全屏 frame）→ **后** ambient（`setVisibleOnAllWorkspaces(true,{visibleOnFullScreen:true})` → `setLevel(desktopLevel)` → `setIgnoreMouseEvents(true,{forward:true})`）。**不再**先 `setBounds(display.bounds)`——macOS 会把它钳制到 workArea（y=菜单栏高、高度不变、底部出屏），随后的上移 origin 动画会让内容视图残留 33pt 偏移；ambient 后置同理（aux/全空间位在 simple-FS 中生效会触发同样的内容下移）。铺完做有界 settle 校验（帧不符幂等重铺，定时器驱动、绝不挂 resize 事件——曾因此死循环）；

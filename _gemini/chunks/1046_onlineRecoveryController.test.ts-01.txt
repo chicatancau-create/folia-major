@@ -1,0 +1,102 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const loadAudioSourceMock = vi.hoisted(() => vi.fn());
+const setAudioSrcMock = vi.hoisted(() => vi.fn());
+const setPlayQueueMock = vi.hoisted(() => vi.fn());
+const playbackState = vi.hoisted(() => ({ playQueue: [] as unknown[] }));
+
+vi.mock('@/services/onlinePlayback', () => ({
+    loadOnlineSongAudioSource: loadAudioSourceMock,
+    applyOnlineAudioSourceMetadata: (song: unknown, replayGain?: unknown) => (replayGain ? { ...(song as object), replayGain } : song),
+}));
+vi.mock('@/stores/usePlaybackStore', () => ({
+    usePlaybackStore: { getState: () => playbackState },
+    setAudioSrc: setAudioSrcMock,
+    setCurrentSong: vi.fn(),
+    setPlayQueue: setPlayQueueMock,
+}));
+
+import {
+    createOnlineRecoveryController,
+    getOnlineRecoveryKey,
+} from '@/components/app/playback/createOnlineRecoveryController';
+import { getPlaybackSongKey } from '@/utils/appPlaybackGuards';
+import type { SongResult } from '@/types';
+import type { OnlineRecoveryResult } from '@/types/playbackFailure';
+
+// test/unit/playback/onlineRecoveryController.test.ts
+
+const song: SongResult = {
+    id: 'qq-song',
+    name: 'Song',
+    artists: [],
+    album: { id: 'album', name: 'Album' },
+    durationMs: 1000,
+    qqMid: '004Th6td4LaoZs',
+    sourceRef: { kind: 'online', providerId: 'qq', mediaId: '004Th6td4LaoZs' },
+};
+
+const otherSong: SongResult = {
+    id: 'qq-other',
+    name: 'Other',
+    artists: [],
+    album: { id: 'album', name: 'Album' },
+    durationMs: 1000,
+    qqMid: '000OtherSongMid',
+    sourceRef: { kind: 'online', providerId: 'qq', mediaId: '000OtherSongMid' },
+};
+
+const ref = <T,>(value: T) => ({ current: value });
+
+// QQ mints a fresh vkey/guid per request, so consecutive refreshes of one file differ only in query.
+const streamUrl = (vkey: string) =>
+    `http://isure.stream.qqmusic.qq.com/M800004Th6td4LaoZs004Th6td4LaoZs.mp3?guid=${vkey}&vkey=${vkey}&uin=1&fromtag=8`;
+
+const createController = (audioSrc: string, {
+    currentSong = song,
+    currentSongRef = ref<string | number | null>(getPlaybackSongKey(currentSong)),
+    playbackGenerationRef = ref(0),
+    recoveryRef = ref(new Map<string, Promise<OnlineRecoveryResult>>()),
+    blobUrlRef = ref<string | null>(null),
+}: {
+    currentSong?: SongResult;
+    currentSongRef?: { current: string | number | null };
+    playbackGenerationRef?: { current: number };
+    recoveryRef?: { current: Map<string, Promise<OnlineRecoveryResult>> };
+    blobUrlRef?: { current: string | null };
+} = {}) => {
+    const lastAudioRecoverySourceRef = ref<string | null>(null);
+    const audioRef = ref<HTMLAudioElement | null>({ currentTime: 0, currentSrc: audioSrc } as HTMLAudioElement);
+    const shouldAutoPlayRef = ref(false);
+    const pendingResumeTimeRef = ref<number | null>(null);
+    const persistLastPlaybackCache = vi.fn(async () => undefined);
+
+    const controller = createOnlineRecoveryController({
+        audioQuality: 'high',
+        currentSong,
+        audioSrc,
+        audioRef,
+        currentSongRef,
+        playbackGenerationRef,
+        blobUrlRef,
+        shouldAutoPlayRef,
+        pendingResumeTimeRef,
+        onlinePlaybackRecoveryRef: recoveryRef,
+        lastAudioRecoverySourceRef,
+        currentOnlineAudioUrlFetchedAtRef: ref<number | null>(null),
+        persistLastPlaybackCache,
+        playQueue: [currentSong],
+        onlineAudioUrlTtlMs: 60_000,
+        onlineAudioUrlRefreshBufferMs: 5_000,
+    });
+
+    return {
+        controller, lastAudioRecoverySourceRef, shouldAutoPlayRef, currentSongRef, playbackGenerationRef, recoveryRef,
+        blobUrlRef, pendingResumeTimeRef, persistLastPlaybackCache,
+    };
+};
+
+type LoaderResult = { kind: 'ok'; audioSrc: string; blobUrl?: string; replayGain?: unknown } | { kind: 'failed'; failure: unknown };
+const pendingLoad = () => {
+    let finish!: (result: LoaderResult) => void;
+    const promise = new Promise<LoaderResult>(resolve => { finish = resolve; });

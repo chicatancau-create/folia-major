@@ -1,0 +1,83 @@
+        expect(new Set(instances.map(instance => instance.instanceId)).size).toBe(instances.length);
+    });
+
+    it('reports the absolute block a poster sits in', () => {
+        const instance = locateInstanceAt(geometry, TOTAL, -5, 7, 3, metrics)!;
+        const block = getInstanceBlock(geometry, instance);
+
+        expect(block).toEqual({ column: -5, row: 7, slotIndex: 3 });
+    });
+
+    describe('layoutExpandedBlock', () => {
+        const active = locateInstanceAt(geometry, TOTAL, 1, 1, 5, metrics)!;
+        const reflowed = layoutExpandedBlock(geometry, TOTAL, active, metrics);
+
+        it('re-gears exactly the block holding the open card', () => {
+            expect(reflowed.size).toBe(SLOTS_PER_BLOCK);
+
+            for (let slotIndex = 0; slotIndex < SLOTS_PER_BLOCK; slotIndex += 1) {
+                const sibling = locateInstanceAt(geometry, TOTAL, 1, 1, slotIndex, metrics)!;
+                expect(reflowed.has(sibling.instanceId)).toBe(true);
+            }
+        });
+
+        it('leaves every poster outside that block alone', () => {
+            for (const [column, row] of [[0, 1], [2, 1], [1, 0], [1, 2], [-1, -1]]) {
+                for (let slotIndex = 0; slotIndex < SLOTS_PER_BLOCK; slotIndex += 1) {
+                    const outsider = locateInstanceAt(geometry, TOTAL, column, row, slotIndex, metrics)!;
+                    expect(reflowed.has(outsider.instanceId)).toBe(false);
+                }
+            }
+        });
+
+        it('keeps the re-geared cards inside the block footprint, without overlapping', () => {
+            const rects = [...reflowed.values()];
+            const originX = geometry.blockWidth;
+            const originY = geometry.blockHeight;
+
+            for (const rect of rects) {
+                expect(rect.x).toBeGreaterThanOrEqual(originX);
+                expect(rect.y).toBeGreaterThanOrEqual(originY);
+                expect(rect.x + rect.width).toBeLessThanOrEqual(originX + geometry.blockWidth);
+                expect(rect.y + rect.height).toBeLessThanOrEqual(originY + geometry.blockHeight);
+            }
+
+            for (let i = 0; i < rects.length; i += 1) {
+                for (let j = i + 1; j < rects.length; j += 1) {
+                    expect(overlaps(rects[i], rects[j])).toBe(false);
+                }
+            }
+        });
+
+        it('gives the open card the expansion gear', () => {
+            const pitch = metrics.cellSize + metrics.gap;
+            const rect = reflowed.get(active.instanceId)!;
+
+            expect(rect.width).toBe(EXPANSION_SPAN.cols * pitch - metrics.gap);
+            expect(rect.height).toBe(EXPANSION_SPAN.rows * pitch - metrics.gap);
+        });
+
+        it('does nothing for an empty queue', () => {
+            expect(layoutExpandedBlock(geometry, 0, active, metrics).size).toBe(0);
+        });
+    });
+
+    describe('locateNearestInstance', () => {
+        it('picks the copy closest to the viewport, cells away from the origin', () => {
+            const far = { x: geometry.cellWidth * 6 + 500, y: geometry.cellHeight * 4 + 300 };
+            const nearest = locateNearestInstance(geometry, TOTAL, 7, far, metrics)!;
+
+            expect(nearest.queueIndex).toBe(7);
+            for (const repeatX of [-1, 0, 1]) {
+                for (const repeatY of [-1, 0, 1]) {
+                    const rival = locateInstanceAt(
+                        geometry,
+                        TOTAL,
+                        (nearest.repeatX + repeatX) * geometry.blocksPerRow
+                            + (Math.floor(nearest.cellSlot / SLOTS_PER_BLOCK) % geometry.blocksPerRow),
+                        (nearest.repeatY + repeatY) * geometry.blockRows
+                            + Math.floor(Math.floor(nearest.cellSlot / SLOTS_PER_BLOCK) / geometry.blocksPerRow),
+                        nearest.cellSlot % SLOTS_PER_BLOCK,
+                        metrics,
+                    )!;
+                    const distance = (instance: typeof rival) => (

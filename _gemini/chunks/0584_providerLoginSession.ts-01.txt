@@ -1,0 +1,111 @@
+import type { OnlineProviderId, QrLoginFailureKind, QrLoginState } from '../../../types/onlineMusic';
+import type {
+    LibraryAccountAuthPort,
+    LibraryAccountClock,
+    LibraryAccountLogger,
+    LibraryLoginDiagnosticsEnvironment,
+    LibraryLoginSelfCheck,
+    LibraryTimerHandle,
+} from '../contracts/account';
+import {
+    describeLoginError,
+    knownQrLoginErrorReason,
+    qrLoginErrorReasonOf,
+    retryAfterMsOf,
+} from '../model/accountRules';
+import { resolveLoginSelfCheckVerdict } from '../model/loginSelfCheckRules';
+import {
+    formatQrLoginDiagnosticReport,
+    QR_LOGIN_TIMELINE_LIMIT,
+    type QrLoginTimelineEvent,
+} from '../../../utils/qrLoginDiagnosticReport';
+
+// src/library/core/services/providerLoginSession.ts
+// 扫码登录会话（Library v2 · A2）：一轮扫码按固定的几步走，每一步都进时间线（同一条记录经日志端口打出）：
+//   1. 能力判定：provider 没有 auth 能力就直接报错；
+//   2. 要码：等上一轮的要码请求结算后才发（后端同一时间只允许一个要码在建会话，并发的会被拒 409），
+//      等待期间又被取代就不发；拿到 key 时已被取代，就把这把 key keyed 归还；
+//   3. 就绪：显示二维码，声明了寿命的 provider 由前端计时（到期先停轮询并 keyed 取消，再报「已过期」）；
+//   4. 轮询：上一次结算后 2 秒才发下一次，不会重叠。网络层的瞬时失败（transient，二维码在服务端仍有效）
+//      连续 PROVIDER_LOGIN_TRANSIENT_POLL_LIMIT 次以内照常接着轮询，超过才算失败；
+//   5. 确认：会话已换成登录凭据，不再取消（后端要让在途轮询继续读到 803）；确认回调（账户刷新）返回 false
+//      记为 account-refresh-failed；
+//   6. 失败：停掉计时器，记下失败形态与后端要求的冷却，然后自动跑一次主动自检（在手机上取消除外），
+//      结论放进快照，界面据此说明卡在哪一层。
+// 代次：每次 start / stop / TTL 到期都前进，每个 await 之后先验代次，晚到的结果作废。
+// 时间线记录完整的错误信息（名字、原文、错误码、HTTP 状态、后端原始响应），不分 provider。
+// 无 React、无 window、不直接碰 omni：auth 端口、时钟、诊断环境与日志出口都由调用方注入。
+// 快照只放原始状态；文案、后端故障、可见性、能否重试由 A3 用 core/model/accountRules 派生。
+
+/** 两次轮询之间的间隔（上一个请求结算之后才开始计）。 */
+export const PROVIDER_LOGIN_POLL_INTERVAL_MS = 2000;
+
+/** 轮询连续遇到网络层瞬时失败时容忍的次数；超过才算登录失败。 */
+export const PROVIDER_LOGIN_TRANSIENT_POLL_LIMIT = 2;
+
+/** 生成诊断报告时最多等还在跑的自检多久（自检的每一项都有自己的超时，正常十秒内结束）。 */
+const SELF_CHECK_REPORT_WAIT_MS = 15_000;
+
+/** idle：还没开始过；loading：正在要码；其余是后端报的状态（与旧 hook 的 QrUiState 相同）。 */
+export type ProviderLoginSessionPhase = 'idle' | 'loading' | QrLoginState['state'];
+
+/** 会话的原始状态。没有变化时保持对象身份（useSyncExternalStore 友好）。 */
+export type ProviderLoginSessionSnapshot = Readonly<{
+    /** 最近一次 start 领到的会话 id（每次要码都换新，对应旧 hook 的 sessionIdRef）；从没 start 过为 0。 */
+    sessionId: number;
+    /** 最近一次 start 的 provider；从没 start 过为 null。 */
+    providerId: OnlineProviderId | null;
+    methodId: string | null;
+    phase: ProviderLoginSessionPhase;
+    /** 二维码图片地址；还没拿到时为空串。 */
+    qrImageUrl: string;
+    /** 失败形态；没扫就过期、auth 能力缺失都不算失败，为 null。 */
+    failure: QrLoginFailureKind | null;
+    /** 后端要求的冷却（秒，向上取整）；冷却结束自动回到 null。 */
+    retryCooldownSeconds: number | null;
+    /** 失败后的主动自检；没有失败或不需要自检时为 null。 */
+    selfCheck: LibraryLoginSelfCheck | null;
+}>;
+
+/** 扫码确认时交给确认回调的事件。 */
+export type ProviderLoginConfirmedEvent = {
+    sessionId: number;
+    providerId: OnlineProviderId;
+    methodId: string | null;
+};
+
+/**
+ * 确认回调：扫码确认后调用（旧 hook 的 onConfirmed），用来刷新账户。resolve `false` 表示扫码确认了却没拿到登录态，
+ * 会话回到 error + account-refresh-failed；其余返回值都算完成。回调结算时会话代次已经变了（再次 start / stop），
+ * 结果被丢弃。回调抛错按旧行为记为 check-error。
+ */
+export type ProviderLoginConfirmedHandler = (
+    event: ProviderLoginConfirmedEvent,
+) => Promise<boolean | void> | boolean | void;
+
+export type ProviderLoginSessionDeps = {
+    auth: LibraryAccountAuthPort;
+    clock: LibraryAccountClock;
+    diagnostics: LibraryLoginDiagnosticsEnvironment;
+    /** 省略时打到 console（前缀 [ProviderQrLogin]，与旧 hook 相同）。 */
+    log?: LibraryAccountLogger;
+    /** 省略时确认即完成（phase 停在 confirmed）。 */
+    onConfirmed?: ProviderLoginConfirmedHandler;
+};
+
+/**
+ * start 的回执：sessionId 同步可得（会话已经进入 loading）；settled 在要码请求结算后 resolve
+ * （拿到二维码、失败或被取代），之后的轮询进度只在快照里。
+ */
+export type ProviderLoginStartTicket = {
+    sessionId: number;
+    settled: Promise<void>;
+};
+
+export interface ProviderLoginSession {
+    getSnapshot(): ProviderLoginSessionSnapshot;
+    subscribe(listener: () => void): () => void;
+    /**
+     * 停掉上一轮（keyed 取消它的会话），换新的会话 id 并开始要码。methodId 是 provider 声明的扫码登录方式；
+     * 不传由 provider 取默认值。
+     */

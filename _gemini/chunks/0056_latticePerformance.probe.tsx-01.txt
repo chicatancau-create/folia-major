@@ -1,0 +1,70 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { TitleFitCacheContext, TitleFitterContext } from '../../src/hooks/useSettledTitle';
+import { createTitleFitCache } from '../../src/utils/settledTitleCache';
+import { emptyCounters, makeFitter, type Strategy } from './lattice-performance/strategies';
+import { runWorkload, type Job, type Result, type Scenario } from './lattice-performance/run';
+import { Wall } from './lattice-performance/Wall';
+import type { ProbeDefinition } from './definition';
+import '../../src/components/wall/wall.css';
+import '../../src/components/app/lattice/Lattice.css';
+import './lattice-performance/probe.css';
+
+// dev/probes/latticePerformance.probe.tsx — sequential, repeatable comparisons on the production Lattice wall.
+const STRATEGIES: Strategy[] = ['original', 'current', 'dom'];
+const SCENARIOS: Scenario[] = ['scale', 'reflow', 'pan'];
+const labels = { original: '原版 CSS', current: '目标宽度预测', dom: '旧的 DOM 测量',
+    scale: '局部连续缩放', reflow: '宽度 reflow', pan: '大范围移动' };
+
+function Trial({ job, done, phase }: { job: Job; done: (result?: Result, error?: string) => void; phase: (value: string) => void }) {
+    const host = useRef<HTMLDivElement>(null);
+    const counters = useMemo(emptyCounters, []);
+    const fitter = useMemo(() => makeFitter(job.strategy, counters), [job.strategy, counters]);
+    // Per-trial, so a warm shared cache cannot make a later trial look free.
+    const cache = useMemo(() => createTitleFitCache(), []);
+    useEffect(() => {
+        const controller = new AbortController();
+        void document.fonts.ready.then(() => {
+            if (!controller.signal.aborted && host.current) {
+                return runWorkload(host.current, job, counters, controller.signal, phase);
+            }
+        }).then(result => { if (result) done(result); }).catch(error => {
+            if (error.name !== 'AbortError') done(undefined, String(error));
+        });
+        return () => controller.abort();
+    }, [job, counters, done, phase]);
+    return <TitleFitterContext.Provider value={fitter}><TitleFitCacheContext.Provider value={cache}>
+        <div className="lattice-perf-host" ref={host}><Wall count={job.count} /></div>
+    </TitleFitCacheContext.Provider></TitleFitterContext.Provider>;
+}
+
+function LatticePerformanceProbe() {
+    const [strategy, setStrategy] = useState<Strategy>('current');
+    const [scenario, setScenario] = useState<Scenario>('reflow');
+    const [count, setCount] = useState(300);
+    const [seconds, setSeconds] = useState(6);
+    const [repeats, setRepeats] = useState(1);
+    const [jobs, setJobs] = useState<Job[]>([]);
+    const [results, setResults] = useState<Result[]>([]);
+    const [phase, setPhase] = useState('idle');
+    const [error, setError] = useState('');
+    const done = useMemo(() => (result?: Result, failure?: string) => {
+        if (result) setResults(previous => [...previous, result]);
+        if (failure) { setError(failure); setJobs([]); }
+        else setJobs(previous => previous.slice(1));
+        setPhase('idle');
+    }, []);
+    const start = (all: boolean) => {
+        setError('');
+        const next: Job[] = [];
+        for (let repeat = 0; repeat < repeats; repeat++) {
+            for (const movement of all ? SCENARIOS : [scenario]) {
+                // Rotate strategy order across repeats to reduce systematic warm-cache/thermal ordering bias.
+                const variants = all ? STRATEGIES.map((_, index) => STRATEGIES[(index + repeat) % STRATEGIES.length]) : [strategy];
+                for (const variant of variants) next.push({ strategy: variant, scenario: movement, count, seconds, repeat: repeat + 1 });
+            }
+        }
+        setJobs(next);
+    };
+    const download = () => {
+        const url = URL.createObjectURL(new Blob([JSON.stringify(results, null, 2)], { type: 'application/json' }));
+        const link = document.createElement('a'); link.href = url; link.download = 'lattice-performance.json';

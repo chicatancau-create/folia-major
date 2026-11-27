@@ -1,0 +1,79 @@
+            // Read through a ref, at the moment the gesture is scheduled rather than when the plan
+            // was made: separation runs on its own clock and a window that lands inside that gap
+            // is still worth using.
+            getStems: (key, role) => getStemsByKey(key, role),
+        });
+    }
+    const session = sessionRef.current;
+
+    const bindDeck = useCallback((deck: AutomixDeckId, element: HTMLAudioElement | null) => {
+        // A deck swapping to a DIFFERENT element mid-session means React unmounted and remounted
+        // it. The replacement starts empty, so whatever was playing is gone and the fresh element
+        // sits at currentTime 0 with nothing left to press play on it. Should never happen.
+        const previous = elementsRef.current[deck];
+        if (previous && element && previous !== element) {
+            console.warn(`[Automix] deck ${deck} was remounted while it held a source`);
+        }
+        elementsRef.current[deck] = element;
+        if (deck === session.getActiveDeck()) {
+            audioRef.current = element;
+        }
+    }, [audioRef, session]);
+
+    const registerDeckA = useCallback((element: HTMLAudioElement | null) => bindDeck('A', element), [bindDeck]);
+    const registerDeckB = useCallback((element: HTMLAudioElement | null) => bindDeck('B', element), [bindDeck]);
+
+    const deckSrc = useCallback(
+        (deck: AutomixDeckId) => resolveDeckSrc({ deck, activeDeck, audioSrc, tailSrc, warmSrc }),
+        [activeDeck, audioSrc, tailSrc, warmSrc],
+    );
+
+    const isActiveDeck = useCallback(
+        (element: HTMLAudioElement | null) => Boolean(element) && element === audioRef.current,
+        [audioRef],
+    );
+
+    const getRecoveryTarget = useCallback((element: HTMLAudioElement): PlaybackRecoveryTarget | null => {
+        const deck = elementsRef.current.A === element ? 'A' : elementsRef.current.B === element ? 'B' : null;
+        if (!deck) return null;
+        const isActive = deck === session.getActiveDeck();
+        return {
+            deck,
+            role: isActive ? 'active' : session.getPhase() === 'idle' ? 'warm' : 'tail',
+            song: deckSongRef.current[deck],
+            source: element.currentSrc || element.getAttribute('src'),
+        };
+    }, [session]);
+
+    const replaceRecoverySource = useCallback((element: HTMLAudioElement, failedSource: string, nextSource: string) => {
+        const target = getRecoveryTarget(element);
+        if (!target || target.role === 'tail' || target.source !== failedSource) return false;
+        if (target.role === 'active') {
+            usePlaybackStore.getState().setAudioSrc(nextSource);
+            return true;
+        }
+        setWarmSrc(current => current === failedSource ? nextSource : current);
+        return true;
+    }, [getRecoveryTarget]);
+
+    const clearFailedWarmSource = useCallback((element: HTMLAudioElement, failedSource: string) => {
+        const target = getRecoveryTarget(element);
+        if (target?.role !== 'warm' || target.source !== failedSource) return;
+        deckSongRef.current[target.deck] = null;
+        setWarmSrc(current => current === failedSource ? null : current);
+    }, [getRecoveryTarget]);
+
+    /**
+     * The deck the picture's clock belongs to, or null when the picture is live.
+     *
+     * `transitionDisplay` holds the title, cover and lyrics on the outgoing track for the length
+     * of a blend, but a picture is only half of what the listener reads: the progress bar and the
+     * lyric read-head are clocks, and left on the active deck they run on a track whose title
+     * nobody can see yet. That is the lyric view jumping to the top of a song it is not showing.
+     *
+     * Stable on purpose - the caller reads it from an animation frame.
+     */
+    const getDisplayElement = useCallback(() => {
+        if (!displayHeldRef.current) return null;
+        const active = session.getActiveDeck();
+        return elementsRef.current[active === 'A' ? 'B' : 'A'];

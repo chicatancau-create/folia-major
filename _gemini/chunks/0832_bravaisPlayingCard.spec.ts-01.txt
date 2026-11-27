@@ -1,0 +1,70 @@
+import type { Page } from '@playwright/test';
+import { expect, test } from './fixtures';
+import type { ProbeCallKind } from '../../dev/probes/libraryBehavior/probeLog';
+import { buildServiceStubModule, LOCAL_MUSIC_SERVICE_ROUTE } from '../../dev/probes/homeBehavior/serviceStubModule';
+import '../../dev/probes/homeBehavior/probeApi';
+
+// test/component/bravaisPlayingCard.spec.ts
+// 实测反馈 fb3 的组件用例（homeBehavior 探针；播放、暂停 / 继续、进入播放视图都只记账，正在播放的那首由
+// __homeProbe.setNowPlaying 模拟应用的播放器）：
+// - bravais：正在播放的聚焦卡上播放键变成暂停 / 继续（交给宿主的播放开关，不再立即播放），多一个按设置去 Lattice /
+//   播放页的「进入」按钮（留在原处时去播放页）；从墙上播放之后 stage 重新挂载（离开首页再回来），那首歌的聚焦卡是展开的，
+//   用户自己收起之后不再保持。
+// - 网格：「留在原处」时正在播放的那首的卡片播放键变成暂停 / 继续，点了切换播放状态而不是重新播放；另外两个值下不变。
+// 探针左下角的 DEV 浮层可能盖住磁贴，点磁贴用 article 的 click（磁贴都在屏幕中部）。
+
+const stage = (page: Page) => page.locator('[data-library-stage="bravais"]');
+const settled = (page: Page) => expect(stage(page)).not.toHaveAttribute('data-bravais-settling', /.*/, { timeout: 10_000 });
+const calls = (page: Page, kind: ProbeCallKind) => (
+    page.evaluate(callKind => window.__homeProbe!.calls().filter(call => call.kind === callKind), kind)
+);
+const clearLog = (page: Page) => page.evaluate(() => window.__homeProbe!.clearLog());
+const stack = (page: Page) => page.evaluate(() => window.__homeProbe!.stack());
+const setNowPlaying = (page: Page, key: string | null, playing = true) => (
+    page.evaluate(([value, isPlaying]) => window.__homeProbe!.setNowPlaying(value as string | null, isPlaying as boolean), [key, playing] as const)
+);
+const setEntryView = (page: Page, view: 'player' | 'lattice' | 'stay') => page.evaluate(value => window.__homeProbe!.setEntryView(value), view);
+
+const mountHome = async (mount: (id: string) => Promise<unknown>, page: Page) => {
+    await page.route(LOCAL_MUSIC_SERVICE_ROUTE, route => route.fulfill({ contentType: 'text/javascript', body: buildServiceStubModule() }));
+    await mount('homeBehavior');
+    await expect.poll(() => page.evaluate(() => window.__homeProbe?.ready() ?? false), { timeout: 30_000 }).toBe(true);
+};
+
+const mountBravais = async (mount: (id: string) => Promise<unknown>, page: Page) => {
+    await mountHome(mount, page);
+    await page.evaluate(() => window.__homeProbe!.setSuite('bravais'));
+    await expect(stage(page)).toHaveAttribute('data-bravais-layer', 'home:playlist', { timeout: 15_000 });
+    await expect(page.locator('[data-library-card]').first()).toBeAttached();
+    await settled(page);
+};
+
+/** 一张此刻完整在视口中部、没被缝盖住的磁贴（slot key）。 */
+const middleTile = (page: Page, attribute: 'data-library-card' | 'data-library-entry') => page.evaluate(name => {
+    const seamRect = document.querySelector('[data-bravais-seam]')?.getBoundingClientRect();
+    const fits = (rect: DOMRect) => rect.left > 200 && rect.top > 120
+        && rect.right < window.innerWidth - 200 && rect.bottom < window.innerHeight - 200
+        && (!seamRect || seamRect.width < 1 || rect.right < seamRect.left - 4 || rect.left > seamRect.right + 4);
+    const tile = [...document.querySelectorAll<HTMLElement>(`.bravais-tile[${name}]`)]
+        .find(element => fits(element.getBoundingClientRect()));
+    return tile?.dataset.bravaisSlot ?? null;
+}, attribute);
+
+const tile = (page: Page, slotKey: string) => page.locator(`[data-bravais-slot="${slotKey}"]`);
+
+const openCard = async (page: Page) => {
+    const slot = await middleTile(page, 'data-library-card');
+    expect(slot).not.toBeNull();
+    await tile(page, slot!).locator('article').click();
+    await expect.poll(() => stack(page)).toHaveLength(1);
+    await expect(page.locator('.bravais-tile[data-library-card]')).toHaveCount(0, { timeout: 10_000 });
+    await settled(page);
+};
+
+/** 点开一首歌的聚焦卡，返回卡片、条目 key 与播放键。 */
+const expandSong = async (page: Page) => {
+    const slot = await middleTile(page, 'data-library-entry');
+    expect(slot).not.toBeNull();
+    await tile(page, slot!).locator('article').click();
+    const card = page.locator('[data-bravais-expanded]');
+    await expect(card).toHaveCount(1);

@@ -1,0 +1,90 @@
+    else if (a === 'sel-play' || a === 'sel-enqueue' || a === 'sel-playlist' || a === 'sel-remove' || a === 'sel-clear') selectionAction(a);
+    else if (a === 'search') openSearch();
+    else if (a === 'close-search') closeSearch();
+    else if (a === 'queue') openQueue();
+    else if (a === 'play-all' || a === 'shuffle') {
+        const tracks = layerItems(layer).filter(it => it.kind === 'track');
+        if (tracks.length) play(a === 'shuffle' ? tracks[Math.floor(Math.random() * tracks.length)] : tracks[0]);
+    }
+});
+async function openSearch() {
+    const layer = cur();
+    if (layer.kind !== 'home' || busy) return;
+    layer.searchOpen = true;
+    layer.seamTarget = SEAM_WIDE;
+    seamInput.value = '';
+    flipSeamContent(renderSeam);
+    await tweenSeam(layer.seamTarget, 340);
+    seamInput.focus();
+}
+async function closeSearch() {
+    if (cur().kind === 'search') { seamInput.value = ''; await back(); }
+    const layer = cur();
+    if (layer.kind !== 'home') return;
+    layer.searchOpen = false;
+    layer.seamTarget = SEAM_NARROW;
+    seamInput.blur();
+    flipSeamContent(renderSeam);
+    await tweenSeam(layer.seamTarget, 300);
+}
+
+/* ───────────── 指针拖拽（有限层带边界回弹） ───────────── */
+
+const stage = $('stage');
+let drag = null, vel = { x: 0, y: 0 }, inertia = false;
+stage.addEventListener('pointerdown', e => {
+    if (e.target.closest('#seam')) return;
+    tweens.delete('cam');
+    inertia = false;
+    const tileEl = e.target.closest('.tile');
+    const factEl = e.target.closest('[data-fact]');
+    drag = { lx: e.clientX, ly: e.clientY, sx: e.clientX, sy: e.clientY, t: performance.now(), moved: false, key: tileEl && tileEl.dataset.key, fact: factEl && factEl.dataset.fact };
+    vel = { x: 0, y: 0 };
+    stage.setPointerCapture(e.pointerId);
+});
+stage.addEventListener('pointermove', e => {
+    if (!drag) return;
+    const dx = e.clientX - drag.lx, dy = e.clientY - drag.ly, now = performance.now(), dt = Math.max(1, now - drag.t);
+    if (Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy) > 5) { drag.moved = true; stage.classList.add('dragging'); }
+    if (!drag.moved) return;
+    panBy(-dx / state.scale, -dy / state.scale);
+    vel = { x: .8 * (-dx / state.scale / dt) + .2 * vel.x, y: .8 * (-dy / state.scale / dt) + .2 * vel.y };
+    drag.lx = e.clientX; drag.ly = e.clientY; drag.t = now;
+});
+stage.addEventListener('pointerup', () => {
+    if (!drag) return;
+    stage.classList.remove('dragging');
+    if (!drag.moved) { const rec = drag.key && tiles.get(drag.key); if (rec) onTileClick(rec, drag.fact); else clearFocus(); }
+    else if (performance.now() - drag.t < 80) inertia = true;
+    else settleCamera();
+    drag = null;
+});
+stage.addEventListener('pointerover', e => {
+    if (drag && drag.moved) return;
+    const el = e.target.closest('.tile');
+    const rec = el && tiles.get(el.dataset.key);
+    const k = rec && rec.item ? rec.item.key : null;
+    const list = $('pnlList');
+    if (!list) return;
+    list.querySelectorAll('.row.hot').forEach(r => r.classList.remove('hot'));
+    if (!k) return;
+    const row = list.querySelector(`.row[data-key="${k}"]`);
+    if (row) { row.classList.add('hot'); row.scrollIntoView({ block: 'nearest' }); }
+});
+function panBy(dx, dy) {
+    if (couplingFor(cur()) === 'axis' && state.seamW > 1) dx = 0;
+    const r = cameraRange();
+    const step = (v, d, lo, hi) => { const n = v + d; return r && (n < lo || n > hi) ? v + d * .35 : n; };
+    state.cam.x = step(state.cam.x, dx, r && r.xlo, r && r.xhi);
+    state.cam.y = step(state.cam.y, dy, r && r.ylo, r && r.yhi);
+    dirty = true;
+}
+function settleCamera() {
+    const r = cameraRange();
+    if (!r) return;
+    const to = { x: clampToRange(state.cam.x, r.xlo, r.xhi), y: clampToRange(state.cam.y, r.ylo, r.yhi) };
+    if (Math.abs(to.x - state.cam.x) > .5 || Math.abs(to.y - state.cam.y) > .5) tweenCam(to, 420);
+}
+stage.addEventListener('wheel', e => {
+    if (e.target.closest('#seam')) return;
+    e.preventDefault();

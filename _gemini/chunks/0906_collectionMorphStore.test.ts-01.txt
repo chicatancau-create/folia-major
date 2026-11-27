@@ -1,0 +1,105 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+    reportMorphCapture,
+    useCollectionMorphStore,
+} from '@/library/suites/grid/transitions/collectionMorphStore';
+import type { CollectionMorphCapture } from '@/library/suites/grid/transitions/morphProbes';
+import {
+    COLLECTION_MORPH_OBSERVATION_WINDOW_MS,
+    COLLECTION_MORPH_PLAN_TTL_MS,
+    type CollectionMorphHeroMeasured,
+    type CollectionMorphPending,
+    type CollectionMorphRect,
+} from '@/library/suites/grid/transitions/morphGeometry';
+import { useCollectionNavigationStore } from '@/stores/useCollectionNavigationStore';
+import type { GridViewCollectionDescriptor } from '@/components/app/home/gridViewCollectionAdapters';
+
+// test/unit/collectionOpenMorph/collectionMorphStore.test.ts
+// 转场状态机：采集 → 观察窗口 → 计划 → 退出。这些分支以前完全没有测试，而它们的失败
+// 方式都是「界面看起来没反应」或者「下次打开时卡片莫名其妙是空的」，靠肉眼很难定位。
+
+const rect = (x: number, y: number, width = 200, height = 200): CollectionMorphRect => ({ x, y, width, height });
+
+const capture = (sourceKey: string | null = 'grid3d:2'): CollectionMorphCapture => ({
+    frame: rect(100, 100),
+    cover: rect(110, 110, 180, 180),
+    coverUrl: 'cover.jpg',
+    title: rect(110, 290, 180, 20),
+    titleText: 'Playlist',
+    sourceKey,
+});
+
+const hero = (round = false): CollectionMorphHeroMeasured => ({
+    frame: rect(600, 400),
+    cover: rect(610, 410, 280, 280),
+    coverUrl: 'song.jpg',
+    title: rect(620, 700, 200, 24),
+    titleText: 'Song',
+    key: 'a-1',
+    coverReady: true,
+    round,
+});
+
+const emptyState = {
+    pending: null,
+    plan: null,
+    hero: null,
+    lastHome: null,
+    lastSource: null,
+    lastSourceDepth: 0,
+    lastSourceNavigation: null,
+    exit: null,
+};
+
+/** 使用不同集合构造导航栈，允许测试通过真实 push 模拟后续导航。 */
+const openAtDepth = (depth: number) => {
+    useCollectionNavigationStore.setState({
+        snapshot: {
+            origin: 'home',
+            stack: Array.from({ length: depth }, (_, index) => ({
+                source: 'online', type: 'playlist', id: String(index), name: `Collection ${index}`,
+            } as GridViewCollectionDescriptor)),
+        },
+    });
+};
+
+describe('collection morph store', () => {
+    beforeEach(() => {
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+        useCollectionMorphStore.setState({ ...emptyState });
+        useCollectionNavigationStore.setState({ snapshot: null });
+    });
+
+    afterEach(() => {
+        useCollectionMorphStore.setState({ ...emptyState });
+        useCollectionNavigationStore.setState({ snapshot: null });
+        vi.useRealTimers();
+    });
+
+    describe('reportMorphCapture', () => {
+        it('records the navigation state as it was BEFORE the click', () => {
+            reportMorphCapture(capture());
+            expect(useCollectionMorphStore.getState().pending?.navAtGestureStart).toEqual({ wasOpen: false, depth: 0 });
+            expect(useCollectionMorphStore.getState().pending?.capturedAt).toBe(Date.now());
+        });
+
+        it('carries the current depth when a collection is already open', () => {
+            openAtDepth(2);
+            reportMorphCapture(capture('item:42'));
+            expect(useCollectionMorphStore.getState().pending?.navAtGestureStart).toEqual({ wasOpen: true, depth: 2 });
+        });
+
+        it('drops the capture after the observation window so a centering click never morphs', () => {
+            reportMorphCapture(capture());
+            expect(useCollectionMorphStore.getState().pending).not.toBeNull();
+
+            vi.advanceTimersByTime(COLLECTION_MORPH_OBSERVATION_WINDOW_MS - 1);
+            expect(useCollectionMorphStore.getState().pending).not.toBeNull();
+
+            vi.advanceTimersByTime(1);
+            expect(useCollectionMorphStore.getState().pending).toBeNull();
+        });
+
+        it('keeps a launched plan alive: ackPending cancels the discard window', () => {
+            reportMorphCapture(capture());

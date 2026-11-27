@@ -1,0 +1,104 @@
+import type { MotionValue } from 'framer-motion';
+import type { AudioBands, SonnetTuning, Theme } from '../../../types';
+import type { SonnetProgram } from './types';
+import { findSonnetParagraphIndexAtTime } from './sonnetProgram';
+import { buildSonnetScene, type SceneView } from './sonnetSceneBuilder';
+import { snapResolutionToTexturePool } from '../pixiTextureBudget';
+import {
+    destroySonnetContainerChildren,
+    destroySonnetDisplayTree,
+    unloadSonnetDisplayTree,
+} from './sonnetPixiResources';
+import {
+    buildSonnetCreditsPoster,
+    hasSonnetCreditsMetadata,
+    resolveSonnetCreditsFrame,
+} from './sonnetCredits';
+import { loadPixi } from '../loadPixi';
+import { PixiSceneCache } from '../pixiSceneCache';
+import { sonnetDebugState } from './sonnetDebug';
+import { readSonnetModulation, type SonnetShotFrameContext, updateSonnetShot } from './sonnetShotFrame';
+import { findSonnetActiveShotIndex, resolveSonnetSceneTransitionFrame } from './sonnetSceneFrame';
+import { drawSonnetFrameOverlay } from './sonnetFrameOverlay';
+import { SonnetOutroBlur } from './sonnetOutroBlur';
+import {
+    loadSonnetIconTextures,
+    releaseSonnetIconUrls,
+    type SonnetIconTextures,
+} from './sonnetIconTextures';
+
+// src/components/visualizer/sonnet/createSonnetPixiRuntime.ts
+// Owns Pixi lifecycle and mutates bounded scene views directly from absolute playback time.
+// shot 逐帧姿态、场景转场选择、画框、片尾模糊与主题图标纹理在相邻模块；这里只管生命周期、
+// 段落场景缓存、换歌溶解和每帧调度。
+type PixiModule = typeof import('pixi.js');
+
+export interface SonnetSongMetadata {
+    title?: string | null;
+    artist?: string | null;
+    album?: string | null;
+}
+
+/**
+ * Everything about the runtime that belongs to one track. Swapped in place rather than rebuilt -
+ * see `swapSong`.
+ */
+export interface SonnetSongContext {
+    /**
+     * Track identity. Only a change here is a real song change; the rest of this object also
+     * moves when the theme is edited or lyrics are hidden, and those must swap silently rather
+     * than play a dissolve.
+     */
+    seed: string | number | undefined;
+    program: SonnetProgram;
+    theme: Theme;
+}
+
+/** Length of the full dissolve: cover in, swap, cover out. */
+export const SONNET_SONG_SWAP_MS = 560;
+
+/**
+ * How far into the dissolve the incoming scene is built. Late enough that the cover is already
+ * most of the way opaque, early enough to leave headroom before the swap at the halfway point.
+ */
+const SONNET_SWAP_STAGE_PROGRESS = 0.35;
+
+export interface SonnetRuntimeOptions {
+    host: HTMLDivElement;
+    /** Track identity of `program`; see SonnetSongContext.seed. */
+    songSeed?: string | number;
+    program: SonnetProgram;
+    theme: Theme;
+    tuning: SonnetTuning;
+    currentTime: MotionValue<number>;
+    audioPower?: MotionValue<number>;
+    audioBands?: AudioBands;
+    lyricsFontScale: number;
+    staticMode: boolean;
+    transparentBackground: boolean;
+    paused: boolean;
+    songTitle?: string | null;
+    songArtist?: string | null;
+    songAlbum?: string | null;
+    signal?: AbortSignal;
+    /** Mod-driven per-frame multipliers (e.g. `{ cameraScale: 1.4 }`). Defaults to 1 = no change. */
+    modulation?: Record<string, number>;
+}
+
+export class SonnetPixiRuntime {
+    private readonly sceneCache = new PixiSceneCache<SceneView>({
+        count: () => this.options.program.paragraphs.length,
+        build: index => {
+            const scene = this.buildScene(this.liveSong, this.iconTextures, index);
+            this.sceneContainer.addChild(scene.container);
+            return scene;
+        },
+        destroy: scene => this.destroyScene(scene),
+    });
+    private readonly iconTextures = new Map<string, import('pixi.js').Texture>();
+    private readonly iconUrls = new Set<string>();
+    private activeParagraphIndex = -1;
+    private destroyed = false;
+    /**
+     * An in-flight song handover. Driven by the wall clock, unlike every other transition here:
+     * those derive their progress from absolute playback time so a seek stays stable, but that

@@ -1,0 +1,77 @@
+                mediaSessionPauseRef.current();
+            } else {
+                void mediaSessionPlayRef.current();
+            }
+        };
+
+        return window.electron.onRemoteControlCommand(runCommand);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [activePlaybackContext, audioRef, canLikeCurrentSong, currentTime, duration, isNowPlayingControlDisabledRef, mediaSessionNextRef, mediaSessionPauseRef, mediaSessionPlayRef, mediaSessionPrevRef, onRemoteCycleLoopMode, onRemoteExportCommand, onRemotePlayerChromeVisibilityModeCycle, onRemoteTransitionSeek, setShowTransparentWindowBorder, syncStageLyricsClock, taskbarHasTrackRef, taskbarPlayerStateRef, onLike]);
+
+    useEffect(() => {
+        if (!window.electron?.onStagePlayerControlRequest) {
+            return;
+        }
+
+        const complete = (requestId: string, ok: boolean, error?: unknown) => {
+            void window.electron?.completeStagePlayerControlRequest?.({
+                requestId,
+                ok,
+                error: ok ? null : error instanceof Error ? error.message : String(error),
+            });
+        };
+
+        return window.electron.onStagePlayerControlRequest((request) => {
+            try {
+                if (isNowPlayingControlDisabledRef.current || !taskbarHasTrackRef.current) {
+                    throw new Error('Player controls are disabled in the current context.');
+                }
+
+                if (request.action === 'prev') {
+                    mediaSessionPrevRef.current();
+                    complete(request.requestId, true);
+                    return;
+                }
+
+                if (request.action === 'next') {
+                    void Promise.resolve(mediaSessionNextRef.current()).then(() => complete(request.requestId, true)).catch(error => complete(request.requestId, false, error));
+                    return;
+                }
+
+                if (request.action === 'pause') {
+                    mediaSessionPauseRef.current();
+                    complete(request.requestId, true);
+                    return;
+                }
+
+                if (request.action === 'resume') {
+                    void mediaSessionPlayRef.current().then(() => complete(request.requestId, true)).catch(error => complete(request.requestId, false, error));
+                    return;
+                }
+
+                if (request.action === 'seek') {
+                    const nextTime = Math.max(0, (request.positionMs ?? 0) / 1000);
+                    // Same order as the remote's own seek above: mid-blend `audioRef` names the
+                    // INCOMING deck, silent and holding a different track, so moving it moves
+                    // nothing the listener can hear. The transition-aware path cancels the blend
+                    // back onto the track on screen and seeks that instead.
+                    if (onRemoteTransitionSeek?.(nextTime)) {
+                        // Handled: that path seeks the deck it kept.
+                    } else if (audioRef.current) {
+                        audioRef.current.currentTime = nextTime;
+                    } else if (activePlaybackContext === 'stage') {
+                        syncStageLyricsClock?.(nextTime, duration, taskbarPlayerStateRef.current);
+                    }
+                    currentTime.set(nextTime);
+                    void publishStagePlayerPlaybackUpdate()
+                        .then(() => complete(request.requestId, true))
+                        .catch(error => complete(request.requestId, false, error));
+                    return;
+                }
+
+                throw new Error(`Unsupported Stage player control action: ${request.action}`);
+            } catch (error) {
+                complete(request.requestId, false, error);
+            }
+        });
+        // eslint-disable-next-line react-hooks/exhaustive-deps

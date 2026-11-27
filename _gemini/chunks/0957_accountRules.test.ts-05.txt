@@ -1,0 +1,68 @@
+    });
+
+    // 后端没拉起来时同样给诊断：报告里有拉起的每一步和错误原文。
+    it('offers diagnostics for any failure, including a backend that never started', () => {
+        for (const failure of ['start-error', 'check-error', 'expired-after-scan', 'account-refresh-failed', 'connection-reset', 'device-limit'] as const) {
+            expect(canShowLoginDiagnostics({ failure }), failure).toBe(true);
+        }
+        expect(canShowLoginDiagnostics({ failure: null })).toBe(false);
+    });
+
+    it('shows the login dialog except while methods resolve and after the scan is confirmed', () => {
+        expect(isLoginDialogVisible(null)).toBe(false);
+        expect(isLoginDialogVisible({ phase: 'resolving-methods' })).toBe(false);
+        expect(isLoginDialogVisible({ phase: 'confirmed' })).toBe(false);
+        for (const phase of ['choosing-method', 'loading', 'waiting', 'scanned', 'expired', 'error'] as const) {
+            expect(isLoginDialogVisible({ phase }), phase).toBe(true);
+        }
+    });
+});
+
+describe('login backend state', () => {
+    it('reports a failure only for netease with a supported backend in error', () => {
+        expect(resolveLoginBackendState('netease', health({ status: 'error', error: 'xeapi key missing' })))
+            .toEqual({ failed: true, detail: 'xeapi key missing', restarting: false, canRestart: true });
+    });
+
+    it('ignores other providers, the web build and a backend that is not in error', () => {
+        const healthy = { failed: false, detail: null, restarting: false, canRestart: false };
+        expect(resolveLoginBackendState('kugou', health({ status: 'error', error: 'x' }))).toEqual(healthy);
+        expect(resolveLoginBackendState('netease', health({ supported: false, status: 'error', error: 'x' }))).toEqual(healthy);
+        expect(resolveLoginBackendState('netease', health({ status: 'starting' }))).toEqual(healthy);
+        expect(resolveLoginBackendState('netease', health({ status: null }))).toEqual(healthy);
+    });
+
+    it('cannot restart while a restart is in flight', () => {
+        expect(resolveLoginBackendState('netease', health({ status: 'error', error: null, restarting: true })))
+            .toEqual({ failed: true, detail: null, restarting: true, canRestart: false });
+    });
+
+    it('resumes the QR request only once the backend runs again', () => {
+        expect(shouldResumeLoginAfterBackendRestart(health({ status: 'running' }))).toBe(true);
+        expect(shouldResumeLoginAfterBackendRestart(health({ status: 'error' }))).toBe(false);
+        expect(shouldResumeLoginAfterBackendRestart(health({ status: 'starting' }))).toBe(false);
+        expect(shouldResumeLoginAfterBackendRestart(health({ status: null }))).toBe(false);
+    });
+});
+
+describe('login error descriptions', () => {
+    it('keeps name and message, the same for every provider', () => {
+        expect(describeLoginError(new TypeError('Failed to fetch'))).toEqual({ name: 'TypeError', message: 'Failed to fetch' });
+        expect(describeLoginError('plain failure')).toEqual({ name: 'Error', message: 'plain failure' });
+    });
+
+    it('adds the provider error category, HTTP status, cooldown and the raw backend response', () => {
+        const body = { code: 429, message: 'QR login is temporarily backed off', failureStage: 'qr-key', failureReason: 'local-backoff' };
+        const error = new OnlineProviderError('network', 'QQMusicApi login_qr_key failed: HTTP 429', 'qq', body, 429, 30_000);
+        expect(describeLoginError(error)).toEqual({
+            name: 'OnlineProviderError',
+            message: 'QQMusicApi login_qr_key failed: HTTP 429',
+            code: 'network',
+            httpStatus: 429,
+            retryAfterMs: 30_000,
+            cause: body,
+        });
+    });
+
+    it('adds the Node error code, the structured QR reason and a nested cause', () => {
+        const error = Object.assign(new Error('NetEase QR key request failed: code 502: read ECONNRESET', { cause: new Error('socket closed') }), {

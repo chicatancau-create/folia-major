@@ -1,0 +1,131 @@
+            index.set(song.id, canonicalSongId);
+        }
+    });
+
+    return index;
+};
+
+export const resolveCanonicalLocalSongId = (songId: string, songs: LocalSong[]): string => {
+    const song = songs.find(candidate => candidate.id === songId);
+    if (!song) {
+        return songId;
+    }
+
+    const duplicateKey = getDuplicateImportSongKey(song);
+    if (!duplicateKey) {
+        return songId;
+    }
+
+    return buildDuplicateImportCanonicalSongIds(songs).get(duplicateKey) || songId;
+};
+
+const repairPlaylistSongIds = (
+    songIds: string[],
+    validSongById: Map<string, LocalSong>,
+    duplicateCanonicalSongIds: Map<string, string>
+): { songIds: string[]; changed: boolean; } => {
+    const seen = new Set<string>();
+    const repairedSongIds: string[] = [];
+    let changed = false;
+
+    songIds.forEach(songId => {
+        const song = validSongById.get(songId);
+        if (!song) {
+            changed = true;
+            return;
+        }
+
+        const duplicateKey = getDuplicateImportSongKey(song);
+        const canonicalSongId = duplicateKey ? duplicateCanonicalSongIds.get(duplicateKey) || songId : songId;
+        if (canonicalSongId !== songId) {
+            changed = true;
+        }
+
+        if (seen.has(canonicalSongId)) {
+            changed = true;
+            return;
+        }
+
+        seen.add(canonicalSongId);
+        repairedSongIds.push(canonicalSongId);
+    });
+
+    return { songIds: repairedSongIds, changed };
+};
+
+const normalizeSongIdRef = (value: LegacyPlaylistSongRef): string | null => {
+    if (typeof value === 'string') {
+        return value;
+    }
+
+    if (value && typeof value === 'object' && typeof value.id === 'string') {
+        return value.id;
+    }
+
+    return null;
+};
+
+// Reads legacy playlist payloads and converts them into the current song-id-only shape.
+const resolvePlaylistSongIds = (playlist: LegacyLocalPlaylist): string[] => {
+    const candidateCollections: LegacyPlaylistSongRef[][] = [];
+
+    if (Array.isArray(playlist.songIds)) {
+        candidateCollections.push(playlist.songIds as LegacyPlaylistSongRef[]);
+    }
+
+    if (Array.isArray(playlist.trackIds)) {
+        candidateCollections.push(playlist.trackIds);
+    }
+
+    if (Array.isArray(playlist.songs)) {
+        candidateCollections.push(playlist.songs);
+    }
+
+    if (Array.isArray(playlist.tracks)) {
+        candidateCollections.push(playlist.tracks);
+    }
+
+    for (const collection of candidateCollections) {
+        const normalized = dedupeSongIds(
+            collection
+                .map(normalizeSongIdRef)
+                .filter((songId): songId is string => Boolean(songId))
+        );
+
+        if (normalized.length > 0) {
+            return normalized;
+        }
+    }
+
+    return [];
+};
+
+const normalizePlaylist = (playlist: LegacyLocalPlaylist): LocalPlaylist => ({
+    id: typeof playlist.id === 'string' && playlist.id ? playlist.id : createPlaylistId(),
+    name: typeof playlist.name === 'string' && playlist.name
+        ? playlist.name
+        : (playlist.isFavorite ? FAVORITE_PLAYLIST_NAME : UNNAMED_PLAYLIST_NAME),
+    songIds: resolvePlaylistSongIds(playlist),
+    createdAt: typeof playlist.createdAt === 'number' ? playlist.createdAt : Date.now(),
+    updatedAt: typeof playlist.updatedAt === 'number' ? playlist.updatedAt : Date.now(),
+    isFavorite: Boolean(playlist.isFavorite),
+});
+
+const playlistNeedsNormalization = (playlist: LegacyLocalPlaylist): boolean => {
+    if (!Array.isArray(playlist.songIds)) {
+        return true;
+    }
+
+    if (Array.isArray(playlist.songs) || Array.isArray(playlist.tracks) || Array.isArray(playlist.trackIds)) {
+        return true;
+    }
+
+    const normalizedSongIds = resolvePlaylistSongIds(playlist);
+    if (normalizedSongIds.length !== playlist.songIds.length) {
+        return true;
+    }
+
+    if (normalizedSongIds.some((songId, index) => songId !== playlist.songIds?.[index])) {
+        return true;
+    }
+

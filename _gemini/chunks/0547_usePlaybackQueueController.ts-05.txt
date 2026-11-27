@@ -1,0 +1,112 @@
+        return !isSongUnavailable(queuedSong) && omni.canPlaySong(queuedSong);
+    }, []);
+
+    // Keeps unavailable provider entries in the queue so they can be retried after configuration changes.
+    const getPlayableOnlineQueue = useCallback((queue: SongResult[]) => {
+        return [...queue];
+    }, []);
+
+    const getNextPlayableQueueSong = useCallback((queue: SongResult[], song: SongResult) => {
+        const currentSongKey = getPlaybackSongKey(song);
+        const currentIndex = queue.findIndex(queuedSong => getPlaybackSongKey(queuedSong) === currentSongKey);
+        if (currentIndex === -1) {
+            return null;
+        }
+
+        for (let index = currentIndex + 1; index < queue.length; index += 1) {
+            const candidate = queue[index];
+            if (isQueueSongPlayable(candidate)) {
+                return candidate;
+            }
+        }
+
+        if (loopMode === 'all' && queue.length > 1) {
+            for (let index = 0; index < currentIndex; index += 1) {
+                const candidate = queue[index];
+                if (isQueueSongPlayable(candidate)) {
+                    return candidate;
+                }
+            }
+        }
+
+        return null;
+    }, [isQueueSongPlayable, loopMode]);
+
+    const buildQueueWithReplacementSong = useCallback((
+        queue: SongResult[],
+        originalSong: SongResult,
+        replacementSong: SongResult
+    ) => {
+        const normalizedQueue = queue.length > 0 ? queue : [originalSong];
+        const replacedQueue = normalizedQueue.flatMap((queuedSong) => {
+            if (isLocalPlaybackSong(queuedSong) || isNavidromePlaybackSong(queuedSong)) {
+                return [queuedSong];
+            }
+
+            if (getPlaybackSongKey(queuedSong) === getPlaybackSongKey(originalSong)) {
+                return [replacementSong];
+            }
+
+            if (isSongUnavailable(queuedSong)) {
+                return [];
+            }
+
+            return [queuedSong];
+        });
+
+        if (replacedQueue.length === 0) {
+            return [replacementSong];
+        }
+
+        if (!replacedQueue.some(queuedSong => (
+            getPlaybackSongKey(queuedSong) === getPlaybackSongKey(replacementSong)
+        ))) {
+            replacedQueue.push(replacementSong);
+        }
+
+        return replacedQueue;
+    }, []);
+
+    const showTimedSkipPrompt = useCallback((
+        messageKey: SkipPromptMessageKey,
+        onSkip: () => void,
+        onCancel?: () => void
+    ) => {
+        clearPendingUnavailableSkip();
+
+        let remainingSeconds = Math.ceil(UNAVAILABLE_SKIP_CONFIRM_TIMEOUT_MS / 1000);
+        const skip = () => {
+            clearPendingUnavailableSkip();
+            setStatusMsg(null);
+            onSkip();
+        };
+        const cancel = () => {
+            clearPendingUnavailableSkip();
+            setStatusMsg(null);
+            onCancel?.();
+        };
+        const buildMessage = (seconds: number): StatusMessage => ({
+            type: 'error',
+            text: t(messageKey, { seconds }),
+            persistent: true,
+            actionLabel: t('status.skipUnavailableAction'),
+            cancelLabel: t('status.cancel'),
+            onAction: skip,
+            onCancel: cancel,
+        });
+
+        let lastBuilt = buildMessage(remainingSeconds);
+        setStatusMsg(lastBuilt);
+        pendingUnavailableSkipTimerRef.current = window.setTimeout(skip, UNAVAILABLE_SKIP_CONFIRM_TIMEOUT_MS);
+        pendingUnavailableSkipIntervalRef.current = window.setInterval(() => {
+            remainingSeconds -= 1;
+            if (remainingSeconds <= 0) {
+                if (pendingUnavailableSkipIntervalRef.current !== null) {
+                    window.clearInterval(pendingUnavailableSkipIntervalRef.current);
+                    pendingUnavailableSkipIntervalRef.current = null;
+                }
+                return;
+            }
+
+            // 只更新本次倒计时自己发出的那条消息；期间出现的其他常驻消息不覆盖。
+            setStatusMsg(current => {

@@ -1,0 +1,64 @@
+            store(name, parts[name].left, parts[name].right);
+        }
+        // `other` by SUBTRACTION rather than as a fourth model output, which is what the listening
+        // harness did for eleven rounds and is not a shortcut. htdemucs is trained to reconstruct but
+        // does not guarantee it: measured on a real track its four rows sum back to the mix only within
+        // -31 dB. Deriving the fourth makes the sum exact, so a window with every stem at unity matches
+        // the master - which matters because that is exactly the deck's state at the moment it splices
+        // over from the element.
+        //
+        // Subtracted in float, before quantising, so the only error left at that splice is the -96 dBFS
+        // storage floor rather than four stems' worth of rounding.
+        const otherL = new Float32Array(windowLength);
+        const otherR = new Float32Array(windowLength);
+        for (let i = 0; i < windowLength; i += 1) {
+            otherL[i] = left[i] - parts.drums.left[i] - parts.bass.left[i] - parts.vocals.left[i];
+            otherR[i] = right[i] - parts.drums.right[i] - parts.bass.right[i] - parts.vocals.right[i];
+        }
+        store('other', otherL, otherR);
+
+        // Measured here rather than at plan time, off the floats already in hand. Reading it later
+        // would mean building the playback copy of a window that may never be played, to answer a
+        // question worth one number - and the answer cannot change once separated, so the natural place
+        // is the one moment it is free.
+        //
+        // `left`/`right` are the mix rather than a sum of the four rows, which matters for the same
+        // reason `other` is subtracted above: the rows do not reconstruct exactly, and the reference
+        // this threshold is taken against should be what was actually playing.
+        const vocalEnd = request.role !== 'tail' ? null : lastVocalMoment(
+            envelopeOf([parts.vocals.left, parts.vocals.right], STEM_SAMPLE_RATE),
+            envelopeOf([left, right], STEM_SAMPLE_RATE),
+        );
+
+        remember(key, {
+            from: start / STEM_SAMPLE_RATE,
+            duration: windowLength / STEM_SAMPLE_RATE,
+            role: request.role,
+            vocalEnd,
+            length: windowLength,
+            pcm,
+            gain,
+        });
+        // The two costs, printed separately and on purpose.
+        //
+        // This is the only number that says whether the feature is viable on a machine that is not the
+        // one it was written on. The window is STEM_WINDOW_SEC of audio, so anything near or above that
+        // here means separation is not keeping ahead of playback and the listener mostly hears the
+        // crossfade - and nobody can tune the thread count for hardware they cannot measure. A log that
+        // carries it turns any user's paste into a measurement.
+        const modelSec = (performance.now() - modelStarted) / 1000;
+        const totalSec = (performance.now() - started) / 1000;
+        // In MEDIA time, not window time, because that is the clock every other automix log and
+        // the planner's own floor are written in - a window-relative number here would have to be
+        // added to a figure from a different line before it meant anything.
+        const sung = request.role !== 'tail' ? ''
+            : vocalEnd === null
+                ? ', no singing anywhere in it'
+                : `, still singing at ${(start / STEM_SAMPLE_RATE + vocalEnd).toFixed(2)}s`;
+        console.log(`[Automix] separated the ${request.role} of "${request.song.name}"`
+            + ` (${(windowLength / STEM_SAMPLE_RATE).toFixed(1)}s from ${(start / STEM_SAMPLE_RATE).toFixed(1)}s)`
+            + ` - ${modelSec.toFixed(1)}s in the model, ${totalSec.toFixed(1)}s with the decode${sung}`);
+    } catch (error) {
+        console.warn('[Automix] separation failed', error);
+    } finally {
+        inFlight.delete(key);

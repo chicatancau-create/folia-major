@@ -1,0 +1,98 @@
+import React, { useMemo, useState, useEffect, useRef, useCallback } from 'react';
+import { motion, useSpring, useTransform } from 'framer-motion';
+import { Star, type LucideIcon } from 'lucide-react';
+import { DEFAULT_PENDOLO_TUNING } from '../../../types';
+import { colorWithAlpha } from '../colorMix';
+import { useLucideIcons } from '../../../hooks/useLucideIcons';
+import { resolveLucideIcon } from '../../../services/lucideIconResolver';
+import { type VisualizerSharedProps } from '../definition';
+import VisualizerShell from '../VisualizerShell';
+import PendoloClockworkCanvas from './PendoloClockworkCanvas';
+import { resolveThemeFontStack, resolveThemeFontWeight, resolveThemeTranslationFontStack } from '../../../utils/fontStacks';
+import { resolveSubtitleContentMode } from '../../../utils/lyrics/alternateText';
+import { calculatePendoloWheelLayout } from './pendoloGeometry';
+import PendoloActiveLyricSweep from './PendoloActiveLyricSweep';
+import { buildPendoloTextLayout } from './pendoloTextLayout';
+import { buildPendoloSubtitleFontSpec, resolvePendoloSubtitleTracks, sumPendoloSubtitleTrackHeights } from './pendoloSubtitleTracks';
+import { resolvePendoloChorusPresentation, resolvePendoloMotionProfile } from './pendoloMotionProfile';
+import { resolvePendoloFallbackAnchorIndex } from './pendoloTimeline';
+import PendoloRotatingLine from './PendoloRotatingLine';
+
+const PENDOLO_SCROLL_IDLE_RESET_MS = 2500;
+const PENDOLO_SCROLL_STEP_PX = 90;
+const PENDOLO_TOUCH_STEP_PX = 60;
+const PENDOLO_SCROLL_EVENT_OPTIONS = { passive: false } as const;
+
+const READY_GRACE_MS = 3000;
+const INSTRUMENTAL_COMMIT_SECONDS = 2;
+const INSTRUMENTAL_SECONDS_PER_FRAME = 5;
+
+const getScrollDirection = (delta: number) => {
+    if (Math.abs(delta) < 1) return 0;
+    return delta > 0 ? 1 : -1;
+};
+
+const clampScrollSteps = (steps: number) => {
+    if (Math.abs(steps) > 5) return steps > 0 ? 5 : -5;
+    return steps;
+};
+
+// src/components/visualizer/pendolo/VisualizerPendolo.tsx
+
+/**
+ * VisualizerPendolo: Escapement wheel & pendulum clockwork lyric visualizer.
+ * Renders lyrics arranged in an adjustable circular arc on the left side of the screen.
+ * Advance of song lines triggers a springy mechanical escapement ratchet step and subtle balance wheel motion.
+ */
+const VisualizerPendolo: React.FC<VisualizerSharedProps> = (props) => {
+    const {
+        currentTime,
+        currentLineIndex,
+        lines,
+        theme,
+        audioBands,
+        audioPower,
+        showText = true,
+        showSubtitleTranslation = true,
+        subtitleContentMode = 'translation',
+        pendoloTuning = DEFAULT_PENDOLO_TUNING,
+        onLyricLineSeek,
+        lyricsFontScale = 1,
+        subtitleTheme,
+        subtitleOverlayOpacity,
+        subtitleOverlayBackground,
+        subtitleFontScale,
+        isPlayerChromeHidden = false,
+        hideTranslationSubtitle = false,
+    } = props;
+
+    const [viewportSize, setViewportSize] = useState({
+        width: typeof window !== 'undefined' ? window.innerWidth : 1920,
+        height: typeof window !== 'undefined' ? window.innerHeight : 1080,
+    });
+    const visualizerRef = useRef<HTMLDivElement | null>(null);
+
+    useEffect(() => {
+        const element = visualizerRef.current;
+        if (!element) return;
+
+        const updateViewportSize = () => {
+            const width = Math.round(element.clientWidth);
+            const height = Math.round(element.clientHeight);
+            if (width === 0 || height === 0) return;
+            setViewportSize(previous => (
+                previous.width === width && previous.height === height
+                    ? previous
+                    : { width, height }
+            ));
+        };
+
+        updateViewportSize();
+        const observer = new ResizeObserver(updateViewportSize);
+        observer.observe(element);
+        return () => {
+            observer.disconnect();
+        };
+    }, []);
+
+    const lastValidLineIndexRef = React.useRef<number>(0);

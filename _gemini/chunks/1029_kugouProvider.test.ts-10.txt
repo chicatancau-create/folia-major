@@ -1,0 +1,87 @@
+                .mockResolvedValueOnce({ data: { play_url: 'https://example.test/lossless.flac' } });
+            const song = normalizeKugouSong({ FileHash: 'hash', SongName: 'Song' });
+
+            const source = await kugouProvider.playback!.getAudioSource(song, 'hires');
+
+            expect(requestMock.mock.calls.map(call => call[1].quality)).toEqual(['high', 'flac']);
+            expect(source).toMatchObject({ url: 'https://example.test/lossless.flac', quality: 'lossless' });
+            expect(legacyPlayInfoMock).not.toHaveBeenCalled();
+        });
+
+        it('never tries legacy for cloud songs and still summarizes the failure', async () => {
+            requestMock.mockRejectedValue(authError());
+            const song = {
+                ...normalizeKugouSong({ FileHash: 'hash', SongName: 'Song' }),
+                sourceRef: {
+                    kind: 'online' as const,
+                    providerId: 'kugou' as const,
+                    mediaId: 'HASH',
+                    variant: 'cloud' as const,
+                    providerData: { hash: 'HASH', fileId: 'cloud-file' },
+                },
+            };
+
+            await expect(kugouProvider.playback!.getAudioSource(song, 'high')).rejects.toMatchObject({
+                code: 'auth-required',
+                details: { attempts: [expect.objectContaining({ stage: 'user_cloud_url', variant: 'cloud' })] },
+            });
+            expect(legacyPlayInfoMock).not.toHaveBeenCalled();
+        });
+    });
+
+    it('hydrates canonical album and artist ids through hash-verified KRM metadata once', async () => {
+        requestMock.mockResolvedValue({
+            data: [{
+                base: { album_audio_id: 32155307, album_id: 10729818 },
+                audio_info: { hash: 'AB12CD' },
+                album_info: { album_id: 10729818, album_name: 'Canonical Album' },
+                authors: [{ base: { author_id: 6539, author_name: 'Canonical Artist' } }],
+            }],
+        });
+        const song = normalizeKugouSong({
+            FileHash: 'ab12cd',
+            SongName: 'Song',
+            SingerName: 'Canonical Artist',
+            MixSongID: 32155307,
+            ID: 999999,
+        });
+
+        const [first, second] = await Promise.all([
+            resolveKugouSongCatalogRefs(song),
+            resolveKugouSongCatalogRefs(song),
+        ]);
+
+        expect(requestMock).toHaveBeenCalledTimes(1);
+        expect(requestMock).toHaveBeenCalledWith('krm_audio', {
+            album_audio_id: '32155307',
+            fields: 'album_info,authors.base,base,audio_info',
+        });
+        expect(first.album.catalogRef).toEqual({ providerId: 'kugou', kind: 'album', id: 10729818 });
+        expect(first.album.name).toBe('Canonical Album');
+        expect(first.album.name).toBe('Canonical Album');
+        expect(first.artists[0].catalogRef).toEqual({ providerId: 'kugou', kind: 'artist', id: 6539 });
+        expect(second.album.catalogRef).toEqual(first.album.catalogRef);
+    });
+
+    it('does not let an unverified song album id short-circuit panel catalog navigation', async () => {
+        requestMock.mockResolvedValue({
+            data: [{
+                audio_info: { hash: 'AB12CD' },
+                album_info: { album_id: 10729818, album_name: 'Canonical Album' },
+                authors: [{ base: { author_id: 6539, author_name: 'Canonical Artist' } }],
+            }],
+        });
+        const song = normalizeKugouSong({
+            FileHash: 'ab12cd',
+            SongName: 'Displayed Song Title',
+            AlbumID: 999999,
+            AlbumName: 'Displayed Song Title',
+            album_audio_id: 99887766,
+        });
+
+        const ref = await resolveSongCatalogRef(song, 'album', song.album);
+
+        expect(song.album.catalogRef).toEqual({ providerId: 'kugou', kind: 'album', id: 999999 });
+        expect(requestMock).toHaveBeenCalledWith('krm_audio', {
+            album_audio_id: '99887766',
+            fields: 'album_info,authors.base,base,audio_info',

@@ -1,0 +1,51 @@
+            startSlotKey = memory ? memory.startSlotKey : nearestToSeam();
+            origin = pointOrigin(seamPoint());
+            focusKey = memory?.focusSlotKey ?? null;
+            focusFromSession = !focusKey;
+        } else {
+            const memory = pending ? null : readBravaisLayout(layer.sessionKey);
+            // 整墙入场回到这一层上次离开时的位置（相机与缝的锚点一起，起点磁贴才在屏内）。
+            if (kind === 'enter' && memory?.center) {
+                center = memory.center;
+                if (memory.anchorX !== null) frameRef.current.anchorX = memory.anchorX;
+            }
+            startSlotKey = pending?.slotKey ?? memory?.startSlotKey ?? nearestToSeam();
+            const start = slotFromKey(startSlotKey);
+            origin = pointOrigin(start ? { x: start.centerX, y: start.centerY } : seamPoint());
+            if (hadKeyboardFocus) focusKey = startSlotKey;
+            // 不是从一张磁贴打开的（从别处、换 suite 时正开着）：焦点落在会话记着的那一项上。
+            focusFromSession = !pending && !hadKeyboardFocus;
+        }
+        // 缝保持张开：可见就沿用它的块边界，新开口放不下时相机最小让位（完全收起时不为看不见的缝平移相机）。
+        if (width > 0) {
+            const preferAnchor = leaving || controlsNow.isAnchorOnScreen();
+            const plan = controlsNow.planOpening(center, width, preferAnchor);
+            frameRef.current.anchorX = plan.anchorX;
+            center = plan.center;
+        }
+        controlsNow.setAnchor(frameRef.current.anchorX);
+        // 整墙入场：相机直接就位（被点的不在墙上，没有可以跟着走的东西），波次从就位后的视口左上角量。
+        if (kind === 'enter') controlsNow.moveTo(center, true);
+        const draft = { ...createBravaisDisplay(layer, startSlotKey, undefined, wallLook), finite: resolveFinite(layer, null) };
+        const isHomeTabSwitch = kind === 'replace' && layer.surface === 'home' && previous.layer.surface === 'home';
+        // 整墙波次：换首页页签（出场 → 入场）与回到来源（出场；首页层在遮盖之下落回）。降低动效时换成普通翻牌（磁贴淡入淡出）。
+        const waves = (isHomeTabSwitch || kind === 'exit') && !controlsNow.reducedTransitions;
+        const entrance = kind === 'enter' ? planEntrance() : null;
+        const flips = entrance ? null : waves ? planWaveFor(previous, draft) : planFlipFor(previous, draft, origin);
+        waveUntilRef.current = waves && flips ? performance.now() + flips.durationMs : 0;
+        commit({ ...draft, flips: flips?.steps ?? draft.flips, flipToken: flipTokenRef.current, entrance }, depth, kind);
+        markSettling(entrance ? entrance.until - entrance.startedAt : flips?.durationMs);
+        if (kind !== 'enter') controlsNow.tweenTo(center);
+        controlsNow.restoreFocus(focusFromSession ? focusSessionEntry(draft) ?? focusKey : focusKey);
+    }, [commit, controls.navigation, controls.view, controls.wallLook, focusSessionEntry, holdRelease, layer, markSettling, planEntrance, planFlipFor, planWaveFor, remember, resolveFinite]);
+
+    // stage 卸载（离开首页约 350ms 后）：记下当前层，回来时按它恢复；还在按住的移除第一段丢掉。
+    useEffect(() => () => {
+        if (holdRef.current) clearTimeout(holdRef.current.timer);
+        if (settleTimerRef.current) clearTimeout(settleTimerRef.current);
+        holdRef.current = null;
+        if (displayRef.current) remember(displayRef.current);
+    }, [remember]);
+
+    return { display, displayRef, isSettling };
+};

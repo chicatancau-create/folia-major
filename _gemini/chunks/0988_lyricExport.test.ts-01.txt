@@ -1,0 +1,82 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { strFromU8, unzipSync } from 'fflate';
+import type { LyricData } from '@/types';
+
+// test/unit/lyricExport/lyricExport.test.ts
+// Covers the batch lyric export: cache grouping, name resolution order, and archive layout.
+
+const cacheEntriesMock = vi.hoisted(() => vi.fn());
+const saveToCacheMock = vi.hoisted(() => vi.fn());
+const songDetailMock = vi.hoisted(() => vi.fn());
+
+// The collector reads through the repository so read errors surface; the name index goes through
+// the forgiving db.ts wrapper. Both are served from the same fake cache.
+vi.mock('@/services/db', () => ({
+    getCacheEntriesByKey: cacheEntriesMock,
+    saveToCache: saveToCacheMock,
+}));
+
+vi.mock('@/services/repositories/cacheRepository', () => ({
+    readCacheEntriesByKey: cacheEntriesMock,
+}));
+
+vi.mock('@/services/onlineMusic/omni', () => ({
+    omni: { getSongDetail: songDetailMock },
+}));
+
+const { collectOnlineLyrics, parseOnlineLyricCacheKey } = await import('@/services/lyricExport/collectOnlineLyrics');
+const { resolveExportMetadata } = await import('@/services/lyricExport/resolveExportMetadata');
+const { buildLyricExportArchive, createUniqueNameAllocator } = await import('@/services/lyricExport/buildLyricExportArchive');
+const { buildLyricArchiveFolder, buildLyricFileBaseName } = await import('@/services/lyricExport/lyricExportFiles');
+
+const lyrics = (text: string, extra: Partial<LyricData> = {}): LyricData => ({
+    isWordByWord: true,
+    lines: [{ startTime: 1, endTime: 2, fullText: text, words: [{ text, startTime: 1, endTime: 2 }] }],
+    ...extra,
+});
+
+type Entry = { key: string; data: unknown; timestamp: number };
+const entry = (key: string, data: unknown): Entry => ({ key, data, timestamp: 0 });
+
+/** Serves the fake cache through the same key predicate the real scan uses. */
+const serveCache = (entries: Entry[]) => {
+    cacheEntriesMock.mockImplementation(async (predicate: (key: string) => boolean) => (
+        entries.filter(item => predicate(item.key))
+    ));
+};
+
+beforeEach(() => {
+    cacheEntriesMock.mockReset();
+    saveToCacheMock.mockReset();
+    songDetailMock.mockReset();
+});
+
+describe('parseOnlineLyricCacheKey', () => {
+    it('maps provider-prefixed and legacy NetEase keys onto one song key', () => {
+        expect(parseOnlineLyricCacheKey('online:qq:abc')).toEqual({ songKey: 'online:qq:abc', providerId: 'qq', mediaId: 'abc' });
+        expect(parseOnlineLyricCacheKey('123')?.songKey).toBe('online:netease:123');
+        expect(parseOnlineLyricCacheKey('cloud_123')?.songKey).toBe('online:netease:123');
+        expect(parseOnlineLyricCacheKey('something_else')).toBeNull();
+    });
+});
+
+describe('collectOnlineLyrics', () => {
+    it('exports what playback would show and reports what it skips', async () => {
+        serveCache([
+            entry('lyric_online:netease:1', lyrics('provider')),
+            entry('lyric_online:netease:1_state', { lyricsSource: 'imported', importedLyrics: lyrics('imported'), hasOnlineOverride: false }),
+            entry('lyric_online:netease:1_meta', { title: 'Song One', artist: 'Artist' }),
+            entry('lyric_online:netease:2', lyrics('instrumental?')),
+            entry('lyric_online:netease:2_state', { lyricsSource: 'online', hasOnlineOverride: true, onlineOverrideLyrics: null }),
+            entry('lyric_online:qq:3', lyrics('plain')),
+            entry('lyric_online:qq:9_meta', { title: 'Orphan' }),
+        ]);
+
+        const result = await collectOnlineLyrics();
+
+        expect(result.entries.map(item => [item.songKey, item.source, item.lyrics.lines[0].fullText])).toEqual([
+            ['online:netease:1', 'imported', 'imported'],
+            ['online:qq:3', 'online', 'plain'],
+        ]);
+        expect(result.entries[0].song).toMatchObject({ title: 'Song One', artist: 'Artist' });
+        expect(result.entries[0].offsetKey).toBe('1');

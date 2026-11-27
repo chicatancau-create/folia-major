@@ -1,0 +1,90 @@
+import React, { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import {
+    clearCoverSizeSamples,
+    getCoverSizeSamples,
+    installCoverSizeAudit,
+    resolveCoverSizeSamples,
+    subscribeToCoverSizeSamples,
+    MAX_TRACKED_URLS,
+    type CoverSizeSample,
+} from '../../services/debug/coverSizeSamples';
+
+// src/components/shared/CoverSizeAuditPanel.tsx
+// Requested cover size against delivered cover size, on whatever the session actually loaded.
+//
+// The point of the table is the verdict column. Everything downstream of `getSizedCoverUrl` assumes
+// a provider honours the size written into the URL; if one ignores it, the pictures still look
+// correct and the only trace is the bandwidth and decode cost the sizing was supposed to remove.
+// Netease is the one to watch, since `?param=NyN` is a query parameter a CDN is free to drop.
+
+const REFRESH_MS = 1500;
+
+type ProviderGroup = {
+    key: string;
+    provider: string;
+    requested: number | null;
+    count: number;
+    measured: number;
+    /** Split of what came back. A range alone cannot tell a stray small asset from a useless step. */
+    exact: number;
+    capped: number;
+    ignored: number;
+    smallestEdge: number;
+    largestEdge: number;
+    medianDurationMs: number;
+    decodedBytes: number;
+    /** The URLs that came back bigger than asked. A count alone cannot be chased down. */
+    ignoredSamples: CoverSizeSample[];
+};
+
+/** Enough to see whether the offenders share a shape, without turning the panel into a log. */
+const MAX_IGNORED_SHOWN = 6;
+
+const median = (values: number[]): number => {
+    if (values.length === 0) return 0;
+    const sorted = [...values].sort((left, right) => left - right);
+    const middle = Math.floor(sorted.length / 2);
+    return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+};
+
+const groupSamples = (samples: readonly CoverSizeSample[]): ProviderGroup[] => {
+    const groups = new Map<string, { rows: CoverSizeSample[]; provider: string; requested: number | null }>();
+    for (const sample of samples) {
+        const key = `${sample.provider}:${sample.requested ?? 'none'}`;
+        const group = groups.get(key)
+            ?? { rows: [], provider: sample.provider, requested: sample.requested };
+        group.rows.push(sample);
+        groups.set(key, group);
+    }
+
+    return [...groups.entries()]
+        .map(([key, group]) => {
+            const resolved = group.rows.filter(row => row.delivered !== null);
+            const edges = resolved.map(row => Math.max(row.delivered!.width, row.delivered!.height))
+                .sort((left, right) => left - right);
+            const asked = group.requested;
+            return {
+                key,
+                provider: group.provider,
+                requested: asked,
+                count: group.rows.length,
+                measured: resolved.length,
+                exact: asked === null ? 0 : edges.filter(edge => edge === asked).length,
+                capped: asked === null ? edges.length : edges.filter(edge => edge < asked).length,
+                ignored: asked === null ? 0 : edges.filter(edge => edge > asked).length,
+                smallestEdge: edges[0] ?? 0,
+                largestEdge: edges[edges.length - 1] ?? 0,
+                medianDurationMs: median(group.rows.map(row => row.durationMs)),
+                decodedBytes: resolved.reduce((sum, row) => sum + row.delivered!.width * row.delivered!.height * 4, 0),
+                ignoredSamples: asked === null
+                    ? []
+                    : resolved.filter(row => Math.max(row.delivered!.width, row.delivered!.height) > asked),
+            };
+        })
+        .sort((left, right) => left.provider.localeCompare(right.provider) || (left.requested ?? 0) - (right.requested ?? 0));
+};
+
+/**
+ * What came back, counted rather than ranged.
+ *
+ * A range on its own is close to useless here: "capped 360-512" reads the same whether nearly every

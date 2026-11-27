@@ -1,0 +1,79 @@
+        expect(reasonFor(signed, { keys: [{ ...TEST_KEYS[0], revoked: true }] })).toBe('revoked-key');
+        expect(reasonFor(signed, { revokedDigests: [VECTOR_DIGEST] })).toBe('revoked-mod');
+        const otherKey = crypto.generateKeyPairSync('ed25519').publicKey.export({ format: 'jwk' });
+        expect(reasonFor(signed, { keys: [{ ...TEST_KEYS[0], publicKey: otherKey }] })).toBe('bad-signature');
+
+        // A digest the key never signed: the record is rejected before the tree is even hashed.
+        const forged = writeVectorTree();
+        writeSignature(forged, VECTOR_FIELDS);
+        const record = JSON.parse(fs.readFileSync(path.join(forged, SIGNATURE_FILE), 'utf8'));
+        fs.writeFileSync(path.join(forged, SIGNATURE_FILE), JSON.stringify({ ...record, digest: `sha256:${'0'.repeat(64)}` }));
+        expect(reasonFor(forged)).toBe('bad-signature');
+
+        const malformed = writeVectorTree();
+        fs.writeFileSync(path.join(malformed, SIGNATURE_FILE), 'not json');
+        expect(reasonFor(malformed)).toBe('malformed');
+        fs.writeFileSync(path.join(malformed, SIGNATURE_FILE), JSON.stringify({ ...record, signedAt: 'x\nkeyId=evil' }));
+        expect(reasonFor(malformed)).toBe('malformed');
+    });
+
+    it('verifies a mod signed with the official key built into the host', () => {
+        expect(TRUSTED_SIGNING_KEYS.length).toBeGreaterThan(0);
+        TRUSTED_SIGNING_KEYS.forEach((key: { publicKey: Record<string, unknown> }) => expect(key.publicKey.d).toBeUndefined());
+        expect(verifyModSignature(OFFICIAL_FIXTURE, { id: 'signature-fixture', version: '1.0.0' })).toMatchObject({
+            status: 'verified',
+            keyId: 'folium-2026-1',
+        });
+    });
+});
+
+describe('loader integration', () => {
+    let root = '';
+
+    beforeEach(() => {
+        root = tempDir('folium-loader-');
+        persisted.clear();
+        dialogDetails = [];
+    });
+
+    const writeMod = (source: string) => {
+        const target = path.join(root, 'app', 'mods', path.basename(source));
+        fs.cpSync(source, target, { recursive: true });
+        return target;
+    };
+
+    const launch = () => {
+        const system = createModSystem({
+            app: {
+                getPath: () => path.join(root, 'userData'),
+                getAppPath: () => path.join(root, 'app'),
+                getVersion: () => '0.8.0',
+                isPackaged: false,
+            },
+            BrowserWindow: { getAllWindows: () => [] },
+            getMainWindow: () => null,
+            getLocaleKey: () => 'en',
+            isFeatureEnabled: () => true,
+        });
+        system.loadAll();
+        return system;
+    };
+
+    it('lists the signature state and shows it in the enable confirmation', async () => {
+        writeMod(OFFICIAL_FIXTURE);
+        const tampered = writeMod(signedVectorTree());
+        fs.renameSync(tampered, path.join(root, 'app', 'mods', 'vector'));
+        const unsigned = path.join(root, 'app', 'mods', 'plain');
+        fs.mkdirSync(unsigned);
+        fs.writeFileSync(path.join(unsigned, 'mod.json'), JSON.stringify({ folium: 1, id: 'plain', name: 'Plain', version: '1.0.0', client: 'client.mjs' }));
+        fs.writeFileSync(path.join(unsigned, 'client.mjs'), 'export default function activate() {}\n');
+
+        const system = launch();
+        const byId = Object.fromEntries(system.listMods().map((mod: { id: string }) => [mod.id, mod]));
+        expect(byId['signature-fixture'].signature).toEqual({
+            status: 'verified', reason: null, keyId: 'folium-2026-1', keyLabel: 'Folium official', signedAt: expect.any(String),
+        });
+        // Signed with the test key, which the host does not trust.
+        expect(byId.vector.signature).toMatchObject({ status: 'invalid', reason: 'unknown-key' });
+        expect(byId.plain.signature).toEqual({ status: 'unsigned', reason: null, keyId: null, keyLabel: null, signedAt: null });
+

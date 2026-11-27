@@ -1,0 +1,83 @@
+        const perLine = DIORAMA_STEP_DISTANCE / DIORAMA_PARTICLE_CORRIDOR_RADIUS;
+        expect(sorted[0]).toBeCloseTo(0, 4);
+        expect(sorted[sorted.length - 1] - sorted[0]).toBeCloseTo(perLine * 2, 2);
+    });
+
+    it('tessellates each span identically regardless of how many are mounted', () => {
+        const one = buildDioramaCorridorGeometryData([straightSpan(0)], 240);
+        const three = buildDioramaCorridorGeometryData([straightSpan(0), straightSpan(8), straightSpan(16)], 240);
+
+        // Same fix as the clouds: ring count per span is count-independent, so a sliding window never
+        // re-tessellates the tunnel (the source of the corridor "rolling" on line advance).
+        expect(one.pointsPerUnit).toBe(three.pointsPerUnit);
+    });
+
+    it('is deterministic and drops disabled (outgoing) spans', () => {
+        const a = buildDioramaCorridorGeometryData([straightSpan(0)], 240);
+        const b = buildDioramaCorridorGeometryData([straightSpan(0)], 240);
+        const disabled = buildDioramaCorridorGeometryData([{ ...straightSpan(0), enabled: false }], 240);
+
+        expect(Array.from(a.positions)).toEqual(Array.from(b.positions));
+        expect(disabled.pointCount).toBe(0);
+    });
+
+    it('builds a line-local span carrying its absolute path coordinate', () => {
+        const frame: DioramaFrame = {
+            position: { x: 1, y: 2, z: 3 },
+            forward: { x: 0, y: 0, z: -1 },
+            right: { x: 1, y: 0, z: 0 },
+            up: { x: 0, y: 1, z: 0 },
+        };
+        const span = buildDioramaParticleCorridorSpan(frame, null, 7, true);
+
+        expect(span.start).toEqual({ x: 1, y: 2, z: 3 });
+        expect(span.end).toEqual({ x: 1, y: 2, z: -5 });
+        expect(span.pathStart).toBe(7);
+        expect(span.enabled).toBe(true);
+    });
+});
+
+const signal = (transient: number, sustained: number): DioramaBandSignal => (
+    { transient, sustained, onset: false }
+);
+
+describe('Diorama corridor whole-body pulse', () => {
+    // uPulse reaches the shader as `displaced *= aScale.x * uPulse`: a uniform scale of every point's
+    // offset from its anchor. On the cylinder that IS the radius, so uPulse - 1 is the whole wall moving.
+    const CORRIDOR_RADIUS = 7.4;
+    const swingOf = (gain: number, isCorridor: boolean) => {
+        const state = { value: 1, velocity: 0 };
+        let min = Infinity;
+        let max = -Infinity;
+        for (let f = 0; f < 60 * 8; f += 1) {
+            const t = f / 60;
+            const sinceKick = t % 0.5;   // four-on-the-floor
+            const response = resolveDioramaParticleAudioResponse(
+                signal(0.7, Math.exp(-sinceKick * 9)),
+                signal(0.5, Math.exp(-sinceKick * 7) * 0.8),
+            );
+            const pulse = stepDioramaParticleElasticResponse(
+                state, resolveDioramaPulseTarget(response.clusterPulse, gain, isCorridor), 1 / 60,
+            );
+            if (t > 1) { min = Math.min(min, pulse); max = Math.max(max, pulse); }
+        }
+        return max - min;
+    };
+
+    it('keeps the tunnel wall effectively still, so the beat is the ripples and not the wall', () => {
+        // Before this share existed, the corridor pumped its whole radius by 9.2% per kick at a response
+        // of 1.0 and 13.8% (1.02 world units) at 1.5 - the whole tunnel contracting around the camera.
+        for (const gain of [1, 1.5]) {
+            expect(swingOf(gain, true) * CORRIDOR_RADIUS).toBeLessThan(0.2); // world units of radius
+        }
+    });
+
+    it('leaves the clouds their whole-body breath', () => {
+        // The clouds are a cluster, not a wall around the lens: breathing on the beat is the point there,
+        // and the share must not have quietly flattened them too.
+        expect(swingOf(1, false)).toBeGreaterThan(swingOf(1, true) * 4);
+    });
+});
+
+describe('Diorama audio shaping', () => {
+    it('makes loud bands materially stronger while retaining hard response caps', () => {

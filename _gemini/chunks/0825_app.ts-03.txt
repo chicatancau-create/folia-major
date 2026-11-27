@@ -1,0 +1,112 @@
+            color: var(--text-muted);
+            line-height: 1.6;
+        }
+        .footer-note code {
+            background: rgba(255, 255, 255, 0.1);
+            padding: 0.15rem 0.35rem;
+            border-radius: 4px;
+            font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+            color: #e2e8f0;
+        }
+        .footer-note ul {
+            margin: 0.5rem 0 0 0;
+            padding-left: 1.25rem;
+        }
+        .footer-note li {
+            margin-bottom: 0.25rem;
+        }
+        @media (max-width: 768px) {
+            .stats-grid { grid-template-columns: 1fr; gap: 3rem; }
+        }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <h1 class="title">Folia Sync Server</h1>
+        <div class="version-pill">v1.0.0</div>
+    </div>
+    
+    <div class="content">
+        <div class="stats-grid">
+            <div class="stat-item">
+                <div class="stat-value">${Number(themesRow?.themeCount ?? 0)}</div>
+                <div class="stat-label">已同步主题数</div>
+            </div>
+            <div class="stat-item">
+                <div class="stat-value text-base">${themesRow?.themesUpdatedAt ? new Date(themesRow.themesUpdatedAt).toLocaleString('zh-CN') : '暂无数据'}</div>
+                <div class="stat-label">主题最近更新</div>
+            </div>
+            <div class="stat-item">
+                <div class="stat-value text-base">${settingsRow?.updated_at ? new Date(settingsRow.updated_at).toLocaleString('zh-CN') : '暂无数据'}</div>
+                <div class="stat-label">设置最近更新</div>
+            </div>
+        </div>
+
+        <div class="footer-note">
+            如果你遗忘了 <code>SYNC_TOKEN</code> 密钥：
+            <ul>
+                <li><strong>Cloudflare 部署</strong>：运行 <code>wrangler secret put SYNC_TOKEN</code> 重置覆盖。</li>
+                <li><strong>自托管 (Node.js)</strong>：请检查服务器的 <code>.env</code> 文件配置。</li>
+            </ul>
+        </div>
+    </div>
+</body>
+</html>`;
+
+  return c.html(html);
+});
+
+// API Routes
+app.get('/health', (c) => c.json({ ok: true, schemaVersion: SCHEMA_VERSION, backend: 'hono-sync' }));
+
+const api = new Hono<{ Bindings: Env }>();
+
+// Protect all API routes with Bearer Auth
+api.use('*', async (c, next) => {
+  const auth = bearerAuth({ token: c.env.SYNC_TOKEN });
+  return auth(c as any, next);
+});
+
+api.get('/state', async (c) => {
+  const settingsRow = await c.env.FOLIA_SYNC_DB
+    .prepare('SELECT updated_at FROM settings WHERE key = ?')
+    .bind('visual')
+    .first<{ updated_at: string }>();
+  const themesRow = await c.env.FOLIA_SYNC_DB
+    .prepare('SELECT MAX(updated_at) AS themesUpdatedAt, SUM(count) AS themeCount FROM theme_buckets')
+    .first<{ themesUpdatedAt: string | null; themeCount: number }>();
+  return c.json({
+    schemaVersion: SCHEMA_VERSION,
+    settingsUpdatedAt: settingsRow?.updated_at ?? null,
+    themesUpdatedAt: themesRow?.themesUpdatedAt ?? null,
+    themeCount: Number(themesRow?.themeCount ?? 0),
+  });
+});
+
+api.get('/settings', async (c) => {
+  const row = await c.env.FOLIA_SYNC_DB
+    .prepare('SELECT value_json FROM settings WHERE key = ?')
+    .bind('visual')
+    .first<{ value_json: string }>();
+  return c.json(row ? JSON.parse(row.value_json) : null);
+});
+
+api.get('/themes/manifest', async (c) => c.json(await getThemeManifest(c.env.FOLIA_SYNC_DB)));
+
+api.put('/settings', async (c) => {
+  const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+  if (!body || body.schemaVersion !== SCHEMA_VERSION || typeof body.updatedAt !== 'string' || !isRecord(body.data)) {
+    return c.json({ ok: false, error: 'invalid_settings' }, 400);
+  }
+  await c.env.FOLIA_SYNC_DB
+    .prepare(`
+      INSERT INTO settings (key, value_json, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET
+        value_json = excluded.value_json,
+        updated_at = excluded.updated_at
+      WHERE excluded.updated_at >= settings.updated_at
+    `)
+    .bind('visual', JSON.stringify(body), body.updatedAt)
+    .run();
+  

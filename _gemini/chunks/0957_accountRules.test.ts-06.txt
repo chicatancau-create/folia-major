@@ -1,0 +1,70 @@
+            code: 'ECONNRESET',
+            qrLoginReason: 'connection-reset',
+            transient: true,
+        });
+        expect(describeLoginError(error)).toEqual({
+            name: 'Error',
+            message: 'NetEase QR key request failed: code 502: read ECONNRESET',
+            code: 'ECONNRESET',
+            reason: 'connection-reset',
+            transient: true,
+            cause: 'Error: socket closed',
+        });
+    });
+});
+
+describe('cancel on the phone and backend cooldown', () => {
+    const base = { providerId: 'qq', methods: [] as QrLoginMethod[], selectedMethodId: null, backend: OK_BACKEND };
+
+    it('holds the retry while the backend cooldown runs', () => {
+        expect(isLoginRetryCoolingDown({ retryCooldownSeconds: 30 })).toBe(true);
+        expect(isLoginRetryCoolingDown({ retryCooldownSeconds: null })).toBe(false);
+        expect(canRetryLogin({ ...base, phase: 'error', retryCooldownSeconds: 30 })).toBe(false);
+        expect(canRetryLogin({ ...base, phase: 'error', retryCooldownSeconds: null })).toBe(true);
+    });
+
+    it('offers no diagnostics for a login the user canceled on the phone', () => {
+        expect(canShowLoginDiagnostics({ failure: 'canceled-on-device' })).toBe(false);
+        expect(canShowLoginDiagnostics({ failure: 'check-error' })).toBe(true);
+        expect(canShowLoginDiagnostics({ failure: 'connection-reset' })).toBe(true);
+    });
+
+    it('says why the login stopped and how long the retry waits', () => {
+        const status = (extra: object) => resolveLoginSessionCopy({ ...base, phase: 'error', ...extra }).status;
+        expect(status({ failure: 'canceled-on-device', retryCooldownSeconds: 30 }))
+            .toEqual({ key: 'home.qrCanceledOnDeviceCooldown', values: { seconds: 30 } });
+        expect(status({ failure: 'canceled-on-device', retryCooldownSeconds: null })).toEqual({ key: 'home.qrCanceledOnDevice' });
+        expect(status({ failure: 'start-error', retryCooldownSeconds: 25 }))
+            .toEqual({ key: 'home.qrRetryCooldown', values: { seconds: 25 } });
+        expect(status({ failure: 'check-error', retryCooldownSeconds: null })).toEqual({ key: 'home.loginError' });
+        expect(status({ failure: 'connection-reset', retryCooldownSeconds: null })).toEqual({ key: 'home.qrConnectionReset' });
+        expect(status({ failure: 'device-limit', retryCooldownSeconds: null })).toEqual({ key: 'home.qrDeviceLimit' });
+        expect(status({ failure: 'device-limit', retryCooldownSeconds: 20 }))
+            .toEqual({ key: 'home.qrRetryCooldown', values: { seconds: 20 } });
+        for (const key of ['qrCanceledOnDevice', 'qrCanceledOnDeviceCooldown', 'qrRetryCooldown', 'qrConnectionReset', 'qrDeviceLimit']) {
+            expect((en as unknown as { home: Record<string, unknown> }).home[key]).toBeTruthy();
+        }
+    });
+
+    it('reads a positive cooldown off an error and ignores anything else', () => {
+        expect(retryAfterMsOf(Object.assign(new Error('x'), { retryAfterMs: 25_000 }))).toBe(25_000);
+        expect(retryAfterMsOf(Object.assign(new Error('x'), { retryAfterMs: 0 }))).toBeNull();
+        expect(retryAfterMsOf(Object.assign(new Error('x'), { retryAfterMs: '25000' }))).toBeNull();
+        expect(retryAfterMsOf(new Error('x'))).toBeNull();
+        expect(retryAfterMsOf(null)).toBeNull();
+    });
+});
+
+describe('where a login diagnostics report goes', () => {
+    const doneWith = (kind: string) => ({
+        status: 'done' as const,
+        result: {} as never,
+        verdict: { kind, detail: null, proxy: null } as never,
+    });
+    const official = { build: 'official' as const, web: false };
+
+    it('sends official desktop failures to GitHub', () => {
+        expect(resolveLoginReportRoute(official, { failure: 'check-error', selfCheck: null })).toBe('github');
+        expect(resolveLoginReportRoute(official, { failure: 'start-error', selfCheck: null })).toBe('github');
+    });
+

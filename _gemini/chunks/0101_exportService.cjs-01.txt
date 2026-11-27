@@ -1,0 +1,83 @@
+// electron/modSystem/exportService.cjs
+// Off-screen transparent-window renderer that drives the in-app visualizer on a
+// synthetic clock and pipes per-frame captures into ffmpeg to produce a MOV
+// with an alpha channel (ProRes 4444). The window is shown but parked off-screen
+// so the compositor/rAF run at full speed while staying invisible to the user.
+// Designed for stability first: every spawned process and window is torn down
+// deterministically on success, failure, or cancellation.
+
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { spawn } = require('child_process');
+
+const EXPORT_LIMITS = {
+    minWidth: 320,
+    maxWidth: 3840,
+    minHeight: 180,
+    maxHeight: 2160,
+    minFps: 10,
+    maxFps: 60,
+    maxDurationSec: 15 * 60, // Guard against accidental full-album renders eating disk.
+};
+
+const sanitizeFileName = (value) => String(value ?? 'folia-export')
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80) || 'folia-export';
+
+const isElectronDevRuntime = () => process.env.ELECTRON_DEV === 'true' || process.env.NODE_ENV === 'development';
+
+/*
+ * createExportService({
+ *   app, BrowserWindow,
+ *   resolveFfmpeg()      -> cached resolver from ffmpeg.cjs,
+ *   getModClients()      -> client entry descriptors of loaded mods for the export page,
+ * })
+ */
+const createExportService = ({ app, BrowserWindow, resolveFfmpeg, getModClients }) => {
+    let activeSession = null;
+
+    const getExportDirectory = () => path.join(app.getPath('videos'), 'Folia Exports');
+
+    /*
+     * Builds the render spec from two sources that never mix:
+     *   - `spec`: the mod's output choices, the frozen Folium surface
+     *     { codec, width, height, fps, startSec, endSec, background };
+     *   - `hostState`: what the host is showing right now (lyrics, mode,
+     *     tuning, theme, Folium parameter values), pushed by the renderer.
+     * Mods never hand host-internal structures back in. All numbers are
+     * clamped before any process is spawned; invalid specs reject with a code
+     * the renderer can map to a localized message.
+     */
+    const normalizeSpec = (rawSpec, hostState) => {
+        const errors = [];
+        const spec = rawSpec && typeof rawSpec === 'object' ? rawSpec : {};
+        const state = hostState && typeof hostState === 'object' ? hostState : {};
+        const clampNumber = (value, min, max, fallback) => {
+            const num = Number(value);
+            return Number.isFinite(num) ? Math.min(max, Math.max(min, num)) : fallback;
+        };
+        const width = Math.round(clampNumber(spec.width, EXPORT_LIMITS.minWidth, EXPORT_LIMITS.maxWidth, 1920));
+        const height = Math.round(clampNumber(spec.height, EXPORT_LIMITS.minHeight, EXPORT_LIMITS.maxHeight, 1080));
+        const fps = Math.round(clampNumber(spec.fps, EXPORT_LIMITS.minFps, EXPORT_LIMITS.maxFps, 30));
+
+        const lyricData = state.lyricData && typeof state.lyricData === 'object' ? state.lyricData : null;
+        const lines = Array.isArray(lyricData && lyricData.lines) ? lyricData.lines.filter(
+            (line) => line && Number.isFinite(line.startTime) && Number.isFinite(line.endTime) && line.endTime >= line.startTime
+        ) : [];
+
+        if (lines.length === 0) {
+            errors.push('export-no-lyrics');
+        }
+
+        const lyricEndSec = lines.length > 0 ? Math.max(...lines.map((line) => line.endTime)) : 0;
+        const startSec = Math.max(0, Number.isFinite(Number(spec.startSec)) ? Number(spec.startSec) : 0);
+        // Default end is the lyrics end plus a 2s buffer, floored at start + 1 so
+        // a clip always has non-zero length; an explicit end later than start wins.
+        const fallbackEndSec = Math.max(startSec + 1, lyricEndSec + 2);
+        const requestedEndSec = (Number.isFinite(Number(spec.endSec)) && Number(spec.endSec) > startSec)
+            ? Number(spec.endSec)
+            : fallbackEndSec;

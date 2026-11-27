@@ -1,0 +1,74 @@
+        context: context as unknown as AudioContext,
+        analyser: analyser as unknown as AnalyserNode,
+        connectDecks: () => true,
+        equalizerNodesRef: { current: [] },
+        settings,
+    });
+    return { graph, edges, analyser, context };
+};
+
+describe('buildPlaybackGraph', () => {
+    it('puts the volume fader between the vinyl noise and the speakers', () => {
+        const { graph, edges, context } = buildWith('lofi');
+        // The looping noise buffer the vinyl branch starts - the one thing in the chain that makes
+        // sound with no music playing at all.
+        const noiseSource = edges.map(([a]) => a).find(n => n.kind === 'bufferSource');
+        expect(noiseSource, 'lo-fi should have started the vinyl noise source').toBeDefined();
+
+        const routes = routesToDestination(edges, noiseSource!);
+        expect(routes.length).toBeGreaterThan(0);
+        routes.forEach(route => {
+            expect(route, 'crackle that bypasses the fader cannot be turned down').toContain(
+                graph.gainNode as unknown as FakeNode,
+            );
+        });
+        expect(context.destination).toBeDefined();
+    });
+
+    it('puts the volume fader after the bit crush, so the fader cannot change the bit depth', () => {
+        const { graph, edges } = buildWith('lofi');
+        const crush = edges.map(([a]) => a).find(n => n.kind === 'waveshaper');
+        expect(crush).toBeDefined();
+        routesToDestination(edges, crush!).forEach(route => {
+            expect(route.indexOf(graph.gainNode as unknown as FakeNode)).toBeGreaterThan(route.indexOf(crush!));
+        });
+    });
+
+    it('leaves the analyser downstream of the fader, so the visualiser draws what is heard', () => {
+        const { graph, edges, analyser } = buildWith('flat');
+        const routes = routesToDestination(edges, graph.gainNode as unknown as FakeNode);
+        expect(routes.length).toBeGreaterThan(0);
+        routes.forEach(route => expect(route).toContain(analyser as unknown as FakeNode));
+    });
+
+    it('puts the transport fade node between the volume fader and the analyser, as its own node', () => {
+        const { graph, edges, analyser } = buildWith('flat');
+        const volume = graph.gainNode as unknown as FakeNode;
+        const fade = graph.fadeNode as unknown as FakeNode;
+
+        // Its own node: the volume node is rewritten on every volume change and track start.
+        expect(fade).not.toBe(volume);
+        routesToDestination(edges, volume).forEach(route => {
+            expect(route.indexOf(fade)).toBe(route.indexOf(volume) + 1);
+            expect(route.indexOf(analyser as unknown as FakeNode)).toBe(route.indexOf(fade) + 1);
+        });
+        // Nothing reaches the speakers around it.
+        const effectOutputs = edges.filter(([, to]) => to === volume).map(([from]) => from);
+        expect(effectOutputs.length).toBeGreaterThan(0);
+        edges.filter(([from]) => from === volume).forEach(([, to]) => expect(to).toBe(fade));
+    });
+
+    it('reports a deck that failed to connect instead of throwing', () => {
+        const { context } = createFakeContext();
+        const analyser = context.createAnalyser();
+        const graph = buildPlaybackGraph({
+            context: context as unknown as AudioContext,
+            analyser: analyser as unknown as AnalyserNode,
+            connectDecks: () => false,
+            equalizerNodesRef: { current: [] },
+            settings: resolveAudioEqualizerSettings({ enabled: false }),
+        });
+        expect(graph.decksConnected).toBe(false);
+        expect(graph.gainNode).toBeDefined();
+    });
+});

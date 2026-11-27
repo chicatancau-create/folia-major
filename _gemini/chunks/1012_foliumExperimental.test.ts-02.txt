@@ -1,0 +1,75 @@
+        const audio = await provider!.playback!.getAudioSource(song, 'high');
+        expect(audio).toMatchObject({ url: 'https://cdn.example/s1.mp3', quality: 'high' });
+
+        const lyrics = await provider!.lyrics!.getLyrics(song);
+        expect(lyrics.lyrics?.lines.map((line) => line.fullText)).toEqual(['hello', 'world']);
+
+        handle.unregister();
+        expect(getOnlineMusicProvider('folium.mod-a.radio')).toBeNull();
+    });
+
+    it('passes Folium 1.4 word-timed lyrics and chorus ranges through Omni', async () => {
+        omniProvidersRegistry.register('mod-a', {
+            id: 'wbw',
+            displayName: 'Word by word',
+            search: async () => ({ items: [{ id: 's1', title: 'S', artists: [] }], hasMore: false }),
+            getLyrics: async () => ({
+                main: { format: 'lrc', text: '[00:01.00]你好\n[00:03.00]世界', translationText: '[00:01.00]hello\n[00:03.00]world' },
+                wordByWord: { format: 'yrc', text: '[1000,800](1000,250,0)你(1250,250,0)好\n[3000,800](3000,400,0)世(3400,400,0)界' },
+                chorusRanges: [{ startTime: 2.5, endTime: 4 }],
+            }),
+        });
+        const provider = getOnlineMusicProvider('folium.mod-a.wbw');
+        expect(provider?.capabilities.wordByWordLyrics).toBe(true);
+
+        const [song] = (await provider!.search!.searchSongs('q', 10, 0)).items;
+        const result = await omni.getLyrics(song);
+        const lines = result.lyrics!.lines.filter((line) => line.fullText !== '......');
+
+        expect(result.lyrics?.isWordByWord).toBe(true);
+        expect(lines.map((line) => [line.fullText, line.translation, Boolean(line.isChorus)])).toEqual([
+            ['你好', 'hello', false],
+            ['世界', 'world', true],
+        ]);
+        expect(lines[1].words.map((word) => word.startTime)).toEqual([3, 3.4]);
+        expect(result.chorusRanges).toEqual([{ startTime: 2.5, endTime: 4 }]);
+    });
+
+    it('refuses a provider with no capability', () => {
+        expect(() => omniProvidersRegistry.register('mod-a', { id: 'empty', displayName: 'x' })).toThrow('at least one');
+    });
+});
+
+describe('omni.hooks', () => {
+    const song = { id: 1, name: 'S', artists: [], album: { id: 1, name: '' }, durationMs: 0 } as unknown as SongResult;
+
+    it('passes through while nobody listens and applies handlers once they do', async () => {
+        const source = { url: 'https://a.example/x.mp3', fetchedAt: 1, quality: 'high' as const };
+        expect(await applyOmniAudioHook(song, source)).toBe(source);
+
+        const experimental = createFoliumExperimental(mod({ experimental: ['omni.hooks'] }));
+        (experimental['omni.hooks'] as { on: (type: string, handler: (event: any) => void) => void }).on('audioSourceResolved', (event) => {
+            event.url = 'https://b.example/y.mp3';
+        });
+        (experimental['omni.hooks'] as { on: (type: string, handler: (event: any) => void) => void }).on('lyricsResolved', (event) => {
+            event.lines = event.lines.map((line: { fullText: string }) => ({ ...line, fullText: line.fullText.toUpperCase() }));
+        });
+
+        expect(await applyOmniAudioHook(song, source)).toMatchObject({ url: 'https://b.example/y.mp3', quality: 'high' });
+        const lyrics = await applyOmniLyricsHook(song, {
+            lyrics: { lines: [{ words: [], startTime: 0, endTime: 1, fullText: 'hi' }] },
+            isPureMusic: false,
+        });
+        expect(lyrics.lyrics?.lines[0].fullText).toBe('HI');
+    });
+});
+
+describe('ponder.targets', () => {
+    const scene = {
+        id: 'intro',
+        titleKey: { 'zh-CN': '认识面板', en: 'Meet the panel' },
+        action: { kind: 'openUrl', url: 'https://example.com', labelKey: 'Docs: open' },
+        anchors: {
+            panel: { kind: 'synthetic', rect: { left: 0.1, top: 0.1, width: 0.5, height: 0.5 }, role: 'surface', labelKey: { 'zh-CN': '面板', en: 'Panel' } },
+            box: { kind: 'synthetic', rect: { left: 0.2, top: 0.2, width: 0.1, height: 0.1 } },
+        },

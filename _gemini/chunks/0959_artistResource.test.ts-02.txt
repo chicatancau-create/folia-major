@@ -1,0 +1,79 @@
+        resource.ensure(online);
+        resource.ensure(online);
+        expect(resource.getSnapshot().status).toBe('loading');
+        expect(calls.detailCalls).toHaveLength(1);
+
+        await answerFirstScreen(calls);
+        expect(resource.getSnapshot()).toMatchObject({ status: 'ready', detail: { name: 'Main', description: 'bio' }, albumSync: { state: 'syncing', offset: 0 } });
+        expect(resource.getSnapshot().topSongs.map(item => item.id)).toEqual(['s1', 's2']);
+
+        calls.albumCalls[0].reply.resolve(albumPage(0, 50, true));
+        await flush();
+        expect(resource.getSnapshot()).toMatchObject({ albumSync: { state: 'syncing', offset: 50 }, hint: 'background' });
+        calls.albumCalls[1].reply.resolve(albumPage(50, 7, false));
+        await flush();
+        expect(calls.albumCalls.map(call => call.offset)).toEqual([0, 50]);
+        expect(resource.getSnapshot().albums).toHaveLength(57);
+        expect(resource.getSnapshot().albumSync).toEqual({ state: 'none' });
+        expect(resource.canReuse(online)).toBe(true);
+    });
+
+    it('stops at the 10000 offset cap and waits 60ms between pages', async () => {
+        const calls = onlineDeps();
+        const waits: number[] = [];
+        calls.deps.wait = async (ms) => { waits.push(ms); };
+        calls.deps.getArtistAlbums = async (_descriptor, page) => albumPage(page.offset, 50, true);
+        const resource = createArtistResource('k', online, calls.deps);
+        resource.ensure(online);
+        await answerFirstScreen(calls);
+        for (let i = 0; i < 400; i += 1) await flush();
+        expect(resource.getSnapshot().albums).toHaveLength(10000);
+        expect(resource.getSnapshot().albumSync).toEqual({ state: 'none' });
+        expect(waits).toHaveLength(199);
+        expect(new Set(waits)).toEqual(new Set([60]));
+    });
+
+    it('records a failed page with its offset; retryAlbums resumes there without refetching the detail', async () => {
+        const calls = onlineDeps();
+        const resource = createArtistResource('k', online, calls.deps);
+        resource.ensure(online);
+        await answerFirstScreen(calls);
+        calls.albumCalls[0].reply.resolve(albumPage(0, 50, true));
+        await flush();
+        calls.albumCalls[1].reply.reject(new Error('page 2'));
+        await flush();
+        expect(resource.getSnapshot().albumSync).toEqual({ state: 'interrupted', offset: 50, reason: 'failed' });
+        expect(resource.getSnapshot().status).toBe('ready');
+        // 失败中断的不复用：重开时从头来。
+        expect(resource.canReuse(online)).toBe(false);
+
+        resource.retryAlbums();
+        expect(calls.albumCalls.map(call => call.offset)).toEqual([0, 50, 50]);
+        calls.albumCalls[2].reply.resolve(albumPage(50, 3, false));
+        await flush();
+        expect(resource.getSnapshot().albums).toHaveLength(53);
+        expect(calls.detailCalls).toHaveLength(1);
+        expect(calls.songCalls).toHaveLength(1);
+        // 不是失败中断时 retryAlbums 什么都不做。
+        resource.retryAlbums();
+        expect(calls.albumCalls).toHaveLength(3);
+    });
+
+    it('drops the responses of a load superseded by reload', async () => {
+        const calls = onlineDeps();
+        const resource = createArtistResource('k', online, calls.deps);
+        resource.ensure(online);
+        resource.reload();
+        expect(calls.detailCalls).toHaveLength(2);
+        await answerFirstScreen(calls, 1, 'Renamed');
+        expect(resource.getSnapshot().detail?.name).toBe('Renamed');
+        await answerFirstScreen(calls, 0, 'Stale');
+        expect(resource.getSnapshot().detail?.name).toBe('Renamed');
+        // 旧加载不翻专辑页：只有新加载的第一页。
+        expect(calls.albumCalls.map(call => call.offset)).toEqual([0]);
+    });
+
+    it('turns a failed first screen into an error that reload recovers from', async () => {
+        const calls = onlineDeps();
+        const resource = createArtistResource('k', online, calls.deps);
+        resource.ensure(online);

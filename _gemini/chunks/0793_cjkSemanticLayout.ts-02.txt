@@ -1,0 +1,117 @@
+const cloneUnit = (unit: LyricLayoutUnit): LyricLayoutUnit => ({
+    ...unit,
+    words: [...unit.words],
+});
+
+const appendUnitToStickyUnit = (target: LyricLayoutUnit, unit: LyricLayoutUnit) => {
+    target.text += unit.text;
+    target.words.push(...unit.words);
+    target.endTime = unit.endTime;
+    target.isSticky = true;
+};
+
+const canAttachToPrevious = (text: string) => TRAILING_WORD_CHAR_REGEX.test(text.trimEnd());
+
+const endsWithApostrophe = (text: string) => TRAILING_APOSTROPHE_REGEX.test(text.trimEnd());
+
+const isApostropheOnlyUnit = (unit: LyricLayoutUnit) => APOSTROPHE_ONLY_REGEX.test(unit.text.trim());
+
+const isContractionSuffixUnit = (unit: LyricLayoutUnit) => CONTRACTION_SUFFIX_REGEX.test(unit.text.trim());
+
+const isDirectContractionUnit = (unit: LyricLayoutUnit) => DIRECT_CONTRACTION_REGEX.test(unit.text.trim());
+
+const isStickyTrailingPunctuationUnit = (unit: LyricLayoutUnit) => STICKY_TRAILING_PUNCTUATION_REGEX.test(unit.text.trim());
+
+const hasAttachedTrailingPunctuation = (unit: LyricLayoutUnit) => {
+    if (unit.words.length <= 1) {
+        return false;
+    }
+
+    const lastWord = unit.words[unit.words.length - 1];
+    return Boolean(lastWord && isStickyTrailingPunctuationUnit({
+        text: lastWord.text,
+        words: [lastWord],
+        startTime: lastWord.startTime,
+        endTime: lastWord.endTime,
+        isSemantic: false,
+    }));
+};
+
+const hasInlineContraction = (unit: LyricLayoutUnit) => (
+    unit.words.length > 1
+    && !unit.isSemantic
+    && INLINE_CONTRACTION_REGEX.test(unit.text)
+);
+
+// Maps Intl.Segmenter output back onto parser words.
+// If any segment cannot be aligned exactly, callers fall back to one-word units instead of guessing.
+const mapSegmentsToWords = (segments: WordSegment[], words: Word[]): LyricLayoutUnit[] | null => {
+    const units: LyricLayoutUnit[] = [];
+    let wordIndex = 0;
+
+    for (const segment of segments) {
+        const segmentText = segment.segment;
+        if (!segmentText || WHITESPACE_REGEX.test(segmentText)) {
+            continue;
+        }
+
+        const startWordIndex = wordIndex;
+        let collectedText = '';
+
+        while (wordIndex < words.length && collectedText.length < segmentText.length) {
+            collectedText += words[wordIndex].text;
+            wordIndex += 1;
+
+            if (!segmentText.startsWith(collectedText)) {
+                return null;
+            }
+        }
+
+        if (collectedText !== segmentText) {
+            return null;
+        }
+
+        const segmentWords = words.slice(startWordIndex, wordIndex);
+        const firstWord = segmentWords[0];
+        const lastWord = segmentWords[segmentWords.length - 1];
+        if (!firstWord || !lastWord) {
+            return null;
+        }
+
+        if (!segment.isWordLike && units.length > 0) {
+            appendWordsToUnit(units[units.length - 1], segmentText, segmentWords);
+            continue;
+        }
+
+        units.push({
+            text: segmentText,
+            words: segmentWords,
+            startTime: firstWord.startTime,
+            endTime: lastWord.endTime,
+            isSemantic: Boolean(segment.isWordLike && hasCjkText(segmentText) && segmentWords.length > 1),
+        });
+    }
+
+    if (wordIndex !== words.length || units.length === 0) {
+        return null;
+    }
+
+    return units;
+};
+
+// Legacy-compatible helper: only performs CJK semantic grouping.
+// It does not apply sticky punctuation, so existing callers can keep the old behavior.
+export const buildCjkSemanticLayoutUnits = (
+    line: SegmentableLine
+): LyricLayoutUnit[] => {
+    if (line.words.length === 0) {
+        return [];
+    }
+
+    const fallbackUnits = createSingleWordLayoutUnits(line.words);
+    // The CJK gate exists because Intl.Segmenter only adds information over parser words for
+    // scripts without spaces. A user-supplied split is deliberate in any script, so it skips it.
+    if (!hasCjkText(line.fullText) && !hasWordSegmentationOverride(line)) {
+        return fallbackUnits;
+    }
+

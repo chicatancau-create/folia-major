@@ -1,0 +1,67 @@
+            transportState.hasAuthenticatedSearchSession = false;
+            requestMock.mockRejectedValue(networkError());
+            legacyPlayInfoMock.mockRejectedValue(new OnlineProviderError('network', 'KuGou legacy playInfo failed: 502', 'kugou'));
+            const song = normalizeKugouSong({ FileHash: 'hash', SongName: 'Song' });
+
+            await expect(kugouProvider.playback!.getAudioSource(song, 'standard')).rejects.toMatchObject({
+                code: 'network',
+                details: { signInMayHelp: false },
+            });
+        });
+
+        it('stops the song_url chain after auth-required and still uses a legacy URL', async () => {
+            requestMock.mockRejectedValue(authError());
+            legacyPlayInfoMock.mockResolvedValue({ status: 1, url: 'https://legacy.example.test/song.mp3' });
+
+            const source = await kugouProvider.playback!.getAudioSource(metadataSong(), 'hires');
+
+            expect(requestMock).toHaveBeenCalledTimes(1);
+            expect(legacyPlayInfoMock).toHaveBeenCalledWith('HASH');
+            expect(source).toMatchObject({ url: 'https://legacy.example.test/song.mp3', quality: 'standard' });
+        });
+
+        it('rejects auth-required when the legacy fallback also fails after an auth stop', async () => {
+            const sessionError = authError();
+            requestMock.mockRejectedValue(sessionError);
+            legacyPlayInfoMock.mockResolvedValue({ status: 3 });
+
+            const error = await kugouProvider.playback!.getAudioSource(metadataSong(), 'hires').catch(caught => caught);
+
+            expect(requestMock).toHaveBeenCalledTimes(1);
+            expect(error).toMatchObject({ code: 'auth-required', providerId: 'kugou' });
+            expect(error.details.attempts).toHaveLength(2);
+            expect(error.details.attempts[0]).toMatchObject({
+                stage: 'song_url', outcome: 'error', code: 'auth-required', quality: 'hires', variant: 'metadata',
+            });
+        });
+
+        it('concludes network when every attempt fails without an HTTP answer', async () => {
+            requestMock.mockRejectedValue(networkError());
+            legacyPlayInfoMock.mockRejectedValue(new OnlineProviderError(
+                'network', 'KuGou legacy playInfo failed: 502', 'kugou', undefined, undefined, undefined,
+                { stage: 'legacy_play_info' },
+            ));
+            const song = normalizeKugouSong({ FileHash: 'hash', SongName: 'Song' });
+
+            const error = await kugouProvider.playback!.getAudioSource(song, 'lossless').catch(caught => caught);
+
+            expect(requestMock).toHaveBeenCalledTimes(3);
+            expect(error).toMatchObject({ code: 'network', providerId: 'kugou' });
+            expect(error.details.attempts).toHaveLength(4);
+            expect(error.details.attempts.at(-1)).toMatchObject({ stage: 'legacy_play_info', code: 'network' });
+        });
+
+        it('treats a legacy HTTP 404 after empty song_url answers as an answer, not a network failure', async () => {
+            requestMock.mockResolvedValue({ status: 3 });
+            legacyPlayInfoMock.mockRejectedValue(new OnlineProviderError(
+                'network', 'KuGou legacy playInfo failed: 404', 'kugou', undefined, 404, undefined,
+                { stage: 'legacy_play_info' },
+            ));
+            const song = normalizeKugouSong({ FileHash: 'hash', SongName: 'Song' });
+
+            const error = await kugouProvider.playback!.getAudioSource(song, 'lossless').catch(caught => caught);
+
+            // The 404 is an answer, so the last-attempt rule decides: not-playable, never a network failure.
+            expect(error).toMatchObject({ code: 'not-playable', providerId: 'kugou' });
+            expect(error.httpStatus).toBeUndefined();
+            expect(error.details.attempts.at(-1)).toMatchObject({ stage: 'legacy_play_info', code: 'network', httpStatus: 404 });

@@ -1,0 +1,63 @@
+ * such a window the blend is placed inside it.
+ *
+ * When it cannot - no lyrics, or a track that sings to the last second - the blend still happens at
+ * AUTOMIX_DEFAULT_OVERLAP_SEC. The listener switched this on; declining to blend and calling it good
+ * taste would just be the feature not working.
+ */
+export const planTransition = (
+    from: TransitionTrack,
+    to: TransitionTrack,
+    /** Measured tempo of the outgoing track, when there is one. Sets the unit for the length. */
+    bpm: number | null = null,
+    /** Where the outgoing track is right now. Everything behind it is not room, it is history. */
+    at: number = 0,
+): TransitionPlan => {
+    if (!Number.isFinite(from.duration) || from.duration <= 0) {
+        return hardCut('outgoing duration unknown, nothing to schedule a fade against');
+    }
+
+    const choice = chooseTransitionStyle({
+        from: from.profile ?? null,
+        to: to.profile ?? null,
+    });
+
+    // Everything below is scheduled backwards from HERE, not from the end of the file.
+    const { sounding: end, body } = endsOf(from);
+    // How much of that is still AHEAD of the playhead, the only part a blend can be put in. The two used
+    // to be the same number, because a plan was made while the track still had its whole tail in front
+    // of it - but nothing looks at a track while a previous blend is still fading, and a duration that
+    // arrives late blocks the look as well. So the first look can land after the handover point has gone
+    // by, and a length chosen from the whole tail then loses the part behind us: the execution clamps
+    // the blend to what is left and it comes out short, shaped for a length it never had.
+    const left = Math.max(0, end - at);
+    const trimmed = from.duration - end;
+    const silence = trimmed > 0.05 ? `, skipped ${round(trimmed)}s of silence at the end` : '';
+    // Said out loud when the cap decides the anchor instead of the measurement.
+    //
+    // `body` is what keeps a handover out of a track's decay, and `back()` clamps it to
+    // MAX_TRIMMED_TAIL_SEC - so on a track whose music stops fifteen seconds early the blend still
+    // begins five seconds inside the fade. That is the difference between "handed over while the song was
+    // still playing" and "handed over into an empty room", impossible to tell apart afterwards from a
+    // line that only reports the SILENCE it trimmed. The cap itself is deliberate - past ten seconds a
+    // tail stops being an ending - so this reports rather than argues, and the tracks it names are the
+    // evidence for whether ten is the right number.
+    const decay = from.profile?.bodyOut ?? 0;
+    const clipped = decay > MAX_TRIMMED_TAIL_SEC
+        ? `, its last ${round(decay)}s is decay but only ${MAX_TRIMMED_TAIL_SEC}s of that may be trimmed`
+        : '';
+
+    // A cut does not want a length, it wants somewhere to stand: enough of the tail that the
+    // incoming deck has finished loading inside it, and no more, because whatever is left over
+    // when the handover lands is cut off.
+    if (choice.style === 'beatCut') {
+        // Never ask for more room than the cut can actually be placed in.
+        //
+        // Room is spent waiting, and the wait comes out of the incoming track's own leading silence -
+        // shapeBlend will not spend a millisecond more than that. So asking for a second and a half of it
+        // on a track that opens after a fifth of one produces a plan guaranteed to be thrown away.
+        //
+        // CUT_LEAD_SEC is what a deck starting cold would need; these decks have been buffering since the
+        // top of the transition window, so the only thing still to pay for is the moment between letting
+        // go and hearing it - which RELEASE_MARGIN_SEC already covers.
+        const placeable = to.profile ? to.profile.leadIn + HEAD_BUDGET_SEC : CUT_LEAD_SEC;
+        // A quarter of the MUSIC, not of the file: a track padded with silence has less of itself

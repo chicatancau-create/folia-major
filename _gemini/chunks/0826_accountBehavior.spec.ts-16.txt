@@ -1,0 +1,68 @@
+        await expect(loginDialog(page)).toBeVisible();
+        await expect.poll(() => countCalls(page, 'create', ACCOUNT_GAMMA)).toBe(1);
+        const key = await lastKey(page, ACCOUNT_GAMMA);
+
+        // 换到 bravais：缝里接着显示同一个二维码会话，不取消、不重新要码。
+        await setSuite(page, 'bravais');
+        await expect(loginDialog(page)).toHaveAttribute('data-bravais-account-login', ACCOUNT_GAMMA);
+        await expectQrKey(page, key);
+        expect(await countCalls(page, 'cancel', ACCOUNT_GAMMA)).toBe(0);
+        expect(await countCalls(page, 'create', ACCOUNT_GAMMA)).toBe(1);
+
+        // 回到网格：弹窗回到网格首页的账户层里，会话仍是同一个。
+        await setSuite(page, 'grid');
+        await expect(loginDialog(page)).toBeVisible();
+        await expect(page.locator('[data-bravais-account-login]')).toHaveCount(0);
+        await expectQrKey(page, key);
+        expect(await countCalls(page, 'cancel', ACCOUNT_GAMMA)).toBe(0);
+
+        // 再到 bravais 扫码确认：激活确认出现在缝里，在缝里答复；整个过程只有一次要码、没有取消。
+        await setSuite(page, 'bravais');
+        await expectQrKey(page, key);
+        await scriptQr(page, ACCOUNT_GAMMA, ['confirmed']);
+        await expectConfirmFor(page, BRAVAIS_DRIVER, ACCOUNT_GAMMA);
+        await BRAVAIS_DRIVER.answerConfirm(page, 'Confirm');
+        await expect.poll(() => activeProvider(page)).toBe(ACCOUNT_GAMMA);
+        expect(await countCalls(page, 'create', ACCOUNT_GAMMA)).toBe(1);
+        expect(await countCalls(page, 'cancel', ACCOUNT_GAMMA)).toBe(0);
+        expect((await calls(page, 'switch-cleanup')).map(call => call.providerId)).toEqual([ACCOUNT_GAMMA]);
+    });
+
+    test('[switch] a pending switch asked in one suite can be answered in bravais, and the other way round', async ({ page }) => {
+        // 网格里问，bravais 里取消。
+        await GRID_DRIVER.selectProvider(page, ACCOUNT_BETA);
+        await expectConfirmFor(page, GRID_DRIVER, ACCOUNT_BETA);
+        await setSuite(page, 'bravais');
+        await expect(gridConfirmDialog(page)).toHaveCount(0);
+        await expectConfirmFor(page, BRAVAIS_DRIVER, ACCOUNT_BETA);
+        await BRAVAIS_DRIVER.answerConfirm(page, 'Cancel');
+        expect(await pendingSwitch(page)).toBeNull();
+        expect(await activeProvider(page)).toBe(ACCOUNT_ALPHA);
+        expect(await countCalls(page, 'switch-cleanup')).toBe(0);
+
+        // bravais 里问，TUI 里确认。
+        await BRAVAIS_DRIVER.selectProvider(page, ACCOUNT_BETA);
+        await expectConfirmFor(page, BRAVAIS_DRIVER, ACCOUNT_BETA);
+        await setSuite(page, 'tui');
+        await expect(bravaisConfirm(page)).toHaveCount(0);
+        await expectConfirmFor(page, TUI_DRIVER, ACCOUNT_BETA);
+        await TUI_DRIVER.answerConfirm(page, 'Confirm');
+        await expect.poll(() => activeProvider(page)).toBe(ACCOUNT_BETA);
+        expect((await calls(page, 'switch-cleanup')).map(call => call.providerId)).toEqual([ACCOUNT_BETA]);
+    });
+
+    // fb3：未登录时首页窄缝里只有一个「连接在线平台」入口，平台列表点了才展开；再点入口或 Esc 收起。
+    // 「先搜几首喜欢的歌试试看」那行在 bravais 里不再显示。
+    test('[switch] signed out, the bravais seam shows one connect entry that opens and closes the platform list', async ({ page }) => {
+        await setSuite(page, 'bravais');
+        await setActive(page, ACCOUNT_GAMMA);
+        await expect(bravaisSwitcher(page)).toHaveAttribute('data-bravais-account', 'guest');
+        await expect(bravaisConnect(page)).toHaveText('Connect a streaming service');
+        await expect(bravaisConnect(page)).toHaveAttribute('aria-expanded', 'false');
+        // fb8：入口是连接图标 + 文案，不写「未登录」之类的状态（状态在可访问名与 title 里）。
+        await expect(bravaisConnect(page).locator('[data-bravais-account-avatar="connect"] svg')).toBeVisible();
+        await expect(bravaisConnect(page)).toHaveAccessibleName(/^Connect a streaming service · .+ · Not signed in$/);
+        await expect(page.locator('[data-bravais-account-provider]')).toHaveCount(0);
+        await expect(seam(page).getByText('Try searching a few songs first')).toHaveCount(0);
+
+        await bravaisConnect(page).click();

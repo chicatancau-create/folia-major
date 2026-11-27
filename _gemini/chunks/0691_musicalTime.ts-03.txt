@@ -1,0 +1,88 @@
+    if (Math.abs(folded - 1) > RAW_RATE_LIMIT) return null;
+    // Returned in the WHOLE track's octave rather than as measured, and the difference only ever
+    // shows up when the two windows counted the same pulse differently - a real log reads "125 BPM,
+    // 63 at the end", which `foldRatio` correctly calls one tempo and this function then handed
+    // back as a period twice as long as the one everything else in the transition is built on
+    // (`beatOffset`, the bar grid, the stem gesture). Downstream that is not a cosmetic difference:
+    // `planBlendShape` quantises the overlap to this period, and at double length every candidate
+    // missed the snap tolerance, so the blend landed on no beat at all. Measured on 丑, twice, with
+    // and without performance mode: same numbers, no `on a beat`, while 烂泥 on the same album
+    // snapped fine.
+    //
+    // `wholeOk * folded` is the tail's tempo expressed in the whole track's counting - identical to
+    // `outroOk` whenever the two agree without folding, which is every case but this one.
+    return wholeOk * folded;
+};
+
+/**
+ * How much longer or shorter an overlap wants to be, given how the two tempos sit.
+ *
+ * Two tracks running at one tempo can be held against each other for a long time - that is what a
+ * DJ mix is. Two that are drifting apart cannot: every second of overlap is another fraction of a
+ * beat out, so the honest answer to a big difference is less of it.
+ */
+export const TEMPO_LENGTH_SCALE: Record<TempoRelation, number> = {
+    locked: 1.3,
+    near: 1.2,
+    stretchable: 1.1,
+    // The first grade that is NOT put onto one grid, so this is the first one where the length has
+    // to pay for the drift instead of the rate paying for it.
+    drifting: 0.6,
+    far: 0.5,
+    unknown: 1,
+};
+
+/**
+ * Rounds a length to something music is counted in, largest unit that fits.
+ *
+ * A blend is a musical span, and the spans music has are the phrase, the bar and the beat - in that
+ * order of preference, because a four-bar blend lands where the arrangement lands and a 4.8-beat one
+ * lands nowhere. Falls back to the raw seconds without a tempo, which is the honest answer when
+ * there is no grid to count on.
+ */
+export const quantiseToMusic = (
+    seconds: number,
+    beatSec: number | null,
+    maxSeconds: number,
+): number => {
+    if (beatSec === null || !(beatSec > 0)) return Math.min(seconds, maxSeconds);
+
+    const unitFor = (beats: number) => (
+        beats >= BEATS_PER_PHRASE ? BEATS_PER_PHRASE : beats >= BEATS_PER_BAR ? BEATS_PER_BAR : 1
+    );
+    const wanted = seconds / beatSec;
+    let unit = unitFor(wanted);
+    let beats = Math.round(wanted / unit) * unit;
+
+    // Stepping down rather than clamping: a phrase-length blend trimmed to a ceiling should come
+    // out as a shorter whole number of phrases, not as the ceiling itself.
+    while (beats * beatSec > maxSeconds && beats > 1) {
+        const next = unitFor(beats - unit);
+        if (next < unit) unit = next;
+        beats = Math.max(1, beats - unit);
+    }
+    return Math.max(1, beats) * beatSec;
+};
+
+export interface Grid {
+    /** Seconds from the start of the track to a line of this grid. */
+    offset: number;
+    /** Seconds between lines. */
+    period: number;
+}
+
+/** The bar grid of a track, from its beat grid and where its downbeat falls. */
+export const barGrid = (
+    bpm: number | null | undefined,
+    downbeatOffset: number | null | undefined,
+    beatsPerBar = BEATS_PER_BAR,
+): Grid | null => {
+    if (!bpm || !(bpm > 0) || downbeatOffset === null || downbeatOffset === undefined) return null;
+    const period = (60 / bpm) * beatsPerBar;
+    return { offset: ((downbeatOffset % period) + period) % period, period };
+};
+
+/**
+ * Moves a moment onto the nearest line of a grid, if there is one close enough to move it to.
+ *
+ * Tolerance rather than unconditional snapping, and it matters in both directions: a handover

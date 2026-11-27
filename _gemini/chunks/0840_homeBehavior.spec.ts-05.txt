@@ -1,0 +1,69 @@
+        expect((await calls(page, 'playSong'))[0]).toMatchObject({ ids: [fmKeys[0]], queueIds: fmKeys, isFm: true });
+        expect(await requests(page, 'personalFm', `${A}:fm`)).toHaveLength(1);
+        expect(await opened(page)).toEqual([]);
+        expect(await stack(page)).toEqual([]);
+    });
+
+    // P3.0 记下的缺陷，P3.5 修复后转正：从首页打开集合后马上关掉（导航栈刚出现就清掉），首屏曲目的提交落在
+    // 退场开始之后，网格右下角的列表按钮（带 exit 的 motion 元素）在集合层退场中途才挂上；framer 把它登记为
+    // 「退场未完成」却不会给它播退场，集合层于是停在 opacity 0、仍是 fixed inset-0 z-[110]，挡住首页。
+    // 现在按钮在父层已退场时不挂（GridListSearchButton）。owned / public / cloud 原先必现，big 首屏慢、不复现；
+    // 本地歌手页（ArtistGridView，专辑到达后挂同一个按钮）也同样复现。
+    test('closing a collection right after it opened does not leave an invisible layer over the home', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        for (const id of ['owned', 'public', 'cloud', 'big']) {
+            expect(await open(page, id), id).toBe(true);
+            await expect.poll(async () => (await stack(page)).length, id).toBe(1);
+            await page.evaluate(() => window.__homeProbe!.closeCollection());
+            await expect(page.locator('[data-library-renderer]'), id).toHaveCount(0);
+            expect(await stack(page)).toEqual([]);
+        }
+        // 歌手页（ArtistGridView）同理：专辑到达后才挂列表按钮。
+        await showList(page, 'local', 'artists');
+        for (const { id } of (await items(page)).slice(0, 3)) {
+            expect(await open(page, id), id).toBe(true);
+            await expect.poll(async () => (await stack(page)).length, id).toBe(1);
+            await page.evaluate(() => window.__homeProbe!.closeCollection());
+            await expect(page.locator('[data-library-renderer]'), id).toHaveCount(0);
+        }
+        await setTab(page, 'playlist');
+        await expect.poll(() => itemIds(page)).toEqual(['public', 'cloud', 'owned', 'big', 'same']);
+        // 同一个任务里开了就关（集合层与导航栈同一帧出现又清掉）也一样。
+        await page.evaluate(() => {
+            window.__homeProbe!.open('owned');
+            window.__homeProbe!.closeCollection();
+        });
+        await expect(page.locator('[data-library-renderer]')).toHaveCount(0);
+        expect(await stack(page)).toEqual([]);
+        if (suite === 'grid') {
+            // 关掉后马上再打开同一个集合（AnimatePresence 复用正在退场的那层网格）：列表按钮照常在。
+            expect(await open(page, 'owned')).toBe(true);
+            await expect.poll(async () => (await stack(page)).length).toBe(1);
+            await page.evaluate(() => window.__homeProbe!.closeCollection());
+            expect(await open(page, 'owned')).toBe(true);
+            await expect(page.locator('[data-library-renderer]')).toHaveCount(1);
+            await expect(page.getByTestId('grid-list-search-button')).toHaveCount(1);
+            await closeCollection(page);
+        }
+    });
+
+    test('the same playlist id under two providers opens two different collections', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        expect(await open(page, 'same')).toBe(true);
+        await expect.poll(async () => (await lastOpened(page))?.key).toBe(`online:${A}:playlist:same`);
+        await closeCollection(page);
+
+        expect(await switchProvider(page, B)).toBe(true);
+        await expect.poll(() => itemIds(page)).toEqual(playlistIds(B));
+        expect(await scope(page)).toBe(`online:${B}`);
+        expect(await open(page, 'same')).toBe(true);
+        await expect.poll(async () => (await lastOpened(page))?.key).toBe(`online:${B}:playlist:same`);
+        expect((await opened(page)).map(descriptor => descriptor.name)).toEqual(['Same Id (A)', 'Same Id (B)']);
+    });
+});
+
+test.describe(`[${suite}] provider switch`, () => {
+    test('a slow favorite-albums response from the previous provider never lands in the new list', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        await page.evaluate(target => window.__homeProbe!.setLatency(target, { first: 1500 }), `${A}:userAlbums`);
+        await setTab(page, 'albums');

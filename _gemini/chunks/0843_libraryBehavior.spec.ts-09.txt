@@ -1,0 +1,67 @@
+        const removedKey = onlinePlaybackKey(PROBE_PROVIDER_A, onlineSongId(rule.prefix, 0));
+        const expectedAfter = expectedPlayableIndexes(expectedLoadedIndexes(rule.rawIndexes).filter(index => index !== 0));
+
+        await mountProbe(mount, page, renderer);
+        await page.evaluate(() => window.__libraryProbe!.holdPages('online-owned-dupes'));
+        await page.evaluate(() => window.__libraryProbe!.holdRefresh('refreshUser'));
+        await page.evaluate(() => window.__libraryProbe!.holdMutations());
+        await open(page, 'online-owned-dupes');
+        await waitForScope(page, expectedPlayableIndexes(rule.rawIndexes.slice(0, PROBE_FIRST_PAGE)).length);
+        await expect.poll(async () => (await requests(page, 'playlistTracks', target)).some(request => request.offset === PROBE_FIRST_PAGE)).toBe(true);
+
+        await removeEntry(page, renderer, removedKey);
+        await expect.poll(() => requests(page, 'updatePlaylistTracks:del', target)).toHaveLength(1);
+        await page.evaluate(() => window.__libraryProbe!.releasePages('online-owned-dupes'));
+        // 删除还在路上。TUI 与 bravais 立即追加那一页（这首此刻还在上游；bravais 只在展示层按住翻牌的旧帧，
+        // core 不等动画）；网格发起删除时按住了展示，这一页暂存，等删除结束和删除一起提交（最新的赢）。
+        if (renderer !== 'grid') {
+            await waitForScope(page, expectedPlayableIndexes(expectedLoadedIndexes(rule.rawIndexes)).length);
+        } else {
+            await page.waitForTimeout(500);
+            expect(await scopeCount(page)).toBe(expectedPlayableIndexes(rule.rawIndexes.slice(0, PROBE_FIRST_PAGE)).length);
+        }
+
+        await page.evaluate(() => window.__libraryProbe!.releaseMutations());
+        await waitForScope(page, expectedAfter.length);
+        await expect(page.locator(entrySelector(removedKey))).toHaveCount(0);
+        expect(await playFilteredIds(page)).toEqual(keysOf(PROBE_PROVIDER_A, rule.prefix, expectedAfter));
+        await page.evaluate(() => window.__libraryProbe!.releaseRefresh('refreshUser'));
+    });
+
+    test('closing the collection before a slow removal returns raises no error, and reopening shows it removed', async ({ mount, page }) => {
+        const errors: string[] = [];
+        page.on('pageerror', error => errors.push(error.message));
+        await mountProbe(mount, page, renderer);
+        await page.evaluate(() => window.__libraryProbe!.holdMutations());
+        await open(page, 'online-owned');
+        await waitForScope(page, 12);
+        await removeEntry(page, renderer, onlinePlaybackKey(PROBE_PROVIDER_A, 'owned-0'));
+        await expect.poll(() => requests(page, 'updatePlaylistTracks:del')).toHaveLength(1);
+
+        await backAndSettle(page);
+        await page.evaluate(() => window.__libraryProbe!.releaseMutations());
+        await expect.poll(() => calls(page, 'refreshUser')).not.toEqual([]);
+        await page.waitForTimeout(500);
+
+        await open(page, 'online-owned');
+        await waitForScope(page, 11);
+        expect(await playFilteredIds(page)).not.toContain(onlinePlaybackKey(PROBE_PROVIDER_A, 'owned-0'));
+        expect(await requests(page, 'updatePlaylistTracks:del')).toHaveLength(1);
+        expect(errors).toEqual([]);
+    });
+
+    test('submitting the same removal twice while it is in flight sends one request', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await page.evaluate(() => window.__libraryProbe!.holdMutations());
+        await open(page, 'online-owned');
+        await waitForScope(page, 12);
+        const key = onlinePlaybackKey(PROBE_PROVIDER_A, 'owned-0');
+        await removeEntry(page, renderer, key);
+        await expect.poll(() => requests(page, 'updatePlaylistTracks:del')).toHaveLength(1);
+
+        await removeAgain(page, renderer, key);
+        await page.waitForTimeout(300);
+        expect(await requests(page, 'updatePlaylistTracks:del')).toHaveLength(1);
+
+        await page.evaluate(() => window.__libraryProbe!.releaseMutations());
+        await waitForScope(page, 11);

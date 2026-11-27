@@ -1,0 +1,71 @@
+        onset = true;
+    } else if (state.armed && transient <= TRIGGER_LOW) {
+        state.armed = false;
+    }
+    return { transient, sustained, onset };
+};
+
+/**
+ * Each band spawns its OWN SCALE of ripple, so a track never reads as one size of bump at one speed:
+ * bass throws slow, wide, long-wavelength swells across the whole shape; treble flicks small, fast, tight
+ * ones. Widths and speeds are in units of the geometry's own radius, and the corridor's surface distance
+ * is measured in the same units, so one set of numbers drives both modes.
+ *
+ * Strengths are stated BEFORE the packet's own envelopes, which measurably swallow ~80% of them (the
+ * Gaussian width, the age decay and the distance decay all multiply in), so they read far higher than the
+ * swell they actually produce - a peak here lands near a full-strength wavefront, not 4x one.
+ *
+ * Wavenumbers are a REQUEST, not a promise: the shader clamps each against the buffer's real lattice
+ * spacing (uWaveNumberMax), because a wavelength under ~4 lattice steps puts neighbouring points on
+ * opposite phases and the crest breaks into what reads as random scatter. The bands stay distinct through
+ * speed, width and strength regardless, which is where the difference actually shows anyway.
+ */
+export const RIPPLE_BANDS = [
+    { band: 'bass' as const, strength: 1.45, speed: 0.9, width: 0.66, wavenumber: 3.4 },
+    { band: 'mid' as const, strength: 0.9, speed: 1.6, width: 0.36, wavenumber: 5.5 },
+    { band: 'treble' as const, strength: 0.5, speed: 2.5, width: 0.22, wavenumber: 9 },
+];
+
+/**
+ * Slots each band owns in the pool. Round-robin across ONE shared pool let a busy hi-hat evict a bass
+ * swell that was still at full height - a pop. With a private range, a ripple can only ever be replaced
+ * by the next ripple of its OWN band, so a bass wave lives ~3 kicks (well past its own decay) whatever
+ * the treble is doing. This is also the cap on new sources per unit time that the geometry can carry.
+ */
+export const RIPPLE_SLOTS_PER_BAND = 3;
+
+/**
+ * Live ripple sources carried at once. DERIVED, never written by hand: the shader's uniform array, the
+ * material's uniform buffers and the CPU pool must all be this long, and a band spawning at slot
+ * `bandIndex * RIPPLE_SLOTS_PER_BAND + cursor` indexes straight into it. A hand-written count that
+ * disagreed with the bands would put a whole band's writes past the end of the Float32Array, where
+ * TypedArrays swallow them silently - no error, no crash, just a band that stops moving the geometry.
+ * Deriving it means adding a band or a slot cannot desynchronise anything.
+ */
+export const DIORAMA_RIPPLE_COUNT = RIPPLE_BANDS.length * RIPPLE_SLOTS_PER_BAND;
+
+const smoothstep = (edge0: number, edge1: number, value: number): number => {
+    const amount = Math.min(1, Math.max(0, (value - edge0) / (edge1 - edge0)));
+    return amount * amount * (3 - 2 * amount);
+};
+
+export interface DioramaParticleAudioResponse {
+    flowSpeed: number;
+    clusterPulse: number;
+}
+
+/**
+ * The two whole-body behaviours, each fed by the signal that actually belongs to it: the tunnel's drift
+ * rides SUSTAINED bass (a loud passage moves the world along), while the beat scale rides the TRANSIENT
+ * (a kick is an event, not a level). Feeding the pulse a sustained value would hold it up through a loud
+ * passage and erase the beat, which is the same mistake the old baseline made one layer down.
+ */
+export const resolveDioramaParticleAudioResponse = (
+    bass: DioramaBandSignal,
+    mid: DioramaBandSignal,
+): DioramaParticleAudioResponse => ({
+    flowSpeed: Math.min(1.55, 0.3 + clamp01(bass.sustained) * 1.25),
+    // A gentle whole-body breath on the beat - deliberately small so the wave field, not an overall scale
+    // pump, carries the motion (the previous 1.44 pump read as "too exaggerated").
+    clusterPulse: Math.min(
+        DIORAMA_PARTICLE_AUDIO_SCALE_MAX,

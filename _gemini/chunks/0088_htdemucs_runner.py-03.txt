@@ -1,0 +1,97 @@
+        return len(fast) if k32.SetProcessDefaultCpuSets(handle, ids, len(fast)) else 0
+    except Exception:
+        return 0
+
+
+def peak_mb():
+    """(peak working set, peak commit) in MB, as the OS itself tracked them.
+
+    Windows keeps both high-water marks per process, so this is exact and catches a spike
+    between two samples of any external monitor - which is how a 4GB transient stayed
+    invisible while an 8ms sampler inside the process reported 973MB.
+    """
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        class PMC(ctypes.Structure):
+            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                        ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                        ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t),
+                        ("PrivateUsage", ctypes.c_size_t)]
+
+        # The handle is a pseudo-handle (-1); without an explicit restype ctypes truncates it to
+        # int32 and the call silently returns 0 for every field.
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        fn = ctypes.windll.psapi.GetProcessMemoryInfo
+        fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(PMC), wintypes.DWORD]
+        fn.restype = wintypes.BOOL
+        pmc = PMC()
+        pmc.cb = ctypes.sizeof(pmc)
+        if fn(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
+            return pmc.PeakWorkingSetSize / 1048576.0, pmc.PeakPagefileUsage / 1048576.0
+    try:
+        import resource
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 0.0
+    except Exception:
+        return 0.0, 0.0
+
+
+def run_files(model_path, in_path, out_path, total):
+    import json
+    import time
+
+    raw = np.fromfile(in_path, dtype=np.float32)
+    left, right = raw[:total], raw[total:2 * total]
+
+    fast_cores = prefer_fast_cores()
+
+    t0 = time.time()
+    sess = make_session(model_path)
+    load_sec = time.time() - t0
+    load_peak, _ = peak_mb()
+
+    t1 = time.time()
+    stems = separate(sess, left, right)
+    infer_sec = time.time() - t1
+
+    # One line on the happy path, because success printing nothing is exactly how this process's
+    # real peak went unmeasured: worker.cjs logs it, so every separation now says what it cost.
+    ws, commit = peak_mb()
+    seg = segment_of(sess)
+    stride = seg - seg // 4
+    print(json.dumps({
+        "peak_ws_mb": round(ws, 1), "peak_commit_mb": round(commit, 1),
+        "peak_after_load_mb": round(load_peak, 1),
+        "total": total, "sec": round(total / 44100.0, 1),
+        "segment": seg, "segments": max(1, -(-total // stride)),
+        "load_s": round(load_sec, 2), "infer_s": round(infer_sec, 2),
+        "threads": 4, "cpus": os.cpu_count(), "fast_cores": fast_cores,
+        "omp": os.environ.get("OMP_NUM_THREADS", ""),
+    }))
+    # A .part then a rename, so a crash mid-write never leaves a short file the JS side reads as
+    # valid: it waits for the process to exit 0 AND the final path to appear.
+    part = out_path + ".part"
+    with open(part, "wb") as f:
+        for name in RETURNED:
+            L, R = stems[name]
+            L.tofile(f)
+            R.tofile(f)
+    os.replace(part, out_path)
+
+
+def selftest(model_path):
+    """A full window of noise, reporting peak RSS sampled DURING the whole multi-segment
+    run - kept for re-measuring peak once this is spawned from inside the app. psutil is
+    imported here only, so production run_files never needs it."""
+    import json
+    import threading
+    import time
+
+    def rss_mb():
+        import psutil
+        return psutil.Process().memory_info().rss / 1048576.0
+

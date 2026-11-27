@@ -1,0 +1,78 @@
+import { describe, expect, it } from 'vitest';
+import {
+    attemptChainDecision,
+    attemptFromError,
+    emptyAttempt,
+    summarizePlaybackAttempts,
+} from '@/services/onlineMusic/playbackAttempts';
+import { classifyPlaybackError } from '@/services/playbackRecovery/onlinePlaybackFailure';
+import { getPlaybackFailureMessage } from '@/services/playbackRecovery/playbackFailurePolicy';
+import { OnlineProviderError, type ProviderErrorCode, type ProviderPlaybackAttempt } from '@/types/onlineMusic';
+
+// test/unit/onlineMusic/playbackAttempts.test.ts
+// 多次音源尝试的汇总：结论必须有证据，前面档位的会员拒绝不能盖过后面档位的断网。
+
+const error = (
+    code: ProviderErrorCode,
+    extra: { httpStatus?: number; retryAfterMs?: number; details?: OnlineProviderError['details'] } = {},
+) => new OnlineProviderError(code, `failed: ${code}`, 'kugou', undefined, extra.httpStatus, extra.retryAfterMs, extra.details);
+
+const failed = (code: ProviderErrorCode, extra?: Parameters<typeof error>[1], quality?: ProviderPlaybackAttempt['quality']) => (
+    attemptFromError('song_url', error(code, extra), quality ? { quality } : undefined)
+);
+const empty = (quality?: ProviderPlaybackAttempt['quality']) => emptyAttempt('song_url', quality ? { quality } : undefined);
+
+const conclude = (attempts: ProviderPlaybackAttempt[], options?: Parameters<typeof summarizePlaybackAttempts>[2]) => (
+    summarizePlaybackAttempts('kugou', attempts, options)
+);
+
+describe('attempt records', () => {
+    it('emptyAttempt records a reply without a URL', () => {
+        expect(emptyAttempt('song_url', { quality: 'hires', variant: 'metadata', detail: 'status=3', upstreamCode: 3 })).toEqual({
+            stage: 'song_url',
+            outcome: 'empty',
+            quality: 'hires',
+            variant: 'metadata',
+            detail: 'status=3',
+            upstreamCode: 3,
+        });
+    });
+
+    it('attemptFromError copies the evidence of an OmniError', () => {
+        const source = new OnlineProviderError('network', 'Bad gateway', 'kugou', undefined, 502, 3_000, { upstreamCode: 31000, transient: true });
+        expect(attemptFromError('legacy_play_info', source, { quality: 'high' })).toEqual({
+            stage: 'legacy_play_info',
+            outcome: 'error',
+            quality: 'high',
+            code: 'network',
+            httpStatus: 502,
+            retryAfterMs: 3_000,
+            upstreamCode: 31000,
+            transient: true,
+            detail: 'Bad gateway',
+        });
+    });
+
+    it('attemptFromError keeps a plain Error as an unproven attempt', () => {
+        const attempt = attemptFromError('song_url', new Error('boom'));
+        expect(attempt).toEqual({ stage: 'song_url', outcome: 'error', detail: 'boom' });
+        expect(attemptChainDecision(attempt)).toBe('continue');
+    });
+});
+
+describe('attemptChainDecision', () => {
+    it.each<[string, ProviderPlaybackAttempt, ReturnType<typeof attemptChainDecision>]>([
+        ['auth-required', failed('auth-required'), 'stop-chain'],
+        ['timeout', failed('timeout'), 'stop-chain'],
+        ['network with HTTP 504', failed('network', { httpStatus: 504 }), 'stop-chain'],
+        ['HTTP 429', failed('network', { httpStatus: 429 }), 'stop-all'],
+        ['retryAfterMs', failed('network', { retryAfterMs: 1_000 }), 'stop-all'],
+        ['rate-limited', failed('rate-limited'), 'stop-all'],
+        ['unavailable', failed('unavailable'), 'stop-all'],
+        ['service-unavailable that is not transient', failed('service-unavailable', { details: { transient: false } }), 'stop-all'],
+        ['HTTP 501', failed('network', { httpStatus: 501 }), 'stop-all'],
+        ['network', failed('network'), 'continue'],
+        ['network with HTTP 503', failed('network', { httpStatus: 503 }), 'continue'],
+        ['network with an upstream code', failed('network', { details: { upstreamCode: 20028 } }), 'continue'],
+        ['network with HTTP 404', failed('network', { httpStatus: 404 }), 'continue'],
+        ['empty', empty(), 'continue'],

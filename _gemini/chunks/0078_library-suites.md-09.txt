@@ -1,0 +1,43 @@
+写 account surface（以及首页上的平台列表）时：
+
+- 不要调 Omni 的扫码 / 登出接口，也不要读 `useOnlineProviderAccountStore`、`useNeteaseApiStatusStore`，数据和动作都来自 controller。
+- 确认框按下确认后立即收起：`confirmSwitch` 同步清掉 `pendingSwitch`，不要 `await confirmSwitch` 再关框（它要等清理与刷新走完）。
+- 登出入口的可用性用 `core/model/accountRules` 的 `canLogoutProvider`，且 `logout.status` 不是 `pending`；与 controller 的判定、网格切换器、AccountTab 一致。
+- 诊断入口（区块、按键、提示行）只看视图的 `diagnosticsPrompt` / `canShowDiagnostics`，不要自己按 provider 判断；什么时候给入口由 core 的 `canShowLoginDiagnostics` 决定。
+- 失败帮助放在二维码旁边，按 `failureTips`（简单办法）→ `selfCheck`（自检结论）→ 诊断与反馈的顺序排；诊断与反馈不要一上来就摆在最显眼的位置（grid 与 bravais 收在「还是不行？」下面）。
+- 键盘只在 `isInteractive` 为真且界面显示着时接。`isInteractive` 是首页外壳层的值，集合层打开时可能仍为真；登录与确认在最上层时，挂 `data-folia-keyboard-window` 让底下的页面按键与全局热键让路。独占不带修饰键的按键可以复用 `src/hooks/useExclusiveKeyLayer`（TUI 与 bravais 共用）。
+
+## 写一套新 suite 的步骤
+
+1. 新建 `src/library/suites/<id>/entry.ts`，默认导出一个 `LibrarySuiteManifest`：`id`、显示名（`labelKey`）、`surfaces`（每个页面的组件 + 声明的动作），可选的 `transitions`（转场钩子与背景板订阅）、`layout`（「完成」时忘掉布局记录）、`stage`（横跨首页与集合层的常驻舞台，见「常驻舞台」一节）、`stageWallHandoff`（stage 参与与 Lattice 的翻牌交接）与 `chromeActions`（只出现在命令面板里的外观动作，见「外观动作」一节）。组件与 stage 必须用 `React.lazy` 引入（只有默认 suite 例外）。registry 会自动发现它，不需要在别处登记。
+2. 先实现 `collection`。用 core 的 hooks 拿数据和动作：`useCollectionResourceState`（订阅资源）、`useCollectionView`（筛选与范围）、`useCollectionActions`（播放、入队、重拉）、`useCollectionMutationSnapshot`（变更能力与状态）、`useLibrarySessionQuery`（筛选词）。
+3. 向命令面板注册：集合页用 `useGridSurfaceRegistration` + `buildCoreSurfaceParams`（它会按你的声明过滤）；目录用 `useLibraryDirectorySurfaceRegistration`；歌手页用 `useLibraryArtistSurfaceRegistration`；suite 自己的外观动作用 `useLibrarySuiteChromeRegistration`。只在 `isInteractive` 为真时注册。
+4. 键盘：可打印字符留给命令面板分发（它先留下自己的 `:` 执行模式与可选的 `s`），空格是全局的播放 / 暂停。你的页面只用方向键、Enter（可带修饰键）、Delete、Insert、Esc、功能键这类不可打印的键。筛选框默认是命令面板的内联框（`useGridCommandFilter`）；要用自己画的输入框（bravais 的缝），直接 `registerCommandFilter` 并给 `ownInput: { takeKey, open }`（`CommandFilterAnchor`，`src/stores/useAppViewStore.ts`）：命令面板把墙上的打字交给 `takeKey`、把「打开筛选框」的请求交给 `open`，`filter-view` 命令（列表里选、Ctrl/Cmd+F）照常打开它自己的框（没有锚点时是浮层），读写同一个 query。
+5. 在 `entry.ts` 里如实声明你做了哪些动作。没把握的先别声明：它会自动在命令面板里消失，用户切回网格就能做。
+6. 账户：不做 `account` surface 时登录与确认由网格答复；要做就列全三个基础动作，按上面「账户」一节的规则写。
+7. 测试：`test/component/libraryBehavior.spec.ts`、`homeBehavior.spec.ts`、`artistBehavior.spec.ts`、`accountBehavior.spec.ts` 里的语义用例按 suite 参数化。把你的 suite 加进去，同一批场景会对它再跑一遍；e2e 的 `test/ui/libraryNavigation.spec.ts` 与 `libraryRendererSwitch.spec.ts` 覆盖真实应用里的导航与切换。
+
+## 规则（写 suite 时不要做的事）
+
+- 不要在 suite 里调用 Omni、本地曲库服务、Navidrome 服务或 `core/services`。数据和动作都由宿主经 props 交给你。
+- 不要 import 别的 suite（包括网格的卡片、六边形视口、转场）。需要共享的东西应放进 core，或者（与资料库无关的画面引擎）放进 `src/components/` 下的共享目录，例如 `src/components/wall/`。
+- 不要自己实现删歌、订阅、批量范围这类规则，用 core 的。否则两套 UI 会对同一个动作给出不同的结果。
+- 不要把筛选词、选中项、焦点存在组件 state 里。它们在会话 store 里，切换 suite 时才不会丢。
+- 布局相关的东西（滚动位置、坐标、展开状态）属于 suite 自己，不要放进 core；但要在 `layout.forget` 里能按会话键丢掉它。
+- 不要在 suite 的返回按钮里自己清会话或布局记录：调 `onDone`，由宿主统一做（Escape 调 `onBack`）。
+
+## 现有 suite 的对照
+
+| 页面 | grid（默认、回退） | bravais（正式新 UI） | tui（开发验证） |
+| --- | --- | --- | --- |
+| home | 全部 15 个动作；在线平台切换器与连接面板 | 全部 15 个动作；五个页签各是一面墙（F6 整墙出场 / 入场），本地四行与 Navidrome 分区是缝里的二级切换；每个页签都有当前页过滤（墙上打字进窄缝里的输入位，目录会话的 query）；目录树面板（= 批量模式）、管理隐藏视图、导入 / 刷新与 app 入口在首页窄缝里 | 全部；在线页签是可操作的平台列表（未登录时即页签内容，已登录时 F2 打开） |
+| collection | 全部 23 个，另有信息面板、曲目侧栏、编辑模式三个局部动作 | 全部 23 个；三个局部动作改为外观动作（缝等级、`list`）与改名表单态 | 除 `add-to-playlist` / `create-playlist` 外全部（行上的歌手 / 专辑可打开，Alt+Enter / Alt+Shift+Enter） |
+| artist | 全部 10 个 | 全部 10 个；热门歌曲与专辑混排在一面墙上，信息在缝里 | 全部 |
+| account | 全部 7 个动作：登录弹窗（portal 进首页账户层）、通用确认框（portal 到 body） | 全部 7 个动作：首页在线页签窄缝里的平台切换；登录与确认是缝的表单态 | 全部 7 个动作：fixed 全屏层里的登录方框与确认方框；诊断只复制到剪贴板，没有反馈入口 |
+| stage | — | `BravaisStage`（墙、相机、缝、翻牌、聚焦卡、键盘、面板） | — |
+| transitions | `beforePush` / `beforeBack` / `Overlay`（移形换影）/ `backdrop` | 只有 `beforePush` / `reset` | 无 |
+| 外观动作 | — | 10 条（见下） | — |
+| 布局记录 | `folia_gridview_state:v2:` / `folia_artist_grid_state:v2:` | sessionStorage `folia_bravais_layout:v1:<会话键>` | 无（焦点写回会话） |
+
+### bravais：一面墙与一道缝
+

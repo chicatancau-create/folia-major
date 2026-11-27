@@ -1,0 +1,91 @@
+    for (let c = 0; c < 2; c += 1) {
+        const base = c * length;
+        for (let i = 0; i < length; i += 1) channel[i] = (pcm[base + i] / PCM_FULL_SCALE) * gain;
+        buffer.copyToChannel(channel, c);
+    }
+    return buffer;
+};
+
+/** A stored window seen as something playable, decoded once and only if someone asks. */
+const view = (window: StemWindow): TrackStems => {
+    let buffers: Record<StemName, AudioBuffer> | null = null;
+    return {
+        from: window.from,
+        duration: window.duration,
+        role: window.role,
+        vocalEnd: window.vocalEnd,
+        get buffers(): Record<StemName, AudioBuffer> {
+            if (!buffers) {
+                const built = {} as Record<StemName, AudioBuffer>;
+                for (const name of STEM_NAMES) {
+                    built[name] = toBuffer(window.pcm[name], window.length, window.gain[name]);
+                }
+                buffers = built;
+            }
+            return buffers;
+        },
+    };
+};
+
+/**
+ * Whether this build can separate right now. What the settings page reads to explain itself.
+ *
+ * The bridge is asked about separately from the model: for most of this feature's life the two were
+ * the same question, and they stop being the same the moment the model is an optional download rather
+ * than 166MB of every installer. Whether the model itself is runnable - weights present - is
+ * modelAvailability's to answer.
+ */
+export const canSeparateStems = (): boolean =>
+    typeof window !== 'undefined'
+    && typeof window.electron?.separateStems === 'function'
+    && modelCanRun('htdemucs');
+
+const cache = new Map<string, StemWindow>();
+const inFlight = new Set<string>();
+/**
+ * How many windows are kept: the pair a transition is coming for, and the pair one just used.
+ *
+ * Four rather than three, and the second pair is the whole of the change. A window is ten seconds of
+ * htdemucs and a multi-gigabyte spike for as long as it runs, so a hit here is worth more than
+ * anything the bytes could be spent on instead - and the hit that was being thrown away is the one a
+ * listener asks for by hand, by pressing Previous or replaying a transition to hear it again.
+ *
+ * Measured on a real session: six distinct windows, fourteen separations. Every repeat was a window
+ * discarded seconds before it was asked for again, because the pair a blend had just used was treated
+ * as spent the moment it finished. It is spent going FORWARDS. Both pairs fit here so that going back
+ * one track costs nothing; going back further pays for itself again, and that is the line - one step
+ * of history, not a history.
+ */
+export const MAX_WINDOWS = 4;
+
+const keyOf = (song: SongResult, role: StemRole) => `${getPlaybackAnalysisKey(song)}:${role}`;
+
+/**
+ * Says why a window was not separated, once per window rather than once per render.
+ *
+ * The effect that asks for separation re-runs on several props, and a reason printed every time
+ * would bury the transition lines it is meant to sit beside. Once is enough to answer "why is this
+ * silent", which is the only question it exists for.
+ */
+const explained = new Set<string>();
+const explainOnce = (key: string, message: string) => {
+    if (explained.has(key)) return;
+    explained.add(key);
+    console.log(message);
+};
+
+/** Tail of the separation queue; see the gate in `ensureStems` for why one window at a time. */
+let queue: Promise<void> = Promise.resolve();
+
+/**
+ * The two windows a transition would use right now. See `remember` for why eviction needs them.
+ *
+ * A set of keys rather than a pair of songs, because that is all the eviction question needs and
+ * it keeps this file from having an opinion about what a queue is.
+ */
+let wanted = new Set<string>();
+
+/**
+ * Requests waiting for their bytes to reach the media cache, under the same key as a stored window.
+ *
+ * Separation may not download, so for an online track it is asked at the one moment the media cache

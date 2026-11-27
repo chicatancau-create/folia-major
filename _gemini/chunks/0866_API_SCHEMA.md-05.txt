@@ -1,0 +1,139 @@
+| `durationMs` | `number` | 当前曲目时长。 |
+| `sampledAtMs` | `number` | 采样时间。 |
+
+## `POST /stage/player/control`
+
+发送播放器控制指令。
+
+### 请求
+
+```ts
+interface StagePlayerControlRequest {
+  action: 'next' | 'prev' | 'pause' | 'resume' | 'seek';
+  positionMs?: number;
+}
+```
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `action` | enum | 是 | 控制动作。 |
+| `positionMs` | `number` | `action: "seek"` 时必填 | 跳转到指定毫秒位置，必须为非负整数；服务端会向下取整。 |
+
+### 响应 `200`
+
+```ts
+interface StagePlayerControlResponse extends StagePlayerOutsideInMetadata {
+  accepted: true;
+  action: 'next' | 'prev' | 'pause' | 'resume' | 'seek';
+  playbackContext: StagePlayerPlaybackContext;
+}
+```
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `accepted` | `true` | 指令已被当前播放器上下文接受。 |
+| `action` | enum | 本次动作。 |
+| `playbackContext` | `StagePlayerPlaybackContext` | 接受指令时的播放上下文。 |
+
+### 主要错误
+
+| HTTP | `code` | 条件 |
+| --- | --- | --- |
+| `400` | `INVALID_STAGE_PLAYER_CONTROL_JSON` | JSON 无法解析。 |
+| `400` | `INVALID_STAGE_PLAYER_CONTROL_ACTION` | `action` 不在允许枚举中。 |
+| `400` | `INVALID_STAGE_PLAYER_SEEK_POSITION` | `seek` 未提供合法非负 `positionMs`。 |
+| `409` | `STAGE_PLAYER_CONTROL_UNSUPPORTED` | 当前播放上下文不支持该动作。 |
+| `503` | `STAGE_PLAYER_CONTROL_UNAVAILABLE` | Folia 主窗口不可用或 Stage 服务停止。 |
+| `504` | `STAGE_PLAYER_REQUEST_TIMEOUT` | 播放器 10 秒内未完成响应。 |
+| `502` | `STAGE_PLAYER_REQUEST_REJECTED` | 渲染进程拒绝控制请求。 |
+
+## `GET /stage/player/queue`
+
+分页读取主播放器队列详情。
+
+### 请求查询参数
+
+```ts
+interface StagePlayerQueueQuery {
+  offset?: number;
+  limit?: number;
+  around?: 'current';
+}
+```
+
+| 参数 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `offset` | `number` | `0` | 起始下标。负数会按 `0` 处理，超过长度会返回空窗口。 |
+| `limit` | `number` | `100` | 返回数量，范围 `1..500`。 |
+| `around` | `'current'` | 无 | 传 `current` 时忽略直接窗口语义，围绕当前队列项计算 `offset`。 |
+
+### 响应 `200`
+
+```ts
+interface StagePlayerQueueGetResponse extends StagePlayerInsideOutMetadata {
+  playbackContext: StagePlayerPlaybackContext;
+  queueCapabilities: StagePlayerQueueCapabilities;
+  queue: StagePlayerQueueWindow;
+}
+```
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `playbackContext` | `StagePlayerPlaybackContext` | 当前播放上下文。 |
+| `queueCapabilities` | `StagePlayerQueueCapabilities` | 当前队列操作能力。 |
+| `queue.currentIndex` | `number` | 当前播放项下标；无当前项时为 `-1`。 |
+| `queue.length` | `number` | 队列总长度。 |
+| `queue.revision` | `string` 可选 | 队列内容摘要。 |
+| `queue.items` | `StagePlayerQueueItem[]` | 当前页队列项。 |
+| `queue.offset` | `number` | 实际返回窗口起点。 |
+| `queue.limit` | `number` | 实际使用的 limit。 |
+| `queue.returned` | `number` | 本页返回数量。 |
+| `queue.hasMore` | `boolean` | 后面是否还有更多队列项。 |
+| `queue.nextOffset` | `number \| null` | 下一页 offset；没有更多时为 `null`。 |
+
+## `POST /stage/player/queue`
+
+编辑主播放器队列。Stage 外部推送 session 和外部播放源接入下的舞台模式可能为只读；具体以 `queueCapabilities` 为准。
+
+### 请求
+
+```ts
+interface StagePlayerQueueRequest {
+  action: 'append' | 'insert-next' | 'remove' | 'move' | 'select' | 'clear';
+  songId?: number;
+  songIds?: number[];
+  queueItemId?: string;
+  fromQueueItemId?: string;
+  fromIndex?: number;
+  toIndex?: number;
+  index?: number;
+}
+```
+
+| 字段 | 类型 | 适用 action | 说明 |
+| --- | --- | --- | --- |
+| `action` | enum | 全部 | 队列动作。 |
+| `songId` | `number` | `append`、`insert-next` | 追加或插到下一首的单个歌曲 ID。 |
+| `songIds` | `number[]` | `append`、`insert-next` | 批量追加或插到下一首的歌曲 ID。服务端会过滤非正整数。 |
+| `queueItemId` | `string` | `remove`、`select` | 按队列项 ID 删除或选择。 |
+| `fromQueueItemId` | `string` | `move` | 按队列项 ID 指定移动来源。 |
+| `fromIndex` | `number` | `move` | 按下标指定移动来源。 |
+| `toIndex` | `number` | `move` | 移动目标下标。 |
+| `index` | `number` | `remove`、`select` | 按下标删除或选择。 |
+
+动作要求：
+
+- `append` / `insert-next`：至少提供 `songId` 或非空 `songIds`。
+- `remove`：至少提供 `queueItemId` 或 `index`。
+- `move`：至少提供 `fromQueueItemId` 或 `fromIndex`，并且必须提供 `toIndex`。
+- `select`：至少提供 `queueItemId` 或 `index`。
+- `clear`：不需要额外字段。
+
+### 响应 `200`
+
+```ts
+interface StagePlayerQueuePostResponse extends StagePlayerOutsideInMetadata {
+  accepted: true;
+  action: 'append' | 'insert-next' | 'remove' | 'move' | 'select' | 'clear';
+  playbackContext: StagePlayerPlaybackContext;
+  changed?: boolean;

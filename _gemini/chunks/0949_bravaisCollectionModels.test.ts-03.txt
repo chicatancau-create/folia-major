@@ -1,0 +1,59 @@
+        expect(Math.min(...farther.map(distance))).toBeCloseTo(distance(slot));
+    });
+
+    it('uses the rank slot on a finite wall, and nothing for a hidden or missing item', () => {
+        const finite = planBravaisFinite({ count: 20, anchorX: 0, center: { x: 0, y: 0 }, view });
+        const display = { ...createBravaisDisplay(layer(items('t', 5)), null), finite };
+        expect(findDisplayItemSlot(display, 't4', { x: 0, y: 0 })?.key).toBe(finite.order[4].key);
+        expect(findDisplayItemSlot(display, 'missing', { x: 0, y: 0 })).toBeNull();
+        expect(findDisplayItemSlot(maskRemovedEntries(display, new Set(['t4'])), 't4', { x: 0, y: 0 })).toBeNull();
+    });
+});
+
+describe('remove-entry: wall first, then the ranks move up', () => {
+    const before = items('t', 8);
+
+    it('recognises a removal, a duplicate removal and a daily dislike, not a reload', () => {
+        expect(detectRemovedEntries(before, before.filter(item => item.key !== 't2'))).toEqual(new Set(['t2']));
+        expect(detectRemovedEntries(before, before.filter(item => item.key !== 't2' && item.key !== 't5'))).toEqual(new Set(['t2', 't5']));
+        const daily = before.map(item => (item.key === 't0' ? { ...item, key: 'r0' } : item));
+        expect(detectRemovedEntries(before, daily)).toEqual(new Set(['t0']));
+        expect(detectRemovedEntries(before, before)).toBeNull();
+        expect(detectRemovedEntries(before, items('u', 8))).toBeNull();
+        expect(detectRemovedEntries(before, [...before.slice(1), ...items('page', 150)])).toBeNull();
+        expect(detectRemovedEntries(before, [before[1], before[0], ...before.slice(3)])).toBeNull();
+    });
+
+    it('masks the removed slot first, then shifts every later rank forward by one', () => {
+        const finite = planBravaisFinite({ count: before.length, anchorX: 0, center: { x: 0, y: 0 }, view });
+        const old = { ...createBravaisDisplay(layer(before), null), finite };
+        const removed = detectRemovedEntries(before, before.filter(item => item.key !== 't3'))!;
+        const phaseOne = maskRemovedEntries(old, removed);
+        const slots = finite.order.slice(0, before.length);
+        const firstChanges = diffDisplays(old, phaseOne, slots).filter(change => change.from !== change.to);
+        expect(firstChanges).toEqual([{ slot: finite.order[3], from: 't3', to: null }]);
+
+        const next = { ...createBravaisDisplay(layer(before.filter(item => item.key !== 't3')), null), finite };
+        const secondChanges = diffDisplays(phaseOne, next, slots).filter(change => change.from !== change.to);
+        // rank 3 起每个 slot 换成原来的下一项，最后一个 rank 变成墙面；rank 0–2 不动。
+        expect(secondChanges.map(change => [finite.order.indexOf(change.slot), change.to])).toEqual([
+            [3, 't4'], [4, 't5'], [5, 't6'], [6, 't7'], [7, null],
+        ]);
+    });
+});
+
+describe('form states', () => {
+    it('stays on the rename form until the rename goes through', () => {
+        let state = reduceBravaisForm(null, { type: 'open-rename', initial: 'Old' });
+        expect(state).toEqual({ kind: 'rename', initial: 'Old', error: null });
+        state = reduceBravaisForm(state, { type: 'result', result: { ok: false, reason: 'busy' } });
+        expect(state).toEqual({ kind: 'rename', initial: 'Old', error: null });
+        state = reduceBravaisForm(state, { type: 'result', result: { ok: false, reason: 'failed', message: 'nope' }, errorText: 'Failed' });
+        expect(state).toEqual({ kind: 'rename', initial: 'Old', error: 'Failed' });
+        expect(reduceBravaisForm(state, { type: 'result', result: { ok: true } })).toBeNull();
+    });
+
+    it('undoes a nested create input before the whole picker, and cancels a confirm', () => {
+        let state: BravaisFormState | null = reduceBravaisForm(null, { type: 'open-pick', scope: { kind: 'entry', entryKey: 'k' } });
+        state = reduceBravaisForm(state, { type: 'start-create' });
+        expect(state).toMatchObject({ kind: 'pick-playlist', creating: true });

@@ -1,0 +1,110 @@
+      controller.requestPermission();
+    } catch (error) {
+      // ignore
+    }
+    isMacWallpaperInteractionEnabled = false;
+    notifyMacWallpaperInputMonitoringNeeded();
+    return false;
+  }
+  const started = controller.start(forwardMacWallpaperMouse, macWallpaperWindowHitTest);
+  if (!started) {
+    macWallpaperTapFailures += 1;
+    if (macWallpaperTapFailures >= MAC_WALLPAPER_TAP_FAILURE_THRESHOLD) {
+      // Repeated failure -> degrade to a non-interactive wallpaper instead of a retry loop.
+      console.warn('[WallpaperMac] event tap keeps failing, wallpaper is now non-interactive');
+      isMacWallpaperInteractionEnabled = false;
+      controller.stop();
+      notifyMacWallpaperInputMonitoringNeeded();
+      return false;
+    }
+    if (!macWallpaperTapRetryTimer) {
+      macWallpaperTapRetryTimer = setTimeout(() => {
+        macWallpaperTapRetryTimer = null;
+        if (isMacWallpaperActive && isMacWallpaperInteractionEnabled) {
+          startMacWallpaperInteraction();
+        }
+      }, MAC_WALLPAPER_TAP_RETRY_DELAY_MS);
+      if (typeof macWallpaperTapRetryTimer?.unref === 'function') {
+        macWallpaperTapRetryTimer.unref();
+      }
+    }
+    return false;
+  }
+  macWallpaperTapFailures = 0;
+  return true;
+}
+
+function stopMacWallpaperInteraction() {
+  isMacWallpaperInteractionEnabled = false;
+  const controller = getMacWallpaperController();
+  if (controller) {
+    try {
+      controller.stop();
+    } catch (error) {
+      // ignore
+    }
+  }
+}
+
+function flushMacWallpaperPendingDrag() {
+  if (macWallpaperDragTimer) {
+    clearTimeout(macWallpaperDragTimer);
+    macWallpaperDragTimer = null;
+  }
+  if (!macWallpaperPendingDrag) {
+    return;
+  }
+  const dragEvent = macWallpaperPendingDrag;
+  macWallpaperPendingDrag = null;
+  sendMacWallpaperMouseEvent(dragEvent);
+}
+
+// The tap only reports events it verified as bare-desktop, so nothing an app/Dock/window owns is
+// ever hijacked. Down/up/scroll pass through immediately; drag events are coalesced to the latest
+// position and flushed at ~display rate so the main -> renderer IPC does not flood.
+function forwardMacWallpaperMouse(event) {
+  if (!isMacWallpaperActive || !isMacWallpaperInteractionEnabled) {
+    return;
+  }
+  if (event.kind === 'drag' || event.kind === 'rdrag') {
+    macWallpaperPendingDrag = event; // only the most recent position survives
+    if (!macWallpaperDragTimer) {
+      macWallpaperDragTimer = setTimeout(flushMacWallpaperPendingDrag, MAC_WALLPAPER_DRAG_FLUSH_MS);
+    }
+    return;
+  }
+  flushMacWallpaperPendingDrag(); // emit any pending move first (event order + final position)
+  sendMacWallpaperMouseEvent(event);
+}
+
+// Inject one screen-space desktop mouse event into the wallpaper renderer via sendInputEvent
+// (the behind-icons window never receives these natively). Screen point -> window content point.
+function sendMacWallpaperMouseEvent(event) {
+  if (!isMacWallpaperActive || !isMacWallpaperInteractionEnabled || !mainWindow || mainWindow.isDestroyed()) {
+    return;
+  }
+  try {
+    const bounds = mainWindow.getBounds();
+    const x = Math.round(event.x - bounds.x);
+    const y = Math.round(event.y - bounds.y);
+    const webContents = mainWindow.webContents;
+    switch (event.kind) {
+      case 'down': {
+        // clickCount must be synthesised: injected events bypass the OS multi-click detector.
+        const now = Date.now();
+        const isDoubleClick = now - macWallpaperMouseDownAt.at < 500
+          && Math.abs(event.x - macWallpaperMouseDownAt.x) <= 8
+          && Math.abs(event.y - macWallpaperMouseDownAt.y) <= 8;
+        macWallpaperMouseDownAt = { at: now, x: event.x, y: event.y };
+        webContents.sendInputEvent({
+          type: 'mouseDown',
+          x,
+          y,
+          button: 'left',
+          clickCount: isDoubleClick ? 2 : 1,
+          modifiers: ['leftbuttondown'],
+        });
+        return;
+      }
+      case 'up':
+        webContents.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 });

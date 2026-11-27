@@ -1,0 +1,83 @@
+        // One animation frame is enough: RAF-driven engines (particles, pixi,
+        // canvas loops) advance one step, then capturePage forces the
+        // compositor to produce the resulting frame synchronously. Waiting for
+        // extra settle frames only multiplies export time.
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    }, [applyLineIndex]);
+
+    // Async on purpose: the injected mod clients are imported and activated
+    // here, and the export service awaits this call, so the mode requested by
+    // the snapshot is registered before the first frame is rendered. Param
+    // values land first so the first frame already uses the user's settings.
+    const configure = useCallback(async (nextConfig: ExportPageConfig) => {
+        hydrateFoliumParamsForExport(nextConfig.foliumParams ?? {});
+        if (nextConfig.modClients?.length) {
+            await reconcileFoliumClients(nextConfig.modClients, 'export');
+        }
+        linesRef.current = nextConfig.lyricData?.lines ?? [];
+        setConfig(nextConfig);
+        applyLineIndex(Number(nextConfig.startSec ?? 0));
+    }, [applyLineIndex]);
+
+    const frameApiRef = useRef({ renderFrame, configure });
+    frameApiRef.current.renderFrame = renderFrame;
+    frameApiRef.current.configure = configure;
+
+    React.useEffect(() => {
+        (window as any).__foliaModExport = {
+            renderFrame: (tSec: number) => frameApiRef.current.renderFrame(tSec),
+            configure: (nextConfig: ExportPageConfig) => frameApiRef.current.configure(nextConfig),
+            dispose: () => {},
+        };
+        return () => {
+            delete (window as any).__foliaModExport;
+        };
+    }, []);
+
+    const mode = config?.visualizerMode ?? 'classic';
+    const effectiveMode: VisualizerMode = hasVisualizerMode(mode) ? mode : 'classic';
+    const entry = getVisualizerRegistryEntry(effectiveMode);
+    const lines = config?.lyricData?.lines ?? NO_LYRIC_LINES;
+    const theme = config?.theme ?? DEFAULT_THEME;
+    // 'theme' fills the container with the song theme background color for an
+    // opaque, platform-independent export; 'none' keeps the container fully
+    // transparent so lyric text composites over the alpha channel.
+    const containerBackground = config?.backgroundMode === 'theme'
+        ? (theme.backgroundColor ?? '#09090b')
+        : 'transparent';
+
+    // Reuse the song's live visualizer tuning so the exported clip reproduces
+    // the on-screen animation instead of falling back to per-mode defaults.
+    // `applyVisualizerTuning` mirrors what VisualizerRenderer does in-app.
+    const resolvedVisualizerProps = applyVisualizerTuning(effectiveMode, {
+        currentTime: currentTimeRef.current,
+        currentLineIndex,
+        lines,
+        theme,
+        audioPower: audioPowerRef.current,
+        audioBands: STATIC_AUDIO_BANDS,
+        showText: true,
+        songTitle: config?.songMeta?.title ?? null,
+        songArtist: config?.songMeta?.artist ?? null,
+        paused: false,
+        visualizerOpacity: 1,
+        // 'theme' mode keeps the default background renderer; 'none'
+        // must pass transparent so the shell does not paint the
+        // default opaque theme gradient into the captured frames.
+        // `common.disableGeometricBackground` also kills the geometric
+        // layer baked into some modes (e.g. fume) that reads the same
+        // flag directly instead of going through the shell renderer.
+        background: config?.backgroundMode === 'theme'
+            ? undefined
+            : {
+                transparent: true,
+                common: { disableGeometricBackground: true, disableVignette: true },
+            },
+    }, config?.visualizerTunings ?? undefined);
+
+    return (
+        <div
+            className="w-screen h-screen flex items-center justify-center overflow-hidden relative"
+            style={{ backgroundColor: containerBackground }}
+        >
+            {config ? (

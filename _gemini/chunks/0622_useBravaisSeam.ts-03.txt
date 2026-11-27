@@ -1,0 +1,87 @@
+        const toggleByKeyboard = Boolean(focused?.hasAttribute('data-bravais-seam-toggle') && focused.matches(':focus-visible'));
+        const swap = (animateIn: boolean) => {
+            const next = latestTargetRef.current;
+            pendingInRef.current = animateIn ? { fromNone, reduced: reducedTransitions, focused, toggleByKeyboard } : null;
+            setRendered({ variant: next.targetVariant, layer: next.layer });
+        };
+        // 折叠与展开之间不翻：开口从 0 补间、内容随开口淡入（frame 的 contentOpacity）。降低动效时开口不补间，
+        // 内容在折叠回来时淡入。
+        if (!element || flipMode !== 'flip') {
+            swap(Boolean(element) && fromNone && reducedTransitions);
+            return undefined;
+        }
+        inAnimationRef.current?.cancel();
+        inAnimationRef.current = null;
+        let swapped = false;
+        const out = playSeamFlipOut(element, 'y', reducedTransitions);
+        outAnimationRef.current = out;
+        out.onfinish = () => {
+            swapped = true;
+            swap(true);
+        };
+        return () => {
+            if (!swapped) {
+                out.cancel();
+                clearSeamFlipPhase(element);
+            }
+        };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- fromNone 由 renderedKey 决定
+    }, [contentRef, flipMode, reducedTransitions, renderedKey]);
+
+    // 换完内容：新内容转进来（降低动效时淡入）。转进这一段不随上面的 effect 清理取消：换内容本身就会让它重跑。
+    useLayoutEffect(() => {
+        const pending = pendingInRef.current;
+        if (pending === null) return;
+        pendingInRef.current = null;
+        outAnimationRef.current?.cancel();
+        outAnimationRef.current = null;
+        const element = contentRef.current;
+        if (!element) return;
+        const { focused } = pending;
+        if (focused && focused.isConnected && element.contains(focused) && document.activeElement !== focused) {
+            focused.focus({ preventScroll: true });
+        } else if (focused && !focused.isConnected && pending.toggleByKeyboard && isFocusDropped()) {
+            // fb10：用键盘在标题上切换了开口（完整信息条 ↔ 书脊），旧标题随内容卸载了：焦点交给新内容里的那个标题，
+            // 再按一次 Enter 就切回去（鼠标点的不挪焦点）。
+            element.querySelector<HTMLElement>('[data-bravais-seam-toggle]')?.focus({ preventScroll: true });
+        }
+        inAnimationRef.current = playSeamFlipIn(element, 'y', pending.reduced || pending.fromNone, () => { inAnimationRef.current = null; });
+    }, [contentRef, rendered]);
+    useEffect(() => () => {
+        inAnimationRef.current?.cancel();
+        outAnimationRef.current?.cancel();
+    }, []);
+
+    // 排版宽度跟着「此刻渲染的那套内容」走，不跟目标宽度走。
+    useLayoutEffect(() => {
+        frameRef.current.contentWidth = resolveVariantWidth(rendered.variant, viewportWidth);
+        renderFrame();
+    }, [frameRef, renderFrame, rendered.variant, viewportWidth]);
+
+    useEffect(() => () => widthAnimationRef.current?.stop(), []);
+
+    /** 自动出屏收起后，在当前视口里裂开一道新缝（不拉回原锚点，设计稿 §5）。 */
+    const reopenHere = useCallback(() => {
+        if (!layer || targetWidth <= 0) return;
+        const plan = planOpening(frameRef.current.center, targetWidth, false);
+        setAnchor(plan.anchorX);
+        tweenWidth(targetWidth, 0);
+        tweenCamera(plan.center);
+    }, [frameRef, layer, planOpening, setAnchor, targetWidth, tweenCamera, tweenWidth]);
+
+    /** 此刻缝本该张开却被挤到屏外收起了（边缘标签在场）。 */
+    const isCollapsed = useCallback(() => {
+        const { anchorX: x, view, center, openWidth } = frameRef.current;
+        if (x === null || !view || targetWidth <= 0) return false;
+        return getSeamGeometry({ anchorX: x, cameraX: center.x, openWidth: Math.max(openWidth, targetWidth), view }).collapsed;
+    }, [frameRef, targetWidth]);
+
+    const contentWidth = resolveVariantWidth(rendered.variant, viewportWidth);
+    return {
+        level,
+        anchorX,
+        setAnchor,
+        targetWidth,
+        rendered: { variant: rendered.variant, layer: renderedLayer, width: contentWidth },
+        /** 正画着的内容正要翻走（转出的半圈、降低动效时的淡出）：缝把它藏起来，不可点、不进无障碍树。 */
+        leaving: flipMode === 'flip',

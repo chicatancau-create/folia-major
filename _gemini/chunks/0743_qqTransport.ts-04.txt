@@ -1,0 +1,76 @@
+            else clearQqSession();
+        } else {
+            query.set('cookie', cookie);
+        }
+    }
+    query.set('timestamp', String(Date.now()));
+
+    // Same-origin serverless calls must retain deployment-protection cookies; external qq-music-api instances
+    // answer with `Access-Control-Allow-Origin: *`, so those requests still omit browser credentials.
+    const credentials: RequestCredentials = isSameOriginBase(base) ? 'same-origin' : 'omit';
+    let response: Response;
+    try {
+        response = await fetch(`${base}${endpoint.path}?${query}`, { credentials, headers });
+    } catch (error) {
+        // 连后端本身都没连上（内嵌后端退出、远端不可达），与后端回了错误码分开。
+        throw new OnlineProviderError(
+            'network',
+            `QQMusicApi ${operation} unreachable: ${error instanceof Error ? error.message : String(error)}`,
+            'qq',
+            error,
+        );
+    }
+    if (!response.ok) {
+        const failure = await readJsonBody(response);
+        const backendText = readBackendMessage(failure);
+        const backendMessage = backendText ? ` (${backendText})` : '';
+        // A missing, expired, rejected, or non-persisted backend session is surfaced uniformly as 401.
+        if (response.status === 401) {
+            clearQqSession();
+            throw new OnlineProviderError('auth-required', 'QQMusicApi login required', 'qq', failure, response.status);
+        }
+        // 404 是「这个后端没有这条路由」，不是网络故障 —— 用户可以自行部署任意版本的后端，
+        // 新路由在旧后端上必然 404。报成 `unsupported`，调用方才能据此回落到旧路径，
+        // 而不必去解析错误文案里的状态码。
+        if (response.status === 404) {
+            throw new OnlineProviderError(
+                'unsupported',
+                `QQMusicApi has no ${operation} route`,
+                'qq',
+                failure,
+                response.status,
+            );
+        }
+        const upstreamCode = response.status === 500 ? readUpstreamRefusalCode(backendText) : undefined;
+        if (upstreamCode !== undefined) {
+            // 这个 500 只是后端的外壳，上游其实应答了：与酷狗 Web 端的 502 同理不传 httpStatus、带上 upstreamCode，
+            // 分类器读成 unknown（暂时无法播放），汇总也不把它算作服务异常，不触发 provider 冷却。
+            throw new OnlineProviderError(
+                'network',
+                `QQMusicApi ${operation} failed: HTTP ${response.status}${backendMessage}`,
+                'qq',
+                failure,
+                undefined,
+                readRetryAfterMs(failure, response),
+                { stage: 'upstream', upstreamCode },
+            );
+        }
+        throw new OnlineProviderError(
+            'network',
+            `QQMusicApi ${operation} failed: HTTP ${response.status}${backendMessage}`,
+            'qq',
+            failure,
+            response.status,
+            readRetryAfterMs(failure, response),
+            response.status === HTTP_NOT_IMPLEMENTED ? { stage: 'config', transient: false } : undefined,
+        );
+    }
+
+    const body = await readJsonBody(response);
+    if (body === undefined) {
+        throw new OnlineProviderError('invalid-response', `QQMusicApi returned an unreadable ${operation} body`, 'qq');
+    }
+    assertUpstreamAccepted(operation, body);
+    persistConfirmedSession(operation, body);
+    return body as T;
+};

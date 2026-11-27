@@ -1,0 +1,80 @@
+        expect(isNeteaseRouteMissingResponse(undefined)).toBe(false);
+    });
+});
+
+describe('toNeteaseRequestError', () => {
+    it('maps a rejected fetch (networkFailure tag) to network and keeps the message and cause', () => {
+        const fetchError = new TypeError('Failed to fetch');
+        const tagged = Object.assign(
+            new Error('NetEase API request /song/url/v1 failed: Failed to fetch', { cause: fetchError }),
+            { networkFailure: true },
+        );
+        const error = toNeteaseRequestError(tagged, 'song-url');
+        expect(error).toBeInstanceOf(OnlineProviderError);
+        expect(error).toMatchObject({
+            code: 'network',
+            providerId: 'netease',
+            message: 'NetEase API request /song/url/v1 failed: Failed to fetch',
+            cause: tagged,
+            details: { stage: 'song-url' },
+        });
+        expect(classifyPlaybackError(error, { stage: 'resolve-url' }).reason).toBe('network');
+    });
+
+    it('maps NETEASE_API_UNAVAILABLE to unavailable at the backend stage', () => {
+        const tagged = Object.assign(
+            new Error('NETEASE_API_UNAVAILABLE: local NetEase API is failed (EADDRINUSE)'),
+            { code: 'NETEASE_API_UNAVAILABLE' },
+        );
+        expect(toNeteaseRequestError(tagged, 'song-url')).toMatchObject({
+            code: 'unavailable',
+            message: 'NETEASE_API_UNAVAILABLE: local NetEase API is failed (EADDRINUSE)',
+            details: { stage: 'backend' },
+        });
+    });
+
+    it('maps a missing API base to a persistent unavailable at the config stage', () => {
+        const tagged = Object.assign(new Error('Failed to access environment variables for API base.'), { code: NETEASE_API_BASE_MISSING });
+        const error = toNeteaseRequestError(tagged, 'song-url');
+        expect(error).toMatchObject({ code: 'unavailable', details: { stage: 'config', transient: false } });
+        expect(classifyPlaybackError(error, { stage: 'resolve-url' })).toMatchObject({
+            reason: 'service-unavailable',
+            transient: false,
+        });
+    });
+
+    it.each([
+        [503, 'service-unavailable', 'service-unavailable'],
+        [500, 'service-unavailable', 'service-unavailable'],
+        [200, 'invalid-response', 'invalid-response'],
+        [404, 'invalid-response', 'invalid-response'],
+    ] as const)('maps a non-JSON body with HTTP %s to %s', (httpStatus, code, reason) => {
+        const tagged = Object.assign(new Error(`NetEase API /song/url/v1 returned HTTP ${httpStatus} without a JSON body: <html>`), { httpStatus });
+        const error = toNeteaseRequestError(tagged, 'song-url');
+        expect(error).toMatchObject({ code, httpStatus, details: { stage: 'song-url' } });
+        expect(classifyPlaybackError(error, { stage: 'resolve-url' }).reason).toBe(reason);
+    });
+
+    it('returns an OmniError and any untagged error unchanged', () => {
+        const omniError = new OnlineProviderError('network', 'upstream', 'netease');
+        expect(toNeteaseRequestError(omniError, 'replacement')).toBe(omniError);
+
+        const plain = new Error('Invalid NetEase id: x');
+        expect(toNeteaseRequestError(plain, 'song-url')).toBe(plain);
+        expect(toNeteaseRequestError('boom', 'song-url')).toBe('boom');
+    });
+
+    it('never produces taken-down from a transport error', () => {
+        const errors: unknown[] = [
+            Object.assign(new Error('a'), { networkFailure: true }),
+            Object.assign(new Error('b'), { code: 'NETEASE_API_UNAVAILABLE' }),
+            Object.assign(new Error('c'), { code: NETEASE_API_BASE_MISSING }),
+            Object.assign(new Error('d'), { httpStatus: 451 }),
+        ];
+        for (const error of errors) {
+            expect((toNeteaseRequestError(error, 'song-url') as { code?: ProviderErrorCode }).code).not.toBe('taken-down');
+        }
+    });
+});
+
+describe('resolveNeteaseSongAvailability', () => {

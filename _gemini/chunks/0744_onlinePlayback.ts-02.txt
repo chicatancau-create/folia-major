@@ -1,0 +1,95 @@
+        return {
+            kind: 'ok',
+            audioSrc: prefetched.audioUrl,
+            replayGain: song.replayGain ?? prefetched.replayGain,
+        };
+    }
+
+    const sourceRef = getPlaybackSourceRef(song);
+    const providerId = sourceRef.kind === 'online' ? sourceRef.providerId : undefined;
+    const stage = options.stage ?? 'resolve-url';
+    const sleep = options.retry?.sleep ?? sleepForPlaybackRetry;
+
+    for (let attempt = 0; ; attempt += 1) {
+        const cooldown = providerId ? getProviderPlaybackCooldown(providerId, 'play') : null;
+        if (cooldown) {
+            return {
+                kind: 'failed',
+                failure: { reason: 'rate-limited', stage: 'cooldown', providerId, retryAfterMs: cooldown.remainingMs },
+            };
+        }
+
+        // 必须在请求之前读：鉴权失败后 transport 可能已经清理了会话，事后读会把“已失效”误判成“未登录”。
+        const account = providerId ? useOnlineProviderAccountStore.getState().accounts[providerId] : undefined;
+
+        let source: OmniAudioSource | null = null;
+        let failure: PlaybackFailure | null = null;
+        try {
+            source = await omni.getAudioSource(song, audioQuality);
+        } catch (error) {
+            console.warn('[OnlinePlayback] Provider audio source is temporarily unavailable', error);
+            failure = classifyPlaybackError(error, {
+                stage,
+                providerId,
+                account: { status: account?.status, error: account?.error },
+            });
+        }
+
+        if (!failure) {
+            const url = toPlayableAudioUrl(source?.url);
+            if (url) {
+                const replayGain = applyOnlineAudioSourceMetadata(song, source?.replayGain).replayGain;
+                // 预取条目只在成功时更新；失败永不回写。
+                updatePrefetchedAudioUrl(song, url, audioQuality, replayGain);
+                return { kind: 'ok', audioSrc: url, replayGain };
+            }
+            failure = classifyMissingAudioUrl(source?.url, { stage, providerId });
+            console.warn('[OnlinePlayback] Provider returned no playable audio URL', failure.reason);
+        }
+
+        noteProviderFailure(failure);
+
+        const delays = resolvePlaybackFailurePolicy(failure, 'play').autoRetryDelaysMs;
+        const retry = options.retry;
+        if (retry && attempt < delays.length && retry.isCurrent()) {
+            retry.onRetrying?.(failure, attempt + 1);
+            await sleep(delays[attempt]);
+            if (!retry.isCurrent()) return { kind: 'failed', failure };
+            continue;
+        }
+        return { kind: 'failed', failure };
+    }
+}
+
+export const applyOnlineAudioSourceMetadata = (
+    song: SongResult,
+    replayGain?: ReplayGainInfo,
+): SongResult => replayGain
+    ? { ...song, replayGain: { ...song.replayGain, ...replayGain } }
+    : song;
+
+export async function loadOnlineSongLyrics(
+    song: SongResult,
+    prefetched: PrefetchedSongData | null,
+    userId: MediaId | null | undefined,
+    callbacks: {
+        isCurrent: () => boolean;
+        onLyrics: (lyrics: LyricData | null) => void;
+        onPureMusicChange?: (isPureMusic: boolean) => void;
+        onStateChange?: (state: OnlineLyricsState | null) => void;
+        onAutoMatchStart?: () => void;
+        onDone: () => void;
+    }
+): Promise<void> {
+    const { isCurrent, onLyrics, onPureMusicChange, onStateChange, onAutoMatchStart, onDone } = callbacks;
+    const lyricCacheKey = getSongResourceCacheKey('lyric', song);
+    const onlineLyricsState = await loadOnlineLyricsState(song);
+  const initialSettingsLyricSettings = useLyricSettingsStore.getState();
+
+    if (!isCurrent()) return;
+    onStateChange?.(onlineLyricsState);
+
+    const cachedLyrics = await getSongCacheWithLegacyMigration<LyricData>('lyric', song, migrateLyricDataRenderHints);
+    if (!isCurrent()) return;
+    const preferredCachedLyrics = resolveOnlineLyrics(onlineLyricsState, cachedLyrics);
+    const hasAuthoritativeLyricsSelection = onlineLyricsState?.lyricsSource === 'imported'

@@ -1,0 +1,83 @@
+            expect(into[index]).toBeGreaterThan(into[index - 1]);
+        }
+    });
+
+    it('reaches the halfway point where the crossover says, not in the middle', () => {
+        const context = createFakeContext();
+        const outgoing = createFakeGainNode();
+        const incoming = createFakeGainNode();
+
+        scheduleCrossfade(context, asGain(outgoing), asGain(incoming), 4, 0.3);
+
+        const out = lastCurve(outgoing)!.curve;
+        const crossing = out.findIndex(value => value <= Math.SQRT1_2);
+        expect(crossing / (out.length - 1)).toBeCloseTo(0.3, 1);
+    });
+
+    it('leaves both decks in a defined state when the engine rejects the curves', () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => { });
+        const context = createFakeContext();
+        const outgoing = createFakeGainNode();
+        const incoming = createFakeGainNode();
+        vi.spyOn(outgoing.gain, 'setValueCurveAtTime').mockImplementation(() => {
+            throw new DOMException('overlaps a running curve', 'NotSupportedError');
+        });
+
+        expect(scheduleCrossfade(context, asGain(outgoing), asGain(incoming), 4)).toBe(false);
+
+        // A blend is optional. An incoming deck stuck at zero gain is silent playback.
+        expect(finalTarget(incoming)).toBe(1);
+        expect(finalTarget(outgoing)).toBe(0);
+    });
+});
+
+describe('scheduleCrossfade, held', () => {
+    it('keeps the incoming deck silent until the handover moment', () => {
+        // The incoming deck starts when the media element manages to start, not when we ask. So
+        // placing a handover anywhere other than "now" means letting it run muted until then -
+        // which is what makes a cut a cut and a splice a splice.
+        const context = createFakeContext(10);
+        const outgoing = createFakeGainNode();
+        const incoming = createFakeGainNode();
+
+        scheduleCrossfade(context, asGain(outgoing), asGain(incoming), 0.04, 0.5, 1.2);
+
+        expect(incoming.events).toContainEqual({ type: 'set', time: 10, value: 0 });
+        expect(outgoing.events).toContainEqual({ type: 'set', time: 10, value: 1 });
+        expect(lastCurve(incoming)).toMatchObject({ time: 11.2, duration: 0.04 });
+        expect(lastCurve(outgoing)).toMatchObject({ time: 11.2, duration: 0.04 });
+    });
+});
+
+describe('scheduleBandBlend', () => {
+    const stack = () => {
+        const low = createFakeFilter('lowshelf');
+        const mid = createFakeFilter('peaking');
+        const high = createFakeFilter('highshelf');
+        return {
+            nodes: { low: low.node, mid: mid.node, high: high.node },
+            params: [low.param, mid.param, high.param] as const,
+        };
+    };
+
+    it('measures the reset from where the curve really starts, not from a start already gone', () => {
+        // The engine slides a curve whose start is in the past forward to `currentTime` and keeps
+        // its full duration, so it ends LATER than `startAt + seconds`. Scheduling the reset at that
+        // arithmetic end puts it inside the running curve, and the engine refuses the event rather
+        // than nudging it - taking the whole three-band shaping down with it, live, as
+        // "band shaping rejected by the audio engine, blending flat".
+        //
+        // Two render quanta of lateness was enough to do it in the wild, and a late blend is not a
+        // rare accident: it is a blend that was already short of time.
+        const context = createFakeContext(20);
+        const outgoing = stack();
+        const incoming = stack();
+
+        expect(scheduleBandBlend(context, outgoing.nodes, incoming.nodes, 19.5, 2, {
+            crossover: 0.5, swapBass: true, sweepOut: true, tiltDb: [0, 0],
+        })).toBe(true);
+
+        for (const params of [outgoing.params, incoming.params]) {
+            for (const param of params) {
+                const curve = lastCurve(param)!;
+                expect(curve.time).toBeGreaterThanOrEqual(context.currentTime);

@@ -1,0 +1,78 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { MutableRefObject } from 'react';
+import { PlayerState } from '../../types';
+import type { LyricData, SongResult, StageLoopMode } from '../../types';
+import type { AudioQualityPreference } from '../../types/onlineMusic';
+import type { PlaybackRecoveryTarget } from '../../types/playbackRecovery';
+import { getPlaybackSongKey, isNavidromePlaybackSong, resolveNavidromePlaybackCarrier } from '../../utils/appPlaybackGuards';
+import { getPrefetchedData } from '../prefetchService';
+import { getTrackProfile, recordPlayedTail } from './profileService';
+import { refreshModelAvailability } from './modelAvailability';
+import { canSeparateStems, ensureStems, getStemsByKey, setWantedStems, stemWindowKey } from './stems';
+import { connectAutomixDeck, type AutomixDeckChain } from './crossfadeGraph';
+import {
+    createAutomixSession,
+    AUTOMIX_ARM_LEAD_SEC,
+    type AutomixDeckId,
+    type AutomixSession,
+} from './automixSession';
+import { AUTOMIX_MAX_OVERLAP_SEC } from './transitionPlanner';
+import type { TransitionSettings } from './transitionStrategy';
+import { usePlaybackStore, type TransitionDisplay } from '../../stores/usePlaybackStore';
+import { useAudioSettingsStore } from '../../stores/useAudioSettingsStore';
+import { playbackFade } from '../playbackFade';
+import { getPlaybackRepresentation } from '../playbackRecovery/representationRegistry';
+import { buildNavidromeSourceRevision } from '../playbackRecovery/sourceRevision';
+
+export type { TransitionDisplay };
+
+// src/services/automix/useAutomixDecks.ts
+// The React shell around the automix state machine: two audio elements, which one the app's
+// audioRef currently names, and the source each one renders. All of the decision-making lives in
+// automixSession; this file only gathers what the planner needs and owns the two pieces of state
+// that have to drive a render.
+//
+// The decks are equal - neither is "the real one". A song change during a transition just moves
+// which deck audioRef names, so playback is never handed between elements mid-stream. That
+// handover is the thing a smaller "main deck plus a temporary transition deck" design cannot do
+// without a sample-alignment click.
+
+export type { AutomixDeckId };
+
+/**
+ * Whether a player state means "the listener stopped this", as opposed to the player merely
+ * passing through a non-playing state.
+ *
+ * Deliberately not `!== PLAYING`: playSong drops the player to IDLE partway through every
+ * ordinary track change, so treating that as a pause would cancel every blend a fraction of a
+ * second after it armed - and the feature would look like it simply did not work.
+ */
+export const isPausedByListener = (state: PlayerState): boolean => state === PlayerState.PAUSED;
+
+/**
+ * Whether a PAUSED player state should tear the running transition down right now.
+ *
+ * Not while the pause is still fading out: the transport reports PAUSED immediately but the real
+ * pause is deferred, and it cancels the blend itself, back onto the deck the listener was hearing.
+ * Aborting here first would pause that deck and promote the arriving one, so the deferred pause
+ * would then land on the NEXT song.
+ */
+export const shouldAbortTransitionOnPause = (state: PlayerState, pauseFadePending: boolean): boolean => (
+    isPausedByListener(state) && !pauseFadePending
+);
+
+/**
+ * How often both decks are measured.
+ *
+ * 25ms is the hop the onset detector works at, and it bounds how precisely a blend can be put on
+ * a beat. A timer rather than requestAnimationFrame because this is a music player: rAF stops
+ * being called the moment the window is hidden, which is most of the time it is being used.
+ */
+const ANALYSER_INTERVAL_MS = 25;
+
+/**
+ * How long a settled transition is given to actually be making a sound before it is treated as
+ * stalled. Long enough for the audio bridge's own autoplay, which waits on the lyrics fetch.
+ */
+const STALL_GRACE_MS = 2_500;
+/**

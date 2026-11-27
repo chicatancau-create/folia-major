@@ -1,0 +1,73 @@
+    console.error('[Stage] Failed to start stage server during app startup', error);
+  }
+  try {
+    await startObsBrowserSourceServerIfNeeded();
+  } catch (error) {
+    console.error('[OBS] Failed to start browser source server during app startup', error);
+  }
+  await lyricApi.start();
+  ensureTray();
+  // macOS wallpaper: create the controller once userData is available and recover a Dock left
+  // auto-hidden by a crashed wallpaper session. Recovery is enqueued FIRST on the Dock op queue
+  // (this runs before any enter can hide the Dock again), so the re-enter's hide reads the
+  // restored state — never the still-hidden crash state — as the user's own preference.
+  if (process.platform === 'darwin') {
+    const macController = getMacWallpaperController();
+    if (macController) {
+      macController.configureDockRecovery();
+      void macController.recoverStrandedDock();
+    }
+  }
+  createWindow();
+  focusMainWindow();
+  if (process.env.FOLIA_PENDING_DESKTOP_LYRIC === '1') {
+    delete process.env.FOLIA_PENDING_DESKTOP_LYRIC;
+    if (!isWallpaperModeEnabled()) {
+      void setDesktopLyricMode(true).then(() => {
+        refreshTrayMenu();
+      });
+    }
+  }
+  // Windows wallpaper mode: attach the helper once the window exists (startup with the setting
+  // on; runtime toggles go through scheduleWallpaperModeRelaunch → relaunchForWallpaperModeChange).
+  if (isWindowsWallpaperMode()) {
+    const attachResult = windowsWallpaper.attach();
+    if (attachResult === 'missing') {
+      // Clearing the setting is not enough: the window above was already created with the
+      // wallpaper options (thickFrame:false, resizable:false, movable:false). It must be
+      // recreated as an ordinary window or the user is left with a borderless, immovable
+      // shell — same recovery the degrade path performs.
+      store.set(WALLPAPER_MODE_SETTING_KEY, false);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('wallpaper-mode-changed', getPublicSettings());
+      }
+      recreateMainWindowWithTransparencyMode(isTransparentPlayerBackgroundEnabled(), null);
+    }
+  }
+  // macOS wallpaper mode is an in-place sink that dies with the window, so a `wallpaper_mode`
+  // left on by a previous session must be re-applied to the fresh window here. If the FFI bridge
+  // or the Input Monitoring permission is unavailable, degrade to a normal window and DROP the
+  // stale flag — otherwise the renderer would keep its custom chrome off and its window-control
+  // IPC refused for a mode the window is not actually in.
+  if (process.platform === 'darwin') {
+    if (isMacWallpaperMode() && !enterMacWallpaperMode()) {
+      store.set(WALLPAPER_MODE_SETTING_KEY, false);
+      notifyMacWallpaperModeChanged();
+    }
+  }
+  // Display hotplug / resolution change: re-assert the fullscreen geometry (DIP) and ask the
+  // helper to re-fill the monitor in physical pixels.
+  // Registered outside the startup-mode branch: the Windows toggle recreates the window
+  // without a process relaunch, so wallpaper mode can be entered long after startup and the
+  // geometry must keep following display changes.
+  if (process.platform === 'win32') {
+    // Display changes arrive as event bursts with different shapes: a resolution edit emits
+    // display-metrics-changed, but a topology switch (monitor plug/unplug, Win+P, lid) emits
+    // only display-removed + display-added — a metrics-changed listener alone misses it and the
+    // wallpaper keeps the dead monitor's size. Coalesce the burst and re-assert the geometry once
+    // it settles. The helper owns the geometry of an attached window: setBounds would be applied
+    // to a *child* of the WorkerW, where Windows interprets the coordinates in the parent's client
+    // space (which is what puts the wallpaper on its host's display), so only the helper re-fills
+    // the monitor the window is on.
+    let wallpaperGeometryTimer = null;
+    const reassertWallpaperGeometry = () => {

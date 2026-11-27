@@ -1,0 +1,92 @@
+const sameList = (left: readonly unknown[], right: readonly unknown[]) => (
+    left.length === right.length && left.every((value, index) => Object.is(value, right[index]))
+);
+const sameCapabilities = (left: CollectionMutationCapabilities, right: CollectionMutationCapabilities) => (
+    (Object.keys(left) as Array<keyof CollectionMutationCapabilities>).every(key => sameShallow(left[key], right[key]))
+);
+
+export const createCollectionMutationController = (
+    options: CollectionMutationControllerOptions,
+): CollectionMutationController => {
+    const { omni, removeCacheEntry } = options;
+    let inputs: CollectionMutationInputs = {
+        descriptor: options.descriptor,
+        resource: options.resource,
+        port: options.port,
+        currentUserId: options.currentUserId,
+    };
+    let disposed = false;
+    const listeners = new Set<() => void>();
+
+    let subscribed: boolean | null = null;
+    let subscribing = false;
+    let subscriptionRequested = false;
+    /** 每次切换成功加一：切换之前发出的状态查询晚到时作废。 */
+    let subscriptionWrites = 0;
+    let historyRequested = false;
+    let dailyHistoryDates: readonly string[] = [];
+    let dailyDate = '';
+    let dailyDatePending = false;
+    let dailyLimitReached = false;
+    let sourceActionPending = false;
+    /**
+     * 改名成功之后、宿主的描述还没跟上之前的新名字。描述本身不改（它可能是导航栈里共用的对象）；
+     * 宿主的描述一旦变了（刷新带回新名字，或者别处改了名），以宿主为准，这条记录作废。
+     */
+    let renamed: { from: string; to: string } | null = null;
+    /** 进行中的删除：条目键 → 去重范围（同一首歌 / 整个集合）。 */
+    const pendingRemovals = new Map<string, string>();
+
+    const resolveBranches = (): CollectionMutationBranches => {
+        const { descriptor, resource, port, currentUserId } = inputs;
+        const online = descriptor.source === 'online' ? descriptor : null;
+        return resolveCollectionMutationBranches({
+            descriptor,
+            resourceKind: resource?.kind ?? null,
+            currentUserId,
+            canEditCollectionTracks: online ? omni.canEditCollectionTracks(online) : false,
+            canSubscribeCollection: online ? omni.canSubscribeCollection(online) : false,
+            isCloudDrive: isCloudDriveCollection(descriptor),
+            dailyDate,
+            port,
+        });
+    };
+
+    const currentRename = () => (renamed && inputs.descriptor.name === renamed.from ? renamed.to : null);
+
+    const compute = (previous: CollectionMutationSnapshot | null): CollectionMutationSnapshot => {
+        const branches = resolveBranches();
+        const capabilities = resolveCollectionMutationCapabilities({
+            descriptor: inputs.descriptor,
+            branches,
+            port: inputs.port,
+            state: {
+                hasResource: Boolean(inputs.resource),
+                pendingRemovalCount: pendingRemovals.size,
+                subscribing,
+                sourceActionPending,
+                dailyLimitReached,
+                dailyDatePending,
+            },
+        });
+        const pendingEntryKeys = [...pendingRemovals.keys()];
+        const availablePlaylists = inputs.port.navidrome?.availablePlaylists ?? [];
+        // 没变的部分沿用旧引用：renderer 可以按引用比较，宿主每次渲染 update 也不会白通知。
+        return {
+            subscribed,
+            subscribing,
+            pendingEntryKeys: previous && sameList(previous.pendingEntryKeys, pendingEntryKeys) ? previous.pendingEntryKeys : pendingEntryKeys,
+            dailyLimitReached,
+            sourceActionPending,
+            dailyDate,
+            dailyHistoryDates,
+            renamedTo: currentRename(),
+            availablePlaylists: previous && sameList(previous.availablePlaylists, availablePlaylists) ? previous.availablePlaylists : availablePlaylists,
+            branches: previous && sameShallow(previous.branches, branches) ? previous.branches : branches,
+            capabilities: previous && sameCapabilities(previous.capabilities, capabilities) ? previous.capabilities : capabilities,
+        };
+    };
+
+    let snapshot = compute(null);
+
+    // 重算快照，有变化才通知。dispose 之后什么都不做：快照停在销毁那一刻。

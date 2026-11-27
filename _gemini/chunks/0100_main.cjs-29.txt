@@ -1,0 +1,122 @@
+    const trustedMainWindow = isTrustedMainWindowRequest(webContents, details?.requestingUrl, details);
+    const allowedPermission = isAllowedMainWindowPermission(permission, details);
+
+    if (!trustedMainWindow || !allowedPermission) {
+      return callback(false);
+    }
+
+    callback(true);
+  });
+}
+
+function setupCorsBypassHandlers() {
+  const ses = session.defaultSession;
+
+  const getKugouMediaRequestInfo = details => {
+    const parsedUrl = new URL(details.url);
+    const isMediaRequest = details.resourceType === 'media' || parsedUrl.hostname.startsWith('fs.');
+    return isMediaRequest ? {
+      protocol: parsedUrl.protocol,
+      hostname: parsedUrl.hostname,
+      resourceType: details.resourceType,
+    } : null;
+  };
+  ses.webRequest.onHeadersReceived((details, callback) => {
+    const responseHeaders = { ...details.responseHeaders };
+    const originUrl = details.url;
+
+    let isTargetDomain = false;
+    try {
+      const parsedUrl = new URL(originUrl);
+      const hostname = parsedUrl.hostname;
+      isTargetDomain =
+        hostname === 'qq.com' ||
+        hostname.endsWith('.qq.com') ||
+        hostname === 'y.gtimg.cn' ||
+        hostname === 'kugou.com' ||
+        hostname.endsWith('.kugou.com') ||
+        // Bodian audio and cover CDNs may omit CORS headers needed by Web Audio and canvas/WebGL.
+        bodianMediaPolicy.allows(details);
+    } catch (error) {
+      isTargetDomain = false;
+    }
+
+    if (isTargetDomain) {
+      removeCorsResponseHeaders(responseHeaders);
+      responseHeaders['Access-Control-Allow-Origin'] = ['*'];
+      responseHeaders['Access-Control-Allow-Headers'] = ['*'];
+      responseHeaders['Access-Control-Allow-Methods'] = ['GET, POST, OPTIONS, PUT, DELETE'];
+    }
+
+    callback({ cancel: false, responseHeaders });
+  });
+
+  ses.webRequest.onBeforeRedirect(details => bodianMediaPolicy.followRedirect(details));
+
+  ses.webRequest.onErrorOccurred({ urls: ['*://*.kugou.com/*'] }, details => {
+    const requestInfo = getKugouMediaRequestInfo(details);
+    if (!requestInfo) return;
+    if (requestInfo.resourceType === 'media' && details.error === 'net::ERR_FAILED') return;
+    console.warn('[KuGouMedia] request:error', {
+      ...requestInfo,
+      error: details.error,
+    });
+  });
+}
+
+function removeCorsResponseHeaders(responseHeaders) {
+  for (const headerName of Object.keys(responseHeaders)) {
+    const normalizedHeaderName = headerName.toLowerCase();
+    if (
+      normalizedHeaderName === 'access-control-allow-origin' ||
+      normalizedHeaderName === 'access-control-allow-headers' ||
+      normalizedHeaderName === 'access-control-allow-methods'
+    ) {
+      delete responseHeaders[headerName];
+    }
+  }
+}
+
+function isAllowedLyricProxyHost(hostname) {
+  return (
+    hostname === 'qq.com' ||
+    hostname.endsWith('.qq.com') ||
+    hostname === 'y.gtimg.cn' ||
+    hostname === 'kugou.com' ||
+    hostname.endsWith('.kugou.com') ||
+    hostname === 'kgimg.com' ||
+    hostname.endsWith('.kgimg.com') ||
+    hostname === 'api.amll.dev'
+  );
+}
+
+// AMLL TTML DB 官方 API（#515）。UA 由渲染进程按构建信息拼好放在请求头里，这里原样转发。
+const AMLL_API_TIMEOUT_MS = 5000;
+
+function isAmllDbHost(hostname) {
+  return hostname === 'api.amll.dev';
+}
+
+async function proxyLyricRequest(targetUrlStr, init = {}) {
+  const targetUrl = new URL(targetUrlStr);
+  const hostname = targetUrl.hostname;
+  const isAmllDbRequest = isAmllDbHost(hostname);
+
+  if (!isAllowedLyricProxyHost(hostname)) {
+    throw new Error(`Forbidden lyric proxy host: ${hostname}`);
+  }
+
+  if (isAmllDbRequest) {
+    console.log(`[AMLL Proxy] ${typeof init?.method === 'string' ? init.method : 'GET'} ${targetUrl.toString()}`);
+  }
+
+  const headers = new Headers(init?.headers || {});
+  headers.delete('host');
+  headers.delete('connection');
+  headers.delete('content-length');
+  headers.delete('origin');
+  headers.delete('referer');
+
+  const response = await fetch(targetUrl.toString(), {
+    method: typeof init?.method === 'string' ? init.method : 'GET',
+    headers,

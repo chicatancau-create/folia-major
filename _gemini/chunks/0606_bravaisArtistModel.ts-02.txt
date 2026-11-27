@@ -1,0 +1,98 @@
+ * 分页结束后回到条目数（总数与实际不符时在结束那一刻对齐一次）。有限拼贴的规划条目数也用它，分页不会超出容量重规划。
+ */
+export const resolveArtistWallPeriod = ({
+    topSongCount,
+    albumCount,
+    albumTotal,
+    albumSync,
+}: {
+    topSongCount: number;
+    /** 已到的全部专辑（未过滤）。 */
+    albumCount: number;
+    albumTotal: number | undefined;
+    albumSync: LibraryArtistAlbumSync;
+}): number => {
+    const itemCount = topSongCount + albumCount;
+    if (!isAlbumSyncPending(albumSync)) return itemCount;
+    const total = typeof albumTotal === 'number' && Number.isFinite(albumTotal) && albumTotal >= albumCount
+        ? Math.floor(albumTotal)
+        : estimateAlbumPeriod(albumCount);
+    return topSongCount + Math.max(albumCount, total);
+};
+
+export type ArtistStatusLabels = {
+    loading: string;
+    loadFailed: (error: LibraryArtistLoadError) => string;
+    empty: string;
+    noMatch: string;
+    retry: string;
+    clearFilter: string;
+    albumsSyncing: (loaded: number, total: number | undefined) => string;
+    albumsInterrupted: (loaded: number) => string;
+};
+
+export type ArtistStatusHandlers = {
+    /** 错误态的「重试」（resource.reload）；没声明或不支持时不给。 */
+    reload?: () => void;
+    /** 专辑分页失败中断时的「续页」（retryAlbums）；没声明时不给。 */
+    retryAlbums?: () => void;
+    clearFilter: () => void;
+};
+
+export type ArtistStatusProjection = {
+    status?: BravaisSeamStatus;
+    sync?: BravaisSeamSync;
+    /** 首屏加载中（空画框轻微呼吸）；错误不呼吸。 */
+    loading: boolean;
+};
+
+/**
+ * 歌手页的状态（设计稿 §10.6）：加载中（idle / loading）、错误（重试 = 从头重新加载）、空（ready 但没有详情，或
+ * 既没有热门歌曲也没有专辑）、过滤无结果（有专辑但一张都没匹配上；热门歌曲不参与过滤，墙上仍有它们）。
+ * 专辑分页：进行中显示已到 / 总数；失败中断时整行是「续页」；被暂停（离开过）按进行中处理。
+ */
+export const projectArtistStatus = (
+    input: {
+        snapshot: Pick<LibraryArtistSnapshot, 'status' | 'error' | 'detail' | 'topSongs' | 'albums' | 'albumSync'> | null;
+        albumTotal: number | undefined;
+        shownAlbumCount: number;
+        isFilterActive: boolean;
+    },
+    labels: ArtistStatusLabels,
+    handlers: ArtistStatusHandlers,
+): ArtistStatusProjection => {
+    const { snapshot } = input;
+    const status = snapshot?.status ?? 'idle';
+    const isLoading = status === 'idle' || status === 'loading';
+    const itemCount = (snapshot?.topSongs.length ?? 0) + (snapshot?.albums.length ?? 0);
+    let line: BravaisSeamStatus | undefined;
+    if (status === 'error') {
+        line = {
+            tone: 'error',
+            text: labels.loadFailed(snapshot?.error ?? 'load-failed'),
+            action: handlers.reload ? { id: 'retry', label: labels.retry, run: handlers.reload } : undefined,
+        };
+    } else if (isLoading) {
+        line = { tone: 'loading', text: labels.loading };
+    } else if (!snapshot?.detail || itemCount === 0) {
+        line = { tone: 'empty', text: labels.empty };
+    } else if (input.isFilterActive && input.shownAlbumCount === 0 && (snapshot?.albums.length ?? 0) > 0) {
+        line = { tone: 'no-match', text: labels.noMatch, action: { id: 'clear-filter', label: labels.clearFilter, run: handlers.clearFilter } };
+    }
+
+    let sync: BravaisSeamSync | undefined;
+    const albumSync = snapshot?.albumSync;
+    const loaded = snapshot?.albums.length ?? 0;
+    if (status === 'ready' && albumSync && albumSync.state !== 'none') {
+        if (albumSync.state === 'interrupted' && albumSync.reason === 'failed') {
+            sync = {
+                state: 'interrupted',
+                label: `${labels.albumsInterrupted(loaded)} · ${labels.retry}`,
+                onResume: handlers.retryAlbums,
+            };
+        } else {
+            sync = { state: 'syncing', label: labels.albumsSyncing(loaded, input.albumTotal) };
+        }
+    }
+    return { status: line, sync, loading: isLoading && itemCount === 0 };
+};

@@ -1,0 +1,104 @@
+// Whether the primary button is currently tracked as held. While held, moves and the final
+// button-up are reported regardless of the foreground filter — a drag that leaves the desktop
+// (or an alt-tab mid-drag) must not leave the renderer stuck in a pressed state.
+static PRIMARY_DOWN: AtomicBool = AtomicBool::new(false);
+
+unsafe fn is_desktop_foreground() -> bool {
+    let foreground = GetForegroundWindow();
+    if foreground.0.is_null() {
+        return false;
+    }
+    let worker_w = WORKERW_HWND.load(Ordering::Relaxed);
+    let icon_worker_w = ICON_WORKERW_HWND.load(Ordering::Relaxed);
+    let progman = find_progman_hwnd();
+    foreground.0 as isize == worker_w
+        || (icon_worker_w != 0 && foreground.0 as isize == icon_worker_w)
+        || Some(foreground) == progman
+}
+
+// The WorkerW hosting SHELLDLL_DefView (the clickable desktop icon layer). None on the raised
+// desktop where DefView lives under Progman (that case is covered by the Progman check).
+// Mirrors Lively DesktopUtil.GetDesktopWorkerW.
+unsafe fn find_icon_worker_w() -> Option<HWND> {
+    let progman = find_progman_hwnd()?;
+    if FindWindowExA(Some(progman), None, s!("SHELLDLL_DefView"), None).is_ok() {
+        return None;
+    }
+    let mut after = HWND::default();
+    loop {
+        let worker = FindWindowExA(None, Some(after), s!("WorkerW"), None).ok()?;
+        if FindWindowExA(Some(worker), None, s!("SHELLDLL_DefView"), None).is_ok() {
+            return Some(worker);
+        }
+        after = worker;
+    }
+}
+
+unsafe fn find_progman_hwnd() -> Option<HWND> {
+    windows::Win32::UI::WindowsAndMessaging::FindWindowA(s!("Progman"), None).ok()
+}
+
+/// Registers raw input on the message window (RIDEV_INPUTSINK keeps the helper background
+/// while receiving WM_INPUT) and starts the move-coalescing timer (~60 Hz).
+pub unsafe fn register(worker_w: HWND) -> Result<(), String> {
+    super::attach::ensure_thread_dpi_awareness();
+    WORKERW_HWND.store(worker_w.0 as isize, Ordering::Relaxed);
+    ICON_WORKERW_HWND.store(
+        find_icon_worker_w().map_or(0, |hwnd| hwnd.0 as isize),
+        Ordering::Relaxed,
+    );
+
+    let raw_input_window = super::message_window::hwnd()
+        .ok_or_else(|| "message window not created".to_string())?;
+
+    let devices: [RAWINPUTDEVICE; 1] = [RAWINPUTDEVICE {
+        usUsagePage: HID_USAGE_PAGE_GENERIC,
+        usUsage: HID_USAGE_GENERIC_MOUSE,
+        dwFlags: RIDEV_INPUTSINK,
+        hwndTarget: raw_input_window,
+    }];
+    RegisterRawInputDevices(&devices, std::mem::size_of::<RAWINPUTDEVICE>() as u32)
+        .map_err(|err| format!("RegisterRawInputDevices failed: {err}"))?;
+
+    if super::message_window::set_timer(
+        super::message_window::MOUSE_MOVE_TIMER_ID,
+        MOUSE_MOVE_TIMER_MS,
+    ) == 0
+    {
+        return Err("SetTimer(mouse move) failed".to_string());
+    }
+    Ok(())
+}
+
+/// WM_INPUT handler, called from the message window wndproc.
+pub unsafe fn handle_raw_input(l_param: LPARAM) {
+    let mut raw_data = RAWINPUT::default();
+    let mut raw_data_size = std::mem::size_of::<RAWINPUT>() as u32;
+    let header_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+
+    let read = GetRawInputData(
+        HRAWINPUT(l_param.0 as _),
+        RID_INPUT,
+        Some(&mut raw_data as *mut _ as *mut _),
+        &mut raw_data_size,
+        header_size,
+    );
+    if read == u32::MAX {
+        return;
+    }
+    if raw_data.header.dwType != RIM_TYPEMOUSE.0 {
+        return;
+    }
+
+    let mouse = raw_data.data.mouse;
+    let button_flags = unsafe { mouse.Anonymous.Anonymous.usButtonFlags } as u32;
+
+    // Buttons are swapped, the *physical* right button is the user's primary button
+    // (Lively IsMouseButtonsSwapped handling).
+    let swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+    let primary_down = if swapped {
+        button_flags & RI_MOUSE_BUTTON_2_DOWN != 0
+    } else {
+        button_flags & RI_MOUSE_BUTTON_1_DOWN != 0
+    };
+    let primary_up = if swapped {

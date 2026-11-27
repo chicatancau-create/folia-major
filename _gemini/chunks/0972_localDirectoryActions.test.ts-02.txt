@@ -1,0 +1,86 @@
+    it('removes a fully selected top-level folder through its root path', async () => {
+        const { port, calls } = createPort();
+        await createLocalDirectoryActions(port).remove(scopeOf('folder:Extra'));
+        expect(calls).toEqual([
+            ['deleteFolderSongs', 'Extra'],
+            ['deleteSongsByIds', ['5']],
+            ['refreshLibrary'],
+        ]);
+    });
+
+    it('keeps sibling folders that share a name prefix apart', () => {
+        const songs = [song('1', 'Music/Alpha'), song('2', 'Music/AlphaBeta')];
+        expect(resolveFolderRemovalPaths(
+            { items: [{ id: 'a', name: 'Music/Alpha', path: 'Music/Alpha' }], trackIds: ['1'] },
+            songs,
+        )).toEqual(['Music/Alpha']);
+    });
+});
+
+describe('local directory batch actions', () => {
+    it('plays, enqueues and creates a playlist with the scope\'s songs in scope order, skipping songs no longer in the library', async () => {
+        const { port, calls } = createPort(SONGS.filter(item => item.id !== '4'));
+        const actions = createLocalDirectoryActions(port);
+        const scope = scopeOf('folder:Music/Beta', 'folder:Extra');
+        expect(scope.trackIds).toEqual(['5', '4']);
+
+        await actions.play(scope);
+        await actions.enqueue(scope);
+        await actions.createPlaylist('Mix', scope);
+        expect(calls).toEqual([
+            ['play', ['5']],
+            ['enqueue', ['5']],
+            ['createLocalPlaylist', 'Mix', ['5']],
+            ['refreshLibrary'],
+        ]);
+    });
+
+    it('refuses an empty scope and an empty playlist name without calling anything', async () => {
+        const { port, calls } = createPort();
+        const actions = createLocalDirectoryActions(port);
+        const empty = scopeOf();
+        expect(await actions.play(empty)).toEqual({ ok: false, reason: 'unsupported' });
+        expect(await actions.remove(empty)).toEqual({ ok: false, reason: 'unsupported' });
+        expect(await actions.createPlaylist(' ', scopeOf('folder:Extra'))).toEqual({ ok: false, reason: 'unsupported' });
+        expect(calls).toEqual([]);
+    });
+
+    it('refreshes the library after rescanning, removing a root and clearing an ignored folder', async () => {
+        const { port, calls } = createPort();
+        const actions = createLocalDirectoryActions(port);
+        await actions.rescanRoot('Music');
+        await actions.clearIgnore('Music/Hidden');
+        await actions.removeRoot('Music');
+        expect(calls).toEqual([
+            ['resyncFolder', 'Music'],
+            ['refreshLibrary'],
+            ['clearFolderIgnore', 'Music/Hidden'],
+            ['refreshLibrary'],
+            ['removeImportedRoot', 'Music'],
+            ['refreshLibrary'],
+        ]);
+    });
+
+    it('runs one action at a time: a second submit while one is pending is busy and sends nothing', async () => {
+        const { port, calls } = createPort();
+        let release!: () => void;
+        port.resyncFolder = vi.fn(() => new Promise<void>(resolve => { release = resolve; }));
+        const actions = createLocalDirectoryActions(port);
+        const listener = vi.fn();
+        actions.subscribe(listener);
+
+        const first = actions.rescanRoot('Music');
+        expect(actions.getSnapshot().pending).toEqual({ action: 'rescan-root', rootPath: 'Music' });
+        expect(await actions.remove(scopeOf('folder:Extra'))).toEqual({ ok: false, reason: 'busy' });
+        expect(await actions.rescanRoot('Music')).toEqual({ ok: false, reason: 'busy' });
+        release();
+        expect(await first).toEqual({ ok: true });
+        expect(actions.getSnapshot().pending).toBeNull();
+        expect(port.resyncFolder).toHaveBeenCalledTimes(1);
+        expect(calls).toEqual([['refreshLibrary']]);
+        expect(listener).toHaveBeenCalledTimes(2);
+    });
+
+    it('marks clear-ignore busy on the folder\'s import root', async () => {
+        const { port } = createPort();
+        const actions = createLocalDirectoryActions(port);

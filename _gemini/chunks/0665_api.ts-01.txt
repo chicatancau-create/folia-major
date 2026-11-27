@@ -1,0 +1,97 @@
+import type { ModRuntimeInfo } from '../types';
+import { invokeModRpc, invokeModStorage } from '../ipc';
+import {
+    FOLIUM_VERSION,
+    type FoliumClientApi,
+    type FoliumContextKind,
+    type FoliumEvents,
+    type FoliumRegistries,
+    type FoliumRegistry,
+    type FoliumSettingsSectionDef,
+    type FoliumSettingsSectionHandle,
+    type FoliumStorage,
+} from './contract';
+import type { FoliumHostRegistry } from './registry';
+import { reportFoliumIssue } from './status';
+import { visualizersRegistry } from './registries/visualizers';
+import { tuningsRegistry } from './registries/tunings';
+import { commandsRegistry } from './registries/commands';
+import { backgroundsRegistry } from './registries/backgrounds';
+import { stageLayersRegistry } from './registries/stageLayers';
+import { settingsSectionsRegistry } from './registries/settingsSections';
+import { playerPanelTabsRegistry } from './registries/playerPanelTabs';
+import { controlButtonsRegistry, progressLayersRegistry } from './registries/progress';
+import { stylesRegistry } from './registries/styles';
+import { addFoliumEventHandler } from './events';
+import { createFoliumNetService, createFoliumPlaybackService, createFoliumUiService } from './services';
+import { FOLIUM_LYRICS_HELPERS, FOLIUM_THEME_HELPERS } from './sharedHelpers';
+
+// src/mods/folium/api.ts
+// Builds the `folium` object one mod's client entry receives. Everything is
+// bound to that mod: registrations are namespaced and owned by it, rpc and
+// storage reach only its own main entry and data file, and dispose() removes
+// every registration it made — a disabled mod leaves nothing behind.
+
+/*
+ * Registries that only make sense where there is app UI. In the export window
+ * they accept registrations and do nothing, so a mod registers the same way in
+ * both contexts and its visualizer still renders there. Settings sections stay
+ * live everywhere: they carry no UI of their own, and a visualizer rendering in
+ * the export window may read them.
+ */
+const UI_ONLY_REGISTRIES = new Set<keyof FoliumRegistries>([
+    'commands',
+    'stageLayers',
+    'playerPanelTabs',
+    'controlButtons',
+    'progressLayers',
+    'styles',
+]);
+
+type AnyHostRegistry = FoliumHostRegistry<any, any>;
+
+const HOST_REGISTRIES: Record<keyof FoliumRegistries, AnyHostRegistry> = {
+    visualizers: visualizersRegistry,
+    tunings: tuningsRegistry,
+    commands: commandsRegistry,
+    backgrounds: backgroundsRegistry,
+    stageLayers: stageLayersRegistry,
+    settingsSections: settingsSectionsRegistry,
+    playerPanelTabs: playerPanelTabsRegistry,
+    controlButtons: controlButtonsRegistry,
+    progressLayers: progressLayersRegistry,
+    styles: stylesRegistry,
+};
+
+// Registries of lazily loaded surfaces (experimental.ts) join teardown once loaded.
+const extraRegistries: AnyHostRegistry[] = [];
+
+export const addFoliumTeardownRegistries = (registries: AnyHostRegistry[]) => {
+    registries.forEach((registry) => {
+        if (!extraRegistries.includes(registry)) extraRegistries.push(registry);
+    });
+};
+
+/** Every host registry, for teardown of a mod across all of them. */
+export const listFoliumHostRegistries = (): AnyHostRegistry[] => [...Object.values(HOST_REGISTRIES), ...extraRegistries];
+
+const noopHandle = (modId: string, id: unknown) => Object.freeze({
+    id: `${modId}:${String(id)}`,
+    unregister: () => {},
+});
+
+const bindRegistry = <Def extends { id: string }>(
+    registry: FoliumHostRegistry<Def, unknown>,
+    modId: string,
+    inert: boolean,
+): FoliumRegistry<Def> => Object.freeze({
+    register: (def: Def) => (inert ? noopHandle(modId, def?.id) : registry.register(modId, def)),
+});
+
+const unavailable = (what: string, context: FoliumContextKind) => (
+    Promise.reject(new Error(`${what}-unavailable-in-${context}-context`))
+);
+
+const unwrap = async <T>(response: Promise<{ ok: boolean; result?: unknown; error?: string }>): Promise<T> => {
+    const settled = await response;
+    if (!settled.ok) {

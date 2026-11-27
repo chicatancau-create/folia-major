@@ -1,0 +1,53 @@
+        expect(loading['play-scope']).toMatchObject({ supported: true, enabled: false, reason: 'loading' });
+        expect(loading.reload).toMatchObject({ supported: true, enabled: false, reason: 'loading' });
+        expect(loading['open-album'].enabled).toBe(false);
+
+        const unplayable = resolveArtistCapabilities({ collection: online, snapshot: snapshot(), playableTopSongCount: 0, queueableTopSongCount: 0 });
+        expect(unplayable['play-scope']).toMatchObject({ enabled: false, reason: 'empty' });
+        expect(unplayable['enqueue-scope']).toMatchObject({ enabled: false, reason: 'empty' });
+        expect(resolveArtistCapabilities({ collection: online, snapshot: null, playableTopSongCount: 0, queueableTopSongCount: 0 }).play.reason).toBe('loading');
+    });
+
+    it('reloads online and Navidrome artists, and any artist that failed; a local one only edits', () => {
+        expect(resolveArtistCapabilities({ collection: { source: 'navidrome' }, snapshot: snapshot(), ...counts }).reload.enabled).toBe(true);
+        const localReady = resolveArtistCapabilities({ collection: local, snapshot: snapshot(), ...counts });
+        expect(localReady.reload.supported).toBe(false);
+        expect(localReady['edit-entity']).toMatchObject({ supported: true, enabled: true });
+        expect(resolveArtistCapabilities({ collection: { source: 'local' }, snapshot: snapshot(), ...counts })['edit-entity'].supported).toBe(false);
+        const failed = resolveArtistCapabilities({ collection: local, snapshot: snapshot({ status: 'error', error: 'load-failed', detail: null }), ...counts });
+        expect(failed.reload).toMatchObject({ supported: true, enabled: true });
+    });
+
+    it('resumes album paging only after a page failed (a paused one resumes by itself)', () => {
+        const failed = snapshot({ albumSync: { state: 'interrupted', offset: 50, reason: 'failed' } });
+        const paused = snapshot({ albumSync: { state: 'interrupted', offset: 50, reason: 'paused' } });
+        expect(resolveArtistCapabilities({ collection: online, snapshot: failed, ...counts })['resume-sync'].enabled).toBe(true);
+        expect(resolveArtistCapabilities({ collection: online, snapshot: paused, ...counts })['resume-sync'].supported).toBe(false);
+    });
+});
+
+describe('artist command surface', () => {
+    it('maps every palette action onto a declared artist action', () => {
+        for (const source of Object.values(ARTIST_SURFACE_ACTION_SOURCES)) {
+            expect(LIBRARY_ARTIST_ACTION_IDS).toContain(source);
+        }
+    });
+
+    it('publishes enabled capabilities intersected with the declaration, in a fixed order', () => {
+        const failed = snapshot({ albumSync: { state: 'interrupted', offset: 50, reason: 'failed' } });
+        const capabilities = resolveArtistCapabilities({ collection: local, snapshot: failed, ...counts });
+        expect(resolveArtistSurfaceActions(capabilities)).toEqual(['play-top-songs', 'enqueue-top-songs', 'retry-albums', 'edit-entity']);
+        expect(resolveArtistSurfaceActions(capabilities, { actions: ['play-scope', 'edit-entity'], extraActions: [] }))
+            .toEqual(['play-top-songs', 'edit-entity']);
+        const onlineCapabilities = resolveArtistCapabilities({ collection: online, snapshot: snapshot(), ...counts });
+        expect(resolveArtistSurfaceActions(onlineCapabilities, ALL_DECLARED)).toEqual(['play-top-songs', 'enqueue-top-songs', 'reload']);
+    });
+
+    it('offers a suite entry when declared and supported, even while it is not enabled yet', () => {
+        const loading = resolveArtistCapabilities({
+            collection: local,
+            snapshot: snapshot({ status: 'loading', detail: null, topSongs: [], albums: [] }),
+            playableTopSongCount: 0,
+            queueableTopSongCount: 0,
+        });
+        const offered = resolveOfferedArtistActions({ actions: ['enqueue-scope', 'edit-entity', 'reload'], extraActions: [] }, loading);

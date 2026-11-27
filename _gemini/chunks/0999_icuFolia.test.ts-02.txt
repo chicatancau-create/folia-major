@@ -1,0 +1,90 @@
+            const parts = Array.from({ length: 1 + Math.floor(next() * 3) }, () => ALL_CASES[Math.floor(next() * ALL_CASES.length)].text);
+            const text = parts.join(glue[Math.floor(next() * glue.length)]);
+            expectWellFormed(text, segmentIcuFolia(text)!);
+        }
+    });
+
+    it('holds for text outside the BMP and for odd input', () => {
+        ['𠮷野家で食べた', '𠮷𠮷𠮷', '👨‍👩‍👧 家人', '   ', '。', 'a', '中'].forEach(text => {
+            expectWellFormed(text, segmentIcuFolia(text)!);
+        });
+        expect(segmentIcuFolia('')).toEqual([]);
+    });
+
+    it('holds with no engines, where it is ICU plus the hyphen join', () => {
+        ALL_CASES.forEach(({ text }) => expectWellFormed(text, segmentWithIcuFolia(text, null)));
+        expect(notate(segmentWithIcuFolia('rock-and-roll', null))).toBe('rock-and-roll');
+    });
+});
+
+describe('icu-folia pipeline rules', () => {
+    // Engines that cut every character apart, so the rules are tested apart from jieba's dictionary.
+    const perChar: IcuFoliaEngines = {
+        cutChinese: text => Array.from(text),
+        parseJapanese: text => [text],
+    };
+
+    it('attaches trailing particles to the word before them', () => {
+        expect(notate(segmentWithIcuFolia('走过的日子啊', perChar))).toBe('走过的/日/子啊');
+    });
+
+    it('does not attach a particle to a preposition or conjunction', () => {
+        expect(notate(segmentWithIcuFolia('天和地', perChar))).toBe('天/和/地');
+        expect(notate(segmentWithIcuFolia('在的', perChar))).toBe('在/的');
+    });
+
+    it('does not attach a particle across whitespace or punctuation', () => {
+        expect(notate(segmentWithIcuFolia('你 的', perChar))).toBe('你/的');
+        expect(notate(segmentWithIcuFolia('你，的', perChar))).toBe('你/，/的');
+    });
+
+    it('sends a run with kana to the Japanese engine and a Han-only run to the Chinese one', () => {
+        const seen: string[] = [];
+        const spy: IcuFoliaEngines = {
+            cutChinese: text => {
+                seen.push(`zh:${text}`);
+                return [text];
+            },
+            parseJapanese: text => {
+                seen.push(`ja:${text}`);
+                return [text];
+            },
+        };
+        segmentWithIcuFolia('君が好き 我爱你 Baby', spy);
+        expect(seen).toEqual(['ja:君が好き', 'zh:我爱你']);
+    });
+
+    it('falls back to ICU for a run when an engine returns something that does not rebuild it', () => {
+        const broken: IcuFoliaEngines = {
+            cutChinese: () => ['不', '对'],
+            parseJapanese: () => [],
+        };
+        ['我爱你', '君が好き'].forEach(text => {
+            expect(segmentWithIcuFolia(text, broken)).toEqual(segmentWithIcuFolia(text, null));
+        });
+    });
+
+    it('joins hyphenated alphabetic words but not across spaces or CJK', () => {
+        expect(notate(segmentWithIcuFolia('K-pop and well-known', null))).toBe('K-pop/and/well-known');
+        expect(notate(segmentWithIcuFolia('nine - five', null))).toBe('nine/-/five');
+        expect(notate(segmentWithIcuFolia('爱-恨', perChar))).toBe('爱/-/恨');
+    });
+});
+
+describe('segmentLyricWords with icu-folia', () => {
+    it('uses the baked icu-folia split when there is no saved one', () => {
+        const baked = line('故事的结局', { autoWordSegments: ['故事的', '结局'] });
+        expect(segmentLyricWords(baked).map(part => part.segment)).toEqual(['故事的', '结局']);
+    });
+
+    it('lets the user’s saved split win over the icu-folia one', () => {
+        const both = line('故事的结局', { wordSegments: ['故事', '的结局'], autoWordSegments: ['故事的', '结局'] });
+        expect(segmentLyricWords(both).map(part => part.segment)).toEqual(['故事', '的结局']);
+    });
+
+    it('ignores a stale icu-folia split and falls back to Intl.Segmenter', () => {
+        const stale = line('故事的结局', { autoWordSegments: ['别的', '歌词'] });
+        expect(segmentLyricWords(stale).map(part => part.segment).join('')).toBe('故事的结局');
+        expect(segmentLyricWords(stale).map(part => part.segment)).not.toEqual(['别的', '歌词']);
+    });
+

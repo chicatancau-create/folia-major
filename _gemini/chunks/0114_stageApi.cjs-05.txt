@@ -1,0 +1,103 @@
+      sampledAtMs,
+    };
+  };
+
+  const buildStagePlayerStatus = () => {
+    const snapshot = stagePlayerSnapshot || getFallbackStagePlayerSnapshot();
+    const time = resolveStagePlayerSnapshotTime(snapshot);
+
+    return withStagePlayerInsideOutMetadata({
+      playbackContext: snapshot.playbackContext,
+      current: snapshot.current,
+      playerState: snapshot.playerState,
+      positionMs: time.positionMs,
+      durationMs: time.durationMs,
+      sampledAtMs: time.sampledAtMs,
+      updatedAt: snapshot.updatedAt,
+      controlCapabilities: snapshot.controlCapabilities,
+      queueCapabilities: snapshot.queueCapabilities,
+      queue: buildStagePlayerQueueSummary(snapshot),
+    });
+  };
+
+  const buildStagePlayerTime = () => {
+    const status = buildStagePlayerStatus();
+    return withStagePlayerInsideOutMetadata({
+      playbackContext: status.playbackContext,
+      playerState: status.playerState,
+      positionMs: status.positionMs,
+      durationMs: status.durationMs,
+      sampledAtMs: status.sampledAtMs,
+    });
+  };
+
+  const buildStagePlayerQueueEvent = (previousSnapshot = null) => {
+    const status = buildStagePlayerStatus();
+    return withStagePlayerInsideOutMetadata({
+      playbackContext: status.playbackContext,
+      current: status.current,
+      queueCapabilities: status.queueCapabilities,
+      ...(previousSnapshot ? { previousQueue: buildStagePlayerQueueSummary(previousSnapshot) } : {}),
+      queue: status.queue,
+    });
+  };
+
+  const buildStagePlayerTrackEvent = () => {
+    const status = buildStagePlayerStatus();
+    return withStagePlayerInsideOutMetadata({
+      playbackContext: status.playbackContext,
+      current: status.current,
+      playerState: status.playerState,
+      sampledAtMs: status.sampledAtMs,
+      updatedAt: status.updatedAt,
+      controlCapabilities: status.controlCapabilities,
+      queueCapabilities: status.queueCapabilities,
+      queue: status.queue,
+    });
+  };
+
+  const getStagePlayerTrackKey = (snapshot) =>
+    snapshot?.current ? `${snapshot.current.source}:${snapshot.current.id}` : 'none';
+
+  const getStagePlayerQueueKey = (snapshot) =>
+    Array.isArray(snapshot?.queue?.items)
+      ? snapshot.queue.items.map((item) => item.queueItemId).join('|')
+      : '';
+
+  const getStagePlayerQueueRevision = (snapshot) =>
+    crypto.createHash('sha1').update(getStagePlayerQueueKey(snapshot)).digest('hex');
+
+  const buildStagePlayerQueueSummary = (snapshot) => {
+    const queue = snapshot?.queue || getFallbackStagePlayerSnapshot().queue;
+    return {
+      currentIndex: normalizeStageInteger(queue.currentIndex, -1),
+      length: Math.max(0, normalizeStageInteger(queue.length ?? queue.items?.length, 0)),
+      revision: getStagePlayerQueueRevision(snapshot),
+    };
+  };
+
+  const withStagePlayerQueueDiffRevisions = (result, previousSnapshot, nextSnapshot) => {
+    if (!result || typeof result !== 'object' || !result.diff || typeof result.diff !== 'object') {
+      return result;
+    }
+
+    return {
+      ...result,
+      diff: {
+        baseRevision: getStagePlayerQueueRevision(previousSnapshot),
+        revision: getStagePlayerQueueRevision(nextSnapshot),
+        ops: Array.isArray(result.diff.ops) ? result.diff.ops : [],
+        ...(result.diff.requiresReload === true ? { requiresReload: true } : {}),
+      },
+    };
+  };
+
+  const normalizeStagePlayerQueueWindow = (requestUrl, queue) => {
+    const length = Math.max(0, normalizeStageInteger(queue?.length ?? queue?.items?.length, 0));
+    const rawLimit = normalizeStageInteger(requestUrl?.searchParams?.get('limit'), STAGE_PLAYER_QUEUE_DEFAULT_LIMIT);
+    const limit = Math.max(1, Math.min(STAGE_PLAYER_QUEUE_MAX_LIMIT, rawLimit));
+    const around = normalizeStageText(requestUrl?.searchParams?.get('around'));
+    let offset = Math.max(0, normalizeStageInteger(requestUrl?.searchParams?.get('offset'), 0));
+
+    if (around === 'current') {
+      const currentIndex = normalizeStageInteger(queue?.currentIndex, -1);

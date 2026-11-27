@@ -1,0 +1,87 @@
+import { describe, expect, it, vi } from 'vitest';
+import { PlayerState, type StatusMessage } from '@/types';
+import type { PlaybackFailure } from '@/types/playbackFailure';
+import { presentPlaybackFailure, type PlaybackFailurePresentation } from '@/components/app/playback/presentPlaybackFailure';
+
+// test/unit/playback/presentPlaybackFailure.test.ts
+
+const network: PlaybackFailure = { reason: 'network', stage: 'resolve-url' };
+const takenDown: PlaybackFailure = { reason: 'taken-down', stage: 'resolve-url' };
+
+function setup(overrides: Partial<PlaybackFailurePresentation> = {}) {
+    let message: StatusMessage | null = null;
+    const calls: string[] = [];
+    const setStatusMsg = vi.fn((next: StatusMessage | null | ((prev: StatusMessage | null) => StatusMessage | null)) => {
+        message = typeof next === 'function' ? next(message) : next;
+        if (message === null) calls.push('clear');
+    });
+    const deps = {
+        t: (key: string) => key,
+        setStatusMsg,
+        setPlayerState: vi.fn(),
+        audioRef: { current: { pause: vi.fn() } },
+        shouldAutoPlayRef: { current: true },
+        setIsLyricsLoading: vi.fn(),
+        showTimedSkipPrompt: vi.fn(),
+        maxAutoSkipCount: 2,
+    };
+    const input: PlaybackFailurePresentation = {
+        failure: network,
+        context: 'play',
+        isCurrent: () => true,
+        skipCount: 0,
+        retry: vi.fn(() => { calls.push('retry'); }),
+        skip: vi.fn(() => { calls.push('skip'); }),
+        ...overrides,
+    };
+    return { deps, input, calls, message: () => message, present: () => presentPlaybackFailure(input, deps) };
+}
+
+describe('presentPlaybackFailure', () => {
+    it('has no side effects for a stale request', () => {
+        const { deps, input, present } = setup({ isCurrent: () => false, failure: takenDown });
+        present();
+        expect(deps.setIsLyricsLoading).not.toHaveBeenCalled();
+        expect(deps.setStatusMsg).not.toHaveBeenCalled();
+        expect(deps.setPlayerState).not.toHaveBeenCalled();
+        expect(deps.showTimedSkipPrompt).not.toHaveBeenCalled();
+        expect(deps.audioRef.current.pause).not.toHaveBeenCalled();
+        expect(deps.shouldAutoPlayRef.current).toBe(true);
+        expect(input.retry).not.toHaveBeenCalled();
+        expect(input.skip).not.toHaveBeenCalled();
+    });
+
+    it('counts down for a taken-down song without stopping playback', () => {
+        let current = true;
+        const { deps, input, present } = setup({ failure: takenDown, isCurrent: () => current });
+        present();
+        expect(deps.showTimedSkipPrompt).toHaveBeenCalledWith('status.songUnavailablePrompt', expect.any(Function));
+        expect(deps.setIsLyricsLoading).toHaveBeenCalledWith(false);
+        expect(deps.audioRef.current.pause).not.toHaveBeenCalled();
+        expect(deps.setPlayerState).not.toHaveBeenCalled();
+        expect(deps.setStatusMsg).not.toHaveBeenCalled();
+
+        const onSkip = deps.showTimedSkipPrompt.mock.calls[0][1] as () => void;
+        current = false;
+        onSkip();
+        expect(input.skip).not.toHaveBeenCalled();
+        current = true;
+        onSkip();
+        expect(input.skip).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+        ['the automatic skips are used up', { skipCount: 2 }],
+        ['there is no next song', { skip: undefined }],
+    ] as const)('falls back to a plain taken-down message when %s', (_case, overrides) => {
+        const { deps, message, present } = setup({ failure: takenDown, ...overrides });
+        present();
+        expect(deps.showTimedSkipPrompt).not.toHaveBeenCalled();
+        expect(deps.audioRef.current.pause).not.toHaveBeenCalled();
+        expect(message()).toEqual({ type: 'error', text: 'status.songUnavailable' });
+    });
+
+    it('stops playback and offers retry and skip for a network failure', () => {
+        const { deps, message, present } = setup();
+        present();
+        expect(deps.shouldAutoPlayRef.current).toBe(false);

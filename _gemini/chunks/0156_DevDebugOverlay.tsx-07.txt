@@ -1,0 +1,109 @@
+    label: string;
+    isActive: boolean;
+    onClick: () => void;
+    isDaylight: boolean;
+}> = ({ label, isActive, onClick, isDaylight }) => {
+    const baseClass = isDaylight
+        ? 'border-black/10 hover:bg-black/[0.05]'
+        : 'border-white/10 hover:bg-white/[0.07]';
+    const activeClass = isDaylight
+        ? 'bg-black/[0.08] text-zinc-950'
+        : 'bg-white/[0.12] text-white';
+
+    return (
+        <button
+            type="button"
+            onClick={onClick}
+            className={`rounded-full border px-3 py-1.5 text-[10px] uppercase tracking-[0.18em] transition-colors ${baseClass} ${isActive ? activeClass : 'opacity-75'}`}
+        >
+            {label}
+        </button>
+    );
+};
+
+const DevDebugOverlay: React.FC<DevDebugOverlayProps> = ({
+    snapshot,
+    currentTime,
+    lyricCurrentTime,
+    isDaylight,
+    onClose,
+}) => {
+    // Console first: on the desktop build this overlay is the only console there is, so reading it
+    // is what the shortcut is pressed for.
+    const [activeTab, setActiveTab] = useState<'console' | 'memory' /* | 'covers' */ | 'playback' | 'lyrics' | 'theme' | 'sonnet'>('console');
+    // The switch in Settings > Developer governs this whole overlay, not just its Console tab. It
+    // is the debug back room's switch: off means the chord opens nothing at all. Hiding one tab and
+    // leaving the other five was reading the switch as "the log" when it is named for the room.
+    const capturing = useSyncExternalStore(subscribeToConsoleLog, isConsoleCaptureEnabled);
+    const [liveCurrentTime, setLiveCurrentTime] = useState(() => currentTime.get());
+    const [liveLyricCurrentTime, setLiveLyricCurrentTime] = useState(() => lyricCurrentTime?.get() ?? currentTime.get());
+    const [memoryHistory, setMemoryHistory] = useState<MemorySample[]>([]);
+    const [gcCount, setGcCount] = useState(0);
+    const [baselineUsedHeap, setBaselineUsedHeap] = useState<number | null>(null);
+    const [baselineDomNodes, setBaselineDomNodes] = useState<number | null>(null);
+    const previousUsedHeapRef = useRef<number | null>(null);
+
+    useMotionValueEvent(currentTime, 'change', latest => {
+        setLiveCurrentTime(latest);
+    });
+
+    useMotionValueEvent(lyricCurrentTime, 'change', latest => {
+        setLiveLyricCurrentTime(latest);
+    });
+
+    useEffect(() => {
+        setMemoryHistory([]);
+        setGcCount(0);
+        setBaselineUsedHeap(null);
+        setBaselineDomNodes(null);
+        previousUsedHeapRef.current = null;
+    }, [snapshot.songKey]);
+
+    useEffect(() => {
+        const perf = performance as PerformanceWithMemory;
+        if (!perf.memory) {
+            return;
+        }
+
+        const sample = () => {
+            const memory = perf.memory;
+            if (!memory) {
+                return;
+            }
+
+            const domNodes = document.getElementsByTagName('*').length;
+            const usedHeap = memory.usedJSHeapSize;
+
+            setMemoryHistory(prev => {
+                const next = [
+                    ...prev,
+                    {
+                        timestamp: Date.now(),
+                        usedHeap,
+                        totalHeap: memory.totalJSHeapSize,
+                        heapLimit: memory.jsHeapSizeLimit,
+                        domNodes,
+                    },
+                ];
+
+                if (next.length > MEMORY_SAMPLE_LIMIT) {
+                    next.splice(0, next.length - MEMORY_SAMPLE_LIMIT);
+                }
+
+                return next;
+            });
+
+            setBaselineUsedHeap(prev => prev ?? usedHeap);
+            setBaselineDomNodes(prev => prev ?? domNodes);
+
+            if (
+                previousUsedHeapRef.current !== null
+                && previousUsedHeapRef.current - usedHeap >= GC_DROP_THRESHOLD_BYTES
+            ) {
+                setGcCount(prev => prev + 1);
+            }
+
+            previousUsedHeapRef.current = usedHeap;
+        };
+
+        sample();

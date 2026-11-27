@@ -1,0 +1,93 @@
+    // OBS applies the Custom CSS field around page load, which may land just before or just after this
+    // mounts. Poll a few times (~1s) until an asset shows up, then stop; a source with no custom CSS
+    // simply keeps both null and the overlay falls back to the cover as before.
+    useEffect(() => {
+        let attempts = 0;
+        let timerId = 0;
+        const read = () => {
+            const assets = readObsCustomCssAssets();
+            const hasAny = assets.backgroundUrl || assets.portraitUrl
+                || assets.cappellaEmojis.length > 0 || assets.cappellaAvatars.length > 0;
+            if (hasAny || attempts >= 5) {
+                setCssAssets(assets);
+                return;
+            }
+            attempts += 1;
+            timerId = window.setTimeout(read, 200);
+        };
+        read();
+        return () => window.clearTimeout(timerId);
+    }, []);
+
+    // 4K scaling: same as the upstream ObsBrowserSourceApp -lay children out as 1920x1080
+    // while natively rasterizing text at 4K.
+    useEffect(() => {
+        let isHandlingResize = false;
+
+        const handleResize = () => {
+            if (isHandlingResize) return;
+            isHandlingResize = true;
+
+            try {
+                const isPortrait = window.innerHeight > window.innerWidth;
+                const baseWidth = isPortrait ? 1080 : 1920;
+
+                const realWidth = window.document.documentElement.clientWidth;
+                const realHeight = window.document.documentElement.clientHeight;
+
+                const scale = Math.max(1, realWidth / baseWidth);
+                setObsScale(scale);
+                setObsDimensions({
+                    width: `${realWidth / scale}px`,
+                    height: `${realHeight / scale}px`,
+                });
+
+                try {
+                    Object.defineProperty(window, 'devicePixelRatio', { get: () => scale, configurable: true });
+                    Object.defineProperty(window, 'innerWidth', { get: () => realWidth / scale, configurable: true });
+                    Object.defineProperty(window, 'innerHeight', { get: () => realHeight / scale, configurable: true });
+                } catch {
+                    // Ignore
+                }
+
+                if (scale > 1.0) {
+                    window.dispatchEvent(new Event('resize'));
+                }
+            } finally {
+                isHandlingResize = false;
+            }
+        };
+        handleResize();
+
+        window.addEventListener('resize', handleResize);
+        return () => window.removeEventListener('resize', handleResize);
+    }, []);
+
+    // Theme: use the cfg theme directly when present (side already picked by daylight in
+    // appearance); otherwise derive from cover colors whenever the cover changes.
+    const coverUrl = state.track?.coverUrl || null;
+    const cfgTheme = appearance.theme;
+    // Priority: per-song AI theme (Dynamic AI) > cfg theme (static burn-in) > cover-derived builtin.
+    const aiTheme = aiDualTheme ? (isDaylight ? aiDualTheme.light : aiDualTheme.dark) : null;
+    useEffect(() => {
+        if (aiTheme || cfgTheme) {
+            return;
+        }
+        let cancelled = false;
+        if (!coverUrl) {
+            setBuiltinDualTheme(buildBuiltinDualTheme());
+            return () => { cancelled = true; };
+        }
+        void extractColors(coverUrl, 5)
+            .then((colors) => { if (!cancelled) setBuiltinDualTheme(buildBuiltinDualTheme({ coverColors: colors })); })
+            .catch(() => { if (!cancelled) setBuiltinDualTheme(buildBuiltinDualTheme()); });
+        return () => { cancelled = true; };
+    }, [coverUrl, cfgTheme, aiTheme]);
+
+    const theme: Theme = aiTheme ?? cfgTheme ?? (isDaylight ? builtinDualTheme.light : builtinDualTheme.dark);
+
+    // Clock + current line index: extrapolated by source.getCurrentTimeSec.
+    useEffect(() => {
+        let frameId = 0;
+        const tick = () => {
+            const lyricTime = getTimeRef.current(Date.now());

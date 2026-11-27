@@ -1,0 +1,71 @@
+    // scene.fog stayed null and the diorama ran with NO fog at all, which is why departing lyrics never
+    // faded and the far end of the mote field showed up as a clump. Setting it on the scene directly keeps
+    // it correct no matter how this component's JSX is later nested.
+    const scene = useThree((state) => state.scene);
+    useEffect(() => {
+        const previous = scene.fog;
+        scene.fog = new THREE.Fog(colorTargets.bg.getHex(), FOG_NEAR, FOG_FAR);
+        return () => { scene.fog = previous; };
+        // colorTargets.bg is only the initial colour here; useFrame keeps it damped from then on.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [scene]);
+
+    useFrame((frameState, delta) => {
+        // Damped theme colours chase the targets, then everything colour-bearing copies from them -
+        // fog, lights, shape materials - so a theme/AI/song switch is a glide, not a jump.
+        if (!dampedColorsRef.current) {
+            dampedColorsRef.current = {
+                primary: colorTargets.primary.clone(),
+                accent: colorTargets.accent.clone(),
+                secondary: colorTargets.secondary.clone(),
+                bg: colorTargets.bg.clone(),
+            };
+        }
+        const damped = dampedColorsRef.current;
+        const colorK = 1 - Math.exp(-COLOR_DAMP_RATE * delta);
+        damped.primary.lerp(colorTargets.primary, colorK);
+        damped.accent.lerp(colorTargets.accent, colorK);
+        damped.secondary.lerp(colorTargets.secondary, colorK);
+        damped.bg.lerp(colorTargets.bg, colorK);
+        const sceneFog = frameState.scene.fog;
+        if (sceneFog) sceneFog.color.copy(damped.bg);
+
+        // Audio levels arrive 0..255; scaled by the tuning's audioLevel (0 disables entirely). The
+        // background motes and lyric effects use smoothed envelopes here; the point-cloud field owns its
+        // separate shader uniforms. Neither path writes audio into the camera.
+        const audioK = motion.audioLevel;
+        const treble01 = Math.min(1, audioBands.treble.get() / 255) * audioK;
+        const power01 = Math.min(1, audioPower.get() / 255) * audioK;
+        const trebleEnv = stepEnvelope(trebleEnvRef.current, treble01, 14, 3.2, delta);
+        trebleEnvRef.current = trebleEnv;
+        const powerEnv = stepEnvelope(powerEnvRef.current, power01, 18, 3.5, delta);
+        powerEnvRef.current = powerEnv;
+        const camPos = frameState.camera.position;
+
+        // Recycle the mote window onto the read head. Every line from -BEHIND to +AHEAD maps to its own
+        // ring slot, so this is a no-op on the frames where the read head has not moved, and rewrites
+        // exactly the lines that entered the window on the frames where it has. Lines past either end of
+        // the lyrics get a straight procedural frame, so the dust keeps going where the path stops.
+        if (showParticles) {
+            const dirty = recycleDioramaMoteWindow({
+                written: moteWrittenRef.current,
+                motePositions,
+                sequencer,
+                globalIndex,
+                total,
+                moteCircumference,
+                moteRadial,
+                seed: activeSeg?.seed,
+            });
+            if (dirty && moteAttrRef.current) moteAttrRef.current.needsUpdate = true;
+        }
+
+        // Background motes drift as a quiet depth cue; restrained audio response keeps them from
+        // competing with lyrics or reading as bright foreground debris.
+        if (pointsRef.current) {
+            const t = frameState.clock.elapsedTime;
+            pointsRef.current.position.set(Math.sin(t * 0.17) * 0.12, Math.sin(t * 0.11 + 1.7) * 0.09, Math.cos(t * 0.13) * 0.12);
+        }
+        if (pointsMatRef.current) {
+            pointsMatRef.current.size = 0.03 * (1 + 0.42 * trebleEnv);
+            pointsMatRef.current.opacity = 0.16 + 0.18 * powerEnv;

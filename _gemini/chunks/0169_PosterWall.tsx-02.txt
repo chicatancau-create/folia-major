@@ -1,0 +1,73 @@
+    // viewport would otherwise place the entering wave, and the playing song, off centre.
+    const [measured, setMeasured] = useState(false);
+    const [entranceDone, setEntranceDone] = useState(false);
+    // Camera scale, mirrored into state only so posters can size their artwork. It follows the
+    // width breakpoints, so this settles after the first measure and then only moves on a resize.
+    const [cameraScale, setCameraScale] = useState(() => cameraRef.current.scale);
+    const reducedMotion = useReducedMotionFor('lattice');
+    // 从资料库墙翻牌交接进来（或淡入交叉）：入场由交接代替，不跑抬起落下的波次。
+    const entranceSuppressed = useWallHandoffStore(state => resolveWallHandoffRole(state.session, 'lattice') === 'in');
+    const autoFocusOnSongChange = useLatticeSettingsStore(state => state.autoFocusOnSongChange);
+    const devicePixelRatio = useDevicePixelRatio();
+    const pixelScale = cameraScale * devicePixelRatio;
+
+    const geometry = useMemo(() => getLatticeGeometry(tiles.length, METRICS), [tiles.length]);
+    const [activePoster, setActivePoster] = useLatticePosterSelection(tiles, geometry, METRICS);
+
+    const publishCurrentPosterVisibility = useCallback((camera: LatticeCamera) => {
+        const tracked = trackedCurrentPosterRef.current;
+        const visible = !tracked.enabled || Boolean(
+            tracked.rect && overlaps(toBounds(tracked.rect), getWorldBounds(camera, viewportRef.current)),
+        );
+        if (currentPosterVisibleRef.current === visible) return;
+        currentPosterVisibleRef.current = visible;
+        setLatticeCurrentSongPosterVisible(visible);
+    }, []);
+
+    const applyCamera = useCallback((next: LatticeCamera, updateBounds = false) => {
+        cameraRef.current = next;
+        if (worldRef.current) {
+            worldRef.current.style.transform = formatWorldTransform(next.x, next.y, next.scale);
+        }
+        publishCurrentPosterVisibility(next);
+        if (!updateBounds || frameRef.current !== null) return;
+        frameRef.current = requestAnimationFrame(() => {
+            setBounds(getWorldBounds(cameraRef.current, viewportRef.current));
+            frameRef.current = null;
+        });
+    }, [publishCurrentPosterVisibility]);
+
+    useEffect(() => {
+        const container = containerRef.current;
+        if (!container) return;
+        const observer = new ResizeObserver(([entry]) => {
+            viewportRef.current = { width: entry.contentRect.width, height: entry.contentRect.height };
+            const scale = getScale(entry.contentRect.width);
+            applyCamera({ ...cameraRef.current, scale }, true);
+            setCameraScale(previous => previous === scale ? previous : scale);
+            setMeasured(true);
+        });
+        observer.observe(container);
+        return () => {
+            observer.disconnect();
+            if (frameRef.current !== null) cancelAnimationFrame(frameRef.current);
+            frameRef.current = null;
+        };
+    }, [applyCamera]);
+
+    // Widens the culled region to cover a pan's destination the moment it starts. Held arrow
+    // keys interrupt each pan before it settles, so bounds cannot wait for the animation to end.
+    const reserveBounds = useCallback((camera: LatticeCamera) => {
+        const destination = getWorldBounds(camera, viewportRef.current);
+        setBounds(current => {
+            const covered = destination.left >= current.left && destination.right <= current.right
+                && destination.top >= current.top && destination.bottom <= current.bottom;
+            if (covered) return current;
+
+            const merged = {
+                left: Math.min(current.left, destination.left),
+                right: Math.max(current.right, destination.right),
+                top: Math.min(current.top, destination.top),
+                bottom: Math.max(current.bottom, destination.bottom),
+            };
+            // A long flight would otherwise reserve more than the render cap can fill, which

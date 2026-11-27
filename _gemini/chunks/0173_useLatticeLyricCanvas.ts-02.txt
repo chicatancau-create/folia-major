@@ -1,0 +1,48 @@
+        }, onFailure);
+        // A runtime resize reallocates the renderer, re-measures the typography and re-rasterizes
+        // every line. Expansion springs the card's width and height, so this box changes on every
+        // frame of it; applying each one would rebuild the whole scene 60 times a second. CSS keeps
+        // the canvas stretched at its old resolution until the box holds still.
+        const resize = new ResizeObserver(entries => {
+            const rect = entries[0]?.contentRect;
+            if (!rect || (rect.width === box.current.width && rect.height === box.current.height)) return;
+            box.current = { width: rect.width, height: rect.height };
+            if (pendingResize !== null) clearTimeout(pendingResize);
+            pendingResize = setTimeout(() => {
+                pendingResize = null;
+                runtimeRef.current?.resize(box.current.width, box.current.height, density.current);
+            }, RESIZE_SETTLE_MS);
+        });
+        resize.observe(host);
+        const intersection = new IntersectionObserver(entries => {
+            intersecting = entries[0]?.isIntersecting ?? false; onVisibility();
+        });
+        intersection.observe(host);
+        document.addEventListener('visibilitychange', onVisibility);
+        const onContextLost = (event: Event) => { event.preventDefault(); onFailure(new Error('WebGL context lost')); };
+        host.addEventListener('webglcontextlost', onContextLost, true);
+        return () => {
+            active = false; resize.disconnect(); intersection.disconnect();
+            if (pendingResize !== null) clearTimeout(pendingResize);
+            document.removeEventListener('visibilitychange', onVisibility);
+            host.removeEventListener('webglcontextlost', onContextLost, true);
+            const released = session.release();
+            if (released && runtimeRef.current === released) parkRuntime(initial.currentTime, released);
+            else released?.destroy();
+            runtimeRef.current = null;
+        };
+    }, [hostRef, songKey, enabled]);
+
+    useEffect(() => { if (input) runtimeRef.current?.update(input); }, [input]);
+    // Dragging the window onto a display of another density: same box, different pixel budget.
+    useEffect(() => { runtimeRef.current?.resize(box.current.width, box.current.height, devicePixelRatio); }, [devicePixelRatio]);
+    useEffect(() => {
+        if (!input || !document.fonts) return;
+        const primary = `${resolveThemeFontWeight(input.theme, 600)} 36px ${resolveThemeFontStack(input.theme)}`;
+        const subtitle = input.subtitleTheme ?? input.theme;
+        const translation = `${resolveThemeFontWeight(subtitle, 500)} 18px ${resolveThemeTranslationFontStack(subtitle)}`;
+        // Trigger custom-face loading even when the full visualizer is not mounted.
+        void Promise.all([document.fonts.load(primary, '国Agyp'), document.fonts.load(translation, '国Agyp')]).catch(() => undefined);
+    }, [input?.theme, input?.subtitleTheme]);
+    return ready && enabled;
+}

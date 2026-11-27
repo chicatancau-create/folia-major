@@ -1,0 +1,79 @@
+            lastLoginCompletion = { sessionId: loginId, providerId: event.providerId, outcome };
+        };
+        if (!refreshed) {
+            batch(() => complete('refresh-failed'));
+            return;
+        }
+        const needsActivation = event.providerId !== activeProviderId();
+        batch(() => {
+            login = null;
+            if (!needsActivation) complete('completed');
+        });
+        if (!needsActivation) return;
+        const result = await openSwitchRequest(event.providerId, 'activate-after-login');
+        if (disposed) return;
+        batch(() => complete(result.status === 'switched' ? 'completed' : 'activation-declined'));
+    };
+
+    // ─── 选平台与登出 ───────────────────────────────────────────────────
+
+    const selectProvider = async (providerId: OnlineProviderId): Promise<LibrarySelectProviderResult> => {
+        const selection = resolveProviderSelection(findProvider(providerId));
+        if (selection.kind === 'unavailable') return { action: 'unavailable', providerId, reason: selection.reason };
+        if (selection.kind === 'switch') return { action: 'switch', result: await openSwitchRequest(providerId, 'switch') };
+        return { action: 'login', result: await startLogin(providerId) };
+    };
+
+    const logoutProvider = async (providerId: OnlineProviderId): Promise<LibraryLogoutResult> => {
+        if (disposed) return { status: 'failed', providerId, message: 'account controller disposed' };
+        const eligibility = resolveLogoutEligibility(findProvider(providerId), activeProviderId());
+        if (!eligibility.allowed) return { status: 'rejected', providerId, reason: eligibility.reason };
+        if (logout.status === 'pending') return { status: 'busy', providerId };
+        batch(() => { logout = { providerId, status: 'pending' }; });
+        try {
+            await providerAccounts.logout(providerId);
+            return { status: 'logged-out', providerId };
+        } catch (error) {
+            log('warn', 'logout:error', { providerId, ...describeLoginError(error) });
+            return { status: 'failed', providerId, message: describeError(error) };
+        } finally {
+            if (!disposed) batch(() => { logout = IDLE_LOGOUT; });
+        }
+    };
+
+    // ─── 寿命 ───────────────────────────────────────────────────────────
+
+    const dispose = (): void => {
+        if (disposed) return;
+        loginSeq += 1;
+        session.dispose();
+        login = null;
+        if (pending) settlePending({ status: 'declined', providerId: pending.request.to, reason: 'disposed' });
+        logout = IDLE_LOGOUT;
+        for (const unsubscribe of unsubscribes) unsubscribe();
+        disposed = true;
+        snapshot = buildSnapshot(snapshot);
+        listeners.clear();
+    };
+
+    return {
+        getSnapshot: () => snapshot,
+        subscribe: listener => {
+            if (disposed) return () => { };
+            listeners.add(listener);
+            return () => { listeners.delete(listener); };
+        },
+        selectProvider,
+        requestSwitch: providerId => openSwitchRequest(providerId, 'switch'),
+        confirmSwitch,
+        cancelSwitch,
+        startLogin,
+        selectLoginMethod,
+        retryLogin,
+        closeLogin,
+        restartLoginBackend,
+        buildLoginDiagnosticReport,
+        logout: logoutProvider,
+        dispose,
+    };
+};

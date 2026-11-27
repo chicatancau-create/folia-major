@@ -1,0 +1,83 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { chromium } from 'playwright';
+
+// test/manual/lattice-cover-memory.mjs
+
+/**
+ * Measures what the poster wall's cover artwork actually costs, per cover strategy.
+ *
+ * Why not DevTools: its heap panel and the memory tooling attribute retainers rather than resident
+ * bytes, and having the frontend attached inflates the renderer on its own. This samples the OS
+ * working set of every process in one throwaway Chromium profile instead, split by Chromium's
+ * `--type=`, the same way `visualizer-memory-probe.mjs` does.
+ *
+ * Read the frame-interval table first. Working set is the noisier signal by far: Chromium discards
+ * decoded image data under pressure and re-decodes on demand, so oversized sources do not sit in
+ * RSS - they come back as raster work on every repaint. Measured here, per-mode run-to-run spread
+ * on the gpu process reached 113MB with 1500px sources, which swallows the difference between
+ * strategies whole; at 3000px the totals separate far enough to read. Frame pacing during the pan
+ * separates cleanly at both sizes. Report a memory delta only when it clears the spread column.
+ *
+ * Three runs, each in its own cold profile so no image cache carries over:
+ *   off       - the wall with no artwork at all, the floor everything else is measured against
+ *   original  - every card paints the provider's full-size asset, which is what it did before
+ *   stepped   - every card asks for the ladder step its own box needs
+ *
+ * `original` is not an old build: the probe hands it a URL shape no provider rule matches, so
+ * `getSizedCoverUrl` returns it untouched and the current code paints originals everywhere.
+ *
+ * Covers are synthesised here at whatever size is requested, so nothing leaves the machine. They
+ * are smooth gradients, which compress far better than a photograph - read the transfer column as
+ * a lower bound on bytes, and the decoded column as the real one, since a decoded bitmap costs
+ * width x height x 4 whatever the file compressed to.
+ *
+ * Prerequisite: a dev server on the port below, e.g. `npm run dev -- --port 4173`.
+ *
+ * Usage:
+ *   node test/manual/lattice-cover-memory.mjs
+ *   node test/manual/lattice-cover-memory.mjs --queue 60 --dpr 2 --original 1500
+ *   node test/manual/lattice-cover-memory.mjs --headless --queue 24
+ *
+ * Note --headed (the default): headless has no real GPU compositing, so the gpu row is meaningless
+ * there and only the renderer row can be compared.
+ */
+
+const parseArgs = () => {
+    const args = process.argv.slice(2);
+    const options = {
+        queue: 60,
+        original: 1500,
+        port: '4173',
+        dpr: 2,
+        width: 1920,
+        height: 1080,
+        settleMs: 2500,
+        repeat: 3,
+        headed: true,
+    };
+    for (let i = 0; i < args.length; i += 1) {
+        const key = args[i];
+        if (key === '--headless') { options.headed = false; continue; }
+        if (key === '--headed') { options.headed = true; continue; }
+        const value = args[i + 1];
+        if (value === undefined || !key.startsWith('--')) continue;
+        i += 1;
+        switch (key) {
+            case '--queue': options.queue = Number(value); break;
+            case '--original': options.original = Number(value); break;
+            case '--port': options.port = value; break;
+            case '--dpr': options.dpr = Number(value); break;
+            case '--width': options.width = Number(value); break;
+            case '--height': options.height = Number(value); break;
+            case '--settle': options.settleMs = Number(value); break;
+            case '--repeat': options.repeat = Number(value); break;
+            default: console.warn(`[lattice-cover-memory] unknown argument ${key}`);
+        }
+    }
+    return options;
+};
+

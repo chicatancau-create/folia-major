@@ -1,0 +1,67 @@
+        expect(report).toContain('v6 240e::7: tcp 25ms → ECONNRESET at tls: read ECONNRESET');
+        expect(report).toMatch(/ self-check verdict=ipv6-failed /);
+    });
+
+    it('does not run a self-check when the user canceled on the phone or an unscanned QR simply expired', async () => {
+        auth.canRunQrLoginSelfCheck.mockReturnValue(true);
+        auth.checkQrLogin.mockResolvedValueOnce({ state: 'error', reason: 'canceled-on-device', retryAfterMs: 5000 });
+        const session = createSession();
+        await session.start('qq').settled;
+        await manual.advance(QR_POLL_INTERVAL_MS);
+        expect(session.getSnapshot()).toMatchObject({ failure: 'canceled-on-device', selfCheck: null });
+
+        auth.checkQrLogin.mockResolvedValue({ state: 'waiting' });
+        await session.start('qq').settled;
+        await manual.advance(QR_TTL_MS);
+        expect(session.getSnapshot()).toMatchObject({ phase: 'expired', failure: null, selfCheck: null });
+        expect(auth.runQrLoginSelfCheck).not.toHaveBeenCalled();
+    });
+
+    it('still runs the self-check when the front-end TTL ends a scanned QR', async () => {
+        auth.canRunQrLoginSelfCheck.mockReturnValue(true);
+        auth.runQrLoginSelfCheck.mockResolvedValue(selfCheckResult());
+        auth.checkQrLogin.mockResolvedValue({ state: 'scanned' });
+        const session = createSession();
+        await session.start('qq').settled;
+
+        await manual.advance(QR_TTL_MS);
+
+        expect(session.getSnapshot()).toMatchObject({
+            phase: 'expired',
+            failure: 'expired-after-scan',
+            selfCheck: { status: 'done', verdict: { kind: 'ipv6-failed' } },
+        });
+    });
+
+    it('drops a self-check result that arrives after a new start', async () => {
+        const check = deferred<LoginSelfCheckResult | null>();
+        auth.canRunQrLoginSelfCheck.mockReturnValue(true);
+        auth.runQrLoginSelfCheck.mockImplementation(() => check.promise);
+        auth.createQrLogin.mockRejectedValueOnce(new Error('NETEASE_API_UNAVAILABLE: local NetEase API is error'));
+        const session = createSession();
+        await session.start('netease').settled;
+        expect(session.getSnapshot().selfCheck).toEqual({ status: 'running' });
+
+        await session.start('netease').settled;
+        check.resolve(selfCheckResult());
+        await manual.flush();
+
+        expect(session.getSnapshot()).toMatchObject({ phase: 'waiting', failure: null, selfCheck: null });
+    });
+
+    it('waits for a running self-check before building the report, and records a self-check that failed', async () => {
+        const check = deferred<LoginSelfCheckResult | null>();
+        auth.canRunQrLoginSelfCheck.mockReturnValue(true);
+        auth.runQrLoginSelfCheck.mockImplementation(() => check.promise);
+        auth.createQrLogin.mockRejectedValueOnce(new Error('boom'));
+        const session = createSession();
+        await session.start('netease').settled;
+
+        const report = session.buildDiagnosticReport();
+        check.reject(new Error('IPC channel closed'));
+
+        await expect(report).resolves.toContain('self-check: failed (IPC channel closed)');
+        expect(session.getSnapshot().selfCheck).toEqual({ status: 'failed', message: 'IPC channel closed' });
+        expect(log).toHaveBeenCalledWith('warn', 'self-check:error', expect.objectContaining({ message: 'IPC channel closed' }));
+    });
+});

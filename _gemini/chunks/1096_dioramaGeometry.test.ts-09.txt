@@ -1,0 +1,72 @@
+        const quiet = resolveDioramaParticleAudioResponse(signal(0.05, 0.05), signal(0.05, 0.05));
+        const loud = resolveDioramaParticleAudioResponse(signal(1, 1), signal(1, 1));
+
+        expect(loud.flowSpeed).toBeGreaterThan(quiet.flowSpeed * 2);
+        expect(loud.flowSpeed).toBeLessThanOrEqual(1.55);
+        expect(quiet.clusterPulse).toBeLessThan(1.04);
+        // A deliberately gentle whole-body breath - the coordinated wave field carries the real motion.
+        expect(loud.clusterPulse).toBeGreaterThan(1.15);
+        expect(loud.clusterPulse).toBeLessThanOrEqual(1.25);
+    });
+
+    // The drift rides SUSTAINED energy (a loud passage moves the world) while the beat scale rides the
+    // TRANSIENT (a kick is an event). Crossing these is how a loud passage erases the beat.
+    it('separates the sustained drift from the transient pulse', () => {
+        const held = resolveDioramaParticleAudioResponse(signal(0, 1), signal(0, 1));
+        const struck = resolveDioramaParticleAudioResponse(signal(1, 0), signal(1, 0));
+
+        expect(held.flowSpeed).toBeGreaterThan(struck.flowSpeed);
+        expect(struck.clusterPulse).toBeGreaterThan(held.clusterPulse);
+    });
+
+    /**
+     * A steady kick: a short 0.9 hit every 0.5s decaying back to a 0.3 floor. This is the exact shape the
+     * reported bug lived on - the old `level - EMA(level)` onset faded away under it as its reference
+     * climbed toward the mean, so the drums kept playing and the geometry stopped answering.
+     */
+    const kickTrain = (seconds: number, step: number, level: (t: number) => number) => {
+        const tracker = createDioramaBandTracker();
+        const frames: Array<{ t: number; signal: DioramaBandSignal }> = [];
+        for (let t = 0; t < seconds; t += step) {
+            frames.push({ t, signal: stepDioramaBandTracker(tracker, level(t), step) });
+        }
+        return frames;
+    };
+    const steadyKick = (t: number): number => (((t % 0.5) < 0.09) ? 0.9 : 0.3);
+    const peakTransientBetween = (
+        frames: ReturnType<typeof kickTrain>,
+        from: number,
+        to: number,
+    ): number => frames
+        .filter((f) => f.t >= from && f.t < to)
+        .reduce((peak, f) => Math.max(peak, f.signal.transient), 0);
+
+    it('answers a steady kick just as hard after a minute as it did at the start', () => {
+        const frames = kickTrain(60, 1 / 60, steadyKick);
+        const early = peakTransientBetween(frames, 2, 6);
+        const late = peakTransientBetween(frames, 54, 58);
+
+        expect(early).toBeGreaterThan(0.6);
+        // The whole point: no drift. The old model's late response collapsed toward zero here.
+        expect(late).toBeGreaterThan(early * 0.85);
+        expect(late).toBeLessThan(early * 1.15);
+    });
+
+    it('fires one onset per kick rather than one per loud frame', () => {
+        const frames = kickTrain(10, 1 / 60, steadyKick);
+        const onsets = frames.filter((f) => f.t >= 2 && f.signal.onset).length;
+        // 8s of kicks at 2/s = ~16 hits. Anything near the frame count would mean the trigger is
+        // re-firing while the band is simply loud, which is what reads as a twitch.
+        expect(onsets).toBeGreaterThan(12);
+        expect(onsets).toBeLessThan(20);
+    });
+
+    /**
+     * A sustained hi-hat: dense (~3.7 peaks/s), shallow valleys, never actually silent. This is the case a
+     * too-slow floor latches on - it never settles into the gaps, the transient never falls back to the
+     * re-arm level, and the trigger fires ONCE and then goes quiet for the rest of the song. The band that
+     * needs the most events gets the fewest, which is exactly the high-frequency failure we must not ship.
+     */
+    it('keeps firing on a dense sustained band instead of latching after the first hit', () => {
+        const frames = kickTrain(40, 1 / 60, (t) => 0.4 + 0.4 * Math.abs(Math.sin(t * 11.7)));
+        const onsets = frames.filter((f) => f.t >= 5 && f.signal.onset).length;

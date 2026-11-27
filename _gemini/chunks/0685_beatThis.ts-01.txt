@@ -1,0 +1,93 @@
+import { modelCanRun, noteModelFailed } from './modelAvailability';
+import { fft } from './signalAnalysis';
+import { YIELD_BUDGET_MS, yieldToUi } from './uiYield';
+
+// src/services/automix/beatThis.ts
+// The two halves of the Beat This! contract that are plain arithmetic: the mel spectrogram it
+// expects on its input, and the peak picking that turns its two logit tracks into times.
+//
+// The network itself is not here. It runs in the Electron main process (electron/analysis/), so this
+// file stays pure, testable without an audio device, and free of any model dependency - the same rule
+// the rest of the evidence layer follows.
+//
+// Every constant below is a CONTRACT, not a tuning knob: the values the checkpoint was trained with,
+// read off the reference C++ port (mosynthkey/beat_this_cpp, MIT). Changing one does not make the
+// answer slightly different, it makes the model confidently wrong - the failure mode this codebase
+// has been bitten by three times. If a beat grid ever looks subtly off, verify against `beats.json`
+// before touching a number here.
+
+/** Beat This! runs at 22.05kHz mono, which is also the rate the offline profile decodes at. */
+export const BEAT_THIS_SAMPLE_RATE = 22050;
+const N_FFT = 1024;
+const HOP = 441;
+/** 22050 / 441. Every output frame is one fiftieth of a second. */
+export const BEAT_THIS_FPS = BEAT_THIS_SAMPLE_RATE / HOP;
+const N_MELS = 128;
+const F_MIN = 30;
+const F_MAX = 11000;
+/** Inside log1p, so the compressed scale matches what the checkpoint saw. */
+const LOG_MULTIPLIER = 1000;
+const AMIN = 1e-10;
+
+/** Slaney mel, the torchaudio default - linear to 1kHz, logarithmic above it. */
+const hzToMel = (hz: number): number => {
+    const fSp = 200 / 3;
+    if (hz < 1000) return hz / fSp;
+    return 1000 / fSp + Math.log(hz / 1000) / (Math.log(6.4) / 27);
+};
+
+const melToHz = (mel: number): number => {
+    const fSp = 200 / 3;
+    const minLogMel = 1000 / fSp;
+    if (mel < minLogMel) return fSp * mel;
+    return 1000 * Math.exp((Math.log(6.4) / 27) * (mel - minLogMel));
+};
+
+/**
+ * Triangular filterbank, built once and reused for every track.
+ *
+ * The triangles are laid out in HERTZ between mel-spaced corners, which is what torchaudio does -
+ * not in the mel domain, where they would be symmetric. Same corners, different slopes.
+ */
+const buildFilterbank = (): Float64Array[] => {
+    const bins = N_FFT / 2 + 1;
+    const melMin = hzToMel(F_MIN);
+    const melMax = hzToMel(F_MAX);
+    const corners = Array.from({ length: N_MELS + 2 }, (_, index) =>
+        melToHz(melMin + ((melMax - melMin) * index) / (N_MELS + 1)));
+
+    // One row per mel band rather than per FFT bin: the inner loop of the transform walks a band's
+    // own bins, so this is the layout that reads sequentially.
+    return Array.from({ length: N_MELS }, (_, band) => {
+        const row = new Float64Array(bins);
+        const [left, centre, right] = [corners[band], corners[band + 1], corners[band + 2]];
+        for (let bin = 0; bin < bins; bin += 1) {
+            const hz = (bin * BEAT_THIS_SAMPLE_RATE) / N_FFT;
+            const rising = centre === left ? 0 : (hz - left) / (centre - left);
+            const falling = right === centre ? 0 : (right - hz) / (right - centre);
+            row[bin] = Math.max(0, Math.min(rising, falling));
+        }
+        return row;
+    });
+};
+
+let filterbank: Float64Array[] | null = null;
+/**
+ * Periodic Hann, the STFT convention - `size`, not `size - 1`, in the denominator.
+ *
+ * Not called `window`: that shadows the global one, and the only symptom is that the model call
+ * further down silently stops finding the bridge.
+ */
+let hann: Float64Array | null = null;
+
+export interface MelSpectrogram {
+    /** Frames × 128, row-major, ready to hand to the model as [1, frames, 128]. */
+    data: Float32Array;
+    frames: number;
+}
+
+
+/**
+ * The log-mel spectrogram Beat This! was trained on.
+ *
+ * Centred like `torch.stft(center=True, pad_mode='reflect')`: the signal is reflected by half a

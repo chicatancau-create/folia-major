@@ -1,0 +1,91 @@
+        // 取不到快照只是少了这条提示，失败照常交给会话。
+        return false;
+    }
+};
+
+// 后端把 QQ / 微信的原生扫码状态翻译成网易的那套码值：801 等待、802 已扫、803 确认（带 session）、800 过期或失败。
+// 800 靠结构化字段区分过期与失败（上游拒绝、MQTT 断开、凭据交换失败、手机上取消……）；失败与别的返回码都原样交给会话。
+const checkQr = async (key: string): Promise<QrLoginState> => {
+    const response = await requestQq<any>('login_qr_check', { key });
+    const code = Number(response?.code);
+    if (code === 801) return { state: 'waiting' };
+    if (code === 802) return { state: 'scanned' };
+    if (code === 803) {
+        // Idempotent with the transport, which already stored the opaque session string on this response.
+        if (typeof response?.cookie === 'string' && response.cookie) {
+            writeProviderSessionValue('qq', 'cookie', response.cookie);
+        }
+        return { state: 'confirmed' };
+    }
+    if (code === 800 && isQrNaturalExpiry(response)) return { state: 'expired' };
+
+    const retryAfterMs = Number.isSafeInteger(response?.retryAfterMs) && response.retryAfterMs >= 0
+        ? response.retryAfterMs as number
+        : undefined;
+    const stage = typeof response?.failureStage === 'string'
+        ? ` (stage ${response.failureStage}, reason ${typeof response?.failureReason === 'string' ? response.failureReason : 'unknown'})`
+        : '';
+    return {
+        state: 'error',
+        message: `code ${response?.code ?? 'none'}: ${typeof response?.message === 'string' && response.message ? response.message : 'no message'}${stage}`,
+        // 手机上取消是用户自己的操作：交给会话的是结构化原因，界面据此不给诊断入口；冷却时长一并交出，重试暂缓。
+        ...(response?.failureReason === 'user-canceled' ? { reason: 'canceled-on-device' as const } : {}),
+        // 登录设备超限是账号侧的原因：界面据此把简单办法换成清理登录设备的步骤。
+        ...(await isQqDeviceLimit(response) ? { reason: 'device-limit' as const } : {}),
+        ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+        detail: qrFailureDetail(response),
+    };
+};
+
+// `/user/playlist` returns the whole GetPlaylistByUin list and takes no upstream paging parameters,
+// so the Omni page window is applied locally instead of being forwarded.
+const getUserPlaylists = async (
+    _userId: MediaId,
+    limit: number,
+    offset: number,
+): Promise<ProviderPage<ProviderCollection>> => {
+    // 不传 `uid`：会话账号是这条 route 唯一读得到的账号，而后端从凭据里挑出来的账号 ID 比前端
+    // 手上这个展示用的可靠 —— 微信凭据的 `musicid` 是占位的 0，回传它只会让自建歌单整段消失。
+    const response = await requestQq<any>('user_playlist', {});
+    const playlists = Array.isArray(response?.playlist) ? response.playlist : [];
+    const items = playlists
+        .slice(offset, offset + Math.max(0, limit))
+        .map((item: unknown) => normalizeQqCollection(item));
+    const nextOffset = offset + items.length;
+    const total = Number(response?.total);
+    if (offset === 0) {
+        // `more` reports an upstream continuation this endpoint cannot request, so it is only observable here.
+        console.info('[QQProvider] playlists:loaded', {
+            count: playlists.length,
+            ...(Number.isFinite(total) ? { total } : {}),
+            more: Boolean(response?.more),
+        });
+    }
+
+    return {
+        items,
+        ...(Number.isFinite(total) && total >= 0 ? { total } : {}),
+        hasMore: nextOffset < playlists.length,
+        nextOffset,
+    };
+};
+
+const getLikedSongIds = async (_userId: MediaId): Promise<MediaId[]> => {
+    const tracks: unknown[] = [];
+    let offset = 0;
+    while (offset < 10000) {
+        const page = await loadRawLikedTracks(100, offset);
+        tracks.push(...page.tracks);
+        const nextOffset = offset + page.tracks.length;
+        if (page.tracks.length === 0 || (!page.more && (page.total === undefined || nextOffset >= page.total)))
+            break;
+        offset = nextOffset;
+    }
+    return tracks
+        .map(normalizeQqSong)
+        .map(item => item.sourceRef?.kind === 'online' ? item.sourceRef.mediaId : item.id)
+        .filter((id): id is MediaId => id !== undefined && id !== null && id !== '');
+};
+
+const getUserAlbums = async (
+    _userId: MediaId,

@@ -1,0 +1,90 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { OnlineMusicProvider, OnlineProviderId } from '../../../src/types/onlineMusic';
+import type { HomeViewModel } from '../../../src/components/app/home/buildHomeModel';
+import type { HomeLocalMusicState, HomeSurfaceProps } from '../../../src/components/app/home/homeSurfaceTypes';
+import type { LocalLibraryCatalogSnapshot } from '../../../src/hooks/useLocalLibraryCatalog';
+import type { LibraryAccountController } from '../../../src/library/core/contracts/account';
+import { useLibraryAccountController } from '../../../src/library/app/useLibraryAccountController';
+import { useLibraryAccountProviders } from '../../../src/library/core/bindings/useLibraryAccount';
+import { resolveActiveProviderSummary } from '../../../src/library/core/model/accountRules';
+import { omni } from '../../../src/services/onlineMusic/omni';
+import {
+    listOnlineMusicProviders,
+    registerOnlineMusicProvider,
+    unregisterOnlineMusicProvider,
+} from '../../../src/services/onlineMusic/providerRegistry';
+import { useOnlineProviderAccountStore } from '../../../src/stores/useOnlineProviderAccountStore';
+import { useNeteaseApiStatusStore } from '../../../src/stores/useNeteaseApiStatusStore';
+import { useCollectionNavigationStore } from '../../../src/stores/useCollectionNavigationStore';
+import { useLibrarySuiteStore } from '../../../src/library/core/state/useLibrarySuiteStore';
+import { DEFAULT_LIBRARY_SUITE_ID } from '../../../src/library/core/model/librarySuites';
+import { DEFAULT_THEME } from '../../../src/services/baseThemes';
+import { PROBE_SURFACE_CALLBACKS } from '../libraryBehavior/probeSurfaceCallbacks';
+import {
+    onProbeBackCollection,
+    onProbePopCollectionTo,
+    onProbePushCollection,
+} from '../libraryBehavior/useLibraryProbeHarness';
+import {
+    ACCOUNT_INITIAL_ACTIVE,
+    ACCOUNT_NETEASE,
+    ACCOUNT_PROVIDERS,
+    accountUser,
+} from './accountFixtureRules';
+import {
+    clearAccountCalls,
+    createFakeAuthProvider,
+    failCreate,
+    failRefresh,
+    getAccountCalls,
+    recordAccountCall,
+    resetFakeAuth,
+    scriptQrStates,
+    setQrTtl,
+    setSelfCheck,
+    shouldFailRefresh,
+} from './fakeAuthProviders';
+import { probeSwitchCleanup } from './probeSwitchCleanup';
+import type { AccountProbeApi } from './probeApi';
+
+// dev/probes/accountBehavior/useAccountProbeHarness.ts
+// 账户探针的「假 App」，分两段：
+// - useAccountProbeEnvironment：挂载时把内置 provider 换成六个假 provider、种好账户与当前平台、接管网易后端的
+//   状态与重启动作，卸载时全部还原；就绪前不渲染首页（平台 hook 第一次跑时 provider 必须已经注册，
+//   否则它会把当前平台回退成 netease 并写进 localStorage）。
+// - useAccountProbeModel：按 App 的方式装出 HomeViewModel——真实的账户 controller（useLibraryAccountController，
+//   刷新器 / 登出表与 App 同形、只记账，切换清理是应用的端口外包一层记账），交给真实的 Home（registry 解析出的
+//   网格首页 Grid3D；登录弹窗与切换确认框由 Home 里的账户宿主渲染）；同时安装 window.__accountProbe。
+
+const ACTIVE_PROVIDER_STORAGE_KEY = 'active_online_provider_id';
+
+const delay = (ms: number) => new Promise(resolve => window.setTimeout(resolve, ms));
+
+const seedAccount = (providerId: string, status: 'authenticated' | 'anonymous'): void => {
+    const store = useOnlineProviderAccountStore.getState();
+    if (status === 'anonymous') {
+        store.clearAccount(providerId);
+        return;
+    }
+    store.updateAccount(providerId, {
+        status: 'authenticated',
+        user: accountUser(providerId),
+        collections: [],
+        hydration: 'ready',
+        freshness: 'fresh',
+        error: undefined,
+    });
+};
+
+// ---- 网易本地后端：接管 store 的 restart（真实实现走 Electron bridge，探针没有），流程与真实一致 ----
+let restartPlan: { outcome: 'running' | 'error'; delayMs: number } = { outcome: 'running', delayMs: 300 };
+
+const backendStatus = (status: 'starting' | 'running' | 'error', error: string | null = null): ElectronNeteaseApiStatus => ({
+    status,
+    port: status === 'running' ? 4173 : null,
+    error,
+    updatedAt: Date.now(),
+});
+
+const probeRestartNeteaseApi = async (): Promise<void> => {
+    const store = useNeteaseApiStatusStore;

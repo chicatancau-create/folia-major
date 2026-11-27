@@ -1,0 +1,98 @@
+        setPlayerState(nextPlayerState);
+        syncStageLyricsClock(initialTime, endTimeSec, nextPlayerState, startTimeSec);
+    }, [
+        buildStageLyricsPlaybackSong,
+        clearPlaybackSurface,
+        currentSongRef,
+        currentTime,
+        pendingResumeTimeRef,
+        resetStageLyricsClock,
+        setAudioSrc,
+        setCachedCoverUrl,
+        setCurrentLineIndex,
+        setCurrentSong,
+        setDuration,
+        setIsFmMode,
+        setIsLyricsLoading,
+        setLyrics,
+        setPlayQueue,
+        setPlayerState,
+        setStatusMsg,
+        shouldAutoPlayRef,
+        syncStageLyricsClock,
+        t,
+    ]);
+
+    const loadNowPlayingIntoPlayback = useCallback(async (
+        track: NowPlayingTrackSnapshot | null,
+        lyricPayload: NowPlayingLyricPayload | null,
+        requestId: number,
+    ) => {
+        const durationSec = Math.max(0, (track?.durationMs ?? lyricPayload?.durationMs ?? 0) / 1000);
+        if (isDev) {
+            console.log('[NowPlaying][App] loadNowPlayingIntoPlayback', {
+                durationSec,
+                requestId,
+                nowPlayingTrack: track,
+                nowPlayingLyricPayload: lyricPayload,
+            });
+        }
+
+        const nextLyricsSession = lyricPayload
+            ? buildNowPlayingLyricsSession(track, lyricPayload)
+            : null;
+
+        let parsedLyrics: LyricData | null = null;
+        if (nextLyricsSession) {
+            try {
+                parsedLyrics = await LyricParserFactory.parse(nextLyricsSession.lyricSource as never);
+            } catch (error) {
+                console.warn('[NowPlaying] Failed to parse now playing lyrics', error);
+            }
+        }
+
+        if (nowPlayingContentLoadRequestIdRef.current !== requestId) {
+            return;
+        }
+
+        const renderableLyrics = hasRenderableLyrics(parsedLyrics) ? parsedLyrics : null;
+        const fallbackTitle = track?.title || lyricPayload?.title || 'Now Playing';
+        const fallbackArtist = track?.artist || lyricPayload?.artist || 'Now Playing';
+        const fallbackAlbum = track?.album || '';
+        const fallbackCoverUrl = track?.coverUrl || null;
+        const resolvedDurationSec = durationSec || (renderableLyrics ? getStageLyricsTimelineBounds(renderableLyrics).endTimeSec : 0);
+        const fallbackSong: SongResult | null = (track || lyricPayload) ? ({
+            id: -Math.max(1, Math.floor(Date.now())),
+            name: fallbackTitle,
+            artists: [{ id: 0, name: fallbackArtist }],
+            album: { id: 0, name: fallbackAlbum || 'Now Playing', coverUrl: fallbackCoverUrl || undefined },
+            durationMs: Math.max(0, Math.floor(resolvedDurationSec * 1000)),
+            sourceType: 'cloud',
+            isStage: true,
+            sourceRef: { kind: 'stage', mediaId: String(track?.id || `${fallbackTitle}|${fallbackArtist}`) },
+        } as SongResult) : null;
+
+        shouldAutoPlayRef.current = false;
+        pendingResumeTimeRef.current = null;
+        currentSongRef.current = fallbackSong ? getPlaybackSongKey(fallbackSong) : null;
+        setCurrentSong(fallbackSong);
+        setCachedCoverUrl(fallbackCoverUrl);
+        setAudioSrc(null);
+        setPlayQueue([]);
+        setIsFmMode(false);
+        setIsLyricsLoading(false);
+        setLyrics(renderableLyrics);
+        setDuration(resolvedDurationSec);
+
+        const displayTimeSec = clampNowPlayingTimeSec(getNowPlayingDisplayTime(), resolvedDurationSec);
+        if (isNowPlayingStageActive) {
+            syncNowPlayingDisplaySurface(displayTimeSec, renderableLyrics);
+        } else {
+            const nextLineIndex = renderableLyrics ? findLatestActiveLineIndex(renderableLyrics.lines, displayTimeSec) : -1;
+            if (nextLineIndex !== currentLineIndexRef.current) {
+                currentLineIndexRef.current = nextLineIndex;
+                setCurrentLineIndex(nextLineIndex);
+            }
+        }
+    }, [
+        buildNowPlayingLyricsSession,

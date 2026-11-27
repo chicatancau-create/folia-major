@@ -1,0 +1,85 @@
+    const { getLocalSongs } = await (window as unknown as AppModuleWindow).__appModule('/src/services/db.ts');
+    const song = (await getLocalSongs()).find((item: { fileName: string }) => item.fileName === fileName);
+    return song ? {
+        markedPureMusic: Boolean(song.markedPureMusic),
+        matchedIsPureMusic: Boolean(song.matchedIsPureMusic),
+        lyricsSource: (song.lyricsSource ?? null) as string | null,
+    } : null;
+}, SONG_FILE);
+
+/** 打开「全部歌曲」，用网格卡片上的播放键开始播放，进入播放页，当前歌词是本地 .lrc。 */
+const playFromGrid = async (page: Page) => {
+    await page.getByRole('heading', { name: 'All Songs' }).first().click();
+    await expect(page.getByText('Midnight Train').first()).toBeVisible();
+    await page.locator('[data-library-renderer="grid"] [data-grid-card-play="play"]').first().dispatchEvent('click');
+    await expect.poll(async () => (await playbackSnapshot(page)).song).toBe('Midnight Train');
+    await expect.poll(async () => (await playbackSnapshot(page)).view).toBe('player');
+    await expectLocalLyricsShown(page);
+};
+
+/**
+ * 当前歌词以播放 store 为准：屏幕上的字幕层只在音频真的在走时才重算当前行，假音频放不出声，
+ * 它画不画本地 .lrc 取决于时序（实测时有时无），就地换歌词后（setCurrentLineIndex(-1)）更是一直空着，
+ * 拿它判断「歌词在 / 歌词回来了」不可靠。清空时仍顺带确认屏幕上没有那一行。
+ */
+const expectLocalLyricsShown = async (page: Page) => {
+    await expect.poll(async () => {
+        const state = await playbackSnapshot(page);
+        return { lines: state.lines, lyricSource: state.lyricSource, isPureMusic: state.isPureMusic };
+    }).toEqual({ lines: ['Midnight Train', LOCAL_LYRIC_LINE], lyricSource: 'local', isPureMusic: false });
+};
+
+const expectLyricsCleared = async (page: Page) => {
+    await expect.poll(async () => {
+        const state = await playbackSnapshot(page);
+        return { lines: state.lines, lyricSource: state.lyricSource, isPureMusic: state.isPureMusic };
+    }).toEqual({ lines: null, lyricSource: 'online', isPureMusic: true });
+    await expect(page.getByText(LOCAL_LYRIC_LINE, { exact: true })).toHaveCount(0);
+};
+
+const panel = (page: Page) => page.getByTestId('unified-panel-surface');
+
+/** 用面板开关打开播放页右侧面板，切到本地页签。 */
+const openLocalTab = async (page: Page) => {
+    if (await panel(page).count() === 0) await page.getByTestId('panel-toggle').click();
+    await expect(panel(page)).toBeVisible();
+    await panel(page).locator('[data-ponder-panel-tab-button="local"]').click();
+    await expect(panel(page).getByRole('button', { name: 'Match Online' })).toBeVisible();
+};
+
+const lyricMatchModal = (page: Page) => page.locator('[data-folia-keyboard-window]')
+    .filter({ has: page.getByRole('heading', { name: 'Match Data', exact: true }) });
+
+const metadataDialog = (page: Page) => page.getByRole('dialog')
+    .filter({ has: page.getByRole('heading', { name: 'Manual Online Match', exact: true }) });
+
+/** 网格「全部歌曲」里聚焦卡上的铅笔（歌名悬停时出现），打开 LocalSongMetadataMatchDialog。 */
+const openMetadataDialog = async (page: Page) => {
+    await expect(page.getByText('Midnight Train').first()).toBeVisible();
+    await page.locator('[data-library-renderer="grid"] [data-ponder="local-metadata-match"]').click();
+    await expect(metadataDialog(page)).toBeVisible();
+};
+
+const palette = (page: Page) => page.getByTestId('command-palette-panel');
+const paletteRow = (page: Page) => palette(page).getByText('Mark or unmark as instrumental', { exact: true });
+
+const searchPalette = async (page: Page, query: string) => {
+    await expect.poll(async () => {
+        await page.keyboard.press('ControlOrMeta+k');
+        return palette(page).count();
+    }).toBeGreaterThan(0);
+    await palette(page).getByRole('combobox').fill(query);
+};
+
+const runPaletteToggle = async (page: Page) => {
+    await searchPalette(page, '纯音乐');
+    await expect(paletteRow(page).first()).toBeVisible();
+    await paletteRow(page).first().click();
+    await expect(palette(page)).toHaveCount(0);
+};
+
+/**
+ * 回到网格，用筛选框的 --play 重新播放这首（它已是当前歌曲，卡片上的播放键只会暂停 / 继续）。
+ * 返回时自动匹配那一段已经跑完：播放先换一次 currentSong，匹配流程收尾时再换一次。
+ */
+const replayFromGrid = async (page: Page) => {

@@ -1,0 +1,96 @@
+    // Decode [language:...] tag from the KRC string itself if available
+    let embeddedTranslations: string[] = [];
+    let embeddedRomanizations: string[] = [];
+    const langMatch = krcString.match(/\[language:([^\]]*)\]/);
+    if (langMatch) {
+        try {
+            let cleanB64 = langMatch[1].trim();
+            while (cleanB64.length % 4 !== 0) {
+                cleanB64 += '=';
+            }
+            const decoded = typeof Buffer !== 'undefined'
+                ? Buffer.from(cleanB64, 'base64').toString('utf8')
+                : new TextDecoder('utf-8').decode(Uint8Array.from(atob(cleanB64), c => c.charCodeAt(0)));
+            const obj = JSON.parse(decoded);
+            const readEmbeddedTrack = (type: number): string[] => {
+                const track = obj.content?.find((item: any) => item.type === type);
+                if (!track || !Array.isArray(track.lyricContent)) return [];
+                return track.lyricContent.map((lines: any) => {
+                    if (Array.isArray(lines)) {
+                        return lines.join('').trim();
+                    }
+                    return String(lines).trim();
+                });
+            };
+            embeddedRomanizations = readEmbeddedTrack(0);
+            embeddedTranslations = readEmbeddedTrack(1);
+        } catch (err) {
+            console.error('[Kugou KRC] Failed to decode/parse language tag:', err);
+        }
+    }
+
+    const translationEntries = parseTimedTextEntries(translationString).entries;
+    const romanizationEntries = parseTimedTextEntries(romanizationString).entries;
+    const rawLines = krcString.replace(/^\uFEFF/, '').split(/\r?\n/);
+    let isSorted = true;
+    let lastStartTime = Number.NEGATIVE_INFINITY;
+
+    for (const rawLine of rawLines) {
+        const lineMatch = rawLine.match(/^\[(\d+),(\d+)\](.*)/);
+        if (!lineMatch) {
+            continue;
+        }
+
+        const lineStartTimeMs = parseInt(lineMatch[1], 10);
+        const lineDurationMs = parseInt(lineMatch[2], 10);
+        const rest = lineMatch[3];
+        const lineStartTime = lineStartTimeMs / 1000;
+        const lineEndTime = (lineStartTimeMs + lineDurationMs) / 1000;
+
+        const words: Word[] = [];
+        let fullText = '';
+
+        const wordRegex = /\<(\d+),(\d+)(?:,\d+)?\>([^\<]*)/g;
+        let wordMatch: RegExpExecArray | null;
+
+        while ((wordMatch = wordRegex.exec(rest)) !== null) {
+            const wordStartOffsetMs = parseInt(wordMatch[1], 10);
+            const wordDurationMs = parseInt(wordMatch[2], 10);
+            const text = wordMatch[3];
+
+            // Note: KRC word start offset is relative to the line start time.
+            const wordStartMs = lineStartTimeMs + wordStartOffsetMs;
+
+            words.push({
+                text,
+                startTime: wordStartMs / 1000,
+                endTime: (wordStartMs + wordDurationMs) / 1000
+            });
+            fullText += text;
+        }
+
+        // If no word tags but text is present, build timed words
+        const trimmedRest = rest.trim();
+        if (words.length === 0 && trimmedRest.length > 0 && !trimmedRest.startsWith('[') && !trimmedRest.startsWith('<')) {
+            words.push(...buildTimedWords(trimmedRest, lineStartTime, lineEndTime));
+            fullText = trimmedRest;
+        }
+
+        if (words.length > 0) {
+            if (lineStartTime < lastStartTime) {
+                isSorted = false;
+            }
+            lastStartTime = lineStartTime;
+            rawLinesData.push({
+                words,
+                startTime: lineStartTime,
+                endTime: lineEndTime,
+                fullText
+            });
+        }
+    }
+
+    const sortedRawLines = sortByStartTimeIfNeeded(rawLinesData, isSorted);
+    const lines: Line[] = sortedRawLines.map((line, index) => {
+        let translation = embeddedTranslations[index] || undefined;
+        let romanization = embeddedRomanizations[index] || undefined;

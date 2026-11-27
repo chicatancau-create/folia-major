@@ -1,0 +1,58 @@
+    });
+});
+
+describe('status line', () => {
+    const labels = {
+        loading: 'Loading',
+        loadFailed: (error: string) => `Failed: ${error}`,
+        empty: 'No content',
+        noMatch: 'No matching albums',
+        retry: 'Retry',
+        clearFilter: 'Clear filter',
+        albumsSyncing: (loaded: number, total: number | undefined) => `albums ${loaded}/${total ?? '?'}`,
+        albumsInterrupted: (loaded: number) => `albums stopped at ${loaded}`,
+    };
+    const snapshot = (patch: Partial<Parameters<typeof projectArtistStatus>[0]['snapshot'] & object> = {}) => ({
+        status: 'ready' as const,
+        error: null,
+        detail: { name: 'A' },
+        topSongs: [song(1)],
+        albums: [album(1)],
+        albumSync: { state: 'none' as const },
+        ...patch,
+    });
+    const handlers = { reload: () => {}, retryAlbums: () => {}, clearFilter: () => {} };
+    const run = (input: Partial<Parameters<typeof projectArtistStatus>[0]>) => projectArtistStatus(
+        { snapshot: snapshot(), albumTotal: undefined, shownAlbumCount: 1, isFilterActive: false, ...input },
+        labels,
+        handlers,
+    );
+
+    it('tells loading, error, empty and no-match apart', () => {
+        const loading = run({ snapshot: snapshot({ status: 'loading', detail: null, topSongs: [], albums: [] }) });
+        expect(loading.status?.tone).toBe('loading');
+        expect(loading.loading).toBe(true);
+
+        const failed = run({ snapshot: snapshot({ status: 'error', error: 'load-failed', detail: null, topSongs: [], albums: [] }) });
+        expect(failed.status).toMatchObject({ tone: 'error', text: 'Failed: load-failed', action: { id: 'retry', label: 'Retry' } });
+        expect(failed.loading).toBe(false);
+
+        expect(run({ snapshot: snapshot({ detail: null }) }).status?.tone).toBe('empty');
+        expect(run({ snapshot: snapshot({ topSongs: [], albums: [] }) }).status?.tone).toBe('empty');
+
+        const noMatch = run({ isFilterActive: true, shownAlbumCount: 0 });
+        expect(noMatch.status).toMatchObject({ tone: 'no-match', action: { id: 'clear-filter' } });
+        expect(run({}).status).toBeUndefined();
+    });
+
+    it('shows album paging progress, and a resume button when a page failed', () => {
+        expect(run({ snapshot: snapshot({ albumSync: syncing(50) }), albumTotal: 130 }).sync).toEqual({
+            state: 'syncing',
+            label: 'albums 1/130',
+        });
+        const interrupted = run({ snapshot: snapshot({ albumSync: { state: 'interrupted', offset: 50, reason: 'failed' } }) }).sync;
+        expect(interrupted).toMatchObject({ state: 'interrupted', label: 'albums stopped at 1 · Retry', onResume: handlers.retryAlbums });
+        // 被暂停（离开过）按进行中处理。
+        expect(run({ snapshot: snapshot({ albumSync: { state: 'interrupted', offset: 50, reason: 'paused' } }) }).sync?.state).toBe('syncing');
+    });
+});

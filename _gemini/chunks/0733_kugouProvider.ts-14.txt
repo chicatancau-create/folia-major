@@ -1,0 +1,78 @@
+                } catch (error) {
+                    console.warn('[KuGouProvider] playback:legacy-failed', {
+                        hash,
+                        requestedQuality: quality,
+                        error: error instanceof Error ? error.message : String(error),
+                    });
+                    lastError = error;
+                    attempts.push(attemptFromError('legacy_play_info', error));
+                }
+            }
+
+            console.warn('[KuGouProvider] playback:unavailable', { hash, requestedQuality: quality, attemptedQualities: qualities });
+            // Without a session and with empty answers, signing in only *may* help (the docs say no more), so this is
+            // a hint, never auth-required.
+            throw summarizePlaybackAttempts('kugou', attempts, {
+                lastError,
+                signInMayHelp: !hasKugouAuthenticatedSearchSession() && attempts.some(attempt => attempt.outcome === 'empty'),
+            });
+        },
+    },
+    lyrics: {
+        getLyrics: getKugouLyrics,
+        getChorusRanges: getKugouChorusRanges,
+    },
+    auth: {
+        async getLoginStatus() {
+            const userId = readProviderSessionValue('kugou', 'userid');
+            const hasElectronTransport = typeof window !== 'undefined' && Boolean(window.electron?.kugouRequest);
+            console.info('[KugouProvider] login-status:start', {
+                transport: hasElectronTransport ? 'electron' : 'web',
+                hasWebUserId: Boolean(userId),
+            });
+            if (!userId && !hasElectronTransport) return null;
+            try {
+                const response = await requestKugou('user_detail', { userid: userId || undefined });
+                let user = normalizeUser(response);
+                if (user.id && user.nickname) {
+                    try {
+                        const claimedYouthVip = await ensureKugouYouthVip(String(user.id));
+                        const vipResponse = await requestKugou('user_vip_detail', { userid: String(user.id) });
+                        user = { ...user, vipType: normalizeKugouVipType(vipResponse) };
+                        if (claimedYouthVip && user.vipType === 0) {
+                            user = { ...user, vipType: 1 };
+                        }
+                    } catch (error) {
+                        console.warn('[KugouProvider] login-status:vip-error', {
+                            name: error instanceof Error ? error.name : 'Error',
+                            message: error instanceof Error ? error.message : String(error),
+                        });
+                    }
+                }
+                const responseKeys = Object.keys(dataOf(response) || {});
+                console.info('[KugouProvider] login-status:profile', {
+                    responseKeys: responseKeys.slice(0, 20),
+                    responseKeyCount: responseKeys.length,
+                    hasUserId: Boolean(user.id),
+                    hasNickname: Boolean(user.nickname),
+                    hasAvatar: Boolean(user.avatarUrl),
+                });
+                return user.id && user.nickname ? user : null;
+            } catch (error) {
+                console.warn('[KugouProvider] login-status:error', {
+                    name: error instanceof Error ? error.name : 'Error',
+                    message: error instanceof Error ? error.message : String(error),
+                });
+                throw error;
+            }
+        },
+        async logout() {
+            await requestKugou('logout').catch(() => undefined);
+            ['cookie', 'token', 'userid', 'dfid'].forEach(key => removeProviderSessionValue('kugou', key));
+            clearKugouLikedCaches();
+            lastSeenKugouUserId = null;
+        },
+        async getQrKey() {
+            const response = await requestKugou('login_qr_key');
+            const data = dataOf(response);
+            return String(valueOf(data, 'qrcode', 'qrkey', 'key', 'ticket') || '');

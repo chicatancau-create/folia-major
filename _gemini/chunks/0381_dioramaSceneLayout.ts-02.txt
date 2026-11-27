@@ -1,0 +1,79 @@
+    geometryMode: DioramaGeometryVisibility['mode'],
+) => {
+    // Same master-toggle gate the clouds path gets inside selectVisibleDioramaClusters: with the
+    // point-cloud geometry switched off the tunnel must vanish too, not just the clouds.
+    if (!geometryVisibility.enabled || geometryMode !== 'corridor') return [];
+    // Each window extends its OWN segment past that segment's ends (see the builder). During a song
+    // change the two tunnels genuinely coexist - the departing one receding, the incoming one born in
+    // the fog - so both windows are built whole and simply concatenated. They can hold the same global
+    // index (one as a real line, the other as its own extension) and that is correct: they are
+    // TRANSITION_DISTANCE apart in the world.
+    const live = buildDioramaParticleCorridorWindow(
+        sequencer, globalIndex, CORRIDOR_LINES_BEHIND, CORRIDOR_LINES_AHEAD,
+    );
+    if (transitionOutgoingIndex == null) return live;
+    return [
+        ...buildDioramaParticleCorridorWindow(
+            sequencer, transitionOutgoingIndex, CORRIDOR_LINES_BEHIND, CORRIDOR_LINES_AHEAD,
+        ),
+        ...live,
+    ];
+};
+
+/** Clouds mode only: per-line formation anchors over the mounted window (plus a collision margin), filtered to visible mounted ones. */
+export const buildDioramaParticleClusters = (
+    sequencer: SequencerState,
+    mountedIndices: readonly number[],
+    geometryMode: DioramaGeometryVisibility['mode'],
+    motion: DioramaMotionParams,
+    geometryVisibility: DioramaGeometryVisibility,
+    particleScale: number,
+) => {
+    if (geometryMode !== 'clouds') return [];
+    const result: DioramaParticleClusterAnchor[] = [];
+    const mounted = new Set(mountedIndices);
+    const clusterIndices = new Set<number>();
+    for (const i of mountedIndices) {
+        for (let back = 0; back <= DIORAMA_CLUSTER_COLLISION_LINE_SPAN; back += 1) {
+            if (i - back >= 0) clusterIndices.add(i - back);
+        }
+    }
+    for (const i of Array.from(clusterIndices).sort((a, b) => a - b)) {
+        const resolved = resolveGlobal(sequencer, i);
+        if (!resolved) continue;
+        const { frame, localIndex, segment } = resolved;
+        const placement = getDioramaTextPlacement(localIndex, segment.seed, motion.weaveScale);
+        const shot = getDioramaShot(localIndex, segment.lines, segment.seed, motion.subMode);
+        buildFormation(localIndex, segment.seed, shot, frame, placement, particleScale).forEach((piece, slot) => {
+            result.push({
+                ...piece,
+                key: `${i}-${slot}`,
+                sourceLine: i,
+                particleSeed: `${segment.seed ?? 'seed'}:${localIndex}:${slot}:${piece.kind}`,
+                role: 'formation',
+            });
+        });
+        // Foreground gate clouds are intentionally omitted: their negative depth placed them on the
+        // camera side of the lyric rail and was the main source of path crossings and one-sided piles.
+    }
+    return selectVisibleDioramaClusters(result, geometryVisibility)
+        .filter((cluster) => mounted.has(cluster.sourceLine));
+};
+
+/** Splits the active line into units: every CJK grapheme alone, consecutive non-CJK graphemes of one word together; whitespace is never a unit. */
+export const splitDioramaLyricUnits = (
+    activeLine: Line | null,
+    activeLineTimeline: readonly GraphemeTiming[],
+): LyricUnit[] => {
+    if (!activeLine || activeLineTimeline.length === 0) return [];
+    const graphemes = splitLyricGraphemes(activeLine.fullText);
+    // Prefix code-unit offset of each grapheme, mapping grapheme index -> string index.
+    const charOffsets: number[] = [];
+    let acc = 0;
+    for (const g of graphemes) { charOffsets.push(acc); acc += g.length; }
+    const units: LyricUnit[] = [];
+    const pushUnit = (from: number, to: number) => {
+        const text = graphemes.slice(from, to).join('');
+        if (text.trim().length === 0) return;
+        units.push({
+            text,

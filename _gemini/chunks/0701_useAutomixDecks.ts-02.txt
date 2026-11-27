@@ -1,0 +1,80 @@
+ * How long to keep watching after that, and how often.
+ *
+ * A single check was not enough. When the next track's URL is slow to resolve, the deck that is
+ * about to hold it still has no source at all at the 2.5s mark - so the check found nothing to
+ * start, gave up, and the app stayed silent for exactly the case the check existed for. It has to
+ * keep looking until a source turns up.
+ */
+const STALL_RETRY_MS = 1_000;
+const STALL_ATTEMPTS = 10;
+
+/**
+ * The track the queue would advance to, mirroring handleNextTrack's own index maths.
+ *
+ * Deliberately does not reproduce the FM-mode top-up: that fetch is asynchronous, and a track we
+ * cannot name yet is a track we cannot measure, so automix simply stays out of the way.
+ */
+const resolveNextQueueSong = (
+    queue: SongResult[],
+    currentSong: SongResult,
+    loopMode: StageLoopMode,
+): SongResult | null => {
+    if (queue.length < 2) return null;
+    const currentKey = getPlaybackSongKey(currentSong);
+    const index = queue.findIndex(song => getPlaybackSongKey(song) === currentKey);
+
+    const next = index >= 0 && index < queue.length - 1
+        ? queue[index + 1]
+        : loopMode === 'all' ? queue[0] : null;
+
+    // Wrapping onto ourselves is a repeat, not a transition.
+    return next && getPlaybackSongKey(next) !== currentKey ? next : null;
+};
+
+export interface DeckSrcInput {
+    deck: AutomixDeckId;
+    activeDeck: AutomixDeckId;
+    /** The source the app has committed to. Lags behind the deck roles while a blend is arming. */
+    audioSrc: string | null;
+    /** The outgoing track, pinned to the deck it started on; null outside a transition. */
+    tailSrc: string | null;
+    /** The next track, given to the idle deck to buffer before anything else moves. */
+    warmSrc: string | null;
+}
+
+/**
+ * Which source each deck renders. Pure, because getting it wrong is silent in both directions - a deck
+ * blanked at the wrong moment loses everything it buffered, and a deck given a source another deck is
+ * already sounding loads the same track twice over the top of itself.
+ *
+ * The invariant that makes the swap seamless: the outgoing deck's src string does not change when it
+ * stops being active, so React never touches its src attribute and its playback is never interrupted.
+ * `warmSrc` is that same invariant one step earlier - the idle deck is handed the next track's source
+ * before anything else moves, and because that string is the one `playSong` will eventually put in
+ * `audioSrc`, the handover changes nothing and the buffered bytes survive.
+ *
+ * The cases are ordered by how committed the app is to each source, and the fallthrough at the end is
+ * load-bearing: while armed, `audioSrc` still names the track the OTHER deck is finishing, so the active
+ * deck has to keep rendering what it was warmed with. Returning nothing there would blank the src of the
+ * deck that is about to play.
+ */
+export const resolveDeckSrc = ({
+    deck, activeDeck, audioSrc, tailSrc, warmSrc,
+}: DeckSrcInput): string | undefined => {
+    // Never hand a deck something another deck is already sounding.
+    const warm = warmSrc && warmSrc !== tailSrc && warmSrc !== audioSrc ? warmSrc : undefined;
+    // The track being faded out, pinned to the deck it started on.
+    if (deck !== activeDeck) return tailSrc ?? warm;
+    // The track the app has actually moved to.
+    if (audioSrc && audioSrc !== tailSrc) return audioSrc;
+    // Left: `audioSrc` names the track the OTHER deck is holding, so it cannot be used here, and
+    // the warm source is what this deck is playing. If there is no warm source the app's own is
+    // still better than nothing - two decks briefly on one URL is a duplicated load, while an
+    // active deck with no `src` at all is an `error` event, and that one reaches the listener as
+    // "playback error, skipping in 4s". Never return undefined for the deck being listened to.
+    return warm ?? audioSrc ?? undefined;
+};
+
+
+type UseAutomixDecksParams = {
+

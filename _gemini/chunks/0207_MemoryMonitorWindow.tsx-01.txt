@@ -1,0 +1,87 @@
+import React, { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useTranslation } from 'react-i18next';
+import DraggableDebugWindow from '../shared/DraggableDebugWindow';
+import {
+    getMemoryHistory,
+    subscribeToMemoryHistory,
+    type MemoryPoint,
+} from '../../services/debug/memorySamples';
+import {
+    getDebugModuleSnapshot,
+    subscribeToDebugModule,
+} from '../../services/debug/debugModule';
+
+// src/components/debug/MemoryMonitorWindow.tsx
+// The memory curve, live. Reads the store; owns no timer and no sampling of its own.
+//
+// The split matters: the main process decides how often to sample, and this window is one of
+// possibly zero readers. Closing it stops nothing, and opening it shows the history that
+// accumulated while it was shut - which is the whole reason the sampling is a switch in Settings and
+// the window is a shortcut. Whether those samples are also written to a file is a third thing, and
+// its own switch again.
+//
+// What the chart is FOR is judging a trend, so the series are the ones that separate the two kinds
+// of growth this app actually suffers: the JS heap climbing means leaked objects; a flat heap under
+// a climbing working set means native memory - decoded audio, WebAudio nodes, an ONNX session.
+
+/**
+ * Series are drawn back-to-front in this order; the first is the one the eye should land on.
+ *
+ * Two private figures rather than one, and they are not interchangeable. The whole-app total can
+ * only be built where every process reports its own private memory, which is Windows and nowhere
+ * else; the renderer's needs no summing, so it exists everywhere. Plotting one under the other's
+ * name depending on the platform would make a single coloured line mean two different things, which
+ * is the mistake the merge in memoryMonitor.cjs already refuses to make.
+ */
+const SERIES = [
+    { key: 'totalWorkingSetMB', label: 'Working set', color: '#34d399' },
+    { key: 'totalPrivateMB', label: 'Private (all)', color: '#60a5fa' },
+    { key: 'rendererPrivateMB', label: 'Private (renderer)', color: '#fbbf24' },
+    // The renderer's, not main's. Main's heap has never been where either kind of growth shows up.
+    { key: 'rendererHeapUsedMB', label: 'JS heap', color: '#f0abfc' },
+] as const;
+
+type SeriesKey = typeof SERIES[number]['key'];
+
+/**
+ * Open fd counts, on their own chart: they are counts, not megabytes, and sharing an axis with the
+ * working set would press them flat. Linux only, so the chart is not drawn where nothing reports.
+ */
+const FD_SERIES = [
+    { key: 'rendererFdCount', label: 'Renderer fds', color: '#f87171' },
+    { key: 'gpuFdCount', label: 'GPU fds', color: '#a78bfa' },
+] as const;
+
+type FdSeriesKey = typeof FD_SERIES[number]['key'];
+
+const CHART_WIDTH = 480;
+const CHART_HEIGHT = 120;
+
+/** A series as an SVG polyline, or null when this run has no numbers for it (see `privateMB`). */
+const linePoints = (points: readonly MemoryPoint[], key: SeriesKey | FdSeriesKey, max: number): string | null => {
+    if (points.length < 2) return null;
+    const values = points.map(point => point[key]);
+    if (values.every(value => value === null)) return null;
+    const step = CHART_WIDTH / (points.length - 1);
+    return values
+        .map((value, index) => (value === null
+            ? null
+            : `${(index * step).toFixed(1)},${(CHART_HEIGHT - (value / max) * CHART_HEIGHT).toFixed(1)}`))
+        .filter(Boolean)
+        .join(' ');
+};
+
+const Stat: React.FC<{ label: string; value: string }> = ({ label, value }) => (
+    <div className="min-w-0">
+        <div className="text-[9px] uppercase tracking-[0.16em] opacity-50">{label}</div>
+        <div className="truncate text-[13px] tabular-nums">{value}</div>
+    </div>
+);
+
+interface MemoryMonitorWindowProps {
+    isDaylight: boolean;
+    shortcutLabel: string;
+    onClose: () => void;
+}
+
+const MemoryMonitorWindow: React.FC<MemoryMonitorWindowProps> = ({ isDaylight, shortcutLabel, onClose }) => {

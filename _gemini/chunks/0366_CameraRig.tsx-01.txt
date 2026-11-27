@@ -1,0 +1,84 @@
+import React, { useMemo, useRef } from 'react';
+import { useFrame } from '@react-three/fiber';
+import { type MotionValue } from 'framer-motion';
+import * as THREE from 'three';
+import { type Line } from '../../../types';
+import { buildLineGraphemeTimeline, type GraphemeTiming } from '../../../utils/lyrics/graphemeTiming';
+import { getLineRenderEndTime } from '../../../utils/lyrics/renderHints';
+import {
+    DIORAMA_CAMERA_LIFT,
+    DIORAMA_HERO_DISTANCE,
+    DIORAMA_SAFE_FRAME_FRACTION,
+    DIORAMA_SNAP_DISTANCE,
+    type DioramaMotionParams,
+    type DioramaShotKind,
+    frameHalfWidth,
+    getDioramaShot,
+    getDioramaTextPlacement,
+    getFrame,
+    resolveCameraDrift,
+    resolveHoldSettle,
+    resolveReadHeadTruck,
+    resolveShotOffset,
+    smoothDamp,
+} from './cameraPath';
+import { resolveGlobal, type SequencerState } from './dioramaSequencer';
+import {
+    flightPerp,
+    flightSide,
+    TRANSITION_AIM_SWEEP,
+    TRANSITION_BANK,
+    TRANSITION_DURATION,
+    transitionEase,
+} from './dioramaTransition';
+
+// src/components/visualizer/diorama/CameraRig.tsx
+// Drives the camera every frame from refs only - no React state - per the frontend runtime guardrails.
+// The camera continuously SmoothDamps to trail the "read-head" (the sung point of the line, at the
+// line's ACTUAL text placement - which is offset/scaled/tilted off the path), and HOW it frames that
+// point is decided by the line's assigned cinematic SHOT. Shot offsets and the follow are composed in
+// the line's LOCAL path frame, so moves stay correct as the corridor turns. Line-to-line the SmoothDamp
+// blends one shot into the next: varied techniques, smooth transitions.
+//
+// Deliberately NO audio input here: the camera's motion curves stay clean and composed (the music
+// expresses itself through the geometry/lighting in DioramaScene instead). `globalIndex` is the sticky
+// position in the continuous-tunnel sequencer (resolved by VisualizerDiorama), so the camera holds on
+// the last line through an instrumental gap and, on a song change / loop, simply flies forward one step
+// across the graft joint into the next segment - the transition is ordinary forward follow, no snap.
+interface CameraRigProps {
+    currentTime: MotionValue<number>;
+    sequencer: SequencerState;
+    globalIndex: number;
+    activeLineWidthRef: React.MutableRefObject<number>;
+    motion: DioramaMotionParams;
+    /** Bumped by VisualizerDiorama on each song change / loop restart. A change starts the cinematic
+     * flight: the camera captures its current pose and flies an eased Bezier arc to the incoming scene's
+     * opening pose over TRANSITION_DURATION, then hands back to the normal follow. 0 = no transition. */
+    transitionEpoch: number;
+}
+
+const UP = new THREE.Vector3(0, 1, 0);
+const clamp01 = (value: number): number => Math.min(1, Math.max(0, value));
+
+// Reading-alignment (回正): a SOFT reading aid inside the shot system, never a lock. The camera's
+// orientation leans toward the text plane's orientation only as much as the current moment needs:
+//
+//   weight = readNeed(time within the sung window, smooth ramps) x shot's own alignment ceiling
+//
+// - readNeed rises smoothly ahead of the line and releases smoothly after it; gaps/interludes fall to
+//   ZERO - the free spatial moves between lines are completely untouched.
+// - Each SHOT KIND keeps its own ceiling: composed reading shots (hold/pushIn/track) square up almost
+//   fully, while expressive spatial moves (orbit/spiral/flyby/pendulum) only lean partway toward
+//   readable - their rotational character survives, the text just never tips past recognisable.
+// The result of both is then exp-smoothed at a gentle rate, so the deepening/releasing itself always
+// plays as a slow camera gesture, not a state flip.
+const ALIGN_SHOT_CEILING: Record<DioramaShotKind, number> = {
+    hold: 0.9,
+    pushIn: 0.85,
+    track: 0.85,
+    swell: 0.8,
+    float: 0.78,
+    glide: 0.72,
+    crane: 0.7,
+    pullBack: 0.7,
+    arc: 0.62,

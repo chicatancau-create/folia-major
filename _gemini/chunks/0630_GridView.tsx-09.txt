@@ -1,0 +1,105 @@
+        renderedIndexes,
+        renderedIndexesRef,
+        updateRenderedIndexesForViewport,
+    } = useFoliaHexViewport({
+        itemCount: gridItems.length,
+        spacingX: layoutConfig.spacingX,
+        spacingY: layoutConfig.spacingY,
+        renderRadius,
+        renderRing,
+        fallbackIndexRef: focusedIndexRef,
+    });
+    // 封面按需取：预加载只需要「视口附近那几个下标」的封面，不必先把整张歌单的 URL 映成数组
+    // （5000 首那种列表里，这个数组以前每页都要重建一次）。
+    const getItemCoverUrl = useCallback(
+        (index: number) => gridItems[index]?.coverUrl,
+        [gridItems],
+    );
+    useLocalCoverPreloader(gridItems.length, getItemCoverUrl, renderedIndexes);
+
+    const dragBounds = useMemo(() => {
+        if (baseCoords.length === 0) return { left: 0, right: 0, top: 0, bottom: 0 };
+
+        let minX = Infinity;
+        let maxX = -Infinity;
+        let minY = Infinity;
+        let maxY = -Infinity;
+
+        baseCoords.forEach((c) => {
+            if (c.baseX < minX) minX = c.baseX;
+            if (c.baseX > maxX) maxX = c.baseX;
+            if (c.baseY < minY) minY = c.baseY;
+            if (c.baseY > maxY) maxY = c.baseY;
+        });
+
+        const bufferX = Math.max(0, containerSize.width / 2 - 2 * layoutConfig.spacingX);
+        const bufferY = Math.max(0, containerSize.height / 2 - 2 * layoutConfig.spacingY);
+
+        return {
+            left: -maxX - bufferX,
+            right: -minX + bufferX,
+            top: -maxY - bufferY,
+            bottom: -minY + bufferY,
+        };
+    }, [baseCoords, layoutConfig, containerSize]);
+
+    const commitFocusedIndex = useCallback((index = focusedIndexRef.current) => {
+        if (pendingFocusCommitTimeoutRef.current) {
+            clearTimeout(pendingFocusCommitTimeoutRef.current);
+            pendingFocusCommitTimeoutRef.current = null;
+        }
+
+        const safeIndex = Math.max(0, Math.min(index, Math.max(gridItems.length - 1, 0)));
+        focusedIndexRef.current = safeIndex;
+        setFocusedIndex(prev => (prev === safeIndex ? prev : safeIndex));
+    }, [gridItems.length]);
+
+    const scheduleFocusedIndexCommit = useCallback((delayMs = 180) => {
+        if (pendingFocusCommitTimeoutRef.current) {
+            clearTimeout(pendingFocusCommitTimeoutRef.current);
+        }
+
+        pendingFocusCommitTimeoutRef.current = setTimeout(() => {
+            pendingFocusCommitTimeoutRef.current = null;
+            commitFocusedIndex();
+        }, delayMs);
+    }, [commitFocusedIndex]);
+
+    // Keep the active focusedIndex centered when baseCoords changes on resize
+    useEffect(() => {
+        if (baseCoords.length > 0 && focusedIndex >= 0 && focusedIndex < baseCoords.length) {
+            const targetX = -baseCoords[focusedIndex].baseX;
+            const targetY = -baseCoords[focusedIndex].baseY;
+            dragX.set(targetX);
+            dragY.set(targetY);
+            updateRenderedIndexesForViewport(targetX, targetY, true);
+        }
+    }, [baseCoords, updateRenderedIndexesForViewport]);
+
+    // Recenter the viewport on target item coordinate offset
+    const centerOnIndex = (index: number, snap = true) => {
+        if (index < 0 || index >= baseCoords.length) return;
+        const targetX = -baseCoords[index].baseX;
+        const targetY = -baseCoords[index].baseY;
+
+        commitFocusedIndex(index);
+        updateRenderedIndexesForViewport(targetX, targetY, true);
+
+        if (snap) {
+            animate(dragX, targetX, { type: 'spring', stiffness: 220, damping: 28 });
+            animate(dragY, targetY, { type: 'spring', stiffness: 220, damping: 28 });
+        } else {
+            dragX.set(targetX);
+            dragY.set(targetY);
+        }
+    };
+
+    useEffect(() => {
+        if (hasRestoredNavigationRef.current) return;
+
+        const pendingState = pendingRestoreStateRef.current;
+        if (!pendingState || gridItems.length === 0 || baseCoords.length === 0) return;
+
+        const restoredIndex = resolveGridRestoreIndex({
+            target: pendingState,
+            itemCount: gridItems.length,

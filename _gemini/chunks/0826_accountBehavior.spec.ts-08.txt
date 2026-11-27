@@ -1,0 +1,66 @@
+        expect((await calls(page, 'refresh')).map(call => call.providerId)).toEqual([ACCOUNT_GAMMA]);
+        expect(await accountStatus(page, ACCOUNT_GAMMA)).toBe('authenticated');
+    });
+
+    test(`[${suite}] signing in to the current provider needs no confirmation`, async ({ page }) => {
+        await setActive(page, ACCOUNT_GAMMA);
+        await scriptQr(page, ACCOUNT_GAMMA, ['confirmed']);
+        await driver.selectProvider(page, ACCOUNT_GAMMA);
+        await expect(loginDialog(page)).toBeVisible();
+
+        await expect.poll(() => accountStatus(page, ACCOUNT_GAMMA)).toBe('authenticated');
+        await expect(loginDialog(page)).toHaveCount(0);
+        await expect(driver.confirmDialog(page)).toHaveCount(0);
+        expect(await pendingSwitch(page)).toBeNull();
+        expect(await activeProvider(page)).toBe(ACCOUNT_GAMMA);
+        expect(await countCalls(page, 'switch-cleanup')).toBe(0);
+    });
+
+    test(`[${suite}] a failed account refresh after confirmation reopens the login with the failure and diagnostics`, async ({ page }) => {
+        await page.evaluate(id => window.__accountProbe!.failRefresh(id, 1), ACCOUNT_GAMMA);
+        await scriptQr(page, ACCOUNT_GAMMA, ['confirmed']);
+        await driver.selectProvider(page, ACCOUNT_GAMMA);
+
+        await expect.poll(() => calls(page, 'refresh')).toEqual([expect.objectContaining({ providerId: ACCOUNT_GAMMA, ok: false })]);
+        await expect(loginDialog(page)).toBeVisible();
+        await expect(statusText(page, 'error')).toBeVisible();
+        await expect(failureHelpEntry(page)).toBeVisible();
+        await expect(retryButton(page)).toBeVisible();
+        await expect(driver.confirmDialog(page)).toHaveCount(0);
+        expect(await accountStatus(page, ACCOUNT_GAMMA)).toBe('anonymous');
+        expect(await activeProvider(page)).toBe(ACCOUNT_ALPHA);
+    });
+
+    test(`[${suite}] several sign-in methods: no QR before a choice, one live session across choices`, async ({ page }) => {
+        await driver.selectProvider(page, ACCOUNT_QUILL);
+        await expect(loginDialog(page)).toBeVisible();
+        // 步骤一：占位框，不要码，没有状态文案和重试。
+        await expect(loginDialog(page).getByText('Pick a sign-in method to generate the QR code')).toBeVisible();
+        await expect.poll(() => countCalls(page, 'resolve-methods', ACCOUNT_QUILL)).toBe(1);
+        await expect(methodButton(page, 'QQ scan')).toHaveAttribute('aria-pressed', 'false');
+        await expect(retryButton(page)).toHaveCount(0);
+        await page.waitForTimeout(500);
+        expect(await countCalls(page, 'create')).toBe(0);
+
+        await driver.chooseMethod(page, 'QQ scan');
+        await expect.poll(() => calls(page, 'create', ACCOUNT_QUILL)).toEqual([expect.objectContaining({ methodId: 'qq' })]);
+        const first = await lastKey(page, ACCOUNT_QUILL);
+        await expectQrKey(page, first);
+        await expect(methodButton(page, 'QQ scan')).toHaveAttribute('aria-pressed', 'true');
+        await expect(loginDialog(page).getByText('Current method: QQ scan')).toBeVisible();
+        await expect(statusText(page, 'waiting')).toBeVisible();
+
+        // 换方式：旧会话按自己的 provider 取消，再要新码；任何时候只有一个活跃会话。
+        await driver.chooseMethod(page, 'WeChat scan');
+        await expect.poll(() => calls(page, 'create', ACCOUNT_QUILL)).toHaveLength(2);
+        const second = await lastKey(page, ACCOUNT_QUILL);
+        expect((await calls(page, 'create', ACCOUNT_QUILL))[1].methodId).toBe('wechat');
+        await expect.poll(() => calls(page, 'cancel')).toEqual([expect.objectContaining({ providerId: ACCOUNT_QUILL, key: first })]);
+        await expectQrKey(page, second);
+
+        // 后端报过期（没扫过）：不算失败；重试沿用已选的方式，并取消过期的那个会话。
+        await scriptQr(page, ACCOUNT_QUILL, ['expired']);
+        await expect(statusText(page, 'expired')).toBeVisible();
+        await expect(failureHelpEntry(page)).toHaveCount(0);
+        await driver.retry(page);
+        await expect.poll(() => calls(page, 'create', ACCOUNT_QUILL)).toHaveLength(3);

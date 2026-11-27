@@ -1,0 +1,101 @@
+        if (!translation && translationEntries.length > 0) {
+            const externalTrans = findTranslationsForSortedStartTimes([line.startTime], translationEntries);
+            translation = externalTrans[0] || undefined;
+        }
+        if (!romanization && romanizationEntries.length > 0) {
+            const externalRomanization = findTranslationsForSortedStartTimes([line.startTime], romanizationEntries);
+            romanization = externalRomanization[0] || undefined;
+        }
+        return {
+            ...line,
+            translation,
+            romanization
+        };
+    });
+
+    return { lines: finalizeParsedLyricLines(lines, options), isWordByWord: true };
+};
+
+/**
+ * Converts an awlrc line head to seconds.
+ *
+ * LX Music builds these stamps as `${mm}:${ss}.${ms}` where `ms` is the raw `time % 1000` remainder,
+ * and its KuGou and Migu adapters emit it without zero padding (only the QQ adapter pads to three
+ * digits). So the fraction is a verbatim millisecond count, not a decimal fraction: `[02:43.97]` is
+ * 43s 97ms, not 43s 970ms. Reading it as an LRC centisecond fraction shifts those lines by up to
+ * 900ms and pushes them past the following line.
+ */
+const parseAwlrcTimestamp = (fields: string, fraction: string): number => {
+    const parts = fields.split(':').map(part => parseInt(part, 10));
+    while (parts.length < 3) {
+        parts.unshift(0);
+    }
+
+    const [hours, minutes, seconds] = parts;
+    return (hours * 3600) + (minutes * 60) + seconds + (parseInt(fraction, 10) / 1000);
+};
+
+/** Reads a plain (non word-by-word) container track using awlrc timestamp semantics. */
+const parseAwlrcAlternateTrack = (content: string): TimedTextEntry[] => {
+    const entries: TimedTextEntry[] = [];
+
+    for (const rawLine of content.replace(/^﻿/, '').split(/\r?\n/)) {
+        const match = rawLine.trim().match(AWLRC_LINE_REGEX);
+        const text = match?.[3]?.trim();
+        if (!match || !text) {
+            continue;
+        }
+
+        entries.push({ startTime: parseAwlrcTimestamp(match[1], match[2]), text });
+    }
+
+    return entries;
+};
+
+/**
+ * Resolves an alternate track against line start times.
+ *
+ * KuGou's container tracks are timestamp-identical to the awlrc track, so a single exact hit proves
+ * the track is timestamp-keyed; from there every lookup stays exact. A line with no exact counterpart
+ * genuinely has no alternate text (title and composer credits are blank rows in those tracks), and
+ * falling back to the ±1s nearest-neighbour match there would hand it the next line's translation.
+ * Only a track with zero exact hits — a differently-timed source — uses the nearest-neighbour match.
+ */
+const resolveAlternateTracks = (
+    startTimes: number[],
+    entries: TimedTextEntry[]
+): Array<string | undefined> => {
+    if (entries.length === 0) {
+        return startTimes.map(() => undefined);
+    }
+
+    const exactByMs = new Map<number, string>();
+    for (const entry of entries) {
+        const key = Math.round(entry.startTime * 1000);
+        if (!exactByMs.has(key)) {
+            exactByMs.set(key, entry.text);
+        }
+    }
+
+    const exact = startTimes.map(startTime => exactByMs.get(Math.round(startTime * 1000)));
+    if (exact.some(text => text !== undefined)) {
+        return exact;
+    }
+
+    return findTranslationsForSortedStartTimes(startTimes, entries);
+};
+
+/**
+ * Parses the word-by-word track of a KuGou/LX `[awlrc:...]` container.
+ * Unlike KRC, the line head carries only a start timestamp — the line end is derived from the last
+ * syllable, whose `<offsetMs,durationMs>` marker is relative to the line start.
+ */
+export const parseAwlrc = (
+    awlrcString: string,
+    translationString: string = '',
+    options: LyricProcessingOptions = {},
+    romanizationString: string = ''
+): LyricData => {
+    const metadata: LrcMetadata = {};
+    const drafts: Array<{ words: Word[]; startTime: number; endTime: number; fullText: string }> = [];
+

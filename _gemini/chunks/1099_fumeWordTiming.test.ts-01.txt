@@ -1,0 +1,107 @@
+import { describe, expect, it } from 'vitest';
+import type { Line } from '@/types';
+// Keep Fume timing tests scoped to the visualizer internals so we can lock the non-parser contract.
+import {
+    buildWordRangesFromWords,
+    resolveLinePassCutoffTime,
+    resolvePrintedGraphemeCount,
+    resolvePrintedGraphemeProgress,
+    resolveVisualProgressWithCutoff,
+} from '@/components/visualizer/fume/fumeReveal';
+
+const makeLine = (
+    fullText: string,
+    words: Line['words'],
+    overrides: Partial<Line> = {},
+): Line => ({
+    fullText,
+    words,
+    startTime: words[0]?.startTime ?? 0,
+    endTime: words[words.length - 1]?.endTime ?? 0,
+    ...overrides,
+});
+
+describe('VisualizerFume word timing helpers', () => {
+    it('builds grapheme ranges directly from word text order for latin text', () => {
+        const line = makeLine('Oh, not again', [
+            { text: 'Oh', startTime: 0, endTime: 0.3 },
+            { text: ', ', startTime: 0.3, endTime: 0.35 },
+            { text: 'not ', startTime: 0.35, endTime: 0.6 },
+            { text: 'again', startTime: 0.6, endTime: 1.1 },
+        ]);
+
+        const ranges = buildWordRangesFromWords(line, Array.from(line.fullText));
+
+        expect(ranges.map(range => [range.start, range.end])).toEqual([
+            [0, 2],
+            [2, 4],
+            [4, 8],
+            [8, 13],
+        ]);
+        expect(ranges.map(range => line.fullText.slice(range.start, range.end))).toEqual([
+            'Oh',
+            ', ',
+            'not ',
+            'again',
+        ]);
+    });
+
+    it('keeps punctuation and quotes inside the owning word ranges', () => {
+        const line = makeLine('train’s gone', [
+            { text: 'train', startTime: 0, endTime: 0.5 },
+            { text: '’', startTime: 0.5, endTime: 0.55 },
+            { text: 's ', startTime: 0.55, endTime: 0.68 },
+            { text: 'gone', startTime: 0.68, endTime: 1.1 },
+        ]);
+
+        const ranges = buildWordRangesFromWords(line, Array.from(line.fullText));
+
+        expect(ranges.map(range => line.fullText.slice(range.start, range.end))).toEqual([
+            'train',
+            '’',
+            's ',
+            'gone',
+        ]);
+    });
+
+    it('preserves downstream word alignment when punctuation tokens have zero duration', () => {
+        const line = makeLine('and come to me', [
+            { text: 'and ', startTime: 0, endTime: 0.4 },
+            { text: 'come ', startTime: 0.4, endTime: 0.9 },
+            { text: 'to ', startTime: 0.9, endTime: 1.1 },
+            { text: ', ', startTime: 1.1, endTime: 1.1 },
+            { text: 'me', startTime: 1.1, endTime: 1.8 },
+        ], {
+            fullText: 'and come to , me',
+            endTime: 1.8,
+        });
+
+        const ranges = buildWordRangesFromWords(line, Array.from(line.fullText));
+
+        expect(ranges.map(range => line.fullText.slice(range.start, range.end))).toEqual([
+            'and ',
+            'come ',
+            'to ',
+            ', ',
+            'me',
+        ]);
+        expect(ranges.at(-1)).toMatchObject({
+            start: line.fullText.length - 2,
+            end: line.fullText.length,
+        });
+    });
+
+    it('attaches inter-word whitespace when words omit spaces but fullText keeps them', () => {
+        const line = makeLine('baby boy your hands and habit and love and love', [
+            { text: 'baby', startTime: 0, endTime: 0.5 },
+            { text: 'boy', startTime: 0.5, endTime: 1 },
+            { text: 'your', startTime: 1, endTime: 1.5 },
+            { text: 'hands', startTime: 1.5, endTime: 2 },
+            { text: 'and', startTime: 2, endTime: 2.5 },
+            { text: 'habit', startTime: 2.5, endTime: 3 },
+            { text: 'and', startTime: 3, endTime: 3.5 },
+            { text: 'love', startTime: 3.5, endTime: 4 },
+            { text: 'and', startTime: 4, endTime: 4.5 },
+            { text: 'love', startTime: 4.5, endTime: 5 },
+        ]);
+

@@ -1,0 +1,83 @@
+        lines.push(`  backend: ${backend.status}${backend.url ? ` ${backend.url}` : backend.port ? ` 127.0.0.1:${backend.port}` : ''}`
+            + `${backend.error ? ` error=${JSON.stringify(backend.error)}` : ''}`
+            + `${probe ? probe.ok ? `; GET / → HTTP ${probe.httpStatus ?? '?'} in ${probe.durationMs}ms` : `; GET / → ${probe.error ? formatSelfCheckError(probe.error) : 'failed'}` : ''}`);
+    }
+    if (result.credentialStore) {
+        const store = result.credentialStore;
+        lines.push(store.error
+            ? `  credential store: error ${JSON.stringify(store.error)}`
+            : `  credential store: encryption=${store.encryptionAvailable ? 'yes' : 'no'}${store.backend ? ` backend=${store.backend}` : ''}`);
+    }
+    if (result.proxy) {
+        const env = Object.entries(result.proxy.env).map(([name, value]) => `${name}=${value}`).join(' ');
+        lines.push(`  proxy: env ${env || 'none'}; system ${result.proxy.system ?? 'unknown'}`);
+    }
+    return [...lines, ...result.hosts.flatMap(formatSelfCheckHost)];
+};
+
+// 把一次扫码会话排成可以直接贴进 GitHub issue 的 Markdown 文本。
+export const formatQrLoginDiagnosticReport = ({
+    generatedAt,
+    appVersion,
+    userAgent,
+    build = null,
+    origin = null,
+    providerId,
+    methodId,
+    failure,
+    timeline,
+    selfCheck = null,
+    providerLines,
+}: {
+    generatedAt: number;
+    appVersion: string | null;
+    userAgent: string;
+    /** 官方 / 非官方构建与来源仓库（utils/buildProvenance）；没有时不出这一行。 */
+    build?: string | null;
+    /** 网页版的站点 origin；桌面版没有。 */
+    origin?: string | null;
+    providerId: OnlineProviderId;
+    methodId: string | null;
+    failure: QrLoginFailureKind | null;
+    timeline: readonly QrLoginTimelineEvent[];
+    selfCheck?: QrLoginReportSelfCheck | null;
+    providerLines: readonly string[];
+}): string => [
+    '### Folia QR login diagnostics',
+    '',
+    '```text',
+    `generated: ${new Date(generatedAt).toISOString()}`,
+    `app: ${appVersion ?? 'unknown'}`,
+    ...(build ? [`build: ${build}`] : []),
+    ...(origin ? [`origin: ${origin}`] : []),
+    `user agent: ${userAgent || 'unknown'}`,
+    `provider: ${providerId}${methodId ? ` (method ${methodId})` : ''}`,
+    `failure: ${failure ?? 'none'}`,
+    `QR session timeline (${timeline.length}, UTC):`,
+    ...(timeline.length > 0 ? timeline.map(formatTimelineEvent) : ['  (none)']),
+    ...formatQrLoginSelfCheck(selfCheck),
+    `${providerId} details:`,
+    ...(providerLines.length > 0 ? providerLines.map(line => `  ${line}`) : ['  (none)']),
+    '```',
+].join('\n');
+
+const FOLIA_NEW_ISSUE_URL = 'https://github.com/chthollyphile/folia-major/issues/new';
+// GitHub 对过长的 new-issue 链接会直接报错；超过这个长度就不把报告塞进链接，改让用户粘贴剪贴板里的内容。
+const MAX_ISSUE_URL_LENGTH = 7000;
+
+// 生成预填好的 new-issue 链接：报告不长就直接放进正文，太长则只留粘贴提示。
+export const buildQrLoginIssueUrl = ({
+    providerId,
+    report,
+    pasteHint,
+}: {
+    providerId: OnlineProviderId;
+    report: string;
+    pasteHint: string;
+}): string => {
+    const title = `[QR login] ${providerId} login failed`;
+    const build = (body: string) => `${FOLIA_NEW_ISSUE_URL}?${new URLSearchParams({ title, body }).toString()}`;
+    // 报告为空说明生成或复制失败了，同样只留粘贴提示。
+    const withReport = report ? build(report) : '';
+    return withReport && withReport.length <= MAX_ISSUE_URL_LENGTH ? withReport : build(pasteHint);
+};

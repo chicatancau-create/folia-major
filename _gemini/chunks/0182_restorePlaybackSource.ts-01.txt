@@ -1,0 +1,60 @@
+import i18n from '../../../i18n/config';
+import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
+import { getCachedCoverUrl, loadCachedOrFetchCover } from '../../../services/coverCache';
+import { getLocalSongs } from '../../../services/db';
+import { ensureLocalSongCoverAsset, getAudioFromLocalSong } from '../../../services/localMusicService';
+import { applyLocalLibraryEntityDisplay, buildUnifiedLocalSong } from '../../../services/playbackAdapters';
+import { buildNavidromeSourceRevision } from '../../../services/playbackRecovery/sourceRevision';
+import { getLocalLibraryCatalogSnapshot } from '../../../services/localLibraryEntityRepository';
+import { getNavidromeConfig, navidromeApi } from '../../../services/navidromeService';
+import { applyOnlineAudioSourceMetadata, loadOnlineSongAudioSource } from '../../../services/onlinePlayback';
+import { getPlaybackFailureMessage } from '../../../services/playbackRecovery/playbackFailurePolicy';
+import type { ThemeCacheSongKey } from '../../../services/themeCache';
+import type { LyricData, LocalSong, SongResult, StatusMessage } from '../../../types';
+import type { NavidromeSong } from '../../../types/navidrome';
+import { hydrateNavidromeLyricPayload, resolvePreferredNavidromeLyrics } from '../../../utils/appNavidromeLyrics';
+import { hasRenderableLyrics } from '../../../utils/appPlaybackHelpers';
+import {
+    getOnlineProviderIdForSong,
+    isLocalPlaybackSong,
+    isNavidromePlaybackSong,
+    isSamePlaybackSong,
+    replacePlaybackSongInQueue,
+} from '../../../utils/appPlaybackGuards';
+import { getLocalCoverAssetUrl } from '../../../services/localCoverAssetUrl';
+import { isPureMusicLyricText } from '../../../utils/lyrics/pureMusic';
+import { migrateLyricDataRenderHints } from '../../../utils/lyrics/renderHints';
+import { resolveLocalSongLyrics } from '../../../utils/lyrics/localSongLyrics';
+import { loadOnlineLyricsState, resolveOnlineLyrics } from '../../../utils/onlineLyricsState';
+import type { AudioQualityPreference, MediaId } from '../../../types/onlineMusic';
+import type { PlaybackFailure, RestorePlaybackSourceOutcome } from '../../../types/playbackFailure';
+import { omni } from '../../../services/onlineMusic/omni';
+import { getCachedSongCoverUrl, getSongCacheWithLegacyMigration } from '../../../services/onlineMusic/resourceCache';
+import { getSongCoverUrl } from '../../../services/onlineMusic/songMetadata';
+import { useOnlineProviderAccountStore } from '../../../stores/useOnlineProviderAccountStore';
+import { setStatusMessage as setStatusMsg } from '../../../stores/useStatusMessageStore';
+import { setActiveLocalLyricsSource, setAudioSrc, setCachedCoverUrl, setCurrentSong, usePlaybackStore } from '../../../stores/usePlaybackStore';
+import { useLyricSettingsStore } from '../../../stores/useLyricSettingsStore';
+
+// src/components/app/playback/restorePlaybackSource.ts
+// Rehydrates playable audio and lyrics for a remembered song without reusing stale blob URLs.
+
+type SetState<T> = Dispatch<SetStateAction<T>>;
+
+type RestorePlaybackSourceParams = {
+    audioQuality: AudioQualityPreference;
+    userId?: MediaId;
+    blobUrlRef: MutableRefObject<string | null>;
+    currentOnlineAudioUrlFetchedAtRef: MutableRefObject<number | null>;
+    setPlayQueue?: SetState<SongResult[]>;
+    setLyrics: (nextLyrics: LyricData | null) => void;
+    restoreCachedThemeForSong?: (songId: ThemeCacheSongKey | SongResult, options?: {
+        allowLastUsedFallback?: boolean;
+        preserveCurrentOnMiss?: boolean;
+    }) => Promise<unknown>;
+    persistLastPlaybackCache?: (song: SongResult | null, queue: SongResult[]) => Promise<void>;
+    queue?: SongResult[];
+    /**
+     * The caller has a still-valid source of its own to fall back on (the window handoff's snapshot URL).
+     * An online restore then fails after one attempt instead of waiting through the loader's silent
+     * retries, and shows no message: the fallback plays, and should it fail too, its media error is

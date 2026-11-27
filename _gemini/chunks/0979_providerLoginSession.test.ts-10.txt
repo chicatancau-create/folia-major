@@ -1,0 +1,73 @@
+        expect(session.getSnapshot()).toMatchObject({ phase: 'scanned', failure: null });
+        await manual.advance(QR_POLL_INTERVAL_MS);
+
+        expect(session.getSnapshot()).toMatchObject({ phase: 'confirmed', failure: null });
+        expect(onConfirmed).toHaveBeenCalledOnce();
+        const retries = log.mock.calls.filter(([, event]) => event === 'poll:retry');
+        expect(retries.map(([level, , detail]) => [level, detail.attempt, detail.reason])).toEqual([
+            ['warn', 1, 'connection-reset'],
+            ['warn', 2, 'connection-reset'],
+        ]);
+    });
+
+    it('fails once the transient failures exceed the limit, and counts only consecutive ones', async () => {
+        auth.checkQrLogin
+            .mockResolvedValueOnce(RESET_POLL)
+            .mockResolvedValueOnce({ state: 'waiting' })
+            .mockResolvedValueOnce(RESET_POLL)
+            .mockResolvedValueOnce(RESET_POLL)
+            .mockResolvedValueOnce(RESET_POLL);
+        const session = createSession();
+        await session.start('netease').settled;
+
+        await manual.advance(4 * QR_POLL_INTERVAL_MS);
+        expect(session.getSnapshot()).toMatchObject({ phase: 'waiting', failure: null });
+
+        await manual.advance(QR_POLL_INTERVAL_MS);
+        expect(session.getSnapshot()).toMatchObject({ phase: 'error', failure: 'connection-reset' });
+        expect(auth.checkQrLogin).toHaveBeenCalledTimes(5);
+        // 失败之后不再轮询，TTL 也已清掉；没有冷却时不剩任何计时器。
+        expect(manual.pendingTimers()).toBe(0);
+    });
+
+    // ─── 失败后的自检 ─────────────────────────────────────────────────
+
+    const selfCheckResult = (): LoginSelfCheckResult => ({
+        providerId: 'netease',
+        runtime: 'electron',
+        startedAt: 0,
+        durationMs: 1200,
+        backend: { status: 'running', port: 4100, error: null, probe: { ok: true, httpStatus: 200, durationMs: 5, error: null } },
+        proxy: { env: {}, system: 'DIRECT' },
+        hosts: [{
+            host: 'interfacepc.music.163.com',
+            dns: { addresses: [{ address: '240e::7', family: 6 }, { address: '59.111.181.35', family: 4 }], durationMs: 8, error: null, fakeIp: false },
+            connections: [
+                { address: '59.111.181.35', family: 4, tcpMs: 20, tlsMs: 60, error: null },
+                { address: '240e::7', family: 6, tcpMs: 25, tlsMs: null, error: { code: 'ECONNRESET', message: 'read ECONNRESET', phase: 'tls' } },
+            ],
+            https: { httpStatus: 200, durationMs: 90, remote: { address: '59.111.181.35', family: 4 }, error: null, clockSkewMs: 1200 },
+        }],
+    });
+
+    it('runs the self-check after a failure and keeps its verdict in the snapshot and the report', async () => {
+        const check = deferred<LoginSelfCheckResult | null>();
+        auth.canRunQrLoginSelfCheck.mockReturnValue(true);
+        auth.runQrLoginSelfCheck.mockImplementation(() => check.promise);
+        auth.checkQrLogin.mockResolvedValueOnce({ state: 'error', message: 'code 8821: 需要行为验证码验证', detail: { code: 8821 } });
+        const session = createSession();
+        await session.start('netease').settled;
+        await manual.advance(QR_POLL_INTERVAL_MS);
+
+        expect(session.getSnapshot()).toMatchObject({ phase: 'error', failure: 'check-error', selfCheck: { status: 'running' } });
+        expect(auth.runQrLoginSelfCheck).toHaveBeenCalledExactlyOnceWith('netease');
+
+        check.resolve(selfCheckResult());
+        await manual.flush();
+        expect(session.getSnapshot().selfCheck).toMatchObject({
+            status: 'done',
+            verdict: { kind: 'ipv6-failed', detail: 'interfacepc.music.163.com 240e::7: ECONNRESET at tls', proxy: null },
+        });
+        const report = await session.buildDiagnosticReport();
+        expect(report).toContain('self-check: electron, 1200ms');
+        expect(report).toContain('verdict: ipv6-failed (interfacepc.music.163.com 240e::7: ECONNRESET at tls)');

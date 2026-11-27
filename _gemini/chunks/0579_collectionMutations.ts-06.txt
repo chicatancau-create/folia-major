@@ -1,0 +1,89 @@
+        if (!currentCapabilities().dailyDate.supported || !resource) return fail('unsupported');
+        if (dailyDatePending) return fail('busy');
+        dailyDatePending = true;
+        emit();
+        try {
+            // 整表替换交给资源（加载中状态、作废晚到结果都在那里）；失败时保持原样，日期也不切。
+            const replaced = await resource.replaceAll(() => (
+                date ? omni.getRecommendationHistorySongs(date) : omni.getDailySongs(afresh)
+            ));
+            if (!replaced) return fail('failed');
+            dailyDate = date;
+            return OK;
+        } finally {
+            dailyDatePending = false;
+            emit();
+        }
+    };
+
+    return {
+        getSnapshot: () => snapshot,
+        subscribe: (listener) => {
+            if (disposed) return () => {};
+            listeners.add(listener);
+            prefetch();
+            return () => {
+                listeners.delete(listener);
+            };
+        },
+        update: (next) => {
+            if (disposed) return;
+            inputs = { ...inputs, ...next };
+            // 宿主的描述换了名字：记录作废（之后即使又变回旧名，也不再拿出来）。
+            if (renamed && inputs.descriptor.name !== renamed.from) renamed = null;
+            emit();
+            prefetch();
+        },
+        removeEntry,
+        toggleSubscribe,
+        rename,
+        deleteCollection,
+        resyncFolder: () => {
+            const { descriptor, port } = inputs;
+            return runSourceAction('resyncFolder', () => (
+                descriptor.source === 'local' ? port.local?.resyncFolder?.(descriptor) : undefined
+            ));
+        },
+        resyncAllFolders: () => runSourceAction('resyncAllFolders', () => inputs.port.local?.resyncAllFolders?.()),
+        exportPlaylist: () => {
+            const { descriptor, port } = inputs;
+            return runSourceAction('exportPlaylist', () => (
+                descriptor.source === 'local' && descriptor.playlistId
+                    ? port.local?.exportPlaylist?.(descriptor.playlistId)
+                    : undefined
+            ));
+        },
+        addToPlaylist: (playlistId, tracks) => runSourceAction(
+            'addToPlaylist',
+            () => inputs.port.navidrome?.addToPlaylist?.(playlistId, tracks),
+        ),
+        createPlaylist: (name, tracks) => runSourceAction(
+            'createPlaylist',
+            () => inputs.port.navidrome?.createPlaylist?.(name, tracks),
+        ),
+        editEntity: () => {
+            const { descriptor, port } = inputs;
+            return runSourceAction('editEntity', () => (
+                descriptor.source === 'local' && descriptor.entityId
+                    ? port.local?.editEntity?.(String(descriptor.entityId))
+                    : undefined
+            ), { exclusive: false });
+        },
+        organizeSongInfo: () => {
+            const { descriptor, port } = inputs;
+            return runSourceAction('organizeSongInfo', () => (
+                descriptor.source === 'local' ? port.local?.organizeFolder?.(descriptor) : undefined
+            ), { exclusive: false });
+        },
+        matchSong: async (track) => {
+            const songId = localSongIdOf(track);
+            if (!songId) return fail('unsupported');
+            return runSourceAction('matchSong', () => inputs.port.local?.matchSong?.(songId), { exclusive: false });
+        },
+        setDailyDate,
+        dispose: () => {
+            disposed = true;
+            listeners.clear();
+        },
+    };
+};

@@ -1,0 +1,113 @@
+Navidrome 凭据默认只保存在各个浏览器自己的 localStorage 里，手机、电视、电脑要各登录一次。在 `.env` 里填上三项后，backend 通过 `/api/navidrome-preset` 下发凭据，新打开的浏览器自动登录并启用 Navidrome：
+
+```env
+NAVIDROME_URL=http://NAS-IP:4533
+NAVIDROME_USERNAME=folia
+NAVIDROME_PASSWORD=...
+```
+
+- `NAVIDROME_URL` 由浏览器直接访问，必须是各设备都能连上的地址，不能写 Docker 内部主机名。Folia 走 HTTPS 时它也要是 HTTPS，否则浏览器会拦截混合内容。
+- 这个浏览器以前手动关过 Navidrome 开关的，预置凭据会写入，但开关保持关闭，需要在设置里自己打开。
+- 浏览器里手动填写的配置优先于预置：在设置页填别的服务器并测试成功后，这个浏览器就一直用手动配置，设置页会出现「恢复使用服务器预置」按钮。
+- 在设置页清除配置后，这个浏览器不再自动套用预置，直到点「恢复使用服务器预置」。
+- 修改 `.env` 里的密码或地址后，仍在使用预置的浏览器下次打开时会自动跟上。修改后执行 `docker compose up -d --force-recreate backend`。
+- 只填一两项，或 `NAVIDROME_URL` 不是完整的 http(s) 地址，backend 日志会报警告，预置不生效。
+
+### 来源限制
+
+Subsonic 协议要在浏览器里用明文密码计算 token，所以端点返回的是明文密码。gateway 默认只把它交给局域网来源：回环、`10/8`、`172.16/12`、`192.168/16`、`100.64/10`（Tailscale 等组网）、链路本地和对应的 IPv6。其他来源收到 403，前端当作没有预置，回到手动登录。
+
+```env
+# 只放行某个网段，可以和 private 混用
+NAVIDROME_PRESET_ALLOW=192.168.1.0/24,100.64.0.0/10
+```
+
+限制按 gateway 看到的来源地址判断，以下两种情况会让它失效，需要自己确认：
+
+- **前面有反向代理**（NAS 自带的 HTTPS 代理、Caddy、Nginx Proxy Manager 等）：gateway 看到的来源都是代理的局域网地址，公网请求也会被放行。把代理本身的地址填进 `FOLIA_TRUSTED_PROXIES`，并确认代理会追加 `X-Forwarded-For`。gateway 只信任这些地址追加的那一段，客户端自己伪造的 `X-Forwarded-For` 不起作用。只填代理的确切地址，不要填整个局域网段：被信任的地址发来的 `X-Forwarded-For` 会被当真，范围填大了，客户端就能自填一个局域网地址冒充。为此这一项不接受 `private`。
+- **Docker 用 userland-proxy 转发端口**（Docker Desktop、rootless Docker、部分 NAS 系统）：所有请求都显示为 Docker 网桥地址 `172.x`，同样会被当成局域网。这种环境如果要暴露到公网，把 `NAVIDROME_PRESET_ALLOW` 收窄到具体地址，或者干脆不填 `NAVIDROME_*`。
+
+修改后执行 `docker compose up -d --force-recreate gateway`。
+
+> [!WARNING]
+> 局域网里能打开 Folia 页面的人都能读到这组凭据。建议在 Navidrome 里单独建一个账号给 Folia 用。
+
+## HTTPS 与浏览器安全上下文
+
+`http://NAS-IP:18080` 可以使用在线搜索、播放、歌词与大部分可视化，但局域网 IP 上的普通 HTTP 不属于浏览器安全上下文。以下能力会不可用或降级：
+
+- File System Access API：本地音乐目录导入、重扫和恢复授权不可用。
+- Service Worker / PWA：不能可靠安装或离线运行。
+- OPFS：封面二进制持久缓存降级。
+- 音频设备枚举和输出设备选择不可用。
+- 标准 Clipboard API 不可用，只有实现旧式回退的复制入口仍可能工作。
+
+HTTP 与 HTTPS 是不同 origin。改用 HTTPS 后，HTTP 下的 IndexedDB、登录态、设置和本地曲库索引不会自动迁移。
+
+正式使用本地音乐时，推荐让 NAS 现有反向代理终止 HTTPS：
+
+```text
+https://folia.example.com/  ->  http://127.0.0.1:18080
+https://sync.example.com/   ->  http://127.0.0.1:13000
+```
+
+证书必须具有浏览器信任的完整合法证书链。未在客户端安装根证书的自签名证书仍不属于可信安全上下文。建议使用独立根域/子域，不支持将应用挂载在 `/folia/` 子路径。
+
+反向代理应传递：
+
+```text
+Host
+X-Forwarded-Host
+X-Forwarded-Proto: https
+X-Forwarded-For
+```
+
+同时把 HTTP 请求重定向到 HTTPS。反向代理在 NAS 宿主机运行时，可将 `FOLIA_HTTP_BIND` 和 `FOLIA_SYNC_BIND` 改为 `127.0.0.1`，避免绕过代理；若反向代理本身位于 Docker，请按 NAS 平台要求连接代理网络或通过受防火墙保护的宿主机端口访问。
+
+File System Access API 还取决于浏览器支持；当前应使用桌面版 Chromium 系浏览器。HTTPS 本身不会让 Firefox 或不支持该 API 的 Safari 获得目录选择能力。
+
+## 更新、回滚和维护
+
+更新到 `.env` 指定版本：
+
+```bash
+docker compose pull
+docker compose up -d
+```
+
+模板默认使用 `latest`，但 Docker 不会自动拉取更新，仍需执行上述 `pull` 命令。回滚时在 `.env` 中加入 `FOLIA_STACK_VERSION` 或 `FOLIA_SYNC_VERSION`，将其设为先前的 `A.B.C` 标签，再重复以上命令。需要严格复现部署时也可以显式固定版本。
+
+数据库位于 `FOLIA_SYNC_DATA_DIR`。备份前可停止 Sync Server：
+
+```bash
+docker compose stop sync-server
+tar -czf folia-sync-backup.tar.gz ./data/sync
+docker compose start sync-server
+```
+
+常用诊断：
+
+```bash
+docker compose ps
+docker compose logs --tail=200 gateway backend netease-api kugou-api qq-api sync-server
+curl http://127.0.0.1:18080/healthz
+curl http://127.0.0.1:18080/api/healthz
+curl http://127.0.0.1:18080/qq/login/status
+curl http://127.0.0.1:13000/health
+```
+
+若只开发或运行 Sync Server，可在仓库根目录执行：
+
+```bash
+docker compose -f deploy/docker/compose.sync.yaml up -d --build
+```
+
+## 本地镜像验证
+
+```bash
+FOLIA_IMAGE_NAMESPACE=folia-local SYNC_TOKEN=docker-check-token \
+  docker compose -f deploy/docker/compose.yaml -f deploy/docker/compose.build.yaml config
+
+docker compose -f deploy/docker/compose.yaml -f deploy/docker/compose.build.yaml build
+./deploy/docker/scripts/smoke-test.sh
+```

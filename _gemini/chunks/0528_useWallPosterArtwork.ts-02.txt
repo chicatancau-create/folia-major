@@ -1,0 +1,55 @@
+    if (decodedVariants.has(targetUrl)) return { cover, step: targetStep, url: targetUrl };
+
+    for (let index = COVER_SIZE_STEPS.length - 1; index >= 0; index -= 1) {
+        const step = COVER_SIZE_STEPS[index];
+        if (step >= targetStep) continue;
+        const url = variantUrl(cover, step);
+        if (decodedVariants.has(url)) return { cover, step, url };
+    }
+
+    return { cover, step: targetStep, url: targetUrl };
+};
+
+/** Fetches the variant a box of `sizePx` will need, off the path of the interaction that opens it. */
+export const prewarmWallPosterArtwork = (cover: string | undefined, sizePx: number): void => {
+    if (!cover) return;
+    const url = variantUrl(cover, resolveCoverSizeStep(sizePx));
+    if (!url || decodedVariants.has(url) || failedVariants.has(url)) return;
+    void decodeVariant(url);
+};
+
+/**
+ * Artwork one poster should paint for a box `sizePx` device pixels across.
+ *
+ * The returned URL moves up to the step the box deserves only once that step has finished decoding,
+ * so a card that changes gear keeps painting what it already had for the length of the reflow
+ * instead of blanking. It never trades back down either: a collapsed card holding a sharper copy
+ * costs nothing to keep, while dropping to a smaller variant would buy a refetch and a second swap.
+ */
+export const useWallPosterArtwork = (cover: string | undefined, sizePx: number): string => {
+    const source = cover ?? '';
+    const targetStep = resolveCoverSizeStep(sizePx);
+    const [ready, setReady] = useState<PosterArtwork>(() => pickDisplay(source, targetStep));
+    // Recomputed only when this slot changes song; the artwork of the previous one must not linger.
+    const current = useMemo(
+        () => (ready.cover === source ? ready : pickDisplay(source, targetStep)),
+        [ready, source, targetStep],
+    );
+
+    useEffect(() => {
+        if (!source || (current.cover === source && current.step >= targetStep)) return;
+        const url = variantUrl(source, targetStep);
+        const upgrade = () => setReady({ cover: source, step: targetStep, url });
+        if (decodedVariants.has(url)) {
+            upgrade();
+            return;
+        }
+        let cancelled = false;
+        void decodeVariant(url).then(decoded => {
+            if (decoded && !cancelled) upgrade();
+        });
+        return () => { cancelled = true; };
+    }, [current, source, targetStep]);
+
+    return current.url;
+};

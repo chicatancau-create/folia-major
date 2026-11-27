@@ -1,0 +1,84 @@
+    throw describeFetchFailure(error, timeoutMs, `Request to ${apiUrl}`);
+  }
+
+  if (!response.ok) {
+    return { ok: false, status: response.status, errorText: await formatOpenAICompatibleError(response) };
+  }
+
+  if (body && body.stream === true) {
+    try {
+      return { ok: true, status: response.status, ...(await readOpenAIStreamResponse(response)) };
+    } catch (error) {
+      throw describeFetchFailure(error, timeoutMs, `Reading the response from ${apiUrl}`);
+    }
+  }
+
+  let data;
+  try {
+    data = await response.json();
+  } catch (error) {
+    throw describeFetchFailure(error, timeoutMs, `Reading the response from ${apiUrl}`);
+  }
+
+  const choice = data.choices && data.choices[0];
+  return {
+    ok: true,
+    status: response.status,
+    choice,
+    usage: data.usage,
+    model: typeof data.model === 'string' ? data.model : undefined,
+    content: extractResponseContentText(choice && choice.message),
+  };
+}
+
+/**
+ * Raw JSON text from an OpenAI-compatible endpoint, using the user's configured connection.
+ *
+ * When `disableReasoning` is set this walks REASONING_SUPPRESSION_ATTEMPTS rather than assuming
+ * anything about the provider, advancing on the two failures that mean "that rung does not apply
+ * here": the server rejecting the parameter, and the model answering nothing because reasoning ate
+ * the budget. Any other error is real and is reported immediately, so a bad key or a wrong model
+ * name still fails on the first request instead of being retried three times.
+ */
+async function runOpenAICompatibleCompletion({ store, systemPrompt, sourcePrompt, schema, schemaName, customFetch, timeoutMs = DEFAULT_AI_TIMEOUT_MS, maxTokens, disableReasoning }) {
+  const apiKey = store.get('OPENAI_API_KEY');
+  if (!apiKey) {
+    throw new Error('OPENAI_API_KEY is not configured in settings');
+  }
+
+  const apiUrl = normalizeOpenAIChatCompletionsUrl(store.get('OPENAI_API_URL'));
+  const model = resolveOpenAICompatibleModel(apiUrl, store.get('OPENAI_API_MODEL'));
+  const temperature = resolveOpenAICompatibleTemperature(store.get('OPENAI_API_TEMPERATURE'));
+  const provider = detectOpenAICompatibleProvider(apiUrl);
+  const stream = store.get('OPENAI_API_STREAM') === true;
+
+  const attempts = disableReasoning ? REASONING_SUPPRESSION_ATTEMPTS : [{ params: {} }];
+  const cacheKey = `${apiUrl}|${model}`;
+  const learned = disableReasoning ? reasoningAttemptCache.get(cacheKey) : 0;
+  const firstIndex = typeof learned === 'number' ? learned : 0;
+
+  const { rejectsOpenAICompatibleParameter } = await import('../shared/openAICompatibleRequest.mjs');
+
+  let lastEmpty = null;
+  for (let index = firstIndex; index < attempts.length; index += 1) {
+    const { params } = attempts[index];
+    const isLastAttempt = index === attempts.length - 1;
+    // The final rung is for models whose reasoning cannot be turned off, so it needs room for the
+    // reasoning AND the answer; the earlier rungs expect no reasoning at all.
+    const budget = isLastAttempt && disableReasoning && maxTokens ? maxTokens * 4 : maxTokens;
+    const reasoningParams = disableReasoning && provider === 'deepseek'
+      ? { thinking: { type: 'disabled' }, ...params }
+      : params;
+    const body = buildOpenAICompatibleRequestBody(
+      model, provider, systemPrompt, sourcePrompt, temperature, schema, schemaName, budget, reasoningParams, stream,
+    );
+
+    const described = Object.keys(params).length ? Object.keys(params).join('+') : 'plain';
+    console.log(`[ai] POST ${apiUrl} model=${model} provider=${provider} reasoning=${described}${stream ? ' stream=on' : ''}`);
+    const startedAt = Date.now();
+    const result = await sendOpenAICompatible({ apiUrl, apiKey, body, customFetch, timeoutMs });
+
+    if (!result.ok) {
+      // A rejected parameter is information, not a failure: this endpoint does not speak that
+      // dialect, so move down the ladder. Everything else is the user's problem to see.
+      if (!isLastAttempt

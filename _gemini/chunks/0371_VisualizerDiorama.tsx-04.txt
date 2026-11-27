@@ -1,0 +1,59 @@
+    // identity - or it would rebuild each render and read as a song change every frame.
+    const isInstrumental = gatedLines.length === 0;
+    const phantomLines = useMemo(() => buildInstrumentalPhantomLines(), [gatedSeed]);
+    const effectiveLines = isInstrumental ? phantomLines : gatedLines;
+
+    // Advance the instrumental read-head by playback TIME (currentTime is a MotionValue, so it never
+    // re-renders on its own): a rAF ticks it and only re-renders when the integer frame index changes
+    // (~every INSTRUMENTAL_SECONDS_PER_FRAME) - the exact cadence a sung line index steps at, so the whole
+    // transition state machine below drives identically whether the step comes from lyrics or from time.
+    const instrumentalIndexRef = useRef(0);
+    const [instrumentalIndex, setInstrumentalIndex] = useState(0);
+    // Which song the current instrumentalIndex belongs to. instrumentalIndex holds its last value across
+    // intervening lyric songs (the effect that zeroes it runs only AFTER a render), so on a NEW instrumental
+    // song's first render it is still the PREVIOUS instrumental's (large) value. This ref lets the read-head
+    // below ignore that stale value until the effect has re-keyed the index to this song.
+    const instrumentalSeedRef = useRef<string | number | undefined>(undefined);
+    useEffect(() => {
+        if (!isInstrumental) return undefined;
+        instrumentalIndexRef.current = 0;
+        setInstrumentalIndex(0);
+        instrumentalSeedRef.current = gatedSeed;
+        let raf = 0;
+        const tick = () => {
+            const t = currentTime.get();
+            const idx = Math.min(
+                Math.max(Math.floor(t / INSTRUMENTAL_SECONDS_PER_FRAME), 0),
+                INSTRUMENTAL_FRAMES - 1
+            );
+            if (idx !== instrumentalIndexRef.current) {
+                instrumentalIndexRef.current = idx;
+                setInstrumentalIndex(idx);
+            }
+            raf = requestAnimationFrame(tick);
+        };
+        raf = requestAnimationFrame(tick);
+        return () => cancelAnimationFrame(raf);
+    }, [isInstrumental, gatedSeed, currentTime]);
+
+    // The read-head index the whole machine runs on: the sung line for a lyric song, the time-driven frame
+    // for an instrumental. Everything below treats them identically (song change / loop / clamp all reuse it).
+    // Until the effect above has re-keyed instrumentalIndex to THIS song, read 0 - a stale (previous-song)
+    // value would open the new corridor deep in its middle: an over-long flight, and a far globalIndex that
+    // makes the prune below drop the outgoing scene (it looks "already flown past"). It also then snaps back
+    // to 0 a frame later, which the loop-restart test misreads as a loop.
+    const instrumentalReadHead = instrumentalSeedRef.current === gatedSeed ? instrumentalIndex : 0;
+    // An INTERLUDE line ('......', which attachInterludes inserts into EVERY gap longer than 3s) is a
+    // placeholder, not a lyric - every other visualizer special-cases it (classic centres it, cadenza
+    // gives it its own drift, cappella swaps in an image). In a corridor the read-head IS the
+    // composition, so the diorama not special-casing it meant the camera left the line the viewer is
+    // reading, flew a full cinematic shot forward, and framed six dots for the length of the gap.
+    // That is what "the camera stops locking onto the lyric after a while" is: it is not drift, it is
+    // the camera being handed a new line to go and frame.
+    //
+    // Treat it exactly as the -1 the parent already sends mid-gap: the sticky index below keeps the
+    // last real line, and resolveHoldSettle then eases the shot back onto it. The interlude stays in
+    // the corridor (same geometry, same indices) - it just never becomes the thing being framed.
+    const onInterlude = !isInstrumental
+        && currentLineIndex >= 0
+        && !!gatedLines[currentLineIndex]

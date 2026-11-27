@@ -1,0 +1,106 @@
+import { describe, expect, it } from 'vitest';
+import { TEMPERA_SHOT_KINDS } from '@/components/visualizer/tempera/types';
+import { TEMPERA_SHOT_PROFILES } from '@/components/visualizer/tempera/temperaShotProfiles';
+import { resolveTemperaComposition } from '@/components/visualizer/tempera/temperaCompositions';
+import { acrossFlow } from '@/components/visualizer/tempera/compositions/temperaCutout';
+import type { TemperaCompositionContext } from '@/components/visualizer/tempera/temperaCompositionContext';
+
+// test/unit/visualizer/temperaCutout.test.ts
+// Locks the rule the punched families live by: an opening shows the DOM background layer,
+// which WebGL cannot see, so the inversion filter has nothing to judge type against there.
+// Every point of a layout region has to end up under opaque paint - the field, or a mass drawn
+// over the opening - at any flow angle the compiler can produce, because corridors lean with
+// the flow.
+const WIDTH = 1280;
+const HEIGHT = 720;
+/** Fills fainter than this are washes, not cover; nothing in these families relies on one. */
+const OPAQUE = 0.75;
+
+interface Fill {
+    polygon: number[];
+    holes: number[][];
+    alpha: number;
+}
+
+/**
+ * The smallest Pixi stand-in that can run a composition. It records filled polygons and the
+ * holes cut out of them, which is all the coverage question needs. Circles and rects are
+ * ignored on purpose: leaving cover out can only make the assertion stricter.
+ */
+const createRecorder = () => {
+    const collected: Fill[] = [];
+    class StubGraphics {
+        fills: Fill[] = [];
+        lastPath: number[] = [];
+        current: Fill | null = null;
+        pivot = { set() {} };
+        position = { set() {} };
+        scale = { set() {} };
+        rotation = 0;
+        x = 0;
+        y = 0;
+        poly(points: number[]) {
+            this.lastPath = points;
+            return this;
+        }
+        circle() { return this; }
+        rect() { return this; }
+        moveTo() { return this; }
+        lineTo() { return this; }
+        fill(style?: { alpha?: number }) {
+            if (this.lastPath.length >= 6) {
+                this.current = { polygon: this.lastPath, holes: [], alpha: style?.alpha ?? 1 };
+                this.fills.push(this.current);
+            }
+            return this;
+        }
+        stroke() { return this; }
+        cut() {
+            if (this.current) this.current.holes.push(this.lastPath);
+            return this;
+        }
+    }
+    class StubContainer {
+        rotation = 0;
+        position = { set() {} };
+        addChild() {}
+    }
+    const pixi = {
+        Graphics: StubGraphics,
+        Container: StubContainer,
+        Color: { shared: { setValue: () => ({ toNumber: () => 0 }) } },
+        FillGradient: class {},
+    } as unknown as TemperaCompositionContext['pixi'];
+    return { collected, pixi, StubGraphics };
+};
+
+const palette = {
+    paper: '#ffffff', ink: '#000000',
+    blockA: '#111111', blockB: '#222222', blockC: '#333333',
+    accent: '#444444', line: '#555555', shadow: '#666666',
+    tone1: '#eeeeee', tone2: '#cccccc', tone3: '#888888', tone4: '#444444',
+    gradient: null, textGradient: null,
+} as unknown as TemperaCompositionContext['palette'];
+
+const translate = (polygon: number[], dx: number, dy: number) => (
+    dx === 0 && dy === 0
+        ? polygon
+        : polygon.map((value, index) => (index % 2 === 0 ? value + dx : value + dy))
+);
+
+const runComposition = (kind: typeof TEMPERA_SHOT_KINDS[number], flowAngle: number): Fill[] => {
+    const { collected, pixi } = createRecorder();
+    const offsets = new Map<unknown, { x: number; y: number }>();
+    const ctx: TemperaCompositionContext = {
+        pixi,
+        kind,
+        palette,
+        decor: {
+            motif: 'doodle',
+            hatchAngle: 0.6,
+            crossCount: 2,
+            scribbleSeed: 11,
+            fragments: [],
+        } as unknown as TemperaCompositionContext['decor'],
+        width: WIDTH,
+        height: HEIGHT,

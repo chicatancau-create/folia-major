@@ -1,0 +1,71 @@
+        const { current } = resolveWindowCursor(options.lines, time);
+        const first = firstLiveChange(time, current);
+        const base = first - 1;
+        const initialKind = typographyAt(base);
+        const initial = slotOf(index, base, initialKind);
+        let dx = initial.dx, dy = initial.dy, scale = initial.scale, rotation = initial.rotation;
+        let alpha = initial.alpha, orient = initial.orient, wrap = initial.wrap;
+        // 最近一次正在（或刚刚）作用于这一行的换行：给字的飞行曲线与径迹用。
+        let latest: { before: Slot; after: Slot; phase: number; start: number; kind: WindowTypography } | null = null;
+        let restOrient = initial.orient;
+        let restWrap = initial.wrap;
+        const moves: LineTransform['moves'] = [];
+        // 随排版变化的量（宽度上限、错落）也跟着换行叠加，排版切换时不跳。
+        let widthCap = maxWidthOf(initialKind);
+        let jitterOn = initialKind === 'crossed' ? 0 : 1;
+        // 间隙：背离当前行的方向（x、y 各一份，堆叠轴上的 ±1 × 作为邻行的权重）与作为当前行的权重，
+        // 同样按换行叠加，换行与排版切换时连续。
+        let awayX = stackX(initialKind) * awayOf(index, base, initialKind);
+        let awayY = (1 - stackX(initialKind)) * awayOf(index, base, initialKind);
+        let hero = index === base ? 1 : 0;
+        // 槽位差为 0 的换行直接跳过。
+        const last = Math.min(lineCount - 1, current);
+        for (let c = first; c <= last; c += 1) {
+            const beforeKind = typographyAt(c - 1);
+            const afterKind = typographyAt(c);
+            const before = slotOf(index, c - 1, beforeKind);
+            const after = slotOf(index, c, afterKind);
+            const kindChanged = beforeKind !== afterKind;
+            if (sameSlot(before, after) && !kindChanged) continue;
+            const { phase, start } = resolveLinePhase(options.lines, c, index - c, time);
+            const k = easeInOutSine(phase);
+            if (kindChanged) {
+                widthCap += (maxWidthOf(afterKind) - maxWidthOf(beforeKind)) * k;
+                jitterOn += ((afterKind === 'crossed' ? 0 : 1) - (beforeKind === 'crossed' ? 0 : 1)) * k;
+            }
+            const awayBefore = awayOf(index, c - 1, beforeKind);
+            const awayAfter = awayOf(index, c, afterKind);
+            awayX += (stackX(afterKind) * awayAfter - stackX(beforeKind) * awayBefore) * k;
+            awayY += ((1 - stackX(afterKind)) * awayAfter - (1 - stackX(beforeKind)) * awayBefore) * k;
+            hero += ((index === c ? 1 : 0) - (index === c - 1 ? 1 : 0)) * k;
+            // 透明度不跟位移同一条曲线：要淡出的先走（前 60%），要淡入的后到（后 60%）。
+            const fade = after.alpha < before.alpha
+                ? easeInOutCubic(phase / 0.6)
+                : after.alpha > before.alpha ? easeInOutCubic((phase - 0.4) / 0.6) : k;
+            dx += (after.dx - before.dx) * k;
+            dy += (after.dy - before.dy) * k;
+            scale += (after.scale - before.scale) * k;
+            rotation += (after.rotation - before.rotation) * k;
+            alpha += (after.alpha - before.alpha) * fade;
+            orient += (after.orient - before.orient) * phase;
+            wrap += (after.wrap - before.wrap) * k;
+            if (phase > 0) latest = { before, after, phase, start, kind: afterKind };
+            if (phase >= 1) {
+                restOrient = after.orient;
+                restWrap = after.wrap;
+                moves.length = 0;
+            } else if (phase > 0) {
+                moves.push({
+                    toOrient: after.orient,
+                    toWrap: after.wrap,
+                    phase,
+                    fly: options.alwaysFly === true || afterKind === 'crossed' || before.orient !== after.orient,
+                });
+            }
+        }
+        // 太长时整体缩小，不出画框（横排看宽度、竖排看长度；单行 / 折行按折行程度混合）。
+        const o = clamp01(orient);
+        const w = clamp01(wrap);
+        const [hSingle, hWrapped] = view.flow[0];
+        const [vSingle, vWrapped] = view.flow[1];
+        const fitH = lerp(fitScale(hSingle.along, widthCap, scale), fitScale(hWrapped.along, widthCap, scale), w);

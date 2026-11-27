@@ -1,0 +1,114 @@
+  return 'generic';
+}
+
+function providerSupportsStructuredOutputs(provider) {
+  return provider === 'openai';
+}
+
+/**
+ * Remembers which rung of REASONING_SUPPRESSION_ATTEMPTS worked for an endpoint+model, so the
+ * probing is paid once per process rather than on every batch. Keyed by both because one base URL
+ * can serve models with completely different capabilities.
+ */
+const reasoningAttemptCache = new Map();
+
+/**
+ * True when the model answered nothing because reasoning consumed the whole budget. This is the
+ * failure that looks like success: HTTP 200, tokens billed, `content` empty.
+ */
+const exhaustedByReasoning = (choice, usage) => {
+  const reasoningTokens = usage
+    && usage.completion_tokens_details
+    && usage.completion_tokens_details.reasoning_tokens;
+  const hasReasoning = Boolean(
+    reasoningTokens || (choice && choice.message && choice.message.reasoning_content),
+  );
+  return hasReasoning && choice && choice.finish_reason === 'length';
+};
+
+
+function resolveOpenAICompatibleTemperature(value) {
+  const temperature = typeof value === 'number' ? value : Number.parseFloat(String(value ?? '').trim());
+  return Number.isFinite(temperature) && temperature >= 0 && temperature <= 2
+    ? temperature
+    : DEFAULT_OPENAI_TEMPERATURE;
+}
+
+function extractProviderErrorMessage(payload) {
+  if (!payload || typeof payload !== 'object') {
+    return null;
+  }
+
+  const error = payload.error;
+  if (typeof error === 'string') {
+    return error;
+  }
+
+  if (error && typeof error === 'object' && typeof error.message === 'string') {
+    return error.message;
+  }
+
+  return typeof payload.message === 'string' ? payload.message : null;
+}
+
+async function formatOpenAICompatibleError(response) {
+  const rawText = await response.text();
+  let detail = rawText.trim();
+
+  try {
+    const parsed = JSON.parse(rawText);
+    detail = extractProviderErrorMessage(parsed) || detail;
+  } catch {
+    // Leave non-JSON responses as-is.
+  }
+
+  return detail
+    ? `OpenAI compatible API error (${response.status}): ${detail}`
+    : `OpenAI compatible API error (${response.status}): ${response.statusText}`;
+}
+
+/**
+ * Explains an empty completion instead of just reporting one.
+ *
+ * "Model returned an empty response" is true and useless. The case that actually happens is a
+ * reasoning model spending its whole output budget on `reasoning_content` and never reaching the
+ * answer, which looks identical from the outside — so say so, and name the parameter that fixes it.
+ */
+function describeEmptyCompletion(choice, usage, model) {
+  const reasoningTokens = usage
+    && usage.completion_tokens_details
+    && usage.completion_tokens_details.reasoning_tokens;
+  const finishReason = choice && choice.finish_reason;
+  const hasReasoning = Boolean(
+    reasoningTokens || (choice && choice.message && choice.message.reasoning_content),
+  );
+
+  if (hasReasoning && finishReason === 'length') {
+    return `Model "${model}" used its entire output budget on reasoning`
+      + `${reasoningTokens ? ` (${reasoningTokens} reasoning tokens)` : ''} and returned no answer.`
+      + ' This is a reasoning model doing a mechanical task. Point the app at a non-reasoning model,'
+      + ' or raise the token limit if the provider ignores reasoning_effort.';
+  }
+  if (finishReason === 'length') {
+    return `Model "${model}" hit the output token limit before finishing its answer.`;
+  }
+  return `Model "${model}" returned an empty response`
+    + `${finishReason ? ` (finish_reason: ${finishReason})` : ''}.`;
+}
+
+function extractResponseContentText(message) {
+  if (!message) {
+    return null;
+  }
+
+  if (typeof message.refusal === 'string' && message.refusal.trim()) {
+    throw new Error(`Model refused request: ${message.refusal}`);
+  }
+
+  if (typeof message.content === 'string') {
+    return message.content;
+  }
+
+  if (Array.isArray(message.content)) {
+    const text = message.content
+      .filter((part) => part && typeof part === 'object')

@@ -1,0 +1,103 @@
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import { useTranslation } from 'react-i18next';
+import { Loader2, Music, Sparkles, Languages } from 'lucide-react';
+import { AnimatePresence, motion } from 'framer-motion';
+import { SongResult, LyricData, Line } from '../../types';
+import { findLatestActiveLineIndex } from '../../utils/appPlaybackHelpers';
+import { fetchLyricsForMatchSource } from '../../utils/lyrics/lyricMatchSources';
+import type { LyricMatchSource } from './lyricMatchResultHelpers';
+
+// src/components/modal/LyricPreviewPanel.tsx
+// 歌词预览面板组件：支持逐字高亮与自适应水平滚动，切换行带平滑淡入淡出动画，右上角绝对定位状态标签。
+
+interface LyricPreviewPanelProps {
+    selectedResult: SongResult | null;
+    source: LyricMatchSource;
+    isDaylight: boolean;
+}
+
+type RemoteLyricDisplay = {
+    currentLine: Line | null;
+    nextLine: Line | null;
+};
+
+const EMPTY_DISPLAY: RemoteLyricDisplay = {
+    currentLine: null,
+    nextLine: null,
+};
+
+const clampProgress = (value: number) => Math.max(0, Math.min(100, value));
+
+const buildGradient = (activeColor: string, baseColor: string, progress: number) => (
+    `linear-gradient(to right, ${activeColor} ${progress}%, ${baseColor} ${progress}%)`
+);
+
+const resolveDisplay = (lyrics: LyricData | null | undefined, time: number): RemoteLyricDisplay => {
+    if (!lyrics?.lines.length) {
+        return EMPTY_DISPLAY;
+    }
+
+    const index = findLatestActiveLineIndex(lyrics.lines, time);
+    if (index !== -1) {
+        return {
+            currentLine: lyrics.lines[index] ?? null,
+            nextLine: lyrics.lines[index + 1] ?? null,
+        };
+    }
+
+    const upcomingIndex = lyrics.lines.findIndex(line => line.startTime > time);
+    const previousIndex = upcomingIndex === -1 ? lyrics.lines.length - 1 : upcomingIndex - 1;
+    return {
+        currentLine: previousIndex >= 0 ? lyrics.lines[previousIndex] ?? null : null,
+        nextLine: upcomingIndex === -1 ? null : lyrics.lines[upcomingIndex] ?? null,
+    };
+};
+
+const getLineKey = (line: Line | null) => (
+    line ? `${line.startTime}-${line.endTime}-${line.fullText}` : 'empty'
+);
+
+export const LyricPreviewPanel: React.FC<LyricPreviewPanelProps> = ({
+    selectedResult,
+    source,
+    isDaylight,
+}) => {
+    const { t } = useTranslation();
+    const [isLoading, setIsLoading] = useState(false);
+    const [lyricData, setLyricData] = useState<LyricData | null>(null);
+    const [error, setError] = useState<string | null>(null);
+    const [retryTrigger, setRetryTrigger] = useState(0);
+
+    const [prevResultId, setPrevResultId] = useState<number | string | null>(null);
+    const [prevSource, setPrevSource] = useState<LyricMatchSource | null>(null);
+
+    const [display, setDisplay] = useState<RemoteLyricDisplay>(EMPTY_DISPLAY);
+    const displayRef = useRef(display);
+    
+    // DOM 引用及滚动状态 Ref
+    const containerRef = useRef<HTMLDivElement | null>(null);
+    const wordRefs = useRef<HTMLElement[]>([]);
+    const singleLineRef = useRef<HTMLSpanElement | null>(null);
+    const wordCentersRef = useRef<number[]>([]);
+    const scrollMetricsRef = useRef({ containerWidth: 0, maxScroll: 0 });
+
+    // 同步更新显示 Ref，以便在全局 change 事件中使用最新值
+    useEffect(() => {
+        displayRef.current = display;
+    }, [display]);
+
+    // 选中曲目或源变更时，同步清空歌词并开启 loading，避免旧歌词闪烁
+    if (selectedResult && (selectedResult.id !== prevResultId || source !== prevSource)) {
+        setPrevResultId(selectedResult.id);
+        setPrevSource(source);
+        setLyricData(null);
+        setError(null);
+        setIsLoading(true);
+        setDisplay(EMPTY_DISPLAY);
+    }
+
+    // 样式颜色配置
+    const textPrimary = isDaylight ? 'text-zinc-900' : 'text-white';
+    const textSecondary = isDaylight ? 'text-zinc-500' : 'text-zinc-400';
+    const borderColor = isDaylight ? 'border-black/5' : 'border-white/10';
+    const btnBg = isDaylight ? 'bg-blue-500/10 hover:bg-blue-500/20 text-blue-600' : 'bg-blue-500/20 hover:bg-blue-500/30 text-blue-300';

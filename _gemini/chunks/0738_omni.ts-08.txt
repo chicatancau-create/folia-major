@@ -1,0 +1,67 @@
+        if (!mutations?.subscribePlaylist) return unsupported(collection.providerId, 'playlist-subscription');
+        return mutations.subscribePlaylist(collection, subscribed);
+    },
+
+    async updateCollectionTracks(collection: OmniCollection, operation: 'add' | 'del', tracks: SongResult[]): Promise<void> {
+        const provider = providerForCollection(collection);
+        const mutations = provider.mutations;
+        if (
+            !providerSupports(provider, 'mutations')
+            || !providerSupports(provider, 'playlistTrackMutations')
+            || !mutations?.updatePlaylistTracks
+        ) {
+            return unsupported(collection.providerId, 'playlist-track-mutations');
+        }
+        return mutations.updatePlaylistTracks(operation, collection, tracks);
+    },
+
+    async addSongToPlaylist(song: SongResult, playlist: OmniCollection): Promise<void> {
+        const source = getPlaybackSourceRef(song);
+        if (source.kind !== 'online') {
+            throw new OnlineProviderError('unsupported', 'Only online songs can be added to online playlists');
+        }
+        if (playlist.providerId !== source.providerId || playlist.type !== 'playlist') {
+            throw new OnlineProviderError('unsupported', 'Playlist does not belong to the song provider', source.providerId);
+        }
+        if (!this.canAddSongToPlaylist(song)) {
+            throw new OnlineProviderError('unsupported', 'Song provider does not support playlist track mutations', source.providerId);
+        }
+        const provider = providerForCollection(playlist);
+        if (provider.mutations?.canAddToPlaylist && !provider.mutations.canAddToPlaylist(playlist)) {
+            throw new OnlineProviderError('unsupported', 'Playlist does not accept track mutations', source.providerId);
+        }
+        await this.updateCollectionTracks(playlist, 'add', [song]);
+        try {
+            await this.refreshProviderPlaylists(playlist.providerId);
+            // Netease owns its liked state in useNeteaseLibrary; avoid its cached /likelist here.
+            if (playlist.isLiked === true && playlist.providerId !== 'netease' && providerSupports(provider, 'likes')) {
+                const account = useOnlineProviderAccountStore.getState().accounts[playlist.providerId];
+                if (account?.user?.id !== undefined && account?.user?.id !== null) {
+                    const userId = account.user.id;
+                    // A full liked list may be large. Do not delay success or overwrite a newer account/mutation.
+                    void this.getProviderLikedSongIds(playlist.providerId, userId).then(async likedSongIds => {
+                        const latest = useOnlineProviderAccountStore.getState().accounts[playlist.providerId];
+                        if (latest?.user?.id !== userId || latest.likedSongIds !== account.likedSongIds) return;
+                        useOnlineProviderAccountStore.getState().updateAccount(playlist.providerId, { likedSongIds });
+                        await persistProviderLikedSongIds(playlist.providerId);
+                    }).catch(error => {
+                        console.warn('[Omni] Failed to refresh liked songs after playlist mutation', {
+                            providerId: playlist.providerId,
+                            name: error instanceof Error ? error.name : 'Error',
+                        });
+                    });
+                }
+            }
+        } catch (error) {
+            console.warn('[Omni] Failed to refresh provider playlists after mutation', {
+                providerId: playlist.providerId,
+                name: error instanceof Error ? error.name : 'Error',
+            });
+        }
+    },
+
+    async likeSong(song: SongResult, liked: boolean): Promise<void> {
+        const provider = providerForSong(song);
+        if (!this.canLikeSong(song) || !provider.mutations?.likeSong) return unsupported(provider.id, 'likes');
+
+        // canLikeSong 已经保证了这一点，这里只是把类型收窄；真走到就说明上面的判断被绕过了。

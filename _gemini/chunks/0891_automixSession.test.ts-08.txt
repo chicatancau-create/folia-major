@@ -1,0 +1,94 @@
+        // fade running underneath whatever the listener just chose, and nothing can reach it.
+        harness.session.handleSongChanged('local:something-else');
+
+        expect(harness.session.getPhase()).toBe('idle');
+        expect(harness.elements.A.pause).toHaveBeenCalled();
+        expect(finalTarget(harness.chains.B.fadeNode)).toBe(1);
+    });
+
+    it('leaves the blend alone for the two songs the blend is between', () => {
+        const harness = createHarness();
+        harness.arm();
+
+        // The advance the transition started IS a song change, and so is the app still showing the
+        // outgoing track through the lead. Treating either as a skip would mean no blend ever
+        // survives its own arming.
+        harness.session.handleSongChanged('local:next-song');
+        expect(harness.session.getPhase()).toBe('armed');
+        harness.session.handleSongChanged('local:this-song');
+        expect(harness.session.getPhase()).toBe('armed');
+    });
+
+    it('stops the tail when the listener asks for the outgoing track back mid-blend', () => {
+        const harness = createHarness();
+        harness.arm();
+        harness.session.handleActiveDeckPlaying('local:next-song');
+
+        // The one skip that cannot be left alone: the app's source now names the same file the
+        // tail deck is pinned to, so there is nothing distinct left to hand the active deck and it
+        // ends up with an empty source, which surfaces as a playback error on a perfectly good
+        // track. Ending the transition first is what leaves one deck, one source.
+        harness.session.handleSongChanged('local:this-song');
+
+        expect(harness.session.getPhase()).toBe('idle');
+        expect(harness.elements.A.pause).toHaveBeenCalled();
+    });
+
+    it('forces a deck playing outside a transition back to unity', () => {
+        const harness = createHarness();
+        // A blend that was cancelled could have left this deck silent; nothing else would fix it.
+        harness.chains.A.fade.gain.value = 0;
+
+        harness.session.handleActiveDeckPlaying('local:whatever');
+
+        expect(finalTarget(harness.chains.A.fadeNode)).toBe(1);
+    });
+
+    it('sets the blend length in beats of the outgoing track rather than in seconds', () => {
+        // 90 BPM: eight bars is 21.33s, where a fixed five seconds would be five.
+        const harness = createHarness({ A: { bpm: 90 } });
+
+        const plan = harness.arm({
+            // Eight bars of room is the point of the test, so the request has to be made while
+            // there is still eight bars of track: the planner bounds a blend by what is ahead of
+            // the playhead, and the harness default asks from five seconds out.
+            time: 78,
+            from: { duration: 100, lines: [] },
+            to: { duration: 100, lines: [] },
+        });
+
+        expect(plan?.overlap).toBeCloseTo(60 / 90 * 32, 2);
+        expect(plan?.reason).toContain('32 beats');
+    });
+
+    it('alternates the decks across consecutive transitions', () => {
+        const harness = createHarness();
+
+        harness.arm();
+        harness.session.handleActiveDeckPlaying('local:next-song');
+        vi.advanceTimersByTime(5_200);
+        expect(harness.session.getActiveDeck()).toBe('B');
+
+        harness.elements.B.currentTime = 96;
+        harness.arm({ audioSrc: 'second.mp3', nextKey: 'local:third-song' });
+
+        expect(harness.session.getActiveDeck()).toBe('A');
+        expect(harness.tailSrcChanges.at(-1)).toBe('second.mp3');
+    });
+
+    it('ignores a second request while a transition is already running', () => {
+        const harness = createHarness();
+        harness.arm();
+
+        expect(harness.arm()).toBeNull();
+        expect(harness.advanceTrack).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('automix session, transition styles', () => {
+    beforeEach(() => {
+        vi.useFakeTimers();
+        vi.spyOn(console, 'log').mockImplementation(() => { });
+    });
+
+    afterEach(() => {

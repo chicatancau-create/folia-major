@@ -1,0 +1,82 @@
+        await expect(omni.addSongToPlaylist(song(providerId), {
+            providerId,
+            id: 'hidden',
+            name: 'Hidden',
+            type: 'playlist',
+        })).rejects.toMatchObject({ code: 'unsupported' });
+        expect(updateTracks).not.toHaveBeenCalled();
+    });
+
+    it('routes a listening report to the provider that owns the song', async () => {
+        const reportPlayback = vi.fn(async () => undefined);
+        registerOnlineMusicProvider({
+            ...provider(providerId, { searchSongs: async () => ({ items: [], hasMore: false, nextOffset: 0 }) }),
+            capabilities: { ...capabilities, playbackReports: true },
+            playbackReports: { reportPlayback },
+        });
+        registerOnlineMusicProvider(provider(otherProviderId, { searchSongs: async () => ({ items: [], hasMore: false, nextOffset: 0 }) }));
+        useOnlineProviderAccountStore.getState().setActiveProviderId(otherProviderId);
+
+        const target = song(providerId, '5');
+        expect(omni.canReportPlayback(target)).toBe(true);
+        await omni.reportPlayback(target, { playedSeconds: 45, totalSeconds: 240 });
+
+        expect(reportPlayback).toHaveBeenCalledWith(target, { playedSeconds: 45, totalSeconds: 240 });
+    });
+
+    it('refuses a listening report for a provider that does not declare the capability', async () => {
+        registerOnlineMusicProvider(provider(providerId, { searchSongs: async () => ({ items: [], hasMore: false, nextOffset: 0 }) }));
+
+        const target = song(providerId, '5');
+        expect(omni.canReportPlayback(target)).toBe(false);
+        await expect(omni.reportPlayback(target, { playedSeconds: 45 })).rejects.toMatchObject({ code: 'unsupported' });
+    });
+
+    it('answers false rather than throwing for a song no online provider owns', () => {
+        const localSong = { ...song(providerId), sourceRef: { kind: 'local', mediaId: 'local-1' } } as UnifiedSong;
+
+        expect(omni.canReportPlayback(localSong)).toBe(false);
+    });
+});
+
+describe('omni like mutations', () => {
+    const likeProvider = (likeSong: NonNullable<OnlineMusicProvider['mutations']>['likeSong']): OnlineMusicProvider => ({
+        ...provider(providerId, { searchSongs: async () => ({ items: [], hasMore: false, nextOffset: 0 }) }),
+        capabilities: { ...capabilities, mutations: true, likes: true },
+        mutations: { likeSong },
+    });
+
+    afterEach(() => useOnlineProviderAccountStore.getState().clearAccount(providerId));
+
+    const seedAccount = (state: { likedSongIds: string[]; likedSongFileIds: Record<string, string | number> }) => {
+        useOnlineProviderAccountStore.getState().updateAccount(providerId, {
+            status: 'authenticated',
+            user: { id: 'user', nickname: 'Listener' },
+            ...state,
+        });
+    };
+
+    it('keeps likedSongIds in sync when likeSong is called directly', async () => {
+        registerOnlineMusicProvider(likeProvider(async () => undefined));
+        seedAccount({ likedSongIds: ['7'], likedSongFileIds: { '7': 987 } });
+
+        await omni.likeSong(song(providerId, '7'), false);
+
+        const account = useOnlineProviderAccountStore.getState().accounts[providerId];
+        expect(account.likedSongIds).toEqual([]);
+        expect(account.likedSongFileIds).toEqual({});
+    });
+
+    it('hands the cached playlist-local file id to the provider', async () => {
+        const likeSong = vi.fn(async () => undefined);
+        registerOnlineMusicProvider(likeProvider(likeSong));
+        seedAccount({ likedSongIds: ['7'], likedSongFileIds: { '7': 987 } });
+
+        const target = song(providerId, '7');
+        await omni.likeSong(target, false);
+
+        expect(likeSong).toHaveBeenCalledWith(target, false, { likedFileId: 987 });
+    });
+
+    it('leaves the liked state untouched and drops the stale file id when the mutation fails', async () => {
+        registerOnlineMusicProvider(likeProvider(async () => { throw new Error('network'); }));

@@ -1,0 +1,89 @@
+        const controller = createController();
+
+        await expect(controller.logout('alpha')).resolves.toEqual({ status: 'failed', providerId: 'alpha', message: 'network down' });
+        expect(controller.getSnapshot().logout.status).toBe('idle');
+        await expect(controller.logout('alpha')).resolves.toEqual({ status: 'logged-out', providerId: 'alpha' });
+    });
+});
+
+// ─── 当前平台与快照 ─────────────────────────────────────────────────────
+
+describe('providerAccountController · active provider and snapshot', () => {
+    it('falls back to NetEase when the stored provider is unavailable and writes it back without confirmation', async () => {
+        accounts = createAccounts('folium.gone');
+        const controller = createController();
+
+        expect(controller.getSnapshot().activeProviderId).toBe('netease');
+        await manual.flush();
+
+        expect(accounts.stored()).toBe('netease');
+        expect(opsOf('set-active', 'cleanup', 'invalidate')).toEqual([['set-active', 'netease']]);
+        expect(controller.getSnapshot().pendingSwitch).toBeNull();
+    });
+
+    it('falls back when the active provider disappears at runtime, keeping the other accounts', async () => {
+        accounts = createAccounts('modo');
+        const controller = createController();
+        await manual.flush();
+        expect(controller.getSnapshot().activeProviderId).toBe('modo');
+
+        accounts.remove('modo');
+
+        expect(controller.getSnapshot().activeProviderId).toBe('netease');
+        expect(accounts.stored()).toBe('netease');
+        expect(controller.getSnapshot().providers.map(p => p.providerId)).not.toContain('modo');
+        expect(controller.getSnapshot().providers.find(p => p.providerId === 'alpha')?.status).toBe('authenticated');
+        expect(opsOf('cleanup', 'invalidate')).toEqual([]);
+    });
+
+    it('keeps the snapshot and its parts identical while nothing changed', async () => {
+        const controller = createController();
+        await controller.startLogin('gamma');
+        await manual.flush();
+        const before = controller.getSnapshot();
+        const listener = vi.fn();
+        controller.subscribe(listener);
+
+        // 账户端口通知但内容没变（omni 每次都新建摘要对象）；后端健康变了但与 gamma 的登录无关。
+        accounts.notify();
+        backend.set({ restarting: false });
+        await manual.advance(PROVIDER_LOGIN_POLL_INTERVAL_MS);
+
+        expect(controller.getSnapshot()).toBe(before);
+        expect(controller.getSnapshot()).toBe(controller.getSnapshot());
+        expect(listener).not.toHaveBeenCalled();
+
+        accounts.update('beta', { status: 'error' });
+
+        const after = controller.getSnapshot();
+        expect(after).not.toBe(before);
+        expect(listener).toHaveBeenCalledOnce();
+        expect(after.login).toBe(before.login);
+        expect(after.providers).not.toBe(before.providers);
+        expect(after.providers.find(p => p.providerId === 'alpha')).toBe(before.providers.find(p => p.providerId === 'alpha'));
+    });
+
+    it('does not publish intermediate states while starting a session', async () => {
+        const controller = createController();
+        const seen: string[] = [];
+        controller.subscribe(() => {
+            const login = controller.getSnapshot().login;
+            seen.push(login ? `${login.providerId}:${login.phase}` : 'none');
+        });
+
+        await controller.startLogin('gamma');
+        await manual.flush();
+
+        expect(seen).toEqual(['gamma:resolving-methods', 'gamma:loading', 'gamma:waiting']);
+    });
+});
+
+// ─── 寿命 ───────────────────────────────────────────────────────────────
+
+describe('providerAccountController · dispose', () => {
+    it('cancels the live login, declines the pending switch and unsubscribes everything', async () => {
+        const controller = createController();
+        await controller.startLogin('gamma');
+        await manual.flush();
+        const pending = controller.requestSwitch('beta');
+        const listener = vi.fn();

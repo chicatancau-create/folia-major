@@ -1,0 +1,58 @@
+ * swallowed, and the unit's fill lerps by NaN - so every unit past the old length renders a NaN colour for
+ * the rest of the line. Comparing the LENGTH catches it directly and covers the first allocation too
+ * (`undefined !== count`), so there is no separate init path.
+ */
+export const shouldResetDioramaUnitState = (
+    previousGlobalIndex: number,
+    globalIndex: number,
+    unitStateLength: number | undefined,
+    unitCount: number,
+): boolean => previousGlobalIndex !== globalIndex || unitStateLength !== unitCount;
+
+/**
+ * Distance lifecycle for a lyric plane, BOTH ends - the same shape resolveShapeLifeOpacity gives the
+ * set-pieces: 0 beyond the far haze, 1 through the mid-range, dissolving again as it passes the lens.
+ */
+export const resolveTextLife = (distanceToCamera: number): number => {
+    const farT = clamp01((TEXT_FADE_IN_END - distanceToCamera) / (TEXT_FADE_IN_END - TEXT_FADE_IN_START));
+    const nearT = clamp01((distanceToCamera - TEXT_DISSOLVE_END) / (TEXT_DISSOLVE_START - TEXT_DISSOLVE_END));
+    return (farT * farT * (3 - 2 * farT)) * (nearT * nearT * (3 - 2 * nearT));
+};
+
+// Uniform scale that shrinks a rendered line so it occupies at most TARGET_FRAME_WIDTH_FRACTION of
+// the visible frame width at `distance`. three.js `fov` is the VERTICAL field of view.
+export const resolveFrameFitScale = (
+    renderedWidth: number,
+    distance: number,
+    verticalFovDeg: number,
+    aspect: number
+): number => {
+    if (renderedWidth <= 0 || distance <= 0) return 1;
+    const frameWidth = 2 * distance * Math.tan((verticalFovDeg * DEG_TO_RAD) / 2) * aspect;
+    const targetWidth = frameWidth * TARGET_FRAME_WIDTH_FRACTION;
+    return Math.min(1, Math.max(MIN_FIT_SCALE, targetWidth / renderedWidth));
+};
+
+// Reusable temporaries for building a line's text orientation from its path frame (no per-call alloc).
+const _basisMatrix = new THREE.Matrix4();
+const _basisQuat = new THREE.Quaternion();
+const _tiltQuat = new THREE.Quaternion();
+const _basisRight = new THREE.Vector3();
+const _basisUp = new THREE.Vector3();
+const _basisFwd = new THREE.Vector3();
+const _axisY = new THREE.Vector3(0, 1, 0);
+const _axisZ = new THREE.Vector3(0, 0, 1);
+
+// Orient a line's text to face back along the path toward the trailing camera (local +X -> frame
+// right, +Y -> frame up, +Z -> -forward: a proper rotation, never mirrored), then stage it with the
+// placement's slight yaw and in-plane roll so the typography sits expressively rather than level.
+export const frameQuaternion = (frame: DioramaFrame, roll = 0, yaw = 0): [number, number, number, number] => {
+    _basisRight.set(frame.right.x, frame.right.y, frame.right.z);
+    _basisUp.set(frame.up.x, frame.up.y, frame.up.z);
+    _basisFwd.set(-frame.forward.x, -frame.forward.y, -frame.forward.z);
+    _basisMatrix.makeBasis(_basisRight, _basisUp, _basisFwd);
+    _basisQuat.setFromRotationMatrix(_basisMatrix);
+    if (yaw !== 0) _basisQuat.multiply(_tiltQuat.setFromAxisAngle(_axisY, yaw));
+    if (roll !== 0) _basisQuat.multiply(_tiltQuat.setFromAxisAngle(_axisZ, roll));
+    return [_basisQuat.x, _basisQuat.y, _basisQuat.z, _basisQuat.w];
+};

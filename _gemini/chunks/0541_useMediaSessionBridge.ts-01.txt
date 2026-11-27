@@ -1,0 +1,108 @@
+import { useEffect } from 'react';
+import type { RefObject } from 'react';
+import { PlayerState } from '../types';
+import type { SongResult } from '../types';
+import { getSongAlbumLabel, getSongArtistLabel, getSongCoverUrl } from '../services/onlineMusic/songMetadata';
+import {
+    getSupportedMediaSessionArtworkUrl,
+    isMediaSessionSourceReady,
+    publishMediaSessionTrack,
+} from '../utils/mediaSessionSync';
+
+// Bridges Folia playback state to the browser Media Session API.
+type UseMediaSessionBridgeOptions = {
+    audioRef: RefObject<HTMLAudioElement | null>;
+    /**
+     * The deck the displayed track is playing on, or null when the picture is live.
+     *
+     * Metadata, clock and source have to describe the same deck. `currentSong` is already the
+     * DISPLAYED track - the outgoing one for the length of a blend - while `audioRef` names the
+     * active deck, which by then is the arriving track. Publishing the two together put the outgoing
+     * track's title on the incoming track's duration and position, so the system panel showed one
+     * song's name over another song's progress. `audioSrc` is passed to match this element.
+     */
+    getDisplayAudioElement?: () => HTMLAudioElement | null;
+    audioSrc: string | null;
+    currentSong: SongResult | null;
+    cachedCoverUrl: string | null;
+    playerState: PlayerState;
+    isNowPlayingStageActive: boolean;
+    unknownArtistLabel: string;
+    mediaSessionPlayRef: RefObject<() => Promise<void>>;
+    mediaSessionPauseRef: RefObject<() => void>;
+    mediaSessionPrevRef: RefObject<() => void>;
+    mediaSessionNextRef: RefObject<() => Promise<void> | void>;
+    isNowPlayingControlDisabledRef: RefObject<boolean>;
+};
+
+export const useMediaSessionBridge = ({
+    audioRef,
+    getDisplayAudioElement,
+    audioSrc,
+    currentSong,
+    cachedCoverUrl,
+    playerState,
+    isNowPlayingStageActive,
+    unknownArtistLabel,
+    mediaSessionPlayRef,
+    mediaSessionPauseRef,
+    mediaSessionPrevRef,
+    mediaSessionNextRef,
+    isNowPlayingControlDisabledRef,
+}: UseMediaSessionBridgeOptions) => {
+    useEffect(() => {
+        if (!('mediaSession' in navigator)) {
+            return;
+        }
+
+        const mediaSession = navigator.mediaSession;
+        const setActionHandlerSafely = (
+            action: MediaSessionAction,
+            handler: MediaSessionActionHandler | null
+        ) => {
+            try {
+                mediaSession.setActionHandler(action, handler);
+            } catch (e) {
+                console.warn(`[MediaSession] Failed to bind ${action} handler`, e);
+            }
+        };
+
+        setActionHandlerSafely('play', async () => {
+            if (isNowPlayingControlDisabledRef.current || !audioRef.current) {
+                return;
+            }
+
+            try {
+                await mediaSessionPlayRef.current();
+            } catch (e) {
+                console.error('MediaSession play failed', e);
+            }
+        });
+        setActionHandlerSafely('pause', () => {
+            if (isNowPlayingControlDisabledRef.current || !audioRef.current) {
+                return;
+            }
+
+            mediaSessionPauseRef.current();
+        });
+        setActionHandlerSafely('previoustrack', () => {
+            if (isNowPlayingControlDisabledRef.current) {
+                return;
+            }
+            mediaSessionPrevRef.current();
+        });
+        setActionHandlerSafely('nexttrack', () => {
+            if (isNowPlayingControlDisabledRef.current) {
+                return;
+            }
+            void mediaSessionNextRef.current();
+        });
+
+        return () => {
+            setActionHandlerSafely('play', null);
+            setActionHandlerSafely('pause', null);
+            setActionHandlerSafely('previoustrack', null);
+            setActionHandlerSafely('nexttrack', null);
+        };
+    }, [audioRef, isNowPlayingControlDisabledRef, mediaSessionNextRef, mediaSessionPauseRef, mediaSessionPlayRef, mediaSessionPrevRef]);
+

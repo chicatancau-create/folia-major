@@ -1,0 +1,78 @@
+        const existingRootSongs = allSongs.filter(song =>
+            song.folderName === rootFolderName || (song.folderName && song.folderName.startsWith(`${rootFolderName}/`))
+        );
+        const previousSnapshot = await getLocalLibrarySnapshot(rootFolderName);
+        const diffPlan = await collectImportDiffPlan(
+            rootFolderName,
+            dirHandle,
+            existingRootSongs,
+            previousSnapshot,
+            useLyricSettingsStore.getState().localLyricFormatOrder
+        );
+        console.log(`[LocalMusic][Import] Traversed ${diffPlan.relevantFileCount} relevant files in ${formatImportDuration(performance.now() - traversalStartedAt)}.`);
+
+        // Save directory handle for persistence after a successful scan plan is built
+        try {
+            const { getDirHandles, saveDirHandles } = await import('./db');
+            const dirHandles = await getDirHandles();
+            dirHandles[rootFolderName] = dirHandle;
+            await saveDirHandles(dirHandles);
+            console.log(`[LocalMusic] Saved directory handle for ${rootFolderName}`);
+        } catch (e) {
+            console.error('[LocalMusic] Failed to save directory handle:', e);
+        }
+
+        const lyricIndexStartedAt = performance.now();
+        console.log(`[LocalMusic][Import] Indexed ${diffPlan.lrcMap.size} lyric files, ${diffPlan.tlrcMap.size} translated lyric files, and ${diffPlan.coverMap.size} folder cover files in ${formatImportDuration(performance.now() - lyricIndexStartedAt)}.`);
+        console.log(`[LocalMusic][Import] Snapshot diff for "${rootFolderName}": ${diffPlan.changedEntries.length} changed/new audio files, ${diffPlan.reusedSongs.length} unchanged audio files, ${diffPlan.removedSongs.length} removed audio files.`);
+
+        // Second pass: Process audio files with limited concurrency
+        const metadataStartedAt = performance.now();
+        const existingSongsByPath = new Map(existingRootSongs.map(song => [song.filePath, song]));
+        const coverBlobCache = new Map<string, Promise<PreparedLocalCoverBlob | undefined>>();
+        const processedSongs = await mapWithConcurrency(diffPlan.changedEntries, IMPORT_CONCURRENCY, async (entry) => {
+            try {
+                return await buildImportedSong(
+                    entry,
+                    diffPlan.lrcMap,
+                    diffPlan.tlrcMap,
+                    diffPlan.coverMap,
+                    coverBlobCache,
+                    false,
+                    existingSongsByPath.get(entry.relativePath)
+                );
+            } catch (error) {
+                console.error(`Failed to import file ${entry.relativePath}:`, error);
+                return {
+                    song: null,
+                    metrics: {
+                        getFileMs: 0,
+                        lyricReadMs: 0,
+                        coverReadMs: 0,
+                        parseMetadataMs: 0,
+                        durationFallbackMs: 0,
+                        usedDurationFallback: false
+                    }
+                };
+            }
+        });
+
+        const songsToPersist = processedSongs
+            .map(result => result.song)
+            .filter((song): song is LocalSong => song !== null);
+        const aggregateMetrics = processedSongs.reduce((acc, result) => {
+            acc.getFileMs += result.metrics.getFileMs;
+            acc.lyricReadMs += result.metrics.lyricReadMs;
+            acc.coverReadMs += result.metrics.coverReadMs;
+            acc.parseMetadataMs += result.metrics.parseMetadataMs;
+            acc.durationFallbackMs += result.metrics.durationFallbackMs;
+            acc.durationFallbackCount += result.metrics.usedDurationFallback ? 1 : 0;
+            return acc;
+        }, {
+            getFileMs: 0,
+            lyricReadMs: 0,
+            coverReadMs: 0,
+            parseMetadataMs: 0,
+            durationFallbackMs: 0,
+            durationFallbackCount: 0
+        });

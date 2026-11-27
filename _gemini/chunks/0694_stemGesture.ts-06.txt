@@ -1,0 +1,69 @@
+     * exists because two voices DELIVERING WORDS turn to mud, and a held vowel is not delivering words.
+     * It is the case a DJ reaches for on purpose.
+     *
+     * Measured on the window this was built from: a 10.60s note released at 13.45s in a 14.4s blend, the
+     * fade starting at 0.83s - two seconds before the note it was fading even began. The listener's
+     * report was that the voice left too early and would otherwise have met the incoming track's own held
+     * note exactly.
+     *
+     * Three conditions, and the third keeps this honest. The note has to be sounding at the deadline
+     * (`from <= hardEnd < to`), or it is not the note the exit collides with - `findSustain` reports the
+     * LAST hold in the window, which on some tracks is one the voice takes up again well after it was due
+     * to leave. And it has to RELEASE inside the window: a note still going when the blend ends has no
+     * release to ride to, and riding it anyway would mean never letting go, just handing the decision to
+     * the moment the deck stops. One cell of margin, because `findSustain` closes an unreleased note
+     * exactly at the window's end - the same test the `still holding when the window ends` log line makes.
+     *
+     * What it does NOT ask for is room to do a full half-second cut afterwards, and that bound cost the
+     * very transition this branch was written for. The note there released at 13.45s in a 13.62s window:
+     * a singer finishing her last held note as the blend runs out. Not an edge case but the commonest
+     * shape there is, because the window is PLACED against where she stops singing - so the last note in
+     * it will nearly always end near its end. The cut is clamped to the window instead.
+     */
+    const windowSec = vocals.length * cellSec;
+    const ridable = mayRide
+        && held !== null
+        && held.from <= hardEnd
+        && held.to > hardEnd
+        && held.to <= windowSec - cellSec;
+    if (ridable && held) {
+        return {
+            from: held.to,
+            to: Math.min(held.to + CUT_SEC, windowSec),
+            kind: 'release',
+            loudDb: best.value,
+            held,
+        };
+    }
+
+    return last.cell >= 0
+        ? { from: at, to: Math.min(at + exitSec, hardEnd), kind: 'rest', loudDb: best.value, held }
+        // Nowhere quiet to hide, so the voice recedes instead. A fade needs somewhere to hide;
+        // where there is none, the ear forgives a decision but not a drift.
+        : { from: recedeFrom, to: hardEnd, kind: 'recede', loudDb: best.value, held };
+};
+
+/**
+ * The last moment the outgoing track is still singing, in seconds from the window's start.
+ *
+ * Null when it never sings inside the window at all, the honest answer rather than zero: "the singing
+ * stopped before this window began" is a bound, not a time, and the caller has a better one.
+ *
+ * This exists because the planner has been asking a LYRIC FILE where a track stops singing. Plain LRC
+ * has no end times at all, so the parser invents one - the last line's start plus a flat five seconds -
+ * and that number is then the floor under every handover placement. It is not a measurement of
+ * anything; a singer who holds past it gets a transition opened on top of her.
+ *
+ * Same threshold as the exit search, against the same reference, for the same reason: quiet only means
+ * anything measured against what else is playing, and a voice thirty dB under the mix it sits in has
+ * stopped being one of the things in the room whether or not it is still technically sounding.
+ */
+export const lastVocalMoment = (
+    /** The vocal stem's envelope over the window. */
+    vocals: Float32Array,
+    /** The mix's envelope over the same window. */
+    mix: Float32Array,
+    cellSec = CELL_SEC,
+): number | null => {
+    const floor = median(mix) * 10 ** (REST_DB / 20);
+    // Walked backwards, so the first qualifying run found is the LAST one in the window. `edge` is

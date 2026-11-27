@@ -1,0 +1,35 @@
+- 当前页过滤：组件探针里没有命令面板，`libraryBehavior` / `homeBehavior` 探针挂了 `dev/probes/paletteTypingStandIn.ts`（只照搬命令面板把打字交给 `ownInput` 的那一支），组件用例因此能在墙上直接打字（`libraryBehavior` 的 `[bravais-only] collection page`、`artistBehavior` 的 `[bravais-only] artist page wall`、`bravaisHome` 的首页过滤 / 搜索与过滤的区分 / 书脊下打字）；真实命令面板的那一支、`filter-view` 浮层与 `--play`、首页 `s` 与 `/` 在 e2e `bravaisCollectionFilter.spec.ts`。
+- 性能探针：`dev-probe.html?probe=bravaisPerf`（`npm run dev:probe`），整套矩阵 `npm run manual:bravais-perf`；用法与换机实测清单在 `dev/probes/bravais-perf/README.md`。
+- 探针标记统一用 `data-bravais-*`（磁贴 `data-bravais-slot` / `-kind`、聚焦卡 `data-bravais-focus-card`、缝 `data-bravais-seam` / `-seam-level` / `-seam-action`、面板 `data-bravais-list`、表单 `data-bravais-form` 等）；集合曲目磁贴另有通用的 `data-library-entry`。
+
+### TUI：开发验证 suite
+
+TUI 的账户按键：
+
+| 位置 | 按键 |
+| --- | --- |
+| 首页 | F2 打开 / 关上在线页签的平台列表（不在在线来源时先切过去）；列表里 ↑↓ / Home / End 移动，Enter 选平台（`selectProvider`），Delete 登出当前且已登录的平台，Esc 或 F2 关掉（未登录时列表就是页签内容，不关） |
+| 登录框 | ↑↓ / ←→ 移动登录方式的高亮；Enter 是此刻的主动作（选高亮的方式 → 重试 → 重启后端）；Esc 关闭；F4 复制诊断报告 |
+| 切换确认 | Enter 确认，Esc 取消；与登录框同时存在时确认在上面，按键归确认 |
+
+账户层的按键在 window 的捕获阶段独占：不带修饰键的按键一律截住，底下的 TUI 页面、命令面板的打字即筛选和全局空格都收不到；带 Ctrl / Alt / Meta 的组合键与 Tab 放过。账户层可交互时挂 `data-folia-keyboard-window`，只在层显示着且首页外壳 `isInteractive` 为真时装监听。
+
+TUI 保留为 Library Core 的又一个消费者和开发验证 suite。普通开发默认关闭（只有 grid 与 bravais 可用）。要手动验证，显式启用：
+
+```sh
+npx cross-env VITE_LIBRARY_TUI=true npm run dev
+npx cross-env VITE_LIBRARY_TUI=true npm run dev:probe
+```
+
+启用后，开发浮层和界面设置的「资料库界面」都可以在三套之间切换；切换不重新请求，筛选、选中、焦点与当前播放队列都保留。Vitest 的 `test.env` 和 Playwright 的 `webServer.command` 自动显式启用该 flag，参数化回归覆盖全部三套；跑 Playwright 前应保持 4173 端口空闲，避免复用没有开启 TUI、或没把初始选择钉在 grid 的手动服务器。
+
+entry 用同一个 `import.meta.env.DEV && import.meta.env.VITE_LIBRARY_TUI === 'true'` 条件门控三套 lazy surface 与 `available`。生产构建的 DEV 为 false，即使 flag 误设为 true 仍不可用；关闭或未知 suite id 经真实 registry 回到同一个 grid 解析结果。启用/关闭/生产行为矩阵在 `test/unit/library/tuiAvailability.test.ts`，P5 已用显式 flag=true 的实际 Web 生产构建与浏览器预览确认排除，并核对 App / grid 模块作为正对照；以后修改 entry 时仍应核验实际产物。
+
+## 选哪套：设置项、初始选择与回退
+
+- **回退 suite**（`DEFAULT_LIBRARY_SUITE_ID = 'grid'`）：实现全部 surface，未知 id、缺 surface 时都由它渲染。
+- **初始选择**（`LIBRARY_SUITE_INITIAL_CHOICE`，`core/model/librarySuites.ts`）：用户从没选过时 `useLibrarySuiteStore` 的初值。为 `bravais`（下一版起的正式默认，2026-10-10 用户定），构建变量 `VITE_LIBRARY_INITIAL_SUITE` 可覆盖；Vitest 的 `test.env` 与 Playwright 的 `webServer.command` 把它钉在 `grid`，所以现有截图基线与网格用例不受影响，bravais 的覆盖走参数化用例与它自己的用例。
+- **持久化**：store 只在用户选择时写 localStorage `library_suite`，没有记录就用初始选择，所以改初始选择会带走所有没选过的人。store 不校验 id（state 不 import registry），值可能是这个构建里没有的 suite，渲染照常回退。
+- **展示「当前」用生效的 suite**：`registry.resolveActiveLibrarySuiteId(store.suite)`（React 里用 `app/librarySuiteChoice` 的 `useActiveLibrarySuiteId`；只关心「是不是 bravais」时用 `app/bravaisLibraryActive`）。设置项、命令面板 picker、开发浮层都这样显示；`switchLibrarySuite` 比较的也是生效的 suite，选中已经生效的那套不算一次选择，不写存储。
+- **入口**：界面设置的 `LibrarySuiteSection`（「播放进入视图」下面）、命令面板的 `settings-library-suite`（锚点）与 `library-suite-picker`，都经 `chooseLibrarySuite` → `switchLibrarySuite(resolveCurrentLibrarySessionKey(), id)`。只有一套可用时（`hasLibrarySuiteChoice()` 为假）设置节、侧栏目录项与两条命令都不出现；grid 与 bravais 都在 registry 里，所以正式构建里它们总会出现。开发浮层 `DevLibraryRendererSwitch` 只在开发构建里挂。不进外观配置的导入导出（suite 选择是界面偏好，不是视觉调参）。
+- **首启引导**（2026-10-10）：发版说明之后的那个提问（`PlaybackEntryViewPrompt`）分两页，第 1 页选资料库界面，第 2 页是原来的「播放后进入的视图」，可前进 / 后退。第 1 页只列 grid（经典）与 bravais（无限）（`ONBOARDING_LIBRARY_SUITE_IDS`，TUI 不出现），两套都可用时才有这一页（`hasOnboardingLibrarySuiteChoice()`）；卡片点下即经 `chooseLibrarySuite` 写入，与设置项同一条路；关掉提问时（确认、点背景都算）把此刻生效的那套记成选择（`confirmOnboardingLibrarySuite`），之后改初始选择不会把人带走。两页各有自己的「问过」标记，提问打开时只带上还没问的页（`requestPlaybackEntryViewPrompt({ withLibrarySuite })` 决定 `promptPages`）：第 2 页看 `playback_entry_view_chosen`，随这一版的启动顺序走；第 1 页看 `library_suite_prompt_seen`，**每个安装问一次、不看版本**（2026-10-10 用户：给所有人都弹一次；发版说明的版本号 `USER_GUIDE_AUTO_OPEN_VERSION` 每版都变，不能拿来门控它）——回答过旧版单页提问的安装只看到这一页。测试的基础状态把它种成问过。

@@ -1,0 +1,85 @@
+    it('switches anyway when the host cleanup throws (the user already confirmed)', async () => {
+        cleanup.mockRejectedValueOnce(new Error('cleanup broke'));
+        const controller = createController();
+        const result = controller.requestSwitch('beta');
+
+        await controller.confirmSwitch(controller.getSnapshot().pendingSwitch!.id);
+
+        await expect(result).resolves.toMatchObject({ status: 'switched', changed: true });
+        expect(accounts.stored()).toBe('beta');
+        expect(log).toHaveBeenCalledWith('warn', 'switch:cleanup-error', expect.objectContaining({ message: 'cleanup broke' }));
+    });
+});
+
+// ─── 扫码确认后的链路 ───────────────────────────────────────────────────
+
+describe('providerAccountController · completing a login', () => {
+    it('[txn] refreshes the current provider after QR confirmation without activating it again', async () => {
+        accounts.update('alpha', { status: 'error' });
+        const controller = createController();
+        await controller.startLogin('alpha');
+
+        await confirmNextPoll();
+
+        expect(refresh).toHaveBeenCalledExactlyOnceWith('alpha');
+        expect(controller.getSnapshot().pendingSwitch).toBeNull();
+        expect(controller.getSnapshot().login).toBeNull();
+        expect(controller.getSnapshot().lastLoginCompletion).toEqual({
+            sessionId: expect.any(Number), providerId: 'alpha', outcome: 'completed',
+        });
+    });
+
+    it('[txn] refreshes a different provider before asking to activate it, and does not refresh again on accept', async () => {
+        const controller = createController();
+        await controller.startLogin('gamma');
+
+        await confirmNextPoll();
+
+        // 回调结束后登录收起，再由 controller 发起激活确认。
+        expect(controller.getSnapshot().login).toBeNull();
+        const request = controller.getSnapshot().pendingSwitch!;
+        expect(request).toMatchObject({ from: 'alpha', to: 'gamma', reason: 'activate-after-login' });
+        expect(controller.getSnapshot().lastLoginCompletion).toBeNull();
+
+        await controller.confirmSwitch(request.id);
+        await manual.flush();
+
+        expect(opsOf('refresh', 'cleanup', 'invalidate', 'set-active')).toEqual([
+            ['refresh', 'gamma'],
+            ['cleanup', 'gamma', 'alpha'],
+            ['invalidate'],
+            ['set-active', 'gamma'],
+        ]);
+        expect(controller.getSnapshot().lastLoginCompletion).toMatchObject({ providerId: 'gamma', outcome: 'completed' });
+    });
+
+    it('[txn] does not activate a provider when its account cannot be refreshed, and shows the failure again', async () => {
+        const refreshing = deferred<unknown>();
+        refresh.mockImplementationOnce(() => refreshing.promise);
+        const controller = createController();
+        await controller.startLogin('gamma');
+
+        await confirmNextPoll();
+        // 刷新期间登录界面收起（phase=confirmed）。
+        expect(controller.getSnapshot().login?.phase).toBe('confirmed');
+        expect(isLoginDialogVisible(controller.getSnapshot().login)).toBe(false);
+
+        refreshing.resolve(false);
+        await manual.flush();
+
+        const { login, pendingSwitch, lastLoginCompletion } = controller.getSnapshot();
+        expect(pendingSwitch).toBeNull();
+        expect(login).toMatchObject({ providerId: 'gamma', phase: 'error', failure: 'account-refresh-failed' });
+        expect(isLoginDialogVisible(login)).toBe(true);
+        expect(login?.copy.status).toEqual({ key: 'home.loginError' });
+        expect(lastLoginCompletion).toMatchObject({ providerId: 'gamma', outcome: 'refresh-failed' });
+        await expect(controller.buildLoginDiagnosticReport()).resolves.toMatchObject({ status: 'ok' });
+    });
+
+    it('treats a refresh that throws as a failed refresh (not a check error)', async () => {
+        refresh.mockRejectedValueOnce(new Error('refresh exploded'));
+        const controller = createController();
+        await controller.startLogin('gamma');
+
+        await confirmNextPoll();
+

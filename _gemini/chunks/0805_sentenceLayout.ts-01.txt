@@ -1,0 +1,124 @@
+import type { LyricLayoutUnit } from './cjkSemanticLayout';
+
+const CJK_REGEX = /[\u4e00-\u9fa5\u3040-\u30ff\uac00-\ud7af]/;
+const WESTERN_WORD_REGEX = /[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*/;
+
+const hasCjkText = (text: string) => CJK_REGEX.test(text);
+
+interface SentenceSplitOptions {
+    text: string;
+    targetCount: number;
+}
+
+interface PairedSymbolDef {
+    open?: RegExp;
+    close?: RegExp;
+    openStr?: string;
+    closeStr?: string;
+}
+
+interface OutermostMatch {
+    openStart: number;
+    openEnd: number;
+    closeStart: number;
+    closeEnd: number;
+}
+
+function findRegexMatch(regex: RegExp, text: string, fromIndex = 0): { start: number; end: number } | null {
+    regex.lastIndex = fromIndex;
+    const match = regex.exec(text);
+    return match ? { start: match.index, end: match.index + match[0].length } : null;
+}
+
+function findStringMatch(str: string, text: string, fromIndex = 0): { start: number; end: number } | null {
+    const idx = text.indexOf(str, fromIndex);
+    return idx === -1 ? null : { start: idx, end: idx + str.length };
+}
+
+class SentenceLayout implements LyricLayoutUnit {
+    text: string;
+    words: { text: string; startTime: number; endTime: number }[] = [];
+    startTime: number = 0;
+    endTime: number = 0;
+    isSemantic: boolean = true;
+
+    constructor(text: string) {
+        this.text = text;
+    }
+
+    static splitIntoSentences(text: string, targetCount: number, timeSeed?: number): SentenceLayout[] {
+        if (targetCount <= 1 && targetCount >= 0) {
+            return [new SentenceLayout(text)];
+        }
+
+        const maxLevel = targetCount === -1 ? 1 :
+                         targetCount === -2 ? 2 :
+                         targetCount === -3 ? 3 :
+                         targetCount === -4 ? 4 :
+                         targetCount === -5 ? 5 : 5;
+
+        let sentences = [text];
+
+        for (let level = 1; level <= maxLevel; level++) {
+            if (sentences.length >= Math.abs(targetCount) && targetCount > 0) {
+                break;
+            }
+
+            const newSentences: string[] = [];
+            for (const sentence of sentences) {
+                newSentences.push(...SentenceLayout.splitByLevel(sentence, level));
+            }
+            sentences = newSentences;
+        }
+
+        let result = sentences.map(s => new SentenceLayout(s));
+
+        if (targetCount > 0 && result.length < targetCount) {
+            result = SentenceLayout.secondarySplit(result, targetCount, timeSeed);
+        }
+
+        if (result.length > 1 && result.length > targetCount && targetCount > 0) {
+            result = SentenceLayout.mergeSentences(result, targetCount);
+        }
+
+        return result;
+    }
+
+    private static splitByLevel(text: string, level: number): string[] {
+        switch (level) {
+            case 1:
+                return SentenceLayout.splitByPunctuation(text);
+            case 2:
+                return SentenceLayout.splitByBracketsQuotes(text);
+            case 3:
+                return SentenceLayout.splitByWesternWords(text);
+            case 4:
+                return SentenceLayout.splitCJKBySpace(text);
+            case 5:
+                return SentenceLayout.splitBySpecialChars(text);
+            default:
+                return [text];
+        }
+    }
+
+    private static splitByPunctuation(text: string): string[] {
+        const allPunctRegex = /[，。；！？、…·\.\,\;\!\?]+/g;
+        const matches = [...text.matchAll(allPunctRegex)];
+        
+        if (matches.length === 0) {
+            return [text];
+        }
+
+        const result: string[] = [];
+        let lastIndex = 0;
+
+        for (const match of matches) {
+            const punctStart = match.index;
+            const punctEnd = punctStart + match[0].length;
+            
+            let trailingSpaces = '';
+            const afterPunct = text.slice(punctEnd);
+            const spaceMatch = afterPunct.match(/^\s+/);
+            if (spaceMatch) {
+                trailingSpaces = spaceMatch[0];
+            }

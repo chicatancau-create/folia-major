@@ -1,0 +1,91 @@
+ * displacement is a pure function of position, so they always move as one and simply read as one point.
+ */
+const buildTetrahedronSurface = (budget: number, out: Lattice) => {
+    let steps = 1;
+    while (TETRA_FACES.length * (((steps + 2) * (steps + 3)) / 2) <= budget) steps += 1;
+    // Every edge of a regular tetrahedron with these vertices is ~1.63 long, cut into `steps` spans.
+    out.spacing = Math.hypot(
+        TETRA_VERTICES[0][0] - TETRA_VERTICES[1][0],
+        TETRA_VERTICES[0][1] - TETRA_VERTICES[1][1],
+        TETRA_VERTICES[0][2] - TETRA_VERTICES[1][2],
+    ) / steps;
+    for (const [first, second, third] of TETRA_FACES) {
+        const a = TETRA_VERTICES[first];
+        const b = TETRA_VERTICES[second];
+        const c = TETRA_VERTICES[third];
+        for (let i = 0; i <= steps; i += 1) {
+            for (let j = 0; j <= steps - i; j += 1) {
+                const wa = i / steps;
+                const wb = j / steps;
+                const wc = 1 - wa - wb;
+                const p: [number, number, number] = [0, 1, 2].map((axis) => (
+                    a[axis] * wa + b[axis] * wb + c[axis] * wc
+                )) as [number, number, number];
+                push(out, p, radialNormal(p, TETRA_CENTER));
+            }
+        }
+    }
+};
+
+/** Already welded (both angles wrap) and its tube normal is already a smooth field. */
+const buildTorusSurface = (budget: number, out: Lattice) => {
+    const minor = Math.max(4, Math.round(Math.sqrt(budget / 4)));
+    const major = Math.max(6, Math.floor(budget / minor));
+    out.spacing = Math.max(
+        (TWO_PI * (TORUS_MAJOR + TORUS_TUBE)) / major,
+        (TWO_PI * TORUS_TUBE) / minor,
+    );
+    for (let i = 0; i < major; i += 1) {
+        const majorAngle = (i / major) * TWO_PI;
+        const majorCosine = Math.cos(majorAngle);
+        const majorSine = Math.sin(majorAngle);
+        for (let j = 0; j < minor; j += 1) {
+            const minorAngle = (j / minor) * TWO_PI;
+            const minorCosine = Math.cos(minorAngle);
+            const minorSine = Math.sin(minorAngle);
+            const radius = TORUS_MAJOR + TORUS_TUBE * minorCosine;
+            push(
+                out,
+                [radius * majorCosine, TORUS_TUBE * minorSine, radius * majorSine],
+                [minorCosine * majorCosine, minorSine, minorCosine * majorSine],
+            );
+        }
+    }
+};
+
+export const buildDioramaStructuredSurface = (
+    kind: DioramaParticleClusterAnchor['kind'],
+    budget: number,
+    stretchY = 1,
+): DioramaStructuredSurface => {
+    // Bucket the stretch so a continuous slider still hits a small, stable set of cached lattices.
+    const stretchKey = Math.round(Math.max(0.2, stretchY) * 4) / 4;
+    const cacheKey = `${kind}:${budget}:${stretchKey}`;
+    const cached = surfaceCache.get(cacheKey);
+    if (cached) return cached;
+
+    const out: Lattice = { positions: [], normals: [], spacing: 0 };
+    if (kind === 'box') buildBoxSurface(budget, stretchKey, out);
+    else if (kind === 'sphere') buildCylinderSurface(budget, stretchKey, out);
+    else if (kind === 'cone') buildTetrahedronSurface(budget, out);
+    else buildTorusSurface(budget, out);
+
+    const positions = Float32Array.from(out.positions);
+    const normals = Float32Array.from(out.normals);
+    const count = positions.length / 3;
+    let total = 0;
+    for (let index = 0; index < count; index += 1) {
+        total += Math.hypot(positions[index * 3], positions[index * 3 + 1], positions[index * 3 + 2]);
+    }
+    const radius = count > 0 ? total / count : 1;
+    const surface: DioramaStructuredSurface = {
+        positions,
+        normals,
+        radius,
+        count,
+        // Into the unit space the shader reads the field in (position / radius).
+        spacing: out.spacing / radius,
+    };
+    surfaceCache.set(cacheKey, surface);
+    return surface;
+};

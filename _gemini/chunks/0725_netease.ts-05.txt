@@ -1,0 +1,130 @@
+// 先看原始响应：只有路由缺失（routeMissing）才算接口不支持；上游网络失败抛 OmniError，
+// 不当成“没有替代版本”。
+// 路由缺失有两种形态：部署里真的没有这个路由时，Express 默认回 HTML 404（Cannot GET ...），不是 JSON，
+// fetchWithCreds 解析失败会打上 httpStatus 404 的标签；以及本地 API 的 Not Found JSON 形态。
+const getSongCopyrightRecommendation = async (
+  songId: number
+): Promise<{ replacement: UnavailableSongReplacement | null; routeMissing: boolean }> => {
+  let result: any;
+  try {
+    result = await fetchWithCreds(`/song/copyright/rcmd?songid=${songId}`);
+  } catch (error) {
+    if ((error as { httpStatus?: unknown } | null)?.httpStatus === 404) {
+      return { replacement: null, routeMissing: true };
+    }
+    throw error;
+  }
+  if (isNeteaseRouteMissingResponse(result)) {
+    return { replacement: null, routeMissing: true };
+  }
+
+  const upstreamError = neteaseUpstreamNetworkError(result, 'replacement');
+  if (upstreamError) {
+    throw upstreamError;
+  }
+
+  return { replacement: normalizeUnavailableSongReplacement(result), routeMissing: false };
+};
+
+// Resolves an alternate playable song while keeping legacy APIs as the primary path.
+const getUnavailableSongReplacement = async (
+  song?: Pick<SongResult, 'id' | 'privilege' | 'noCopyrightRcmd'> | null
+): Promise<UnavailableSongReplacement | null> => {
+  if (!song || !isSongMarkedUnavailable(song)) {
+    return null;
+  }
+
+  const fallbackTypeDesc = typeof song.noCopyrightRcmd?.typeDesc === 'string'
+    ? song.noCopyrightRcmd.typeDesc
+    : undefined;
+  const replacementSongId = getSongAlternativeVersionId(song);
+  let detailError: unknown = null;
+
+  if (replacementSongId) {
+    try {
+      const detailResponse = await getSongDetail(replacementSongId);
+      const replacementSong = getReplacementSongFromDetailResponse(detailResponse, replacementSongId);
+      if (replacementSong) {
+        return {
+          replacementSong,
+          replacementSongId,
+          typeDesc: fallbackTypeDesc,
+        };
+      }
+    } catch (error) {
+      detailError = error;
+    }
+  }
+
+  if (songCopyrightRecommendationApiSupported === false) {
+    if (detailError) {
+      throw detailError;
+    }
+    return null;
+  }
+
+  let recommendationError: unknown = null;
+  try {
+    const { replacement, routeMissing } = await getSongCopyrightRecommendation(Number(song.id));
+    if (replacement) {
+      songCopyrightRecommendationApiSupported = true;
+      return {
+        ...replacement,
+        typeDesc: replacement.typeDesc || fallbackTypeDesc,
+      };
+    }
+
+    // 只有路由缺失才在本会话内关掉这个查询；一次网络失败或没有替代版本都不算接口不支持。
+    if (routeMissing && !isElectronRuntime()) {
+      songCopyrightRecommendationApiSupported = false;
+    }
+  } catch (error) {
+    recommendationError = error;
+  }
+
+  if (detailError) {
+    throw detailError;
+  }
+
+  if (recommendationError) {
+    throw recommendationError;
+  }
+
+  return null;
+};
+
+export const isCloudSong = (song?: Pick<SongResult, 't'> | null): boolean =>
+  Boolean(song && (song.t === 1 || song.t === 2));
+
+export const getOnlineSongCacheKey = (
+  kind: 'audio' | 'lyric' | 'cover',
+  song: Pick<SongResult, 'id' | 't'>
+) => {
+  if (isCloudSong(song)) {
+    return `${kind}_cloud_${song.id}`;
+  }
+  return `${kind}_${song.id}`;
+};
+
+const getProcessedLyricPayload = (response: any) => {
+  if (!response) return { type: 'netease' as const };
+  if (response.lrc || response.yrc || response.tlyric || response.ytlrc || response.romalrc || response.yromalrc) {
+    return { type: 'netease' as const, ...response };
+  }
+  if (response.data && (response.data.lrc || response.data.yrc || response.data.tlyric || response.data.ytlrc || response.data.romalrc || response.data.yromalrc)) {
+    return { type: 'netease' as const, ...response.data };
+  }
+
+  const lyricText = response.lyric || response.data?.lyric || response.data?.lrc || response.data?.lyrics;
+  if (typeof lyricText === 'string') {
+    return {
+      type: 'netease' as const,
+      lrc: { lyric: lyricText },
+    };
+  }
+
+  return { type: 'netease' as const, ...response };
+};
+
+export const neteaseApi = {
+  // --- Login ---

@@ -1,0 +1,88 @@
+    const isPlaylistEditMode = visibilityMode !== 'browse';
+    const showHiddenPlaylistsOnly = visibilityMode === 'manage-hidden-only';
+    const hasHideableItems = useMemo(() => items.some(isHideableDirectoryItem), [items]);
+    const hasCutInPanel = hasHideableItems || Boolean(batchConfig);
+
+    const selectDisplayedItem = useCallback((item: GridMapItem, displayIndex: number) => {
+        const sourceIndex = resolveGridMapSourceIndex(items, item, displayIndex);
+        onSelectCollection(item.rawCollection || item, sourceIndex);
+    }, [items, onSelectCollection]);
+    const activateDisplayedItem = useCallback((item: GridMapItem, displayIndex: number) => {
+        const sourceIndex = resolveGridMapSourceIndex(items, item, displayIndex);
+        (onActivateCollection || onSelectCollection)(item.rawCollection || item, sourceIndex);
+    }, [items, onActivateCollection, onSelectCollection]);
+
+    // 范围 = 可见（隐藏视图）→ 筛选 → 选中；选中的按卡片顺序排（core/model/directoryBatch）。
+    const { displayItems, context: batchContext } = useLibraryDirectoryScope({
+        items,
+        hiddenIds,
+        visibilityMode,
+        query: deferredSearchQuery,
+        selectedIds: selectedBatchItemIds,
+    });
+
+    // 打开与关闭侧面板都从空选择、浏览视图开始（原先的组件状态语义）。
+    const openCutInPanel = useCallback(() => {
+        resetBatchSelection();
+        setRemoveConfirmOpen(false);
+        setShowCutInPanel(true);
+    }, [resetBatchSelection]);
+    const closeCutInPanel = useCallback(() => {
+        setShowCutInPanel(false);
+        setRemoveConfirmOpen(false);
+        resetBatchSelection();
+    }, [resetBatchSelection]);
+
+    // 命令面板的目录 surface：只在地图可交互时注册；动作能不能做读 core 的批量能力（与面板按钮同源），
+    // 再与网格 suite 声明的首页动作取交集（与 TUI 的目录同一条规则：没声明的动作不出现在命令面板里）。
+    const { capabilities: batchCapabilities, run: runBatchAction } = useLibraryDirectoryActions(batchConfig, batchContext);
+    useLibraryDirectorySurfaceRegistration({
+        isInteractive,
+        getState: () => {
+            const coreActions = resolveDirectorySurfaceActions({
+                capabilities: batchCapabilities,
+                context: batchContext,
+                displayItemCount: displayItems.length,
+                selectedItemCount: selectedBatchItemIds.size,
+                hasHideableItems,
+            });
+            return {
+                directoryKey,
+                availableActions: declaredHomeActions
+                    ? filterDeclaredDirectorySurfaceActions(coreActions, declaredHomeActions)
+                    : coreActions,
+                displayItemCount: displayItems.length,
+                selectedItemCount: selectedBatchItemIds.size,
+                selectedTrackCount: batchContext.trackIds.length,
+                visibilityMode,
+            };
+        },
+        run: (action, input) => {
+            switch (action) {
+                case 'play-selection':
+                    void runBatchAction('play');
+                    return true;
+                case 'enqueue-selection':
+                    void runBatchAction('enqueue');
+                    return true;
+                case 'create-playlist': {
+                    const name = input?.trim();
+                    if (!name) return false;
+                    void runBatchAction('create-playlist', name);
+                    return true;
+                }
+                case 'remove-selection':
+                    // 与面板按钮一样先确认；确认框在批量面板里（有选中时面板一定开着）。
+                    setRemoveConfirmOpen(true);
+                    return true;
+                case 'select-all':
+                    if (!showCutInPanel) openCutInPanel();
+                    replaceBatchSelection(displayItems.map(item => String(item.id)));
+                    return true;
+                case 'clear-selection':
+                    replaceBatchSelection([]);
+                    return true;
+                case 'manage-hidden':
+                    if (!showCutInPanel) {
+                        openCutInPanel();
+                        setVisibilityMode('manage');

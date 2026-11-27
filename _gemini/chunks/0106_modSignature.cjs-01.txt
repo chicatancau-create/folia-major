@@ -1,0 +1,85 @@
+// electron/modSystem/modSignature.cjs
+// Official mod signatures. A mod that ships `folium.sig.json` carries an
+// Ed25519 signature, made with a Folium signing key, over its signed digest,
+// its id and its version. The loader checks it against the public keys built
+// into the host (trustedKeys.cjs) and reports one of three states:
+//   - verified: signed by a trusted key over exactly the files on disk;
+//   - unsigned: no signature file (an unreviewed third-party mod);
+//   - invalid:  a signature file that does not check out (edited after signing,
+//     unknown or revoked key, revoked mod, malformed file).
+// The state only labels a mod. It never enables one or skips the native enable
+// confirmation: a signed mod is still trusted code with the app's full rights.
+//
+// The signed digest is deliberately NOT the trust digest in modDigest.cjs. The
+// signer and the user's machine must agree on it byte for byte, so it avoids
+// everything platform-dependent: paths are NFC-normalized and sorted by code
+// unit (never localeCompare), symlinks make a tree unverifiable instead of
+// being recorded, and OS clutter files (Finder's .DS_Store and friends) are
+// skipped so browsing the folder cannot break the signature. The algorithm is
+// mirrored in the folium-compound signing tools; both sides pin it with the
+// same test vector (test/unit/mod-system/modSignature.test.ts).
+
+'use strict';
+
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+const { DIGEST_LIMITS } = require('./modDigest.cjs');
+const { TRUSTED_SIGNING_KEYS, REVOKED_MOD_DIGESTS } = require('./trustedKeys.cjs');
+
+const SIGNATURE_FILE = 'folium.sig.json';
+const SIGNATURE_FORMAT = 'folium-signature';
+const SIGNATURE_VERSION = 1;
+const SIGNATURE_FILE_MAX_BYTES = 16 * 1024;
+// Written by file browsers, never by mod authors, and never loadable as code.
+const IGNORED_FILE_NAMES = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini']);
+
+const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
+const KEY_ID_PATTERN = /^[a-z0-9][a-z0-9.-]{0,63}$/;
+const MOD_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
+
+const compareCodeUnits = (left, right) => (left < right ? -1 : left > right ? 1 : 0);
+
+/*
+ * Every file the signature covers, as `{ relative, absolute }` sorted by
+ * relative path. Throws on anything that cannot be hashed the same way on
+ * every machine: symlinks, special files, two names that normalize to one,
+ * or a tree past the digest limits.
+ */
+const collectSignedFiles = (rootDir) => {
+    const files = [];
+    let totalBytes = 0;
+
+    const walk = (currentDir, prefix) => {
+        for (const entry of fs.readdirSync(currentDir, { withFileTypes: true })) {
+            const name = entry.name.normalize('NFC');
+            const relative = prefix ? `${prefix}/${name}` : name;
+            const absolute = path.join(currentDir, entry.name);
+            if (entry.isSymbolicLink()) {
+                throw new Error(`signed-tree-has-symlink:${relative}`);
+            }
+            if (entry.isDirectory()) {
+                walk(absolute, relative);
+                continue;
+            }
+            if (!entry.isFile()) {
+                throw new Error(`signed-tree-has-special-file:${relative}`);
+            }
+            if (IGNORED_FILE_NAMES.has(name) || relative === SIGNATURE_FILE) {
+                continue;
+            }
+            totalBytes += fs.statSync(absolute).size;
+            files.push({ relative, absolute });
+            if (files.length > DIGEST_LIMITS.maxFiles || totalBytes > DIGEST_LIMITS.maxTotalBytes) {
+                throw new Error('signed-tree-too-large');
+            }
+        }
+    };
+
+    walk(rootDir, '');
+    files.sort((left, right) => compareCodeUnits(left.relative, right.relative));
+    for (let index = 1; index < files.length; index += 1) {
+        if (files[index].relative === files[index - 1].relative) {
+            throw new Error(`signed-tree-has-duplicate-path:${files[index].relative}`);
+        }
+    }

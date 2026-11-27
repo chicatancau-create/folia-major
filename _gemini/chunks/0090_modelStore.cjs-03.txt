@@ -1,0 +1,83 @@
+                await handle.close();
+            }
+
+            const digest = hash.digest('hex');
+            if (received !== model.bytes || digest !== model.sha256) {
+                // Same treatment as a mirror that is down. A host serving the wrong bytes is not a
+                // host to keep asking, so we move to the next one.
+                await fsp.rm(part, { force: true });
+                return `${host}: ${received} bytes, sha256 ${digest.slice(0, 12)}`
+                    + ` (wanted ${model.bytes}, ${model.sha256.slice(0, 12)})`;
+            }
+
+            await fsp.rename(part, target);
+            return null;
+        } catch (error) {
+            await fsp.rm(part, { force: true }).catch(() => { });
+            return `${host}: ${error?.cause?.message || error?.message || String(error)}`;
+        } finally {
+            if (deadline) clearTimeout(deadline);
+            signal?.removeEventListener('abort', abort);
+        }
+    };
+
+    /**
+     * Fetches one model, trying every mirror in turn.
+     *
+     * Resolves with the reasons rather than throwing when they all fail: the caller is a settings
+     * page that has to SHOW them, and every one of them is ordinary - a blocked host, a cold
+     * mirror, no network - rather than exceptional.
+     */
+    const download = async (name) => {
+        const model = modelBy(name);
+        if (!model) return { ok: false, skipped: [`unknown model ${name}`] };
+        if (running.has(name)) return { ok: false, skipped: ['already downloading'] };
+
+        const dir = getDownloadDir();
+        await fsp.mkdir(dir, { recursive: true });
+        const target = path.join(dir, model.file);
+
+        const controller = new AbortController();
+        running.set(name, controller);
+        report({ name, status: 'downloading', received: 0, total: model.bytes, host: null });
+
+        const skipped = [];
+        try {
+            for (const template of manifest.mirrors) {
+                if (controller.signal.aborted) {
+                    skipped.push('canceled');
+                    break;
+                }
+                const url = template.replace('{file}', model.file);
+                const failure = await downloadTo(model, url, target, controller.signal);
+                if (failure === null) {
+                    // Unpacked only AFTER the hash matched, never straight out of the response:
+                    // this writes 1400 files into the models directory, and doing that from bytes
+                    // nobody has checked is how a bad mirror would get to choose them.
+                    const home = model.unpack && path.join(dir, model.unpack);
+                    if (home) {
+                        await unpack(target, home);
+                        // Ours, downloaded seconds ago, a third the size of what it unpacked to,
+                        // and never read again - what counts as installed is the interpreter in
+                        // the directory. Deleted here rather than inside `unpack`, because the
+                        // other caller's archive belongs to the listener. See installLocal.
+                        await fsp.rm(target, { force: true });
+                    }
+                    report({ name, status: 'ready', received: model.bytes, total: model.bytes, host: null });
+                    onChanged?.();
+                    return { ok: true, skipped, path: home || target };
+                }
+                skipped.push(failure);
+            }
+        } finally {
+            running.delete(name);
+        }
+
+        // Logged whether or not a later mirror worked - see build/fetchModels.mjs for why a silent
+        // fallback is the failure mode worth designing against here.
+        for (const failure of skipped) console.warn(`[models] ${name}: skipped ${failure}`);
+        report({ name, status: 'failed', received: 0, total: model.bytes, host: null });
+        return { ok: false, skipped };
+    };
+
+    const cancel = (name) => {

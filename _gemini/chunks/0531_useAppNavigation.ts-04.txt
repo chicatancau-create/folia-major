@@ -1,0 +1,87 @@
+                const stillOnStartupEntry = useAppViewStore.getState().view === 'player'
+                    && historyState?.view === 'player'
+                    && getAppHistoryIndex(historyState) === 0;
+                if (!stillOnStartupEntry || playback.isFmMode) {
+                    cancelDeferredLattice();
+                    return;
+                }
+                if (playback.playQueue.length === 0) return;
+                cancelDeferredLattice();
+                const target = resolveStartupView({
+                    ...startupOptions,
+                    isFmMode: playback.isFmMode,
+                    queueLength: playback.playQueue.length,
+                });
+                if (target !== 'lattice') return;
+                const upgradedState = buildHistoryState('lattice');
+                window.history.replaceState(upgradedState, '', '#lattice');
+                historyJournal.record(upgradedState, 'replace');
+                restoreHistoryState(upgradedState);
+            };
+            unsubscribeDeferredLattice = usePlaybackStore.subscribe(tryUpgrade);
+            deferredLatticeTimer = setTimeout(cancelDeferredLattice, STARTUP_LATTICE_RESTORE_WINDOW_MS);
+        }
+
+        const handlePopState = (event: PopStateEvent) => {
+            finishCollectionTraversal();
+            const state = event.state as NavigationHistoryState | null;
+            if (!state) {
+                const fallbackState = buildHistoryState(getStartupView());
+                window.history.replaceState(fallbackState, '', fallbackState.view === 'player' ? '#player' : fallbackState.view === 'lattice' ? '#lattice' : '#home');
+                historyJournal.reset(fallbackState);
+                restoreHistoryState(fallbackState);
+                return;
+            }
+            historyJournal.observe(state);
+            // 历史后退弹掉集合层时（浏览器后退，或应用内返回走的 history.back()），先在 store 变化之前通知：
+            // 集合宿主据此让渲染这一层的 suite 跑 beforeBack（网格的反向移形换影），和应用内返回一致。
+            notifyCollectionPop(state.collection ?? null);
+            restoreHistoryState(state);
+        };
+
+        window.addEventListener('popstate', handlePopState);
+        return () => {
+            cancelDeferredLattice();
+            finishCollectionTraversal();
+            window.removeEventListener('popstate', handlePopState);
+        };
+    }, []);
+
+    const navigateToPlayer = useCallback(() => {
+        const collection = useCollectionNavigationStore.getState().snapshot;
+        const search = getSearchHistorySnapshot();
+        const historyState = window.history.state as NavigationHistoryState | null;
+        pushNavigationState({
+            view: 'player',
+            replace: shouldReplacePlayerNavigation(historyState),
+            hash: '#player',
+            search,
+            collection,
+        });
+    }, [pushNavigationState]);
+
+    useEffect(() => {
+        if (!isFmMode || currentView !== 'lattice') return;
+        const collection = useCollectionNavigationStore.getState().snapshot;
+        const search = getSearchHistorySnapshot();
+        // FM owns and extends its queue dynamically, so replace a stale Lattice entry instead of
+        // leaving it in browser history where Back would immediately reopen an unsupported view.
+        pushNavigationState({ view: 'player', replace: true, hash: '#player', search, collection });
+    }, [currentView, isFmMode, pushNavigationState]);
+
+    const navigateToHome = useCallback(() => {
+        if (useAppViewStore.getState().view === 'home') {
+            return;
+        }
+        const collection = useCollectionNavigationStore.getState().snapshot;
+        const search = getSearchHistorySnapshot();
+        pushNavigationState({
+            view: 'home',
+            hash: collection?.stack.length
+                ? collectionHashPath(collection.stack[collection.stack.length - 1])
+                : '#home',
+            search,
+            collection,
+        });
+    }, [pushNavigationState]);
+

@@ -1,0 +1,108 @@
+        pause: vi.fn(() => { audio.paused = true; }),
+        play: vi.fn(async () => { audio.paused = false; }),
+    };
+    pauseDuringTransition = vi.fn(() => false);
+    isTransitionAudible = vi.fn(() => false);
+    syncOutputGain = vi.fn();
+    storeMock.setPlayerState.mockReset();
+    storeMock.state.currentSong = { id: 1, sourceRef: { kind: 'local', mediaId: 'a' } };
+});
+
+afterEach(() => {
+    // Let a pending post-pause drain fire, so the shared controller holds no dead timer handle.
+    vi.runOnlyPendingTimers();
+    playbackFade.cancel();
+    registerPlaybackFadeGraph(null);
+    vi.useRealTimers();
+});
+
+describe('pausePlayback', () => {
+    it('reports PAUSED at once but only pauses the element after the fade', () => {
+        const { pausePlayback } = buildTransport();
+        pausePlayback();
+
+        expect(storeMock.setPlayerState).toHaveBeenCalledWith(PlayerState.PAUSED);
+        expect(audio.pause).not.toHaveBeenCalled();
+
+        advance(D + 0.02);
+        expect(audio.pause).toHaveBeenCalledTimes(1);
+        advance(DRAIN_AND_RESTORE);
+        expect(graph.param.value).toBe(1);
+    });
+
+    it('pauses straight away when the fade cannot run (no Web Audio graph)', () => {
+        registerPlaybackFadeGraph(null);
+        const { pausePlayback } = buildTransport();
+        pausePlayback();
+
+        expect(audio.pause).toHaveBeenCalledTimes(1);
+        expect(storeMock.setPlayerState).toHaveBeenCalledWith(PlayerState.PAUSED);
+    });
+
+    it('pauses straight away when the element is not playing', () => {
+        audio.paused = true;
+        const { pausePlayback } = buildTransport();
+        pausePlayback();
+
+        expect(audio.pause).toHaveBeenCalledTimes(1);
+        expect(playbackFade.isFadingOut()).toBe(false);
+    });
+
+    it('does not let a pause for the old song land on the song that replaced it', () => {
+        const { pausePlayback } = buildTransport();
+        pausePlayback();
+        advance(D / 2);
+
+        // Replaced by a path that did not go through playSong's cancel.
+        storeMock.state.currentSong = { id: 2, sourceRef: { kind: 'local', mediaId: 'b' } };
+        advance(D);
+
+        expect(audio.pause).not.toHaveBeenCalled();
+        // And the fade node is not left silent for the new song.
+        advance(DRAIN_AND_RESTORE);
+        expect(graph.param.value).toBe(1);
+    });
+
+    it('is dropped when the track change cancels the fade', () => {
+        const { pausePlayback } = buildTransport();
+        pausePlayback();
+        advance(D / 2);
+
+        playbackFade.cancel();
+        advance(D * 2);
+
+        expect(audio.pause).not.toHaveBeenCalled();
+        expect(graph.param.value).toBe(1);
+    });
+
+    it('flush on a track change pauses the old song at once instead of leaving it audible', () => {
+        const { pausePlayback } = buildTransport();
+        pausePlayback();
+        advance(D / 2);
+
+        // playSong's entry, before the new song's source has loaded.
+        playbackFade.flush();
+        expect(audio.pause).toHaveBeenCalledTimes(1);
+        advance(DRAIN_AND_RESTORE);
+        expect(graph.param.value).toBe(1);
+
+        // Its pause event is recognised as ours, once, so the new song's play intent survives it.
+        expect(consumeProgrammaticPause(audio as unknown as HTMLMediaElement)).toBe(true);
+        expect(consumeProgrammaticPause(audio as unknown as HTMLMediaElement)).toBe(false);
+
+        advance(D * 3);
+        expect(audio.pause).toHaveBeenCalledTimes(1);
+    });
+
+    it('flush during a blend marks the deck the blend cancel paused', () => {
+        isTransitionAudible.mockReturnValue(true);
+        pauseDuringTransition.mockReturnValue(true);
+        const { pausePlayback } = buildTransport();
+        pausePlayback();
+        advance(D / 2);
+
+        playbackFade.flush();
+        expect(pauseDuringTransition).toHaveBeenCalledTimes(1);
+        expect(consumeProgrammaticPause(audio as unknown as HTMLMediaElement)).toBe(true);
+    });
+

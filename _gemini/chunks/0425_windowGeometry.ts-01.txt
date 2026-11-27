@@ -1,0 +1,103 @@
+// Copyright (c) 2026 chthollyphile
+import { clampInto, fitScale, type frameBand, shouldWrap, type LineVariant } from './lineWrap';
+import { awayDrift, heldDrift } from './lineClearance';
+import type { GlyphView, LineView, Point, Slot } from './windowLines';
+import type { LyricWindowOptions } from './lyricWindow';
+import type { LineTransform, WindowTypography } from './windowTypes';
+import {
+    clamp01,
+    decayAmount,
+    easeInOutCubic,
+    easeInOutSine,
+    flightPoint,
+    flightProgress,
+    GATHER,
+    GATHER_LEAD,
+    LEAD,
+    lerp,
+    lerpPoint,
+    MAX_LAG,
+    ORBIT,
+    resolveLinePhase,
+    resolveWindowCursor,
+    SLIDE,
+    smooth,
+    TRACK_TIME,
+} from './windowTiming';
+import { awayOf, CROSSED_CLEARANCE, fixedSlot, sameSlot, stackX } from './windowSlots';
+
+// src/components/visualizer/lumiere/text/windowGeometry.ts
+// 歌词窗口的几何（只由 t 决定）：每行在当前行、排版下的槽位（含折行与放进画框的整体偏移），
+// 叠加式的行变换（滑动、漂移、让开当前行），字在行内的位置（飞行、聚拢、崩解、呼吸），
+// 以及这一帧要画哪几行。行按需从行仓库取。
+
+/** 当前行前后各画几行。 */
+const WINDOW_REACH = 3;
+
+/** 行内坐标 → 画面坐标（行的转角、缩放、位置）。 */
+export const toWorld = (transform: LineTransform, point: Point): Point => {
+    const cos = Math.cos(transform.rotation);
+    const sin = Math.sin(transform.rotation);
+    return {
+        x: transform.x + (point.x * cos - point.y * sin) * transform.scale,
+        y: transform.y + (point.x * sin + point.y * cos) * transform.scale,
+    };
+};
+
+export interface WindowGeometryDeps {
+    options: LyricWindowOptions;
+    lineCount: number;
+    /** 画框（高度单位）：横排宽度上限、竖排列高上限都从它来。 */
+    band: ReturnType<typeof frameBand>;
+    columnCap: number;
+    maxWidthOf: (kind: WindowTypography) => number;
+    nextAlpha: number;
+    lineOf: (index: number) => LineView;
+}
+
+export type WindowGeometry = ReturnType<typeof createWindowGeometry>;
+
+export const createWindowGeometry = ({
+    options, lineCount, band, columnCap, maxWidthOf, nextAlpha, lineOf,
+}: WindowGeometryDeps) => {
+    const { height, region, heroPx, typography, decay } = options;
+    const fontH = heroPx / height;
+    const driftScale = options.drift ?? 1;
+    /** 第 c 行成为当前行时的排版（c = −1 即第一行之前，按第一行的排版）。 */
+    const typographyAt = (c: number): WindowTypography => (
+        options.typographyOf ? options.typographyOf(Math.max(0, Math.min(lineCount - 1, c))) : typography
+    );
+
+    /**
+     * 第 index 行在槽位缩放 scale、朝向 orient 下落定的样子：单行缩到 SINGLE_MIN_FIT 还放不下才折，
+     * 折了还放不下再整体缩小（邻行本身已经小，很少需要折）。
+     */
+    const settle = (index: number, kind: WindowTypography, orient: 0 | 1, scale: number) => {
+        const flow = lineOf(index).flow[orient];
+        const budget = orient === 1 ? columnCap : maxWidthOf(kind);
+        const wrap = shouldWrap(flow, budget, scale) ? 1 : 0;
+        const variant: LineVariant = flow[wrap];
+        return { wrap, variant, scale: scale * fitScale(variant.along, budget, scale) };
+    };
+    /** 第 index 行垂直于行方向的厚度（高度单位，已缩放）；不存在的行（第一行之前）按一个字号。 */
+    const acrossOf = (index: number, kind: WindowTypography, orient: 0 | 1, scale: number) => {
+        if (index < 0 || index >= lineCount) return fontH * scale;
+        const settled = settle(index, kind, orient, scale);
+        return (settled.variant.across / height) * settled.scale;
+    };
+    /** 把当前行整块放进画框的偏移（高度单位）：整个窗口一起挪，行距不变。文字区的中心仍是锚点。 */
+    const windowShift = (current: number, kind: WindowTypography): Point => {
+        if (current < 0 || current >= lineCount) return { x: 0, y: 0 };
+        const orient = kind === 'vertical' ? 1 : 0;
+        const { variant, scale } = settle(current, kind, orient, 1);
+        const w = (variant.inkWidth / height) * scale;
+        const h = (variant.inkHeight / height) * scale;
+        return {
+            x: clampInto(region.cx, w, band.left, band.right) - region.cx,
+            y: clampInto(region.cy, h, band.top, band.bottom) - region.cy,
+        };
+    };
+
+    // 槽位是（行、当前行、排版）的纯函数，每帧会反复查（径迹还要回溯几十个时刻），缓存起来。
+    const slotCache = new Map<string, Slot>();
+    /** 当前行为 current、排版为 kind 时第 index 行的槽位（含把当前行放进画框的整体偏移与这一行的折行）。 */

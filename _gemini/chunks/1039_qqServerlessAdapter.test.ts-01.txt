@@ -1,0 +1,103 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+// test/unit/onlineMusic/qqServerlessAdapter.test.ts
+// 两个平台的部署 adapter 只负责一件事：把 `/api/qq/...` 还原成后端 `./serverless` 认识的路径。
+// 这里断言的是「还原结果」，不是后端行为 —— 后端契约由 qq-music-api 自己的测试守。
+
+const handleRequestMock = vi.hoisted(() => vi.fn());
+
+vi.mock('@yakult-green-tea/qq-music-api/serverless', () => ({
+    default: handleRequestMock,
+}));
+
+import { handleQq } from '../../../worker/qq';
+import vercelHandler, { config } from '../../../api-ts/qq';
+
+// 取出 adapter 实际转发给后端的那个 Request 的 URL。
+const forwardedUrl = (): URL => new URL(handleRequestMock.mock.calls[0][0].url);
+const forwardedEnv = () => handleRequestMock.mock.calls[0][1];
+const forwardedRelay = () => handleRequestMock.mock.calls[0][2]?.qqRelay;
+
+/** 一个假的 DO namespace：记下每次拿到的对象名和转发给 stub 的请求。 */
+const createNamespace = (respond: (operation: string) => Response = () => new Response('{}')) => {
+    const names: string[] = [];
+    const operations: string[] = [];
+    return {
+        names,
+        operations,
+        namespace: {
+            idFromName: (name: string) => {
+                names.push(name);
+                return { toString: () => name };
+            },
+            get: () => ({
+                fetch: async (request: Request) => {
+                    const operation = new URL(request.url).pathname;
+                    operations.push(operation);
+                    return respond(operation);
+                },
+            }),
+        },
+    };
+};
+
+describe('QQ serverless deployment adapters', () => {
+    beforeEach(() => {
+        handleRequestMock.mockReset();
+        handleRequestMock.mockResolvedValue(new Response('{}', { status: 200 }));
+    });
+
+    describe('Cloudflare worker entry', () => {
+        it('strips the /api/qq prefix and keeps the query untouched', async () => {
+            await handleQq(
+                new Request('https://folia.example/api/qq/login/qr/check?key=abc&timestamp=1'),
+                { QQ_SESSION_SECRET: 'secret' },
+            );
+
+            const url = forwardedUrl();
+            expect(url.pathname).toBe('/login/qr/check');
+            expect(url.searchParams.get('key')).toBe('abc');
+            expect(url.searchParams.get('timestamp')).toBe('1');
+        });
+
+        it('forwards path parameters that the backend reads off the pathname', async () => {
+            await handleQq(
+                new Request('https://folia.example/api/qq/getMusicPlay/003abc'),
+                { QQ_SESSION_SECRET: 'secret' },
+            );
+
+            expect(forwardedUrl().pathname).toBe('/getMusicPlay/003abc');
+        });
+
+        it('carries the session header through instead of rebuilding the request', async () => {
+            await handleQq(
+                new Request('https://folia.example/api/qq/login/status', {
+                    headers: { 'X-QQ-Session': 'qq1.a.k.i.c' },
+                }),
+                { QQ_SESSION_SECRET: 'secret' },
+            );
+
+            expect(handleRequestMock.mock.calls[0][0].headers.get('x-qq-session')).toBe('qq1.a.k.i.c');
+        });
+
+        it('passes only the two secrets the backend declares', async () => {
+            await handleQq(
+                new Request('https://folia.example/api/qq/login/channels'),
+                { QQ_SESSION_SECRET: 'current', QQ_SESSION_SECRET_PREVIOUS: 'previous' },
+            );
+
+            expect(forwardedEnv()).toEqual({
+                QQ_SESSION_SECRET: 'current',
+                QQ_SESSION_SECRET_PREVIOUS: 'previous',
+            });
+        });
+
+        it('reduces a bare prefix to the backend root rather than an empty path', async () => {
+            await handleQq(new Request('https://folia.example/api/qq'), {});
+
+            expect(forwardedUrl().pathname).toBe('/');
+        });
+    });
+
+    describe('Vercel edge entry', () => {
+        it('rebuilds the backend path from the rewrite parameter and drops it from the query', async () => {

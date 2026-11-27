@@ -1,0 +1,97 @@
+                rpcHandlers.set(name, handler);
+            },
+            requestExport: (spec) => {
+                if (!manifest.permissions.includes(EXPORT_PERMISSION)) {
+                    return Promise.reject(new Error(`permission-denied:${EXPORT_PERMISSION}`));
+                }
+                return exportService.runExport({
+                    modId: manifest.id,
+                    spec,
+                    hostState: runtimeSnapshot?.internal ?? null,
+                    onProgress: (progress) => {
+                        sendToRenderer(IPC.fExportProgress, { modId: manifest.id, ...progress });
+                    },
+                });
+            },
+        };
+
+        const modApi = createModApi(context);
+
+        // A client-only mod has no Node entry: loading it runs nothing here.
+        const load = () => {
+            if (!manifest.main) {
+                return;
+            }
+            const entryPath = path.join(entries.dirPath, manifest.main);
+            // Drop the whole mod subtree from the cache so a reload re-executes
+            // the mod against its current files instead of returning stale state.
+            purgeModuleCache(entries.dirPath);
+            const moduleFactory = require(entryPath);
+            if (typeof moduleFactory !== 'function') {
+                throw new Error(`mod main must export a function, got ${typeof moduleFactory}`);
+            }
+            // activate() may return a disposer (or an object carrying one),
+            // which joins anything registered through lifecycle.onDeactivate.
+            const activation = moduleFactory(modApi);
+            if (typeof activation === 'function') {
+                disposers.push(activation);
+            } else if (activation && typeof activation.dispose === 'function') {
+                disposers.push(() => activation.dispose());
+            }
+        };
+
+        /*
+         * Runs the mod's cleanup before it stops being active. Disposers run
+         * last-registered first, and one throwing never blocks the rest.
+         */
+        const unload = () => {
+            while (disposers.length > 0) {
+                const disposer = disposers.pop();
+                try {
+                    disposer();
+                } catch (error) {
+                    emitLog(manifest.id, 'error', 'deactivate handler failed', error);
+                }
+            }
+            rpcHandlers.clear();
+        };
+
+        return { load, unload, dataStore, getRpcHandler: (name) => rpcHandlers.get(name) ?? null };
+    };
+
+    /*
+     * Persisted trust record: `{ enabled, digest }`. Anything else in the store
+     * (nothing yet, or a bare boolean written by an earlier build) counts as an
+     * approval that is not bound to any content and is therefore not honoured.
+     */
+    const readTrust = (modId) => {
+        try {
+            const stored = store.get(enabledKey(modId));
+            if (stored && typeof stored === 'object') {
+                return {
+                    enabled: Boolean(stored.enabled),
+                    digest: typeof stored.digest === 'string' ? stored.digest : null,
+                };
+            }
+            return stored ? { enabled: true, digest: null } : null;
+        } catch {
+            return null;
+        }
+    };
+
+    const writeTrust = (modId, enabled, digest) => {
+        try {
+            store.set(enabledKey(modId), {
+                enabled: Boolean(enabled),
+                digest: enabled ? digest : null,
+                confirmedAt: enabled ? new Date().toISOString() : null,
+            });
+        } catch {
+            // Persistence is best-effort; in-memory state still applies.
+        }
+    };
+
+    /*
+     * Development exemption. In an unpackaged build (npm run dev:electron) a mod
+     * in the repository's own mods/ directory, the developer's source tree,
+     * keeps its approval when its files change: the first enable is still

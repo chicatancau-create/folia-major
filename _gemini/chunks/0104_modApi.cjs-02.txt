@@ -1,0 +1,101 @@
+            if (value === undefined) {
+                throw new Error('storage value must be JSON-serializable (use delete to remove a key)');
+            }
+            const data = await loadData();
+            data[key] = cloneJson(value);
+            await saveData(data);
+        }),
+        has: (key) => enqueue(async () => {
+            requireKey(key);
+            return Object.hasOwn(await loadData(), key);
+        }),
+        delete: (key) => enqueue(async () => {
+            requireKey(key);
+            const data = await loadData();
+            if (!Object.hasOwn(data, key)) return;
+            delete data[key];
+            await saveData(data);
+        }),
+        keys: () => enqueue(async () => Object.keys(await loadData())),
+    };
+};
+
+/*
+ * context: {
+ *   modId, manifest, dataStore,
+ *   hostInfo: { folium: { major, minor }, folia },
+ *   emitLog(level, message, details),
+ *   getPlaybackSnapshot(),      // Folium DTO, or null before the renderer pushed one
+ *   registerDisposer(fn),       // run when the mod is disabled, reloaded, or the app quits
+ *   registerRpc(name, fn),      // callable from this mod's client entry
+ *   requestExport(spec),        // permission render.export enforced by the loader
+ * }
+ */
+const createModApi = (context) => {
+    const declaredPermissions = Array.isArray(context.manifest?.permissions) ? context.manifest.permissions : [];
+
+    /*
+     * Fail-closed permission gate. Throws the same `permission-denied:<id>`
+     * shape everywhere, so a mod sees one consistent error.
+     */
+    const requirePermission = (permission) => {
+        if (!declaredPermissions.includes(permission)) {
+            throw permissionDenied(permission);
+        }
+    };
+
+    const log = {
+        info: (message, details) => context.emitLog('info', message, details),
+        warn: (message, details) => context.emitLog('warn', message, details),
+        error: (message, details) => context.emitLog('error', message, details),
+    };
+
+    // Rejects instead of throwing so every storage call has one failure channel.
+    const guardedStorage = (method) => (...args) => {
+        try {
+            requirePermission(STORAGE_PERMISSION);
+        } catch (error) {
+            return Promise.reject(error);
+        }
+        return context.dataStore[method](...args);
+    };
+
+    return {
+        // Frozen manifest so mods cannot rewrite their own contract at runtime.
+        manifest: Object.freeze(cloneJson(context.manifest)),
+        host: Object.freeze(cloneJson(context.hostInfo)),
+        log,
+        storage: {
+            data: {
+                get: guardedStorage('get'),
+                set: guardedStorage('set'),
+                has: guardedStorage('has'),
+                delete: guardedStorage('delete'),
+                keys: guardedStorage('keys'),
+            },
+        },
+        /*
+         * Cleanup hook. Anything a mod starts in activate() — timers, watchers,
+         * listeners, child processes — should be released here; the loader runs
+         * these before the mod stops being active. Returning a function from
+         * activate() registers it the same way.
+         */
+        lifecycle: {
+            onDeactivate: (disposer) => context.registerDisposer(disposer),
+        },
+        runtime: {
+            getPlaybackSnapshot: () => {
+                requirePermission(PLAYBACK_PERMISSION);
+                return context.getPlaybackSnapshot();
+            },
+        },
+        /*
+         * The Node half of the client ↔ main channel. The mod's client entry
+         * calls `folium.rpc.call(name, ...args)`; arguments and results cross
+         * IPC, so both must be JSON-serializable.
+         */
+        rpc: {
+            handle: (name, handler) => {
+                if (typeof name !== 'string' || !RPC_NAME_PATTERN.test(name)) {
+                    throw new Error('rpc.handle requires a name matching /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/');
+                }

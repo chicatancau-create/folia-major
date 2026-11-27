@@ -1,0 +1,51 @@
+    // interpreter these wheels are FOR cannot run on the machine fetching them - so pip is never
+    // asked to resolve or build anything, only to pick the right prebuilt file for a platform tag.
+    console.log('  fetching wheels');
+    const wheelDir = join(CACHE, `wheels-${platform}`);
+    await rm(wheelDir, { recursive: true, force: true });
+    await mkdir(wheelDir, { recursive: true });
+    run(HOST_PYTHON, [
+        '-m', 'pip', 'download', '--quiet', '--no-deps', '--only-binary=:all:',
+        '--platform', target.wheelTag, '--python-version', PY_TAG,
+        '-d', `wheels-${platform}`, ...WHEELS,
+    ], CACHE);
+    const site = target.sitePackages.join('/');
+    for (const wheel of await readdir(wheelDir)) {
+        for (const [name, body] of Object.entries(unzipSync(await readFile(join(wheelDir, wheel))))) {
+            if (name.endsWith('/') || dropped(name)) continue;
+            entries[`${site}/${name}`] = body;
+        }
+    }
+    await rm(wheelDir, { recursive: true, force: true });
+
+    // The one check that matters: a bundle without an interpreter installs cleanly and then fails
+    // at the first separation, which is the shape of failure this whole subsystem is built to avoid.
+    if (!entries[exe]) throw new Error(`${platform}: ${exe} missing after build`);
+    const raw = Object.values(entries).reduce((sum, body) => sum + body.length, 0);
+
+    // A fixed mtime, so the same inputs produce the same bytes. Without one fflate stamps the
+    // current time into every entry and two builds of identical content hash differently - which
+    // would make the manifest's sha256 something only this machine at this minute could produce.
+    // With it, anyone can re-run this file and check the published archive against their own.
+    await mkdir(OUT, { recursive: true });
+    const archive = join(OUT, `folia-runtime-${platform}.zip`);
+    const packed = await new Promise((resolve, reject) => {
+        zip(entries, { level: 9, mtime: EPOCH }, (error, data) => (error ? reject(error) : resolve(data)));
+    });
+    await writeFile(archive, packed);
+
+    console.log(`  ${Object.keys(entries).length} files, ${mb(raw)} unpacked -> ${mb(packed.length)} zipped`);
+    return { platform, file: `folia-runtime-${platform}.zip`, bytes: packed.length, sha256: sha256(packed) };
+};
+
+const wanted = process.argv.slice(2);
+const platforms = wanted.length ? wanted : Object.keys(TARGETS);
+await mkdir(CACHE, { recursive: true });
+
+const built = [];
+for (const platform of platforms) built.push(await buildOne(platform));
+
+console.log('\n=== paste into shared/modelManifest.json under runtime.platforms ===');
+console.log(JSON.stringify(Object.fromEntries(built.map(
+    ({ platform, file, bytes, sha256: digest }) => [platform, { file, bytes, sha256: digest }],
+)), null, 2));

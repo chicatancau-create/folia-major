@@ -1,0 +1,80 @@
+        const rate = onsets / 35;
+
+        expect(rate).toBeGreaterThan(2);
+        expect(rate).toBeLessThan(6);
+    });
+
+    it('does not read an inflated transient from its own cold start', () => {
+        const frames = kickTrain(3, 1 / 60, steadyKick);
+        // Priming onto the signal (instead of starting the reference at 0) is what removes the opening
+        // full-scale spike that the rest of the song then appeared to decay away from.
+        const firstFrame = frames[0].signal.transient;
+        expect(firstFrame).toBeLessThan(0.1);
+    });
+
+    it('falls back to rest when the drums stop, rather than latching', () => {
+        const frames = kickTrain(30, 1 / 60, (t) => (t < 20 ? steadyKick(t) : 0.04));
+        const playing = peakTransientBetween(frames, 15, 20);
+        const stopped = peakTransientBetween(frames, 26, 30);
+
+        expect(playing).toBeGreaterThan(0.6);
+        expect(stopped).toBeLessThan(0.15);
+    });
+
+    it('reads a quiet track and a loud one at comparable strength', () => {
+        const loud = kickTrain(30, 1 / 60, steadyKick);
+        const quiet = kickTrain(30, 1 / 60, (t) => steadyKick(t) * 0.25);
+        const loudPeak = peakTransientBetween(loud, 20, 26);
+        const quietPeak = peakTransientBetween(quiet, 20, 26);
+
+        // Normalising against the band's own live range is what keeps a quiet master responding at all.
+        expect(quietPeak).toBeGreaterThan(loudPeak * 0.6);
+    });
+
+    it('holds a sustained band up instead of adapting it away', () => {
+        const frames = kickTrain(40, 1 / 60, () => 0.8);
+        const early = frames.find((f) => f.t >= 3)!.signal.sustained;
+        const late = frames.find((f) => f.t >= 35)!.signal.sustained;
+
+        expect(early).toBeGreaterThan(0.9);
+        expect(late).toBeGreaterThan(0.9);
+    });
+
+    it('turns a beat into a bounded elastic pulse that overshoots then settles', () => {
+        const state = createDioramaParticleElasticState();
+        const attack = Array.from({ length: 90 }, () => (
+            stepDioramaParticleElasticResponse(state, DIORAMA_PARTICLE_AUDIO_SCALE_MAX, 1 / 60)
+        ));
+        const release = Array.from({ length: 150 }, () => (
+            stepDioramaParticleElasticResponse(state, 1, 1 / 60)
+        ));
+
+        expect(Math.max(...attack)).toBeGreaterThan(1.4);
+        expect(Math.max(...attack)).toBeLessThanOrEqual(DIORAMA_PARTICLE_AUDIO_SCALE_MAX);
+        expect(release.at(-1)).toBeCloseTo(1, 2);
+    });
+});
+
+describe('Diorama theme-adaptive contrast', () => {
+    it('adapts similar theme colours toward readable contrast on dark and light scenes', () => {
+        const darkBackground = new THREE.Color('#351d16');
+        const lightBackground = new THREE.Color('#eadfd6');
+        const darkColors = resolveDioramaParticleContrastColors({
+            primary: new THREE.Color('#42241b'),
+            accent: new THREE.Color('#5a2d20'),
+            secondary: new THREE.Color('#3e2019'),
+        }, darkBackground);
+        const lightColors = resolveDioramaParticleContrastColors({
+            primary: new THREE.Color('#dfd2c7'),
+            accent: new THREE.Color('#e3d6cd'),
+            secondary: new THREE.Color('#d8ccc3'),
+        }, lightBackground);
+
+        expect(getDioramaParticleContrastRatio(darkColors.primary, darkBackground)).toBeGreaterThanOrEqual(4.5);
+        expect(getDioramaParticleContrastRatio(darkColors.accent, darkBackground)).toBeGreaterThanOrEqual(4.0);
+        expect(getDioramaParticleContrastRatio(lightColors.primary, lightBackground)).toBeGreaterThanOrEqual(4.5);
+        expect(getDioramaParticleContrastRatio(lightColors.secondary, lightBackground)).toBeGreaterThanOrEqual(4.5);
+    });
+
+    // The four theme families the point cloud has to stay legible on. Each is checked on the DISPLAYED
+    // pixel, not the uniform: the shader dims a calm point to 0.874 and composites it at 0.72 alpha, so a

@@ -1,0 +1,83 @@
+    /** Weight of the second subtitle row; the rail resolves it from the theme so a user weight overrides the 400 design value. */
+    secondaryTranslationFontWeight?: number;
+    maxWidthPx: number;
+    /** Legacy switch, only consulted when `subtitleContentMode` is not given. */
+    showSubtitleTranslation?: boolean;
+    subtitleContentMode?: SubtitleContentMode;
+}
+
+/** The inputs that decide a line's measured box; shared by the measurement and the layout cache key. */
+export interface MonetLineLayoutInputs {
+    fontPx: number;
+    translationFontPx: number;
+    fontStack: string;
+    translationFontStack: string;
+    fontWeight: number;
+    translationFontWeight: number;
+    secondaryTranslationFontWeight: number;
+    maxWidthPx: number;
+    subtitleContentMode: SubtitleContentMode;
+}
+
+const ROOT_FONT_PX = 16;
+const VIEWPORT_WIDTH_FALLBACK_PX = 1280;
+// The active lyric is never truncated: its box is content-driven at render time.
+// This cap only bounds the vertical track height the rail reserves for positioning,
+// so a mis-parsed multi-hundred-character line cannot blow up the whole rail geometry.
+// Reserving too few rows makes the active block overlap its neighbours, and large font scales
+// on a narrow column reach high row counts legitimately, so keep the guard well clear of them.
+const MONET_ACTIVE_TEXT_LINE_LIMIT = 14;
+const MONET_INACTIVE_TEXT_LINE_LIMIT = 2;
+const MONET_TRANSLATION_LINE_LIMIT = 2;
+const MONET_MIN_MEASURE_WIDTH_PX = 180;
+const MONET_GRAPHEME_OFFSETS_CACHE_LIMIT = 420;
+const MONET_VERTICAL_METRICS_CACHE_LIMIT = 420;
+const MONET_GLYPH_VERTICAL_SAFETY_PX = 2;
+// Below 2xl nothing scales, so every existing viewport keeps its current layout exactly.
+const MONET_LARGE_SCREEN_MIN_PX = 1536;
+const MONET_LARGE_SCREEN_FULL_PX = 2200;
+const MONET_LARGE_SCREEN_MAX_SCALE = 1.16;
+export const MONET_RAIL_BASE_MAX_WIDTH_PX = 780;
+export const MONET_RAIL_BASE_MAX_HEIGHT_PX = 520;
+export const MONET_ROW_BASE_MAX_WIDTH_PX = 1520;
+export const MONET_PORTRAIT_BASE_MAX_PX = 430;
+export const MONET_PORTRAIT_INNER_BASE_MAX_PX = 380;
+
+const monetGraphemeOffsetsCache = new Map<string, number[]>();
+const monetVerticalMetricsCache = new Map<string, number>();
+let monetVerticalMeasureContext: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D | null = null;
+
+const graphemeSegmenter = typeof Intl !== 'undefined'
+    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    : null;
+
+export {
+    buildWordColorRanges as buildMonetWordColorRanges,
+    buildWordColorRangesFromMatchers as buildMonetWordColorRangesFromMatchers,
+    prepareWordColorMatchers as prepareMonetWordColorMatchers,
+    resolveTokenColorMap as resolveMonetTokenColorMap,
+    type WordColorMatcher as MonetWordColorMatcher,
+    type WordColorRange as MonetWordColorRange,
+} from '../wordColoring';
+
+/**
+ * Every Monet clamp tops out between a ~1200px and ~1600px viewport, so anything wider leaves the
+ * whole composition stranded as a small island in the middle of the screen. Past 2xl the layout
+ * scales up as one piece instead of sitting at its cap.
+ *
+ * Font sizes and the lyric column share this factor, so the column-width to font-size ratio — and
+ * therefore how much text fits on a line — stays constant. Scaling up must not change wrapping.
+ */
+export const resolveMonetLargeScreenScale = (containerWidthPx?: number): number => {
+    // Prefer the renderer's own width: an embedded preview on a large display must not scale itself
+    // up as if it owned the screen. Falls back to the viewport before the first measurement lands.
+    const referenceWidth = containerWidthPx && containerWidthPx > 0
+        ? containerWidthPx
+        : typeof window !== 'undefined' ? window.innerWidth : VIEWPORT_WIDTH_FALLBACK_PX;
+    if (referenceWidth <= MONET_LARGE_SCREEN_MIN_PX) {
+        return 1;
+    }
+
+    const progress = Math.min(
+        1,
+        (referenceWidth - MONET_LARGE_SCREEN_MIN_PX) / (MONET_LARGE_SCREEN_FULL_PX - MONET_LARGE_SCREEN_MIN_PX),

@@ -1,0 +1,86 @@
+import type { StemName } from './stems';
+
+// src/services/automix/stemGesture.ts
+// The round-eleven handover, as arithmetic. No audio nodes, no clock - given the two windows'
+// envelopes and a bar length it says when each stem changes hands and how the outgoing voice
+// leaves.
+//
+// This is a PORT, not a design. Every number here was settled by blind listening tests over eleven
+// rounds and several of them are counter-intuitive enough that they were nearly shipped the other
+// way round; the reasoning is recorded beside each one so a later reader does not "fix" a result.
+// If any of it is ever revisited it needs a listening test with a do-nothing control, not an
+// argument - see the round ten and eleven verdicts.
+
+/** Cell length the envelopes are measured at. 50ms, which is what the harness used. */
+export const CELL_SEC = 0.05;
+
+/**
+ * How far below the window's own median level the outgoing voice has to get for its exit to be a
+ * cut rather than a fade.
+ *
+ * -30 dB, and the value has a history. Round ten used -20, classified a -21 dB moment as a rest,
+ * and the listener heard the cut anyway. Relative to the MIX's median in that window rather than to
+ * full scale, because "quiet" only means anything against what else is playing.
+ */
+export const REST_DB = -30;
+
+/** How long the cut takes. Half a second reads as an edit; shorter reads as a dropout. */
+const CUT_SEC = 0.5;
+/** The exit never starts at zero - the first moment of a window is where a splice lands. */
+const EXIT_FLOOR_SEC = 0.05;
+/**
+ * Shortest a recede may be squeezed to before it stops being one.
+ *
+ * A second. Under it the outgoing voice does not recede, it disappears - which is a cut, placed at
+ * a moment the rest search has already ruled out as too loud to cut in.
+ */
+const MIN_RECEDE_SEC = 1;
+/**
+ * Quiet enough that a cut takes nothing with it, so it may be as fast as the harness's.
+ *
+ * Fifteen dB below the threshold that admits a cut at all. Under this the vocal stem is at the
+ * noise floor of the separation rather than at a quiet syllable, which is the case the half-second
+ * cut was scored on - both rests measured in a real session sat at -56 and -58 dB.
+ */
+const DEEP_REST_DB = -45;
+/** Longest a cut may stretch to when the rest it lands in is only just quiet enough. */
+const SOFT_EXIT_SEC = 1.2;
+
+/**
+ * Shortest a note has to be held before it counts as held rather than merely sung.
+ *
+ * 1.2 seconds. Under it this is a long syllable, and a long syllable is part of a phrase - the
+ * phrase is what the rest search is already good at finding the end of. Over it the voice has
+ * stopped delivering words and is doing the one thing a fade cannot hide behind.
+ */
+const SUSTAIN_MIN_SEC = 1.2;
+/**
+ * How far a held note may wander from its own peak and still be the same note.
+ *
+ * Seven dB. Vibrato and a natural swell live well inside this; a syllable boundary does not, which
+ * is what keeps an ordinary sung phrase from reading as a sustain. The note ENDS where it leaves
+ * the band, and that moment is the singer letting go - the one place an exit costs nothing.
+ */
+const SUSTAIN_FLAT_DB = 7;
+
+
+/**
+ * How long a run of cells has to stay up before it counts as singing.
+ *
+ * A quarter second. Separation leaks - a snare tail or a cymbal lands in the vocal stem as a
+ * transient a cell or two long - and one loud cell is exactly what that looks like. A sung syllable
+ * is longer than this; a leaked hit is not.
+ */
+const SUSTAIN_CELLS = 5;
+
+/**
+ * How much past the last sounding cell the voice is called finished.
+ *
+ * A held note falls under the threshold while it is still decaying, so the cell that fails the test
+ * is not the end of the note. Three tenths, and the DIRECTION is the whole point: every error this
+ * function can make has to land late. A vocal end reported late puts a handover in the instrumental
+ * outro, which is dull; one reported early puts it on top of a singer, which is the defect.
+ */
+const VOCAL_TAIL_SEC = 0.3;
+
+/**

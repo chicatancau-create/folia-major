@@ -1,0 +1,88 @@
+        expect(flush).toHaveBeenCalledTimes(1);
+        expect(useLibrarySuiteStore.getState().suite).toBe('tui');
+        expect(storage.get('library_suite')).toBe('tui');
+
+        switchLibrarySuite('home', 'grid');
+        expect(useLibrarySuiteStore.getState().suite).toBe('grid');
+        expect(storage.get('library_suite')).toBe('grid');
+        unregister();
+    });
+
+    it('ignores ids this build does not have', () => {
+        switchLibrarySuite('home', 'retired');
+        switchLibrarySuite('home', 'nope');
+        expect(useLibrarySuiteStore.getState().suite).toBe('grid');
+        expect(storage.has('library_suite')).toBe(false);
+    });
+});
+
+describe('current session key', () => {
+    it('is the home key on the home screen and the top layer of the stack otherwise', () => {
+        expect(resolveCurrentLibrarySessionKey()).toBe(LIBRARY_HOME_SESSION_KEY);
+        useCollectionNavigationStore.getState().openRoot(album('a'), 'home');
+        expect(resolveCurrentLibrarySessionKey()).toBe('online:netease:album:a');
+        useCollectionNavigationStore.getState().push(album('b'));
+        expect(resolveCurrentLibrarySessionKey()).toBe('online:netease:album:b');
+    });
+
+    it('is what the settings choice flushes', () => {
+        useCollectionNavigationStore.getState().openRoot(album('a'), 'home');
+        const flush = vi.fn();
+        const unregister = registerLibrarySessionFlush('online:netease:album:a', flush);
+
+        chooseLibrarySuite('tui');
+
+        expect(flush).toHaveBeenCalledTimes(1);
+        expect(useLibrarySuiteStore.getState().suite).toBe('tui');
+        unregister();
+    });
+});
+
+describe('whether there is a choice', () => {
+    it('offers one with grid, bravais and the dev TUI available', () => {
+        expect(hasLibrarySuiteChoice()).toBe(true);
+    });
+
+    it('hides the settings commands with the same predicate the settings section uses', () => {
+        const context = (canChoose: boolean) => ({
+            settings: { canChooseLibrarySuite: () => canChoose },
+        } as unknown as CommandPaletteContext);
+        for (const id of ['settings-library-suite', 'library-suite-picker']) {
+            const command = COMMAND_PALETTE_COMMANDS.find(candidate => candidate.id === id);
+            expect(command?.isAvailable?.(context(true))).toBe(true);
+            expect(command?.isAvailable?.(context(false))).toBe(false);
+        }
+    });
+
+    describe('with only grid available', () => {
+        afterEach(() => {
+            vi.unstubAllEnvs();
+            vi.resetModules();
+        });
+
+        it('offers none', async () => {
+            vi.resetModules();
+            vi.stubEnv('VITE_LIBRARY_TUI', 'false');
+            // B6 起 bravais 总在 registry 里：用替身把它标成不可用，复现「只有 grid」的构建。
+            vi.doMock('@/library/suites/bravais/entry', async importOriginal => {
+                const actual = await importOriginal<typeof import('@/library/suites/bravais/entry')>();
+                return { ...actual, default: { ...actual.default, available: false } };
+            });
+            const registry = await import('@/library/registry');
+            expect(registry.listLibrarySuites().map(suite => suite.id)).toEqual(['grid']);
+            expect(registry.hasLibrarySuiteChoice()).toBe(false);
+            // 初始选择不可用时回退网格（B0 合入时 bravais 不在 registry 里）。
+            expect(registry.resolveActiveLibrarySuiteId('bravais')).toBe('grid');
+            vi.doUnmock('@/library/suites/bravais/entry');
+        });
+    });
+});
+
+// 2026-10-10：首启引导第一页只问网格（经典）与 bravais（无限）；TUI 在测试构建里可用也不出现。
+describe('first-run onboarding suite page', () => {
+    it('lists grid and bravais, in that order, and leaves the dev TUI out', () => {
+        expect(listLibrarySuiteOptions().map(option => option.id)).toContain('tui');
+        expect(listOnboardingLibrarySuiteIds()).toEqual(['grid', 'bravais']);
+        expect(hasOnboardingLibrarySuiteChoice()).toBe(true);
+    });
+

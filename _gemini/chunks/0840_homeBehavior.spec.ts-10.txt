@@ -1,0 +1,74 @@
+            totalItemCount: 2,
+        });
+
+        await setQuery(page, '');
+        await expect.poll(async () => (await batchScope(page))?.totalItemCount).toBe(HOME_LOCAL_FOLDER_IDS.length);
+        expect((await batchScope(page))?.itemIds).toEqual([homeFolderId('Music/Alpha'), homeFolderId('Music/Alpha/Live')]);
+
+        await batchSelectAll(page, false);
+        await expect.poll(async () => (await batchScope(page))?.itemIds).toEqual([]);
+    });
+
+    test('create playlist writes a local playlist with the scope\'s songs in order', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        await showList(page, 'local');
+        await showBatch(page);
+        await batchSelect(page, [homeFolderId('Music/Beta'), homeFolderId('Extra')]);
+        await expect.poll(async () => (await batchScope(page))?.itemIds).toHaveLength(2);
+        await clearLog(page);
+
+        expect(await runBatch(page, 'create-playlist', 'Batch Mix')).toBe(true);
+        expect(await calls(page, 'refreshLocalSongs')).toHaveLength(1);
+        await expect.poll(async () => (await localPlaylists(page)).find(playlist => playlist.name === 'Batch Mix')?.songIds)
+            .toEqual(homeLocalSongIds([...homeLocalSongsIn('Extra'), ...homeLocalSongsIn('Music/Beta')]));
+
+        await hideMap(page);
+        await showList(page, 'local', 'playlists');
+        await expect.poll(async () => (await items(page)).map(item => item.name)).toContain('Batch Mix');
+    });
+
+    test('albums and artists offer play, enqueue and create playlist only; playlists have no batch', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        for (const section of ['albums', 'artists'] as const) {
+            await showList(page, 'local', section);
+            await showBatch(page);
+            expect(await batchScope(page)).toMatchObject({ selectionType: section, actions: ['play', 'enqueue', 'create-playlist'] });
+            expect(await page.evaluate(() => window.__homeProbe!.directoryNodes())).toEqual([]);
+            await hideMap(page);
+        }
+        await showList(page, 'local', 'playlists');
+        expect(await page.evaluate(() => window.__homeProbe!.batchAvailable())).toBe(false);
+        await showList(page, 'local', 'albums');
+        await showBatch(page);
+        const [first, second] = await mapIds(page);
+        await batchSelect(page, [second, first]);
+        await expect.poll(async () => (await batchScope(page))?.itemIds).toEqual([first, second]);
+    });
+
+    test('removing a folder whose subfolders are not selected deletes only its own songs', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        await showList(page, 'local');
+        await showBatch(page);
+        await batchSelect(page, [homeFolderId('Music/Alpha')]);
+        await expect.poll(async () => (await batchScope(page))?.itemIds).toEqual([homeFolderId('Music/Alpha')]);
+        await clearLog(page);
+
+        expect(await runBatch(page, 'remove')).toBe(true);
+        expect(await serviceCalls(page)).toEqual([
+            { name: 'deleteSongsByIds', args: [homeLocalSongIds(homeLocalSongsIn('Music/Alpha'))] },
+        ]);
+        await expect.poll(() => localSongIds(page)).toEqual(homeLocalSongIds([4, 5, 6, 7, 8]));
+    });
+
+    test('removing a folder together with all its subfolders removes the top folder', async ({ mount, page }) => {
+        await mountHome(mount, page, suite);
+        await showList(page, 'local');
+        await showBatch(page);
+        await batchSelect(page, [homeFolderId('Music/Alpha'), homeFolderId('Music/Alpha/Live')]);
+        await expect.poll(async () => (await batchScope(page))?.itemIds).toHaveLength(2);
+        await clearLog(page);
+
+        expect(await runBatch(page, 'remove')).toBe(true);
+        expect(await serviceCalls(page)).toEqual([
+            { name: 'deleteFolderSongs', args: ['Music/Alpha'] },
+            { name: 'deleteSongsByIds', args: [homeLocalSongIds([1, 2, 3, 4, 5])] },

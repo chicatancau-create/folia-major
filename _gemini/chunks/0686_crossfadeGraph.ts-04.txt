@@ -1,0 +1,77 @@
+                // the param at its last value forever, and "forever" here is the next track.
+                filter.gain.setValueAtTime(shapes[band][shapes[band].length - 1], resetAt);
+                filter.gain.linearRampToValueAtTime(0, resetAt + TONE_RESET_SEC);
+            }),
+        );
+        return true;
+    } catch (error) {
+        // Band shaping is an improvement on a crossfade, not a precondition for one. Both stacks go
+        // back to flat and the gain curve carries the transition on its own.
+        console.warn('[Automix] band shaping rejected by the audio engine, blending flat', error);
+        resetTone(context, outgoing, 0.05);
+        resetTone(context, incoming, 0.05);
+        return false;
+    }
+};
+
+/**
+ * Throws the outgoing track into a short delay just before it is taken away.
+ *
+ * The one thing that makes a cut sound like a decision rather than a fault. A track that simply stops
+ * has an edge on it; a track thrown into a delay carries on scattering after it is gone, and the
+ * incoming one arrives into that instead of into a hole. The single most recognisable move a human DJ
+ * makes, and it needs no analysis of either track - only a beat length, so the repeats land on the grid
+ * rather than across it.
+ *
+ * The send is opened, not the delay: the line is always connected and always silent, so nothing is
+ * created or routed at the moment it is needed.
+ */
+export const scheduleEchoThrow = (
+    context: AudioContext,
+    node: AutomixThrow,
+    /** When the track is taken away. The throw opens just before it. */
+    at: number,
+    /** Beat period of the outgoing track, for the repeat length. Null falls back to an eighth at 120. */
+    periodSec: number | null,
+): void => {
+    const repeat = periodSec && periodSec > 0
+        ? Math.min(1, Math.max(0.08, periodSec / 2))
+        : DEFAULT_THROW_DELAY_SEC;
+    const opensAt = Math.max(context.currentTime, at - THROW_OPEN_SEC);
+
+    try {
+        node.delay.delayTime.cancelScheduledValues(opensAt);
+        node.delay.delayTime.setValueAtTime(repeat, opensAt);
+        node.send.gain.cancelScheduledValues(opensAt);
+        node.send.gain.setValueAtTime(0, opensAt);
+        node.send.gain.linearRampToValueAtTime(THROW_SEND, Math.max(opensAt + 0.001, at));
+        // Shut again the moment the track goes: what is already in the line keeps repeating, which
+        // is the effect. Leaving the send open would feed it the silence of a paused deck instead.
+        node.send.gain.setValueAtTime(THROW_SEND, Math.max(opensAt + 0.001, at));
+        node.send.gain.linearRampToValueAtTime(0, Math.max(opensAt + 0.001, at) + 0.03);
+    } catch (error) {
+        console.warn('[Automix] the echo throw was refused, cutting dry instead', error);
+        node.send.gain.value = 0;
+    }
+};
+
+/**
+ * How long the deck takes to change over between its media element and its stems.
+ *
+ * Eight milliseconds, from a measurement not a feel. Chromium aligns an AudioBufferSourceNode to a
+ * MediaElementAudioSourceNode EXACTLY when the file is uncompressed: a phase-inverted buffer scheduled
+ * from `element.currentTime` nulled the element to the meter floor, -222 dB, with no drift over nine
+ * seconds. On a lossy file the same test came back at +3.8 dB - no cancellation at all - because
+ * `currentTime` on a compressed stream is quantised to the codec's frames and lands the buffer up to a
+ * frame out.
+ *
+ * So the changeover cannot assume alignment. Eight milliseconds is short enough that a misaligned splice
+ * is a few milliseconds of comb filtering rather than an audible phase artefact, and long enough that a
+ * perfectly aligned one - a FLAC or WAV library - has no step in it. A hard cut would be exact in the
+ * first case and a click in the second.
+ */
+const SPLICE_SEC = 0.008;
+
+/**
+ * Where the soft limiter stops being a straight line, and how far past full scale it can see.
+ *

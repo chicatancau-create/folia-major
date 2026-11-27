@@ -1,0 +1,94 @@
+        vi.advanceTimersByTime(150);
+
+        expect(finalTarget(harness.chains.A.trimNode)).toBeCloseTo(0.501, 3);
+        // The arriving track is never lifted: that risks clipping and has to be undone afterwards.
+        expect(harness.chains.B.trimNode.events).toHaveLength(0);
+    });
+
+    it('leaves the levels alone when the track arriving is the louder one', () => {
+        const harness = createHarness({ A: { loudnessDb: -24 }, B: { loudnessDb: -14 } });
+        harness.arm();
+        harness.session.handleActiveDeckPlaying('local:next-song');
+
+        vi.advanceTimersByTime(300);
+
+        expect(harness.chains.A.trimNode.events).toHaveLength(0);
+    });
+
+    it('gives the trim back so the deck is not still attenuated next time it is used', () => {
+        const harness = createHarness({ A: { loudnessDb: -10 }, B: { loudnessDb: -20 } });
+        harness.arm();
+        harness.session.handleActiveDeckPlaying('local:next-song');
+
+        vi.advanceTimersByTime(5_200);
+
+        expect(finalTarget(harness.chains.A.trimNode)).toBe(1);
+    });
+
+    it('lands the handover on a beat of the outgoing track', () => {
+        const harness = createHarness({ A: { loudnessDb: -20, bpm: 120, nextBeatIn: 0.1 } });
+        harness.arm({ to: withIntro() });
+
+        harness.session.handleActiveDeckPlaying('local:next-song');
+
+        // Beats every half second from 0.1s in. At -20dBFS the handover sits at 42.5% of the
+        // blend, so the length moves until that lands on the beat at 1.6s.
+        expect(lastCurve(harness.chains.A.fadeNode)?.duration).toBeCloseTo(1.6 / 0.425, 5);
+    });
+
+    it('drops the blend when the queue moved to a song it never measured', () => {
+        const harness = createHarness();
+        harness.arm();
+
+        harness.session.handleActiveDeckPlaying('local:some-other-song');
+
+        expect(lastCurve(harness.chains.B.fadeNode)).toBeNull();
+        expect(finalTarget(harness.chains.A.fadeNode)).toBe(0);
+        expect(finalTarget(harness.chains.B.fadeNode)).toBe(1);
+    });
+
+    it('drops the blend when the outgoing track ran out while the next one loaded', () => {
+        const harness = createHarness();
+        harness.arm();
+        // Only 0.4s left by the time the incoming deck finally started.
+        harness.elements.A.currentTime = 99.6;
+
+        harness.session.handleActiveDeckPlaying('local:next-song');
+
+        expect(lastCurve(harness.chains.B.fadeNode)).toBeNull();
+        expect(finalTarget(harness.chains.B.fadeNode)).toBe(1);
+    });
+
+    it('clamps the blend to the time the outgoing track actually has left', () => {
+        const harness = createHarness();
+        harness.arm();
+        harness.elements.A.currentTime = 97.5;
+
+        harness.session.handleActiveDeckPlaying('local:next-song');
+
+        expect(lastCurve(harness.chains.A.fadeNode)?.duration).toBe(2.5);
+    });
+
+    it('releases both decks once the overlap has elapsed', () => {
+        const harness = createHarness();
+        harness.arm();
+        harness.session.handleActiveDeckPlaying('local:next-song');
+
+        vi.advanceTimersByTime(5_200);
+
+        expect(harness.session.getPhase()).toBe('idle');
+        expect(harness.elements.A.pause).toHaveBeenCalled();
+        expect(harness.tailSrcChanges.at(-1)).toBeNull();
+        expect(finalTarget(harness.chains.A.fadeNode)).toBe(1);
+        expect(finalTarget(harness.chains.B.fadeNode)).toBe(1);
+    });
+
+    // The one thing a blend tells the screen. Checked here rather than against the animation,
+    // because everything the animation decides - whether to draw at all, how long for, where the
+    // mark goes - is arithmetic done in this file, and the component only believes it.
+    it('announces the blend it actually scheduled, and its end', () => {
+        const announced: (TransitionCue | null)[] = [];
+        const unsubscribe = subscribeToTransitionCue(cue => announced.push(cue));
+
+        try {
+            const harness = createHarness();

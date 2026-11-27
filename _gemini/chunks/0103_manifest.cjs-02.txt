@@ -1,0 +1,112 @@
+ * Host version ranges (`"folia"`): space-separated comparators that must all
+ * hold, e.g. ">=0.7.0 <0.8.0". Supported operators: >=, >, <=, <, =, ^ and a
+ * bare version (exact). "*" matches everything. Anything else is invalid.
+ */
+const HOST_COMPARATOR_PATTERN = /^(>=|>|<=|<|=|\^)?([0-9]+\.[0-9]+\.[0-9]+)$/;
+
+const parseHostRange = (range) => {
+    if (typeof range !== 'string' || range.trim().length === 0) {
+        return null;
+    }
+    const trimmed = range.trim();
+    if (trimmed === '*') {
+        return [];
+    }
+    const comparators = [];
+    for (const token of trimmed.split(/\s+/)) {
+        const match = HOST_COMPARATOR_PATTERN.exec(token);
+        if (!match) {
+            return null;
+        }
+        comparators.push({ operator: match[1] ?? '=', version: parseVersion(match[2]) });
+    }
+    return comparators;
+};
+
+const satisfiesHostRange = (version, range) => {
+    const comparators = parseHostRange(range);
+    const parsed = parseVersion(version);
+    if (!comparators || !parsed) {
+        return false;
+    }
+    return comparators.every(({ operator, version: bound }) => {
+        const order = compareVersions(parsed, bound);
+        switch (operator) {
+            case '>=': return order >= 0;
+            case '>': return order > 0;
+            case '<=': return order <= 0;
+            case '<': return order < 0;
+            case '^': return order >= 0 && parsed.major === bound.major;
+            default: return order === 0;
+        }
+    });
+};
+
+// A relative path inside the mod directory: no traversal, no backslashes, no absolute paths.
+const isSafeRelativePath = (value) => (
+    isNonEmptyString(value)
+    && !value.includes('..')
+    && !value.includes('\\')
+    && !value.startsWith('/')
+    && !/^[a-zA-Z]:/.test(value)
+);
+
+/*
+ * `embedOrigins` entries must be bare https origins ("https://host[:port]"),
+ * exactly what `new URL(x).origin` returns, so the runtime check can compare
+ * strings instead of re-parsing patterns.
+ */
+const isHttpsOrigin = (value) => {
+    if (typeof value !== 'string') return false;
+    try {
+        const url = new URL(value);
+        return url.protocol === 'https:' && url.origin === value;
+    } catch {
+        return false;
+    }
+};
+
+const validateManifest = (raw) => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return fail(['manifest root must be a JSON object']);
+    }
+
+    const errors = [];
+    Object.entries(REMOVED_FIELDS).forEach(([field, message]) => {
+        if (raw[field] !== undefined) {
+            errors.push(message);
+        }
+    });
+
+    const manifest = {
+        folium: raw.folium,
+        id: raw.id,
+        name: raw.name,
+        version: raw.version,
+        author: raw.author ?? null,
+        description: raw.description ?? null,
+        main: raw.main ?? null,
+        client: raw.client ?? null,
+        depends: Array.isArray(raw.depends) ? raw.depends : [],
+        permissions: Array.isArray(raw.permissions) ? raw.permissions : [],
+        experimental: Array.isArray(raw.experimental) ? raw.experimental : [],
+        embedOrigins: Array.isArray(raw.embedOrigins) ? raw.embedOrigins : [],
+        folia: raw.folia ?? null,
+        preview: raw.preview ?? null,
+    };
+
+    if (manifest.folium !== FOLIUM_VERSION.major) {
+        errors.push(`unsupported folium version ${JSON.stringify(manifest.folium)}; this host implements folium ${FOLIUM_VERSION.major}`);
+    }
+    if (!isNonEmptyString(manifest.id) || !MOD_ID_PATTERN.test(manifest.id)) {
+        errors.push('mod.id is required and must match /^[a-z0-9][a-z0-9-]*$/');
+    }
+    if (!isNonEmptyString(manifest.name)) {
+        errors.push('mod.name is required');
+    }
+    if (typeof manifest.name === 'string' && manifest.name.length > 64) {
+        errors.push('mod.name is limited to 64 characters');
+    }
+    if (!parseVersion(manifest.version)) {
+        errors.push('mod.version must be a semantic version like 1.2.3');
+    }

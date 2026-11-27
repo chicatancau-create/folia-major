@@ -1,0 +1,113 @@
+            album_id: 12,
+            mixsongid: 34,
+            fileid: 102,
+        });
+        await kugouProvider.mutations?.likeSong?.(song, false);
+
+        expect(requestMock).toHaveBeenNthCalledWith(2, 'playlist_track_all', {
+            id: 'collection_3_liked_test_remove', page: 1, pagesize: 100,
+        });
+        expect(requestMock).toHaveBeenNthCalledWith(3, 'playlist_tracks_del', {
+            listid: '2', fileids: '987',
+        });
+    });
+
+    it('uses the cached liked file id without scanning the whole liked playlist', async () => {
+        requestMock
+            .mockResolvedValueOnce({
+                data: {
+                    info: [{
+                        type: 0,
+                        source: 1,
+                        listid: 2,
+                        name: '我喜欢',
+                        global_collection_id: 'collection_3_liked_test_cached',
+                    }],
+                },
+            })
+            .mockResolvedValueOnce({});
+
+        const song = normalizeKugouSong({
+            hash: 'abc123',
+            name: 'Song 1',
+            album_id: 12,
+            mixsongid: 34,
+        });
+        await kugouProvider.mutations?.likeSong?.(song, false, { likedFileId: 987 });
+
+        expect(requestMock).toHaveBeenCalledTimes(2);
+        expect(requestMock).toHaveBeenNthCalledWith(1, 'user_playlist', {
+            userid: 'web-session-user', page: 1, pagesize: 100,
+        });
+        expect(requestMock).toHaveBeenNthCalledWith(2, 'playlist_tracks_del', {
+            listid: '2', fileids: '987',
+        });
+        expect(requestMock).not.toHaveBeenCalledWith('playlist_track_all', expect.anything());
+    });
+
+    it('treats an unlike as done when the liked playlist does not contain the song', async () => {
+        requestMock
+            .mockResolvedValueOnce({
+                data: {
+                    info: [{
+                        type: 0,
+                        source: 1,
+                        listid: 2,
+                        name: '我喜欢',
+                        global_collection_id: 'collection_3_liked_test_missing',
+                    }],
+                },
+            })
+            .mockResolvedValueOnce({
+                data: {
+                    count: 1,
+                    songs: [{
+                        hash: 'different-hash',
+                        name: 'Other Song',
+                        fileid: 42,
+                    }],
+                },
+            });
+
+        const song = normalizeKugouSong({
+            hash: 'abc123',
+            name: 'Song 1',
+            album_id: 12,
+            mixsongid: 34,
+        });
+
+        // 服务端本来就没有这首歌，目标状态已经达成：不发删除请求，也不能抛错把心形卡在点亮状态。
+        await expect(kugouProvider.mutations?.likeSong?.(song, false)).resolves.toBeUndefined();
+        expect(requestMock).not.toHaveBeenCalledWith('playlist_tracks_del', expect.anything());
+        // 下结论之前必须绕过 10 秒缓存重扫一次。
+        expect(requestMock.mock.calls.filter(([endpoint]) => endpoint === 'playlist_track_all')).toHaveLength(2);
+    });
+
+    it('rejects unlike when the liked playlist has no global collection id', async () => {
+        requestMock.mockResolvedValueOnce({
+            data: {
+                info: [{
+                    type: 0,
+                    source: 1,
+                    listid: 2,
+                    name: '我喜欢',
+                }],
+            },
+        });
+
+        const song = normalizeKugouSong({
+            hash: 'abc123',
+            name: 'Song 1',
+            album_id: 12,
+            mixsongid: 34,
+        });
+
+        await expect(kugouProvider.mutations?.likeSong?.(song, false)).rejects.toMatchObject({
+            code: 'invalid-response',
+        });
+    });
+
+    it('builds virtual playlists from KuGou song recommendation cards', async () => {
+        requestMock.mockImplementation(async (operation: string, params: Record<string, unknown>) => {
+            if (operation === 'top_card_youth') {
+                return {

@@ -1,0 +1,109 @@
+        return leftTime - rightTime;
+    });
+
+    return matchedLines;
+};
+
+const summarizeLyrics = (
+    lyrics: LyricData | null,
+    normalizeLyricMatchText: (value: string) => string,
+) => {
+    if (!lyrics || lyrics.lines.length === 0) {
+        return {
+            available: false,
+            isWordByWord: false,
+            lineCount: 0,
+            matchedLineCount: 0,
+            wordCount: 0,
+            firstLineStartSec: null,
+            lastLineEndSec: null,
+            timelineSpanSec: null,
+            keyedLines: [] as KeyedLine[],
+        };
+    }
+
+    const keyedLines = createMatchedLineKeys(lyrics, normalizeLyricMatchText);
+    const firstLine = keyedLines[0]?.line ?? lyrics.lines[0] ?? null;
+    const lastLine = keyedLines[keyedLines.length - 1]?.line ?? lyrics.lines[lyrics.lines.length - 1] ?? null;
+
+    return {
+        available: true,
+        isWordByWord: Boolean(lyrics.isWordByWord),
+        lineCount: lyrics.lines.length,
+        matchedLineCount: keyedLines.length,
+        wordCount: lyrics.lines.reduce((sum, line) => sum + line.words.length, 0),
+        firstLineStartSec: round(firstLine?.startTime ?? null),
+        lastLineEndSec: round(lastLine?.endTime ?? null),
+        timelineSpanSec: firstLine && lastLine ? round(lastLine.endTime - firstLine.startTime) : null,
+        keyedLines,
+    };
+};
+
+const compareOffsets = (
+    fromLabel: string,
+    fromLyrics: LyricData | null,
+    toLabel: string,
+    toLyrics: LyricData | null,
+    normalizeLyricMatchText: (value: string) => string,
+): PairwiseOffsetAudit => {
+    const fromSummary = summarizeLyrics(fromLyrics, normalizeLyricMatchText);
+    const toSummary = summarizeLyrics(toLyrics, normalizeLyricMatchText);
+    
+    const alignment = alignLyricsPairwise(fromSummary.keyedLines, toSummary.keyedLines, normalizeLyricMatchText);
+    const toByKey = new Map(toSummary.keyedLines.map(entry => [entry.key, entry.line]));
+
+    const startDeltas: number[] = [];
+    const endDeltas: number[] = [];
+
+    for (const entry of fromSummary.keyedLines) {
+        const peerKey = alignment.get(entry.key);
+        if (!peerKey) {
+            continue;
+        }
+        const peer = toByKey.get(peerKey);
+        if (!peer) {
+            continue;
+        }
+
+        startDeltas.push(peer.startTime - entry.line.startTime);
+        endDeltas.push(peer.endTime - entry.line.endTime);
+    }
+
+    const startStats = buildOffsetStats(startDeltas);
+    const endStats = buildOffsetStats(endDeltas);
+
+    return {
+        from: fromLabel,
+        to: toLabel,
+        matchedKeys: startDeltas.length,
+        startDeltaSec: startStats,
+        endDeltaSec: endStats,
+        driftSec: startStats ? round(startStats.last - startStats.first) : null,
+    };
+};
+
+const evaluateDurationCalibration = (
+    pairwise: PairwiseOffsetAudit[],
+    sourceAudits: SourceAudit[],
+) => {
+    return pairwise.map((pair) => {
+        const from = sourceAudits.find(source => source.source === pair.from);
+        const to = sourceAudits.find(source => source.source === pair.to);
+        const candidateDurationDeltaSec = from && to
+            ? round((to.candidate.durationMs - from.candidate.durationMs) / 1000)
+            : null;
+        const fromTimelineSpanSec = from?.lyrics.timelineSpanSec;
+        const toTimelineSpanSec = to?.lyrics.timelineSpanSec;
+        const lyricTimelineDeltaSec = typeof fromTimelineSpanSec === 'number' && typeof toTimelineSpanSec === 'number'
+            ? round(toTimelineSpanSec - fromTimelineSpanSec)
+            : null;
+        const medianOffsetSec = pair.startDeltaSec?.median ?? null;
+        const durationCanExplainOffset = medianOffsetSec !== null
+            && candidateDurationDeltaSec !== null
+            && Math.abs(Math.abs(medianOffsetSec) - Math.abs(candidateDurationDeltaSec)) <= 0.35;
+
+        return {
+            pair: `${pair.from} -> ${pair.to}`,
+            medianOffsetSec,
+            candidateDurationDeltaSec,
+            lyricTimelineDeltaSec,

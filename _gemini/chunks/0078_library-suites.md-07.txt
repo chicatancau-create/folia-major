@@ -1,0 +1,56 @@
+| `directory-rescan-root` / `directory-remove-root` / `directory-clear-ignore` | 导入根的重扫、移除，恢复被忽略的文件夹 | 可选 | 同上 |
+| `home-import-folder` / `home-refresh-folders` / `home-import-playlist` | 导入文件夹、刷新、导入歌单文件 | 可选 | `useLibraryHomeActions` |
+| `home-refresh-navidrome` | 刷新 Navidrome 概览 | 可选 | `useLibraryHomeNavidrome().refresh` |
+
+隐藏项的规则由 core 统一：只有「歌单类」条目能隐藏；隐藏按来源分作用域；隐藏的条目不出现在浏览、筛选和任何批量范围里，只在「管理隐藏」视图里能看到。UI 只负责显示和切换。
+
+在线账户的平台列表（选平台、登出）也在首页上，但它的动作声明在 account surface 里，见下面「账户」一节。
+
+### 歌手页（`artist`）
+
+可选：不实现时自动由网格渲染。
+
+| 动作 | 是什么 | 分级 | 用到的 core |
+| --- | --- | --- | --- |
+| `play` / `enqueue` | 播放 / 入队某首热门歌曲 | 基础 | `playback` 端口；歌手资源的 `topSongs` |
+| `open-album` | 打开歌手的某张专辑 | 基础 | `artistAlbumLink(album, collection)` → `onOpenAlbum` |
+| `filter` | 按名字筛选专辑 | 推荐 | `useLibrarySessionQuery` |
+| `play-scope` / `enqueue-scope` | 播放全部热门歌曲 / 整批加入队列 | 推荐 | `playback.enqueueAll(tracks, { suppressToast: true })` 返回实际收下的条数 |
+| `open-artist` | 打开歌曲上的其他歌手 | 推荐 | `onOpenArtist` |
+| `reload` / `resume-sync` | 加载失败时重试、专辑分页中断时续页 | 推荐 | `resource.reload()` / `resource.retryAlbums()` |
+| `edit-entity` | 编辑本地歌手实体 | 可选 | `onEditEntity`（对话框由宿主提供） |
+
+歌手资源的状态：`idle` / `loading` 显示加载中；`ready` 但没有 `detail` 是空态；`error` 显示加载失败。
+
+## 账户：登录、选择与切换确认
+
+在线账户的全部流程在 core 的账户 controller 里（`core/services/providerAccountController.ts`，契约 `core/contracts/account.ts`，纯规则 `core/model/accountRules.ts`）：扫码登录状态机、选平台规则、待确认切换、登出。每套 suite 只画自己的平台列表、登录界面和确认界面，经同一个 controller 驱动。
+
+### controller 的快照与动作
+
+App 创建一个 controller（`app/useLibraryAccountController.ts`，App 卸载时 `dispose`），经首页 props 的 `account` 交给 home surface，经 account surface 的 `account` 交给登录与确认界面，也交给播放器面板的 AccountTab。suite 只订阅、调动作，不创建也不销毁。
+
+快照（`getSnapshot` / `subscribe`，没有变化时保持身份）：
+
+| 字段 | 内容 |
+| --- | --- |
+| `providers` / `activeProviderId` | provider 列表 × 账户 store；当前平台已回落（存的平台不在列表里时是 netease） |
+| `login` | 当前登录会话，同一时间最多一个：`phase`（`resolving-methods` / `choosing-method` / `loading` / `waiting` / `scanned` / `confirmed` / `expired` / `error`）、`methods` 与 `selectedMethodId`、`qrImageUrl`、`failure`、`backend`（网易本地后端故障与重启）、`copy`（i18n key） |
+| `pendingSwitch` | 待确认切换 `{ id, from, to, reason }`，`reason` 是 `switch` 或 `activate-after-login` |
+| `logout` | 登出进度，同一时间最多一个在途 |
+| `lastLoginCompletion` | 最近一次扫码确认的结局（`completed` / `refresh-failed` / `activation-declined`） |
+
+动作全部返回判别式结果，文案由 UI 翻译（绑定 `core/bindings/useLibraryAccount.ts` 的 `useLibraryAccountLogin` / `useLibraryAccountPendingSwitch` / `useLibraryAccountProviders` 给出翻译好的视图）：
+
+| 动作 | 语义 | 结果 |
+| --- | --- | --- |
+| `selectProvider(id)` | 选平台：未配置或不在列表 → 不可用；能直接切（已登录 / 无需登录）→ `requestSwitch`；否则 `startLogin` | `unavailable` / `switch` / `login`，后两支带各自的结果 |
+| `requestSwitch(id)` | 同平台直接 `switched`（`changed: false`）；否则生成 `pendingSwitch` 等用户答复，已有的待确认请求按 `declined`（`superseded`）结算 | 用户答复后才 resolve：`switched` / `declined`（`cancelled` / `superseded` / `disposed`）/ `unavailable` |
+| `confirmSwitch(requestId)` / `cancelSwitch(requestId)` | 按请求 id 结算 | `confirmed` / `cancelled`；过期的 id 返回 `stale` |
+| `startLogin(id)` | 先停掉旧会话；解析登录方式（带竞态代次），单方式直接要码，多方式停在 `choosing-method` | `started`（`step` 为 `choosing-method` 或 `qr`）/ `superseded` / `unavailable` |
+| `selectLoginMethod(methodId)` / `retryLogin()` | 在当前会话里重新要码，旧会话的 key 单独取消；重试保留已选的方式 | `requested` / `no-session` / `rejected`（`unknown-method` / `method-required` / `backend-failed` / `not-retryable`） |
+| `closeLogin()` | 停轮询、取消会话、清快照（同步） | `closed` / `no-session` |
+| `restartLoginBackend()` | 只在 `backend.canRestart` 时；恢复运行后自动要码 | `resumed` / `still-down` / `no-session` / `rejected` |
+| `buildLoginDiagnosticReport()` | 诊断报告文本 | `ok` / `no-session` |
+| `logout(id)` | 只对当前且已登录的平台；走宿主注入的 per-provider logout | `logged-out` / `rejected`（`unknown-provider` / `not-active` / `not-authenticated`）/ `busy` / `failed` |
+

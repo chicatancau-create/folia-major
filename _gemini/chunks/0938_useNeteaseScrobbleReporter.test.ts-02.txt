@@ -1,0 +1,117 @@
+                this.emit('timeupdate');
+            }
+        },
+    };
+};
+
+type Deck = ReturnType<typeof createDeck>;
+
+const song = (mediaId: string, overrides: Partial<SongResult> = {}): SongResult => ({
+    id: mediaId,
+    name: 'song-' + mediaId,
+    artists: [],
+    album: { id: '', name: '' },
+    durationMs: 240_000,
+    sourceRef: { kind: 'online', providerId: 'netease', mediaId },
+    ...overrides,
+} as SongResult);
+
+/** The song and payload of the nth report, named so the assertions read as intent. */
+const reportedSong = (call: number) => gate.sendPlaybackReport.mock.calls[call]?.[0] as SongResult;
+const reportedPayload = (call: number) => gate.sendPlaybackReport.mock.calls[call]?.[1] as OmniPlaybackReport;
+
+let cleanups: Array<() => void> = [];
+const audioRef: { current: Deck | null } = { current: null };
+
+const render = (currentSong: SongResult | null, activeDeck = 'A') => {
+    cleanups.forEach(cleanup => cleanup());
+    runtime.cursor = 0;
+    runtime.effects.length = 0;
+    useNeteaseScrobbleReporter({ audioRef: audioRef as never, currentSong, activeDeck });
+    cleanups = runtime.effects
+        .map(effect => effect())
+        .filter((cleanup): cleanup is () => void => typeof cleanup === 'function');
+};
+
+describe('useNeteaseScrobbleReporter', () => {
+    let deck: Deck;
+
+    beforeEach(() => {
+        runtime.slots.length = 0;
+        runtime.cursor = 0;
+        runtime.effects.length = 0;
+        cleanups = [];
+        gate.isNeteaseScrobbleReady.mockReset().mockReturnValue(true);
+        gate.sendPlaybackReport.mockReset().mockResolvedValue(true);
+        audioSettings.neteaseScrobbleEnabled = true;
+        clock.now = 1_700_000_000_000;
+        vi.spyOn(Date, 'now').mockImplementation(() => clock.now);
+        deck = createDeck();
+        audioRef.current = deck;
+    });
+
+    it('reports the finished track when the queue moves on', () => {
+        render(song('1'));
+        deck.playFor(45);
+        render(song('2'));
+
+        expect(gate.sendPlaybackReport).toHaveBeenCalledTimes(1);
+        expect(reportedSong(0)).toMatchObject({ id: '1' });
+        expect(reportedPayload(0)).toMatchObject({ playedSeconds: 45, quality: 'high' });
+    });
+
+    it('reports the outgoing track on an automix handover, where its `ended` never arrives', () => {
+        render(song('1'));
+        deck.playFor(50);
+
+        // The blend arms: the queue advances and `audioRef` is repointed at the other deck, whose
+        // `ended` for the outgoing track will never reach this hook.
+        audioRef.current = createDeck();
+        render(song('2'), 'B');
+
+        expect(gate.sendPlaybackReport).toHaveBeenCalledTimes(1);
+        expect(reportedSong(0)).toMatchObject({ id: '1' });
+    });
+
+    it('reports each pass of a loop-one repeat separately', () => {
+        render(song('1'));
+        deck.playFor(40);
+
+        deck.currentTime = 0.25;
+        deck.emit('timeupdate');
+        expect(gate.sendPlaybackReport).toHaveBeenCalledTimes(1);
+
+        deck.playFor(40);
+        render(song('2'));
+        expect(gate.sendPlaybackReport).toHaveBeenCalledTimes(2);
+        expect(reportedSong(1)).toMatchObject({ id: '1' });
+    });
+
+    it('reports on `ended` when nothing else advances the queue', () => {
+        render(song('1'));
+        deck.playFor(45);
+        deck.ended = true;
+        deck.emit('ended');
+
+        expect(gate.sendPlaybackReport).toHaveBeenCalledTimes(1);
+    });
+
+    it('says nothing about a track that was skipped early', () => {
+        render(song('1'));
+        deck.playFor(10);
+        render(song('2'));
+
+        expect(gate.sendPlaybackReport).not.toHaveBeenCalled();
+    });
+
+    it('drops the listen in progress when the setting is switched off', () => {
+        render(song('1'));
+        deck.playFor(45);
+
+        audioSettings.neteaseScrobbleEnabled = false;
+        render(song('1'));
+        render(song('2'));
+
+        expect(gate.sendPlaybackReport).not.toHaveBeenCalled();
+    });
+

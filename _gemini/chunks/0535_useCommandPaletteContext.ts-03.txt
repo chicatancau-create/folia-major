@@ -1,0 +1,60 @@
+    const lyricStaffPolicy = useLyricSettingsStore(state => state.lyricStaffPolicy);
+    const lyricStaffAbsorbMode = useLyricSettingsStore(state => state.lyricStaffAbsorbMode);
+    const personalFmSelection = usePersonalFmModeStore(state => state.selection);
+    // Which surface the palette is opening over; commands that only apply to one of them gate on it.
+    const latticeFocusAction = useLatticeControlsStore(state => state.focusCurrentSong);
+    const view = useAppViewStore(state => state.view);
+    // Whoever currently reads typed characters. Identity only changes when a grid takes or gives up
+    // the keyboard, so it does not rebuild the context per keystroke — the query itself never
+    // travels through here, the palette's own input holds it.
+    const commandFilter = useAppViewStore(state => state.commandFilter);
+    // The track grid's own actions. Same shape as the filter above: the handle's identity is stable
+    // for as long as one grid owns the screen, and everything that changes per render is read back
+    // through its getState, not rebuilt here.
+    const gridSurface = useGridSurfaceStore(state => state.gridSurface);
+    // The home directory's batch and hidden-view actions, published by GridMap while it is interactive.
+    const directorySurface = useLibraryDirectorySurfaceStore(state => state.directorySurface);
+    // The artist page's top-song, reload and entity actions, published while it is interactive.
+    const artistSurface = useLibraryArtistSurfaceStore(state => state.artistSurface);
+    // The library suite whose own chrome (seam, panels…) is on screen, published while it is interactive.
+    const suiteChrome = useLibrarySuiteChromeStore(state => state.chrome);
+    // Subscribed, not read through getState: the segmentation surface and the panel chip both show
+    // whether the current song has a saved split, so the context has to be rebuilt when it changes.
+    const lyricSegmentationRecord = useLyricSegmentationStore(state => state.record);
+
+    // App.tsx recreates several of these callbacks on every render (handleSaveLyricFilterPattern
+    // is not memoised, and the toggles close over it), so keying the memo on `deps` identity would
+    // rebuild the context every render — and with it useCommandPalette's 120-command availability
+    // filter. Callbacks are therefore reached through a latest-ref, which is safe because commands
+    // invoke them at execute time, never during render; only the *values* drive re-memoisation.
+    const depsRef = useRef(deps);
+    depsRef.current = deps;
+
+    const stableCallbacks = useMemo(() => {
+        const out: Record<string, unknown> = {};
+        for (const key of Object.keys(depsRef.current)) {
+            if (typeof (depsRef.current as Record<string, unknown>)[key] === 'function') {
+                out[key] = (...args: unknown[]) => (
+                    (depsRef.current as unknown as Record<string, (...a: unknown[]) => unknown>)[key](...args)
+                );
+            }
+        }
+        return out;
+    }, []);
+
+    const valueDeps = Object.entries(deps)
+        .filter(([, value]) => typeof value !== 'function')
+        .map(([, value]) => value);
+
+    return useMemo(() => {
+        // `ambient` is what this hook reads for itself; `deps` is what only App.tsx can supply.
+        const stableDeps = { ...deps, ...stableCallbacks, ...ambient } as CommandPaletteContextDeps
+            & typeof ambient;
+        return {
+            shared: buildSharedCommandContext(stableDeps),
+            scope: { view, filter: commandFilter, grid: gridSurface, directory: directorySurface, artist: artistSurface, chrome: suiteChrome },
+            search: buildSearchCommandContext(stableDeps),
+            playback: buildPlaybackCommandContext(stableDeps),
+            navigation: buildNavigationCommandContext(stableDeps),
+            panel: buildPanelCommandContext(stableDeps),
+            settings: buildSettingsCommandContext(stableDeps),

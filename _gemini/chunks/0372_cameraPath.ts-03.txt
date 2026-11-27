@@ -1,0 +1,85 @@
+// ─── Motion params: tuning + sub-modes -> one scale bundle ─────────────────────────────────────
+
+export type DioramaSubMode = 'calm' | 'normal' | 'chaotic';
+
+export interface DioramaMotionParams {
+    /** Scales every shot's excursion (how far a move swings) and the read-head framing deviations. */
+    moveScale: number;
+    /** Absolute amplitude scalar for the faint idle drift. */
+    driftScale: number;
+    /** SmoothDamp time constant (seconds) for the camera follow - smaller is snappier. */
+    smoothTime: number;
+    /** Scales the GEOMETRY's audio reaction (glow/flow/surface pulse). Never applied to the camera. */
+    audioLevel: number;
+    /** Scales the per-line text placement variety (offsets/roll/yaw/look). */
+    weaveScale: number;
+    /** The theme's animation intensity resolved to a sub-mode: also biases WHICH cinematic shots get
+     * chosen (calm -> gentle/composed, chaotic -> dynamic/varied), so the mode changes the character of
+     * the move set, not just its speed and amplitude. */
+    subMode: DioramaSubMode;
+}
+
+const DIORAMA_SUB_MODE_PRESETS = {
+    normal: { move: 1, drift: 0.62, smooth: 0.42, audio: 1, weave: 1 },
+    calm: { move: 0.6, drift: 0.4, smooth: 0.56, audio: 0.5, weave: 0.5 },
+    chaotic: { move: 1.35, drift: 0.85, smooth: 0.33, audio: 1.35, weave: 1.35 },
+} as const;
+
+/**
+ * Resolve tuning + theme into the motion scale bundle every diorama component consumes. The camera
+ * STYLE always follows the theme's animationIntensity - the same single state the player panel's
+ * intensity chip cycles and AI themes set - exactly like every other visualizer style. Sliders
+ * (cameraSpeed / motionAmount / audioReactivity) multiply on top.
+ */
+export const resolveDioramaMotionParams = (
+    tuning: DioramaTuning | undefined,
+    themeIntensity?: Theme['animationIntensity']
+): DioramaMotionParams => {
+    const t = tuning ?? DEFAULT_DIORAMA_TUNING;
+    const mode: DioramaSubMode = themeIntensity === 'calm' ? 'calm' : themeIntensity === 'chaotic' ? 'chaotic' : 'normal';
+    const preset = DIORAMA_SUB_MODE_PRESETS[mode];
+    const motion = clamp(t.motionAmount, 0.4, 1.6);
+    const speed = clamp(t.cameraSpeed, 0.55, 1.85);
+    const audio = clamp(t.audioReactivity, 0, 1.5);
+    return {
+        moveScale: preset.move * motion,
+        driftScale: preset.drift * motion,
+        smoothTime: preset.smooth / speed,
+        audioLevel: preset.audio * audio,
+        weaveScale: preset.weave * motion,
+        subMode: mode,
+    };
+};
+
+// ─── Winding path with per-line frames ─────────────────────────────────────────────────────────
+
+export interface DioramaFrame {
+    /** World position of the line's path anchor (text adds its placement offset on top). */
+    position: DioramaVec;
+    /** Unit travel direction (toward the next line). The camera trails along -forward; text faces it. */
+    forward: DioramaVec;
+    /** Unit right in the line's local frame (the text's reading direction). */
+    right: DioramaVec;
+    /** Unit up in the line's local frame. */
+    up: DioramaVec;
+}
+
+const WORLD_UP: DioramaVec = { x: 0, y: 1, z: 0 };
+const DEFAULT_FRAME: DioramaFrame = {
+    position: { x: 0, y: 0, z: 0 },
+    forward: { x: 0, y: 0, z: -1 },
+    right: { x: 1, y: 0, z: 0 },
+    up: { x: 0, y: 1, z: 0 },
+};
+
+/**
+ * Build the whole corridor once for a song: a turtle walks forward one step per line while its heading
+ * yaws/pitches by bounded seeded oscillations. The heading's forward (-z) component stays negative, so
+ * the path always advances. Each line then gets a local frame from the travel tangent (right = travel x
+ * world-up so it matches the text's left-to-right reading direction; up completes the frame).
+ */
+export const buildDioramaPath = (count: number, seed?: string | number): DioramaFrame[] => {
+    const base = hashSeed(seed);
+    const n = Math.max(count, 1);
+
+    // One extra position so the last real line still has a forward tangent (positions[i+1] - positions[i]).

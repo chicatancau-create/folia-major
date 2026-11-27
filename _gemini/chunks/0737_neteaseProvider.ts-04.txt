@@ -1,0 +1,104 @@
+            ? neteaseApi.getProcessedLyricPayload(response)
+            : response,
+    );
+    return {
+        lyrics: processed.lyrics,
+        mainText: processed.mainLrc,
+        wordByWordText: processed.yrcLrc,
+        translationText: processed.transLrc,
+        romanizationText: processed.romanizationLrc,
+        isPureMusic: processed.isPureMusic,
+        chorusRanges: await getNeteaseChorusRanges(song.id),
+    };
+};
+
+export const neteaseProvider: OnlineMusicProvider = {
+    id: 'netease',
+    displayName: 'NetEase Cloud Music',
+    shortName: '网易云',
+    getAvailability: () => ({ configured: true }),
+    capabilities: {
+        search: true,
+        playback: true,
+        lyrics: true,
+        auth: true,
+        userLibrary: true,
+        playlists: true,
+        albums: true,
+        artists: true,
+        recommendations: true,
+        mutations: true,
+        personalFmModes: true,
+        wordByWordLyrics: true,
+        userCloud: true,
+        historyRecommendations: true,
+        playlistSubscription: true,
+        playlistTrackMutations: true,
+        likes: true,
+        userAlbums: true,
+        playbackReports: true,
+    },
+    normalizeSong: normalizeNeteaseSong,
+    normalizeUser,
+    normalizeCollection,
+    songMetadata: {
+        getSongMetadata: getNeteaseSongMetadata,
+    },
+    getSongPageUrl(song) {
+        return song.id ? `https://music.163.com/#/song?id=${encodeURIComponent(String(song.id))}` : null;
+    },
+    search: {
+        async searchSongs(query, limit, offset) {
+            const response = await neteaseApi.cloudSearch(query, limit, offset);
+            const items = (response.result?.songs || []).map(normalizeNeteaseSong);
+            const total = Number(response.result?.songCount || items.length);
+            return { items, total, hasMore: offset + items.length < total, nextOffset: offset + items.length };
+        },
+    },
+    playback: {
+        async getSongDetail(id) {
+            const response = await neteaseApi.getSongDetail(toNeteaseId(id));
+            const raw = response?.songs?.[0];
+            return raw ? normalizeNeteaseSong(raw) : null;
+        },
+        async getAudioSource(song, quality) {
+            let response: any;
+            try {
+                response = await neteaseApi.getSongUrl(toNeteaseId(song.id), mapQuality(quality));
+            } catch (error) {
+                throw toNeteaseRequestError(error, 'song-url');
+            }
+            // 没给出可播 URL（或只给了试听片段）时按响应形态抛出 OmniError；不在客户端换音质重试。
+            const failure = classifyNeteaseSongUrlResponse(response);
+            if (failure) throw failure;
+            const raw = response?.data?.[0];
+            const rawUrl = raw?.url;
+            if (!rawUrl) return null;
+            const trackGain = toFiniteNumber(raw?.gain);
+            return {
+                url: String(rawUrl).replace(/^http:/, 'https:'),
+                fetchedAt: Date.now(),
+                quality,
+                ...(trackGain === undefined ? {} : { replayGain: { trackGain } }),
+            };
+        },
+        getAvailability(song): ProviderSongAvailability {
+            return resolveNeteaseSongAvailability(song);
+        },
+        async getReplacement(song): Promise<ProviderSongReplacement | null> {
+            let replacement: Awaited<ReturnType<typeof neteaseApi.getUnavailableSongReplacement>>;
+            try {
+                replacement = await neteaseApi.getUnavailableSongReplacement(song);
+            } catch (error) {
+                throw toNeteaseRequestError(error, 'replacement');
+            }
+            if (!replacement?.replacementSong) return null;
+            return {
+                song: normalizeNeteaseSong(replacement.replacementSong),
+                label: replacement.typeDesc,
+            };
+        },
+    },
+    playbackReports: {
+        async reportPlayback(song, report) {
+            const metadata = getNeteaseSongMetadata(song);

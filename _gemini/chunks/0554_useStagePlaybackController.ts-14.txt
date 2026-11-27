@@ -1,0 +1,94 @@
+        void queryNowPlayingPreciseProgress(nowPlayingPaused, {
+            source: nowPlayingPaused ? 'pause-boundary' : 'resume-boundary',
+        });
+    }, [
+        nowPlayingLyricPayload,
+        nowPlayingPaused,
+        nowPlayingTrack,
+        queryNowPlayingPreciseProgress,
+        stageSource,
+    ]);
+
+    useEffect(() => {
+        if (!isNowPlayingStageActive || nowPlayingPaused) {
+            return;
+        }
+
+        const intervalId = window.setInterval(() => {
+            void queryNowPlayingPreciseProgress(false, { onlyIfDrifted: true, source: 'poll' });
+        }, NOW_PLAYING_PROGRESS_POLL_INTERVAL_MS);
+
+        return () => {
+            window.clearInterval(intervalId);
+        };
+    }, [isNowPlayingStageActive, nowPlayingPaused, queryNowPlayingPreciseProgress]);
+
+    useEffect(() => {
+        if (activePlaybackContext === 'stage' && stageSource === 'now-playing') {
+            return;
+        }
+
+        nowPlayingContentLoadRequestIdRef.current += 1;
+        nowPlayingPreciseQueryRequestIdRef.current += 1;
+    }, [activePlaybackContext, stageSource]);
+
+    useEffect(() => {
+        if (!isNowPlayingStageActive) {
+            return;
+        }
+
+        const nextPlayerState = nowPlayingPaused ? PlayerState.PAUSED : PlayerState.PLAYING;
+        setPlayerState(current => current === nextPlayerState ? current : nextPlayerState);
+    }, [isNowPlayingStageActive, nowPlayingPaused, setPlayerState]);
+
+    // PlayerCap → main playback pane (passive mirror). Lyrics are already LyricData (no parsing); cover/duration/track update with each event, audio is left empty so <audio> does not hijack the clock.
+    useEffect(() => {
+        if (stageSource !== 'playercap' || activePlaybackContext !== 'stage') {
+            return;
+        }
+        const track = playerCapState.track;
+        const nextLyrics = playerCapState.lyrics;
+        // Mid source-switch (the active player has changed, new content hasn't arrived yet for that brief window): keep the previous song's content to avoid flashing the empty-state overlay in the main view
+        // (Folia's empty state depends on currentSong=null). Only genuine idle (activePlayer is empty) actually clears. Consistent with the OBS output's look and feel.
+        if (!track && !nextLyrics && playerCapState.activePlayer) {
+            return;
+        }
+        const durationSec = playerCapState.clock.durationSec;
+        const key = `${track?.title ?? ''}|${track?.name ?? ''}|${track?.artist ?? ''}`;
+        if (key !== playerCapSongKeyRef.current) {
+            playerCapSongKeyRef.current = key;
+            playerCapSongIdRef.current -= 1; // one stable negative id per new song, triggers the main app's song-change side effects (theme/offset/etc.)
+        }
+        const durationMs = Math.max(0, Math.floor(durationSec * 1000));
+        const song: SongResult | null = (track || nextLyrics) ? ({
+            id: playerCapSongIdRef.current,
+            name: track?.name || track?.title || 'PlayerCap',
+            artists: [{ id: 0, name: track?.artist || '' }],
+            album: { id: 0, name: '', coverUrl: track?.coverUrl || undefined },
+            durationMs,
+            sourceType: 'cloud',
+            isStage: true,
+            sourceRef: { kind: 'stage', mediaId: key },
+        } as SongResult) : null;
+
+        shouldAutoPlayRef.current = false;
+        pendingResumeTimeRef.current = null;
+        currentSongRef.current = song?.id ?? null;
+        setCurrentSong(song);
+        setCachedCoverUrl(track?.coverUrl ?? null);
+        setAudioSrc(null);
+        setPlayQueue([]);
+        setIsFmMode(false);
+        setIsLyricsLoading(false);
+        setLyrics(nextLyrics);
+        setDuration(durationSec);
+    }, [
+        stageSource,
+        activePlaybackContext,
+        playerCapState.track,
+        playerCapState.lyrics,
+        playerCapState.activePlayer,
+        playerCapState.clock.durationSec,
+        currentSongRef,
+        pendingResumeTimeRef,
+        setAudioSrc,

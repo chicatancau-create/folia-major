@@ -1,0 +1,70 @@
+            // against whatever list results. An id that only the merge introduces therefore needs
+            // the list row to come with it, or the write is silently skipped.
+            if (!inCurrent) change.forces = ['urlBackgroundList'];
+            record(change, isSameValue(incoming[key], current[key]));
+            continue;
+        }
+
+        // The font row names what the picker shows, which for an uploaded font is not in `current`
+        // at all — reporting "none -> X" there would contradict the screen.
+        if (key === 'lyricsCustomFontFamily') {
+            const from = customFontLabel ?? (current[key] as string | null | undefined) ?? null;
+            const change: ImportChange = { group, key, from, to: incoming[key] };
+            const same = isSameValue(incoming[key], from);
+            if (!same && incomingFontAvailable === false) change.note = 'fontUnavailable';
+            record(change, same);
+            continue;
+        }
+
+        // The weight setters clamp to [100,900] and round to a step of 10, but the codec carries the
+        // raw value. Diff against the value the setter will actually store, so the row shows what
+        // will happen and a non-canonical incoming weight (a hand-authored or cross-version config)
+        // does not re-appear on every import -- the same never-settling trap as animationIntensity.
+        if (key === 'lyricsFontWeight' || key === 'subtitleFontWeight') {
+            const to = normalizeFontWeight(incoming[key]);
+            record({ group, key, from: current[key], to }, isSameValue(to, current[key]));
+            continue;
+        }
+
+        const change: ImportChange = { group, key, from: current[key], to: incoming[key] };
+        let same = isSameValue(incoming[key], current[key]);
+
+        // A settings object is judged by its leaves, not by isSameValue. That compare is
+        // JSON.stringify-based and so key-order sensitive, while the incoming object is rebuilt by
+        // the codec in its own field order and the current one comes straight from the store — two
+        // semantically identical tunings can serialize differently. The setters take a patch, so
+        // "no leaf differs" is exactly "nothing will change"; reporting a change anyway produces a
+        // row that claims one while showing the same value on both sides and opening to nothing.
+        if (isPlainObject(incoming[key])) {
+            const children = diffLeaves(current[key], incoming[key], group)
+                .filter(child => !isPinnedLeaf(key, child.key, child.to, assets));
+            same = children.length === 0;
+            if (!same) change.children = children;
+        }
+
+        record(change, same);
+    }
+
+    // Derived: taking a system font family evicts an uploaded one, and the stored file is deleted
+    // with it. The config cannot carry an uploaded font, so this loss is invisible in the diff above.
+    if (incoming.lyricsCustomFontFamily && customFontSource === 'uploaded') {
+        changes.push({
+            group: 'fonts',
+            key: 'uploadedLyricsFont',
+            from: true,
+            to: false,
+            derived: true,
+            causedBy: ['lyricsCustomFontFamily'],
+        });
+    }
+
+    // Derived: replay the resolvers in the order the import applies them, threading the state so the
+    // second resolver sees the first one's result — the same composition the theme controller uses.
+    const wantsSwitch = incoming.songThemeAutoSwitchEnabled;
+    const wantsGenerate = incoming.songThemeAutoGenerateEnabled;
+    if (wantsSwitch !== undefined || wantsGenerate !== undefined) {
+        let next = switches;
+        if (wantsSwitch !== undefined) next = resolveSongThemeAutoSwitchChange(next, Boolean(wantsSwitch));
+        if (wantsGenerate !== undefined) next = resolveSongThemeAutoGenerateChange(next, Boolean(wantsGenerate));
+        if (next.isCustomThemePreferred !== switches.isCustomThemePreferred) {
+            changes.push({

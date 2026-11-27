@@ -1,0 +1,82 @@
+import { describe, expect, it } from 'vitest';
+import type { Line } from '@/types';
+import { getLineRenderEndTime } from '@/utils/lyrics/renderHints';
+import { hasProfile, LUMIERE_PROFILES, profileOf } from '@/components/visualizer/lumiere/catalog';
+import type { ParagraphKind, StructureLine } from '@/components/visualizer/lumiere/lumiereKernel';
+import {
+    compileLumiereProgram,
+    findLumiereParagraphIndexAtTime,
+    REOPEN_GAP,
+} from '@/components/visualizer/lumiere/lumiereProgram';
+import { classifyParagraph, draftParagraphs, resolveParagraphGapThreshold, buildStructureLines } from '@/components/visualizer/lumiere/lumiereStructure';
+import {
+    chooseLumiereTransition,
+    LUMIERE_TRANSITIONS,
+    resolveLumiereEnterDuration,
+} from '@/components/visualizer/lumiere/lumiereTransitions';
+import { buildLumiereSceneShots } from '@/components/visualizer/lumiere/lumiereUnit';
+import { castShot, DEFAULT_LUMIERE_PARAMS, LUMIERE_TRANSITION_KINDS, planShots } from '@/components/visualizer/lumiere/program';
+import { syntheticSong } from './lumiereFixtures';
+
+// test/unit/visualizer/lumiere/lumiereProgram.test.ts
+// 绘光的编译：切块、选光位（移植自 lumisynth test/unit/packs/lumiereProgram.test.ts），以及 folia 侧的整首编译
+// compileLumiereProgram：确定性、段落按序覆盖所有行并首尾相接、间奏与纯音乐、转场与开场。
+const fakeLine = (index: number, start: number, end: number): StructureLine => ({
+    sourceIndex: index,
+    line: { fullText: 'x', startTime: start, endTime: end, words: [] },
+    renderEndTime: end,
+});
+
+describe('绘光的切块', () => {
+    it('短行两两合一个镜头，长行单独；镜头首尾相接，覆盖整段', () => {
+        const shots = planShots([
+            fakeLine(0, 0, 2), fakeLine(1, 2, 4), fakeLine(2, 4, 9), fakeLine(3, 9, 11), fakeLine(4, 11, 13),
+        ], 0, 14, DEFAULT_LUMIERE_PARAMS);
+        expect(shots.map(shot => shot.lines.map(line => line.sourceIndex))).toEqual([[0, 1], [2], [3, 4]]);
+        expect(shots[0]!.startTime).toBe(0);
+        shots.slice(1).forEach((shot, index) => expect(shot.startTime).toBeCloseTo(shots[index]!.endTime));
+        expect(shots.at(-1)!.endTime).toBe(14);
+    });
+
+    it('行后的空隙超过阈值时出间奏镜头', () => {
+        const shots = planShots([fakeLine(0, 0, 3), fakeLine(1, 10, 13)], 0, 13, DEFAULT_LUMIERE_PARAMS);
+        expect(shots.map(shot => shot.isBridge)).toEqual([false, true, false]);
+        expect(shots[0]!.endTime).toBeCloseTo(3.6);
+        expect(shots[1]).toMatchObject({ startTime: 3.6, endTime: 10, lines: [] });
+    });
+});
+
+describe('绘光的选光位', () => {
+    const pick = (kind: ParagraphKind = 'verse', shotIndex = 0, isBridge = false, energy: number | null = null) => castShot({
+        seed: 's', paragraphIndex: 0, shotIndex, kind, isBridge, chain: { recent: [], family: null }, energy,
+    });
+
+    it('低能量不选喧哗的、副歌偏喧哗与中性、尾声只选安静的', () => {
+        for (let i = 0; i < 40; i += 1) {
+            expect(profileOf(pick('verse', i, false, 0.1)).mood).not.toBe('loud');
+            expect(profileOf(pick('chorus', i)).mood).not.toBe('quiet');
+            expect(profileOf(pick('outro', i)).mood).toBe('quiet');
+        }
+    });
+
+    it('间奏只从萤尘、星象、天光里选安静或中性的；最近用过的不马上再用', () => {
+        for (let i = 0; i < 20; i += 1) {
+            const profile = profileOf(pick('verse', i, true));
+            expect(profile.mood).not.toBe('loud');
+            expect(['motes', 'astral', 'zenith']).toContain(profile.family);
+        }
+        const recent = LUMIERE_PROFILES.filter(profile => profile.mood !== 'loud').slice(0, 3).map(profile => profile.kind);
+        const kind = castShot({
+            seed: 's', paragraphIndex: 0, shotIndex: 1, kind: 'verse', isBridge: false, chain: { recent, family: null },
+        });
+        expect(recent).not.toContain(kind);
+    });
+
+    it('按种子确定', () => {
+        expect(pick('lift', 3)).toBe(pick('lift', 3));
+    });
+});
+
+describe('绘光的分段', () => {
+    it('空隙超过阈值与歌词元数据变化处切段，副歌标记优先分类', () => {
+        const line = (start: number, part: string): Line => ({ fullText: '光落在晨雾里', startTime: start, endTime: start + 2, words: [], songPart: part });

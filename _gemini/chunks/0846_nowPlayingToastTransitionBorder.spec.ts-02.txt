@@ -1,0 +1,86 @@
+        await mount('nowPlayingToastTransitionBorder');
+        const title = page.locator('[data-toast-card] .truncate').first();
+        await page.locator('[data-probe-action="next-up"]').click();
+        await page.waitForTimeout(700);
+        const before = (await title.boundingBox())!;
+
+        await page.locator('[data-probe-action="handover"]').click();
+        // 淡出淡入之间，标签那一行没有字
+        await page.waitForTimeout(150);
+        const during = (await title.boundingBox())!;
+        expect(Math.abs(during.y - before.y)).toBeLessThan(1);
+    });
+
+    // 换歌也不重挂：短的正在播放跳到长的下一首，看到的应该是卡片自己变长，而不是滑出再滑入。
+    test('换歌是宽度补间，不是滑出再滑入', async ({ mount, page }) => {
+        await mount('nowPlayingToastTransitionBorder');
+        const card = page.locator('[data-toast-card]');
+        await expect(card).toBeVisible();
+
+        // 先走到第三首（标题一个字，宽度压在 240 的下限上）
+        await page.locator('[data-probe-action="skip"]').click();
+        await page.locator('[data-probe-action="skip"]').click();
+        await expect(card).toContainText('雨');
+        await page.waitForTimeout(700);
+        const short = (await card.boundingBox())!;
+        await stamp(page);
+
+        // 回到第一首的长标题
+        await page.locator('[data-probe-action="skip"]').click();
+        await page.waitForTimeout(700);
+        const long = (await card.boundingBox())!;
+
+        expect(await card.getAttribute('data-probe-stamp')).toBe('kept');
+        expect(long.width).toBeGreaterThan(short.width);
+        // 整卡没有横向滑出：x 是外层给的，全程不动
+        expect(Math.abs(long.x - short.x)).toBeLessThan(1);
+    });
+});
+
+test('短标题也不会把卡片缩到 240px 以下', async ({ mount, page }) => {
+    await mount('nowPlayingToastTransitionBorder');
+    const card = page.locator('[data-toast-card]');
+    await expect(card).toBeVisible();
+
+    // 第三首标题只有一个字，是最容易缩过头的那种
+    await page.locator('[data-probe-action="skip"]').click();
+    await page.locator('[data-probe-action="skip"]').click();
+    await expect(card).toContainText('雨');
+    await page.waitForTimeout(600);
+
+    const box = (await card.boundingBox())!;
+    expect(box.width).toBeGreaterThanOrEqual(240);
+});
+
+// 描边自己就沿着上边缘画，两条亮线隔着几个像素并排，读起来是好几层边框套在一起。
+test('混音期间收掉顶部的扫光条', async ({ mount, page }) => {
+    await mount('nowPlayingToastTransitionBorder');
+    const sheen = page.locator('[data-toast-sheen]');
+    await expect(sheen).toBeAttached();
+    await page.waitForTimeout(700);
+    expect(Number(await sheen.evaluate(el => getComputedStyle(el).opacity))).toBeGreaterThan(0.9);
+
+    await page.locator('[data-probe-action="cue"]').click();
+    await expect(page.locator('canvas')).toBeVisible({ timeout: 10_000 });
+    await page.waitForTimeout(900);
+    expect(Number(await sheen.evaluate(el => getComputedStyle(el).opacity))).toBeLessThan(0.05);
+});
+
+// 封面 URL 非空但加载不出来（探针里的 track-b 指向一个失效 blob，形状和媒体缓存 revoke 掉的
+// object URL 一样）。修之前「没有封面才画占位图标」那条判断只看 URL 空不空，所以这种情况留下
+// 的是一个纯灰方块——background-image 失败是没有声音的。
+test('封面加载失败时退回占位图标', async ({ mount, page }) => {
+    await mount('nowPlayingToastTransitionBorder');
+    const cover = page.locator('[data-toast-cover]');
+
+    // 第一首有一张真的（data: URI）封面
+    await expect(cover).toHaveAttribute('data-toast-cover', 'image');
+
+    // 换到封面指向失效 blob 的那首
+    await page.locator('[data-probe-action="skip"]').click();
+    await expect(cover).toHaveAttribute('data-toast-cover', 'placeholder');
+
+    // 再换到真的没有封面的那首，结果应该一样
+    await page.locator('[data-probe-action="skip"]').click();
+    await expect(cover).toHaveAttribute('data-toast-cover', 'placeholder');
+});

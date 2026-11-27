@@ -1,0 +1,107 @@
+import type { LocalCoverAssetBackend } from '../types/localCover';
+import { isBlob } from '../utils/blobGuards';
+
+// src/services/localCoverBinaryStore.ts
+// Persists canonical local covers outside IndexedDB with the same validated layout used by stable URLs.
+
+const ASSET_ID_PATTERN = /^sha256:([0-9a-f]{64})$/;
+const ALLOWED_MIME_TYPES = new Set([
+  'image/avif',
+  'image/bmp',
+  'image/gif',
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+]);
+const OPFS_ROOT_DIRECTORY = 'folia-cache';
+const OPFS_LOCAL_COVER_DIRECTORY = 'local-cover-assets';
+const LOCAL_COVER_THUMBNAIL_SIZES = [512, 1024] as const;
+
+export interface LocalCoverBinaryWriteResult {
+  backend: LocalCoverAssetBackend;
+  mimeType: string;
+  size: number;
+}
+
+interface LocalCoverFileDescriptor {
+  id: string;
+  mimeType: string;
+  size: number;
+  updatedAt: number;
+}
+
+export const isValidLocalCoverAssetId = (value: unknown): value is string => (
+  typeof value === 'string' && ASSET_ID_PATTERN.test(value)
+);
+
+export const normalizeLocalCoverMimeType = (value: unknown): string | null => {
+  if (typeof value !== 'string') return null;
+  const normalized = value.toLowerCase();
+  return ALLOWED_MIME_TYPES.has(normalized) ? normalized : null;
+};
+
+const getAssetDigest = (assetId: string): string | null => ASSET_ID_PATTERN.exec(assetId)?.[1] || null;
+
+const hasElectronBridge = (): boolean => (
+  typeof window !== 'undefined'
+  && typeof window.electron?.hasLocalCoverAsset === 'function'
+  && typeof window.electron?.saveLocalCoverAsset === 'function'
+  && typeof window.electron?.removeLocalCoverAsset === 'function'
+);
+
+export const isLocalCoverWebRuntimeSupported = (): boolean => {
+  if (typeof window === 'undefined') return false;
+  if (hasElectronBridge()) return false;
+  const isLocalhost = ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname);
+  return (window.location.protocol === 'https:' || isLocalhost)
+    && window.isSecureContext
+    && typeof navigator.storage?.getDirectory === 'function';
+};
+
+export const isLocalCoverAssetRuntimeSupported = (): boolean => (
+  hasElectronBridge() || isLocalCoverWebRuntimeSupported()
+);
+
+const getOpfsDirectory = async (create: boolean): Promise<FileSystemDirectoryHandle | null> => {
+  if (!isLocalCoverWebRuntimeSupported()) return null;
+  try {
+    const root = await navigator.storage.getDirectory();
+    const cacheRoot = await root.getDirectoryHandle(OPFS_ROOT_DIRECTORY, { create });
+    return await cacheRoot.getDirectoryHandle(OPFS_LOCAL_COVER_DIRECTORY, { create });
+  } catch {
+    return null;
+  }
+};
+
+const getFileNames = (assetId: string) => {
+  const digest = getAssetDigest(assetId);
+  return digest ? { data: `${digest}.bin`, metadata: `${digest}.json` } : null;
+};
+
+const readOpfsDescriptor = async (
+  directory: FileSystemDirectoryHandle,
+  assetId: string,
+): Promise<{ descriptor: LocalCoverFileDescriptor; file: File } | null> => {
+  const names = getFileNames(assetId);
+  if (!names) return null;
+  try {
+    const [file, rawMetadata] = await Promise.all([
+      directory.getFileHandle(names.data).then(handle => handle.getFile()),
+      directory.getFileHandle(names.metadata).then(handle => handle.getFile()).then(value => value.text()),
+    ]);
+    const descriptor = JSON.parse(rawMetadata) as Partial<LocalCoverFileDescriptor>;
+    const mimeType = normalizeLocalCoverMimeType(descriptor.mimeType);
+    if (descriptor.id !== assetId || !mimeType || descriptor.size !== file.size || file.size <= 0) return null;
+    return {
+      descriptor: { id: assetId, mimeType, size: file.size, updatedAt: Number(descriptor.updatedAt) || 0 },
+      file,
+    };
+  } catch {
+    return null;
+  }
+};
+
+export const hasLocalCoverBinary = async (assetId: string): Promise<boolean> => {
+  if (!isValidLocalCoverAssetId(assetId)) return false;
+  if (hasElectronBridge()) return window.electron!.hasLocalCoverAsset(assetId);
+  const directory = await getOpfsDirectory(false);

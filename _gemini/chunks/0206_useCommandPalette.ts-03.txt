@@ -1,0 +1,98 @@
+    const defaultMatches = useMemo(() => (
+        activeCommand
+            ? null
+            : rankCommands(matchQuery, availableCommands, recentCommandIds, locale, frequencyState.counts)
+    ), [activeCommand, matchQuery, availableCommands, recentCommandIds, locale, frequencyState]);
+
+    const surfaceMatches = useMemo(() => (
+        activeCommand && surface?.buildMatches ? surface.buildMatches({ context, query }) : null
+    ), [activeCommand, surface, context, query]);
+
+    const inputModeMatches = useMemo(() => {
+        if (!activeCommand || surface?.buildMatches) {
+            return null;
+        }
+        const activeInput = surface?.useLiveQuery ? query : matchQuery;
+        const activeMatch: CommandPaletteMatch = {
+            command: activeCommand,
+            score: 100,
+            input: activeInput,
+        };
+        const otherMatches: CommandPaletteMatch[] = COMMAND_PALETTE_COMMANDS
+            .filter(cmd => cmd.requiresInput)
+            .filter(cmd => cmd.id !== activeCommand.id)
+            .filter(cmd => {
+                if (cmd.id === 'search-current') return true;
+                return false;
+            })
+            .map((cmd, idx) => ({
+                command: cmd,
+                score: 90 - idx,
+                input: activeInput,
+            }));
+        return [activeMatch, ...otherMatches];
+    }, [activeCommand, surface, query, matchQuery]);
+
+    // The preview pass is the only part that has to see the live context, and it is bounded by
+    // MAX_COMMAND_MATCHES — so a context tick now costs a map over at most ten entries.
+    const matches = useMemo(() => {
+        const list = defaultMatches ?? surfaceMatches ?? inputModeMatches ?? [];
+        return list.map(match => {
+            let previewText: string | null = null;
+            if (match.command.getPreview && (!match.command.requiresInput || match.input)) {
+                previewText = match.command.getPreview(match.input, context);
+            }
+            return {
+                ...match,
+                previewText,
+            };
+        });
+    }, [defaultMatches, surfaceMatches, inputModeMatches, context]);
+
+    const activePreview = useMemo(() => {
+        const match = matches[activeIndex];
+        return match?.previewText || null;
+    }, [activeIndex, matches]);
+
+    const open = useCallback(() => {
+        if (isBlocked) {
+            return;
+        }
+        setIsOpen(true);
+        setActiveIndex(0);
+    }, [isBlocked]);
+
+    const recordRecentCommand = useCallback((command: CommandPaletteCommand) => {
+        if (isRecordableRecentCommand(command, COMMAND_PALETTE_COMMANDS)) {
+            setRecentCommandIds(currentCommandIds => recordRecentCommandId(command.id, currentCommandIds));
+            setFrequencyState(currentState => recordCommandUse(command.id, currentState));
+        }
+    }, []);
+
+    const activateInputCommand = useCallback((command: CommandPaletteCommand) => {
+        const initialInput = command.getInitialInput?.(contextRef.current) ?? '';
+        recordRecentCommand(command);
+        setActiveCommand(command);
+        setQuery(initialInput);
+        setMatchQuery(initialInput);
+        setActiveIndex(0);
+    }, [recordRecentCommand]);
+
+    // Opens the palette straight into one command, used by the per-command openHotkey entries.
+    const openCommand = useCallback((command: CommandPaletteCommand) => {
+        if (isBlocked || isExecuting) {
+            return;
+        }
+
+        setIsOpen(true);
+        setIsComposing(false);
+        activateInputCommand(command);
+    }, [activateInputCommand, isBlocked, isExecuting]);
+
+    // Lets a UI surface outside the palette jump straight into one command, without having to
+    // import the registry or know how a command is activated.
+    const openCommandById = useCallback((commandId: string) => {
+        const command = COMMAND_PALETTE_COMMANDS.find(entry => entry.id === commandId);
+        if (command) {
+            openCommand(command);
+        }

@@ -1,0 +1,73 @@
+    const number = (key: string, fallback: number) => {
+        const value = Number(params.get(key));
+        return params.has(key) && Number.isFinite(value) && value > 0 ? value : fallback;
+    };
+    const quality = params.get('quality');
+    return {
+        items: items?.length ? items : BUILTIN_DEFAULTS.items,
+        looks: looks?.length ? looks : BUILTIN_DEFAULTS.looks,
+        windows: windows?.length ? windows : BUILTIN_DEFAULTS.windows,
+        scenarios: scenarios?.length ? scenarios : BUILTIN_DEFAULTS.scenarios,
+        seamBlur: seamBlur?.length ? seamBlur : BUILTIN_DEFAULTS.seamBlur,
+        repeats: Math.round(number('repeats', BUILTIN_DEFAULTS.repeats)),
+        seconds: number('seconds', BUILTIN_DEFAULTS.seconds),
+        warmupMs: number('warmup', BUILTIN_DEFAULTS.warmupMs),
+        settleMs: number('settle', BUILTIN_DEFAULTS.settleMs),
+        visualizer: params.get('vis') ?? BUILTIN_DEFAULTS.visualizer,
+        quality: quality === 'balanced' || quality === 'low' || quality === 'full' ? quality : BUILTIN_DEFAULTS.quality,
+        showText: params.has('text') ? params.get('text') === '1' : BUILTIN_DEFAULTS.showText,
+        fpsCap: parseFpsCap(params.get('fps')) ?? BUILTIN_DEFAULTS.fpsCap,
+    };
+};
+
+type PerfVariant = { look: PerfLook; windows: number; seamBlur: boolean };
+
+/** 档位 × 窗数 × 缝 blur 的组合：窗数只对部分透明有意义，blur 只对透明档有意义（实色档的缝是实色纸条）。 */
+const expandVariants = (request: PerfDefaults): PerfVariant[] => {
+    const variants: PerfVariant[] = [];
+    for (const look of request.looks) {
+        const blurs = look === 'solid' || look === 'solid-keep' ? [false] : [...new Set(request.seamBlur)];
+        const windows = look === 'partial' ? [...new Set(request.windows)] : [0];
+        for (const seamBlur of blurs) for (const count of windows) variants.push({ look, windows: count, seamBlur });
+    }
+    return variants;
+};
+
+/** 请求 → 按顺序跑的任务。重复之间轮换档位顺序（与 latticePerformance / bravaisVeil 台架同一做法）。 */
+export const buildPerfJobs = (request: PerfDefaults): PerfJob[] => {
+    const variants = expandVariants(request);
+    const jobs: PerfJob[] = [];
+    for (let repeat = 0; repeat < request.repeats; repeat += 1) {
+        for (const items of request.items) {
+            for (const scenario of request.scenarios) {
+                for (let index = 0; index < variants.length; index += 1) {
+                    const variant = variants[(index + repeat) % variants.length]!;
+                    jobs.push({
+                        items,
+                        ...variant,
+                        scenario,
+                        visualizer: request.visualizer,
+                        quality: request.quality,
+                        showText: request.showText,
+                        fpsCap: request.fpsCap,
+                        seconds: request.seconds,
+                        warmupMs: request.warmupMs,
+                        settleMs: request.settleMs,
+                        repeat: repeat + 1,
+                    });
+                }
+            }
+        }
+    }
+    return jobs;
+};
+
+/** 结果表里同一组（各次重复取中位数）的键。 */
+export const perfGroupKey = (job: PerfJob) => (
+    `${job.items}|${job.scenario}|${job.look}|${job.windows}|${job.seamBlur ? 1 : 0}`
+);
+
+/** 档位的人读名：partial·3、clear+blur。 */
+export const describeLook = (job: Pick<PerfJob, 'look' | 'windows' | 'seamBlur'>) => (
+    `${job.look}${job.look === 'partial' ? `·${job.windows}` : ''}${job.seamBlur ? '+blur' : ''}`
+);

@@ -1,0 +1,105 @@
+        from: /^src\/(?!library\/(suites\/|registry\.))/,
+        to: /^src\/library\/suites\//,
+        why: 'suite 只经 registry 使用：宿主与外壳按 surface 解析，不直接 import 某套 suite',
+    },
+];
+
+/** `src/library/suites/<id>/...` 的 suite id。 */
+const suiteOf = file => /^src\/library\/suites\/([^/]+)\//.exec(file)?.[1] ?? null;
+
+/**
+ * 按目录算作 UI 的地方。命中规则、目标却不含 UI 的边记为「目录归属存疑」：依赖方向没问题，
+ * 是纯模块住进了 UI 目录（修法是把它挪进 core/model 或 utils，不是改依赖）。
+ */
+const UI_DIRS = /^src\/(components\/|library\/(suites\/|app\/|registry\.))/;
+
+const ruleMatches = (rule, from, to) => rule.from.test(from) && rule.to.test(to) && (!rule.when || rule.when(from, to));
+
+/**
+ * 哪些模块在运行时真的会把 React 拉进来。
+ *
+ * 规则只能看路径，而路径会撒谎：`components/visualizer/colorMix.ts` 是零依赖的纯色彩数学，
+ * 只是住在 components 目录下。反过来 `components/visualizer/registry.tsx` 看着人畜无害，
+ * 实际用 eager glob 拉进 13 个 renderer。所以「是不是 UI」要从依赖图推，不能从目录猜。
+ *
+ * 种子是值导入 react 的文件，沿值导入边向依赖方传染（`import type` 不传染，运行时不存在）。
+ */
+function computeUiModules(graph) {
+    const tainted = new Set(graph.uiSeeds);
+    const queue = [...graph.uiSeeds];
+    while (queue.length > 0) {
+        const current = queue.pop();
+        for (const dependent of graph.reverse.get(current) ?? []) {
+            if (tainted.has(dependent)) continue;
+            if (graph.typeOnly.has(edgeKey(dependent, current))) continue;
+            tainted.add(dependent);
+            queue.push(dependent);
+        }
+    }
+    return tainted;
+}
+
+function collect(root) {
+    const graph = buildModuleGraph(root);
+
+    const areas = new Map();
+    for (const file of graph.files) areas.set(areaOf(file), (areas.get(areaOf(file)) ?? 0) + 1);
+
+    // 按量级排序、量级内按路径：精确计数只用来选人和分档，不参与排序，否则 37 和 36 互换
+    // 就会重排整张表。也不再切前 N 名——名次在密集区抖得最厉害，门槛是稳定的，名次不是。
+    const hubs = [...graph.reverse]
+        .map(([file, deps]) => ({ file, tier: magnitude(deps.size), count: deps.size }))
+        .filter(h => h.count >= HUB_MIN_DEPS)
+        .sort((a, b) => b.tier - a.tier || byText(a.file, b.file));
+
+    const SEP = String.fromCharCode(0);
+    const registries = new Map();
+    for (const key of graph.globEdges) {
+        const [from, to] = key.split(SEP);
+        if (!registries.has(from)) registries.set(from, []);
+        registries.get(from).push(to);
+    }
+
+    const uiModules = computeUiModules(graph);
+    const violations = [];
+    const misplaced = [];
+    for (const [from, targets] of graph.forward) {
+        for (const to of targets) {
+            if (graph.typeOnly.has(edgeKey(from, to))) continue;
+            const rule = BOUNDARY_RULES.find(r => ruleMatches(r, from, to));
+            if (!rule) continue;
+            // 指向 UI 目录（components、library 的 suites / app / registry）但目标其实不含 UI：
+            // 依赖方向没问题，是文件住错了目录。
+            const nominal = UI_DIRS.test(to) && !uiModules.has(to);
+            (nominal ? misplaced : violations).push({ from, to, why: rule.why });
+        }
+    }
+    const byPath = (a, b) => byText(a.from, b.from) || byText(a.to, b.to);
+    violations.sort(byPath);
+    misplaced.sort(byPath);
+
+    return { areas, hubs, registries, violations, misplaced };
+}
+
+function render({ areas, hubs, registries, violations, misplaced }) {
+    const out = [];
+    out.push('# 代码地图');
+    out.push('');
+    out.push('<!-- 这份文件由 `npm run codemap` 生成，不要手改。CI 会重新生成并比对。 -->');
+    out.push('');
+    out.push('全部内容由 TypeScript 编译器和模块图推导，不是人工维护的清单。');
+    out.push('想知道某个具体符号在哪，用 `node dev/mcp/ts-code-map/cli.mjs search \'{"query":"..."}\'`。');
+    out.push('');
+    out.push('文件里所有的量都只给**数量级**（向下取整到 2 的幂，写作 `512+`），排序也按量级。');
+    out.push('这是有意的：精确计数会让每个新文件、每条 import 都产生一次同步提交，而那些提交');
+    out.push('没有一条说明结构变了。要精确数字就问 `cli.mjs`，它是按需查询、不进版本库的。');
+    out.push('');
+
+    out.push('## 区域分布');
+    out.push('');
+    out.push('| 区域 | 文件数量级 |');
+    out.push('| --- | --- |');
+    const areaTiers = [...areas].map(([area, count]) => [area, magnitude(count)]);
+    for (const [area, tier] of areaTiers.sort((a, b) => b[1] - a[1] || byText(a[0], b[0]))) {
+        out.push(`| ${area} | ${tier}+ |`);
+    }

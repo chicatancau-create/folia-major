@@ -1,0 +1,87 @@
+    { at: 1, beats: 12, levels: 3, topRate: 1.2, spinbackBeats: 1 },
+] as const;
+
+/** Stems the build takes over. Never bass, never vocals - see STEPS. */
+export const expansionStems = (intensity: number): StemName[] => (
+    intensity >= 0.75 ? ['drums', 'other'] : ['drums']
+);
+
+export interface ExpansionRepeat {
+    /** Seconds from the start of the build where this repeat begins. */
+    at: number;
+    /** How long it sounds for. */
+    length: number;
+    /** Seconds into the WINDOW where the slice it loops starts. */
+    sourceAt: number;
+    /** How long that slice is. Read faster than it is long, it wraps - see `renderExpansion`. */
+    sourceLength: number;
+    /** Read rate. Above one is faster AND higher: real resampling, not a time-stretch. */
+    rate: number;
+}
+
+export interface ExpansionPlan {
+    /** One of the four steps. Never zero - the mode is a switch, so it always does the thing. */
+    intensity: number;
+    /** Seconds into the window where the build starts. */
+    from: number;
+    /** Seconds into the window where it ends. The drop is the handover's swap, not a new event. */
+    to: number;
+    stems: StemName[];
+    repeats: ExpansionRepeat[];
+    /** Seconds of reverse tail at the end, inside [from, to). Zero below 75%. */
+    spinbackSec: number;
+    /** How the strength was chosen and what had to give to fit it. Printed, not cosmetic. */
+    reason: string;
+}
+
+const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
+
+/**
+ * What share of the build level `level` of `levels` occupies. Halving, so the first level gets
+ * about half the build and the deepest one a fraction of it.
+ *
+ * Equal shares was the first version and made the build feel rushed - reported as 太快. With three
+ * levels over four seconds it spends 1.3s at every division including the fastest, so a third of the
+ * gesture is the frantic part with no slow half to be frantic AGAINST. A real build sits in the
+ * comfortable division for most of its length and only goes off at the end, which is what halving
+ * gives: 4/7, 2/7, 1/7. Same total span - this changes where the time goes, not how much there is.
+ */
+const levelShare = (level: number, levels: number) =>
+    (1 / 2 ** level) / (2 - 1 / 2 ** (levels - 1));
+
+const nearestStep = (intensity: number) => STEPS.reduce(
+    (best, candidate) => (
+        Math.abs(candidate.at - intensity) < Math.abs(best.at - intensity) ? candidate : best
+    ),
+    STEPS[0],
+);
+
+/**
+ * How hard to go, from what the two tracks measure.
+ *
+ * The question a build answers is "is there anything to land on". A drop into a track that arrives
+ * quieter than the one it replaced is the one way this gesture is actively worse than doing nothing,
+ * so that is the case that pulls the strength down; everything else pushes it up.
+ *
+ * It NEVER returns zero, and that is the point. A strength of nothing is the heuristic overruling the
+ * switch, which this codebase has paid for once: the stem gesture shipped and ran zero times for a
+ * day, invisible because the only thing it printed was its own failures. The measurement picks how
+ * hard - the listener already answered whether.
+ */
+export const chooseExpansionIntensity = (evidence: {
+    /** Level of the outgoing track's closing window, LUFS. Null when unmeasured. */
+    tailDb?: number | null;
+    /** Level of the incoming track's opening window, LUFS. Null when unmeasured. */
+    headDb?: number | null;
+    /** The incoming track is already at full level as it starts - a real drop to land on. */
+    startsHot?: boolean | null;
+}): number => {
+    const measured = (value: number | null | undefined): value is number =>
+        value !== null && value !== undefined && Number.isFinite(value);
+    const lift = measured(evidence.tailDb) && measured(evidence.headDb)
+        ? evidence.headDb - evidence.tailDb
+        : null;
+
+    let score = 0.5;
+    if (evidence.startsHot) score += 0.25;
+    if (lift !== null) {

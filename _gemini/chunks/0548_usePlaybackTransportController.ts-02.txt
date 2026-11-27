@@ -1,0 +1,80 @@
+        if (activePlaybackContext === 'stage' && stageActiveEntryKind === 'lyrics' && !audioSrc) {
+            const currentSyntheticTime = getSyntheticStageLyricsTime();
+            syncStageLyricsClock(currentSyntheticTime, duration, PlayerState.PLAYING, stageLyricsClockRef.current.startTimeSec);
+            currentTime.set(currentSyntheticTime);
+            setPlayerState(PlayerState.PLAYING);
+            return;
+        }
+
+        // A pause still fading out never reached the element, so there is nothing to start: turn
+        // the fade around from the current gain instead of pressing play. A deck the export
+        // controller already paused by hand takes the normal path below, which also retires the
+        // pending pause.
+        if (
+            playbackFade.isFadingOut()
+            && (!audioRef.current?.paused || isTransitionAudible?.())
+            && playbackFade.cancelPendingPause()
+        ) {
+            setPlayerState(PlayerState.PLAYING);
+            return;
+        }
+
+        const audio = audioRef.current;
+        if (!audio) {
+            return;
+        }
+        // A pause does not cancel source loading, but it must cancel an older
+        // asynchronous resume. Store notifications alone cannot identify that
+        // stale PLAYING event once a caller has already observed PAUSED.
+        const source = usePlaybackStore.getState().audioSrc;
+        const isSameSource = () => audioRef.current === audio && usePlaybackStore.getState().audioSrc === source;
+        const isCurrent = () => revision === transportRevision.current && isSameSource();
+        // A pending refresh can still supply the source after a pause. Its autoplay
+        // decision follows the latest transport intent, including a later resume.
+        const shouldAutoplay = () => wantsPlayback.current && isSameSource();
+
+        setupAudioAnalyzer();
+        if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
+            try {
+                await audioContextRef.current.resume();
+            } catch (error) {
+                if (!isCurrent()) return;
+                throw error;
+            }
+        }
+        if (!isCurrent()) return;
+
+        syncOutputGain(getTargetPlaybackVolume(), 0);
+        // A failed TTL refresh still falls back to the old URL below, as before. Its reason is kept
+        // so that, should that play fail too, the message names it rather than a generic error.
+        let refreshFailure: PlaybackFailure | null = null;
+        if (shouldRefreshCurrentOnlineAudioSource()) {
+            const refreshed = await recoverOnlinePlaybackSource({
+                failedSrc: audio.currentSrc || audioSrc,
+                resumeAt: audio.currentTime,
+                autoplay: true,
+                shouldAutoplay,
+            });
+
+            if (!isCurrent() || refreshed.status === 'recovered') {
+                return;
+            }
+            refreshFailure = refreshed.status === 'failed' ? refreshed.failure : null;
+        }
+
+        // Silent first, ramped up once play() has really started. Null when the fade is off or
+        // there is no Web Audio graph, and the two calls below are then no-ops. Only for an element
+        // that is actually stopped: pressing play on one that is already sounding must not dip it.
+        const fadeToken = audio.paused || audio.ended
+            ? playbackFade.prepareFadeIn()
+            : null;
+        try {
+            await audio.play();
+            if (!isCurrent()) { playbackFade.abortFadeIn(fadeToken); return; }
+            playbackFade.runFadeIn(fadeToken);
+            setPlayerState(PlayerState.PLAYING);
+            // Playback is back, so a leftover playback-failure toast goes too: its two buttons are
+            // retry and skip, with no close control. Countdowns and every other toast stay.
+            setStatusMsg(prev => (isPlaybackFailureStatus(prev) ? null : prev));
+        } catch (error) {
+            playbackFade.abortFadeIn(fadeToken);

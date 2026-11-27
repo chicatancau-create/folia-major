@@ -1,0 +1,78 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { TFunction } from 'i18next';
+import type { NavidromeConfig, SubsonicAlbum, SubsonicArtist, SubsonicPlaylist, SubsonicSong } from '@/types/navidrome';
+import {
+    buildNavidromeAlbumCards,
+    buildNavidromeArtistCards,
+    buildNavidromePlaylistCards,
+    buildNavidromeSectionCards,
+    EMPTY_NAVIDROME_HOME_DATA,
+    isNavidromeHomeSection,
+    NAVIDROME_HOME_SECTIONS,
+    navidromeSectionEmptyKey,
+    navidromeSectionLabelKey,
+    resolveNavidromeCollectionType,
+    resolveNavidromeHomeActions,
+} from '@/library/core/model/navidromeHomeModel';
+import {
+    createNavidromeHomeLibrary,
+    loadAllNavidromeAlbums,
+    NAVIDROME_ALBUM_PAGE_SIZE,
+    type NavidromeHomeLibraryDeps,
+} from '@/library/core/services/navidromeHomeLibrary';
+
+// test/unit/library/core/navidromeHome.test.ts
+// Navidrome 页签（原 NavidromeGrid3DView 与 useNavidromeGridLibrary）：section、卡片（虚拟「随机」「收藏」带
+// isVirtual）、打开时的集合类型、刷新动作；概览资源的分页、配置缺失、晚到的旧读取丢掉、失败保留数据。
+
+const t = ((key: string) => `t:${key}`) as unknown as TFunction;
+const coverArtUrl = (id: string, size?: number) => `cover:${id}@${size}`;
+const config: NavidromeConfig = { serverUrl: 'http://navi', username: 'u', passwordHash: 'h' };
+
+const album = (id: string, patch: Partial<SubsonicAlbum> = {}): SubsonicAlbum => ({
+    id,
+    name: `Album ${id}`,
+    artist: 'Artist',
+    artistId: 'ar',
+    songCount: 3,
+    duration: 100,
+    created: '',
+    ...patch,
+});
+const songWithCover = (id: string): SubsonicSong => ({ id, coverArt: `c-${id}` } as unknown as SubsonicSong);
+
+describe('navidrome home model', () => {
+    it('lists five sections and validates stored values', () => {
+        expect(NAVIDROME_HOME_SECTIONS.map(section => section.key)).toEqual(['albums', 'recently-added', 'recently-played', 'playlists', 'artists']);
+        expect(isNavidromeHomeSection('playlists')).toBe(true);
+        expect(isNavidromeHomeSection('nope')).toBe(false);
+        expect(isNavidromeHomeSection(null)).toBe(false);
+        expect(navidromeSectionLabelKey('recently-played')).toBe('navidrome.recents');
+        expect(['albums', 'playlists', 'artists'].map(key => navidromeSectionEmptyKey(key as never))).toEqual([
+            'navidrome.noAlbumsFound', 'navidrome.noPlaylistsFound', 'navidrome.noArtistsFound',
+        ]);
+    });
+
+    it('album cards use the cover art or a placeholder, and carry the album fields', () => {
+        const [withCover, bare] = buildNavidromeAlbumCards([album('a', { coverArt: 'x', year: 2001, genre: 'Rock' }), album('b')], coverArtUrl);
+        expect(withCover).toMatchObject({ id: 'a', coverUrl: 'cover:x@600', description: 'Artist', trackCount: 3, albumArtist: 'Artist', albumYear: 2001, albumGenre: 'Rock', albumDuration: 100 });
+        expect(withCover.type).toBeUndefined();
+        expect(bare.coverUrl).toMatch(/^data:image\/svg\+xml/);
+    });
+
+    it('playlist cards put the virtual Random and Favorites first, then editable server playlists', () => {
+        const playlists: SubsonicPlaylist[] = [{ id: 'pl', name: 'Mine', owner: 'me', songCount: 4, duration: 1 }];
+        const cards = buildNavidromePlaylistCards({ randomSongs: [songWithCover('r')], favoriteSongs: [], playlists }, { t, coverArtUrl });
+        expect(cards.map(card => [card.id, card.type, card.isVirtual ?? false, card.editable ?? false, card.trackCount])).toEqual([
+            ['__navi_random__', 'playlist', true, false, 1],
+            ['__navi_favorites__', 'playlist', true, false, 0],
+            ['pl', 'playlist', false, true, 4],
+        ]);
+        expect(cards[0].coverUrl).toBe('cover:c-r@600');
+        expect(cards[1].coverUrl).toMatch(/^data:image\/svg\+xml/);
+        expect(cards[2].description).toBe('me');
+    });
+
+    it('artist cards fall back to the artist image, then a placeholder', () => {
+        const artists: SubsonicArtist[] = [
+            { id: '1', name: 'A', coverArt: 'k', albumCount: 2 },

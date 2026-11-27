@@ -1,0 +1,78 @@
+    it('reaches leaves nested inside a settings object', () => {
+        const p = plan(
+            { dioramaTuning: { cameraSpeed: 1, geometryVisibility: { mode: 'clouds', rings: false } } },
+            { dioramaTuning: { cameraSpeed: 1, geometryVisibility: { mode: 'clouds', rings: true } } },
+            unpinned,
+        );
+        expect(p.changes[0]?.children).toEqual([
+            { group: 'visualizer', key: 'geometryVisibility.rings', from: true, to: false },
+        ]);
+    });
+
+    // "Not listed" must never be ambiguous between "absent from the config" and "already equal".
+    it('reports matching fields as unchanged rather than dropping them', () => {
+        const p = plan(
+            { visualizerMode: 'monet', backgroundOpacity: 0.5 },
+            { visualizerMode: 'monet', backgroundOpacity: 0.75 },
+            unpinned,
+        );
+        expect(keys(p)).toEqual(['backgroundOpacity']);
+        expect(p.unchanged.map(c => c.key)).toEqual(['visualizerMode']);
+        expect(p.unchanged[0]).toMatchObject({ from: 'monet', to: 'monet' });
+    });
+
+    it('does not flag an unavailable font on a row that is not changing', () => {
+        const p = buildImportPlan({
+            incoming: { lyricsCustomFontFamily: 'Same Font' },
+            current: {},
+            switches: unpinned,
+            customFontLabel: 'Same Font',
+            incomingFontAvailable: false,
+        });
+        expect(p.changes).toEqual([]);
+        expect(p.unchanged[0]?.note).toBeUndefined();
+    });
+
+    // The import applies these only when the incoming value is truthy, so a null means "the exporter
+    // had none", not "clear yours". Offering one would promise a change the apply path skips.
+    it('skips a field the import would not apply because the incoming value is null', () => {
+        const p = plan(
+            { lyricsCustomFontFamily: null, visualizerMode: null, subtitleFontFamily: null },
+            { lyricsCustomFontFamily: 'Georgia', visualizerMode: 'monet', subtitleFontFamily: 'Georgia' },
+            unpinned,
+        );
+        // subtitleFontFamily has no truthiness guard on apply, so clearing it is real and offered.
+        expect(keys(p)).toEqual(['subtitleFontFamily']);
+    });
+
+    describe('webpage backgrounds', () => {
+        const a = { id: 'a', url: 'https://a.example/', note: 'a' };
+        const b = { id: 'b', url: 'https://b.example/', note: 'b' };
+
+        // The apply path merges by id. Diffing against the incoming array would count items that
+        // never appear -- "2 -> 1" while three end up stored.
+        it('diffs against the merged list rather than the incoming one', () => {
+            const p = plan({ urlBackgroundList: [b] }, { urlBackgroundList: [a] }, unpinned);
+            const change = p.changes.find(c => c.key === 'urlBackgroundList');
+            expect(change?.to).toEqual([a, b]);
+            expect(change?.note).toBe('listMerged');
+        });
+
+        it('reports no change when the incoming entries are all already present', () => {
+            const p = plan({ urlBackgroundList: [a] }, { urlBackgroundList: [a] }, unpinned);
+            expect(keys(p)).toEqual([]);
+            expect(p.unchanged.map(c => c.key)).toEqual(['urlBackgroundList']);
+        });
+
+        // An empty incoming list cannot clear anything, so it must not be offered as if it could.
+        it('reports no change for an empty incoming list', () => {
+            const p = plan({ urlBackgroundList: [] }, { urlBackgroundList: [a] }, unpinned);
+            expect(keys(p)).toEqual([]);
+        });
+
+        // Entries without an id or with a non-http url are dropped on the way in.
+        it('does not count entries the sanitizer discards', () => {
+            const p = plan({ urlBackgroundList: [{ id: '', url: 'https://x.example/' }, { id: 'c', url: 'ftp://nope/' }] }, { urlBackgroundList: [a] }, unpinned);
+            expect(keys(p)).toEqual([]);
+        });
+

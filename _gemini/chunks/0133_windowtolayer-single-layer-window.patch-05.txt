@@ -1,0 +1,82 @@
++                        Some((upstream_toplevel_id, &XDG_TOPLEVEL, version)),
++                        Some((new_toplevel_id, &XDG_TOPLEVEL, version)),
++                    )?;
++                    return Ok(Done);
++                }
++
+                 let target_output_id = if let Some(ref name) = state.target_output {
+                     let mut id = UpstreamID(0);
+                     let mut complete = true;
+@@ -1025,13 +1305,54 @@ fn process_request_w2l(
+                     )),
+                     Some((new_toplevel_id, &XDG_TOPLEVEL, version)),
+                 )?;
++                state.layer_toplevel = Some(new_toplevel_id);
+                 Ok(Done)
+             }
+             XdgSurfaceReqIDs::GetPopup => {
+-                // technically, these can be forwarded
+-                Err(WaylandError::Other(
+-                    "unimplemented: xdg_surface::get_popup".to_string(),
+-                ))
++                /* Popups can be forwarded when their parent is one of the windows passed
++                 * through to xdg-shell; the layer surface has no xdg_surface upstream that a
++                 * popup could be parented to. */
++                let (new_popup_id, parent_surface_id, positioner_id) =
++                    parse_xdg_surface_req_get_popup(msg)?;
++                let upstream_parent = state
++                    .objs
++                    .down_to_up
++                    .get(&parent_surface_id)
++                    .and_then(|obj| obj.alt);
++                let upstream_positioner = state
++                    .objs
++                    .down_to_up
++                    .get(&positioner_id)
++                    .and_then(|obj| obj.alt);
++                let (Some(wm_base_id), Some(parent), Some(positioner)) = (
++                    passthrough_wm_base(state, version),
++                    upstream_parent,
++                    upstream_positioner,
++                ) else {
++                    return Err(WaylandError::Other(
++                        "unimplemented: xdg_surface::get_popup".to_string(),
++                    ));
++                };
++                let length =
++                    length_xdg_wm_base_req_get_xdg_surface() + length_xdg_surface_req_get_popup();
++                check_space!((length, 0), (0, 0), dst, reverse_dst);
++
++                let upstream_surface_id =
++                    create_upstream_xdg_surface(state, object_id, wm_base_id, version, dst)?;
++                let upstream_popup_id = get_new_upstream_client_id(&mut state.objs)?;
++                write_xdg_surface_req_get_popup(
++                    dst,
++                    upstream_surface_id,
++                    upstream_popup_id,
++                    parent,
++                    positioner,
++                );
++                insert_object(
++                    &mut state.objs,
++                    Some((upstream_popup_id, &XDG_POPUP, version)),
++                    Some((new_popup_id, &XDG_POPUP, version)),
++                )?;
++                Ok(Done)
+             }
+             XdgSurfaceReqIDs::SetWindowGeometry => {
+                 /* ignore, for now */
+@@ -1053,6 +1374,41 @@ fn process_request_w2l(
+                 Ok(Done)
+             }
+         }
++    } else if intf.uid == XDG_TOPLEVEL.uid && alt_id.is_some() && !is_layer_toplevel(state, alt_id)
++    {
++        /* A passed-through window: its toplevel exists upstream, so ::set_title,
++         * ::set_min_size, ::move, ::resize and the rest work as they would without this
++         * program in between. */
++        if opcode == XdgToplevelReqIDs::SetParent as u32 {
++            /* The layer surface has no xdg_toplevel upstream, so a window parented to it (a
++             * modal dialog, say) is forwarded without a parent rather than with an object id
++             * of the wrong interface, which would be a fatal protocol error. */
++            let parent = parse_xdg_toplevel_req_set_parent(msg)?;

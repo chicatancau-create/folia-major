@@ -1,0 +1,88 @@
+    setCameraRange: (range: WallCameraRange | null, settle?: boolean) => void;
+    /** 换层时收起聚焦卡、按起点 / 记忆放键盘焦点。 */
+    collapseFocusCard: () => void;
+    getFocusedSlotKey: () => string | null;
+    restoreFocus: (slotKey: string | null) => void;
+    /** 挂载时不跑整墙入场（翻牌交接从 Lattice 回来：磁贴由交接翻进来）。只在第一次显示时问。 */
+    suppressEntrance?: () => boolean;
+};
+
+const slotFromKey = (key: string | null): WallSlot | null => {
+    const address = key ? parseWallSlotKey(key) : null;
+    return address ? getWallSlot(address.column, address.row, address.slotIndex, BRAVAIS_METRICS) : null;
+};
+
+/**
+ * 同一层的数据更新：还在翻的磁贴（目标没变、这次又没安排它）保留原来的安排，不被打断。B9：整墙入场还在进行时
+ * （换到一个还在加载的页签，数据随后到达），这一次的磁贴仍走整墙的那一步，只把目标换成新内容（不改成从起点翻牌）。
+ */
+const mergeFlipSteps = (
+    previous: BravaisDisplay,
+    next: BravaisDisplay,
+    fresh: ReadonlyMap<string, BravaisFlipStep>,
+    slots: readonly WallSlot[],
+    waveRunning = false,
+): ReadonlyMap<string, BravaisFlipStep> => {
+    if (previous.flips.size === 0) return fresh;
+    const merged = new Map(fresh);
+    if (waveRunning) {
+        for (const [key, step] of fresh) {
+            const running = previous.flips.get(key);
+            if (running?.wave) merged.set(key, { ...running, to: step.to });
+        }
+    }
+    for (const slot of slots) {
+        if (merged.has(slot.key)) continue;
+        const step = previous.flips.get(slot.key);
+        if (step && step.to === resolveSlotFaceKey(next, slot)) merged.set(slot.key, step);
+    }
+    return merged;
+};
+
+export const useBravaisDisplay = (layer: BravaisLayer | null, controls: BravaisDisplayControls) => {
+    const [display, setDisplay] = useState<BravaisDisplay | null>(null);
+    const displayRef = useRef<BravaisDisplay | null>(null);
+    const displayedDepthRef = useRef(controls.navigation.depth);
+    /** 显示着的那一层打开时的导航来源（回到深度 0 时据此判断是不是回到搜索 / 播放页）。 */
+    const displayedOriginRef = useRef(controls.navigation.origin);
+    const shiftSeqRef = useRef(0);
+    const flipTokenRef = useRef(0);
+    const latestControls = useRef(controls);
+    latestControls.current = controls;
+    // 移除的第一段在放：期间来的层先不上墙，放完一次换上最新的（holdRelease 让 effect 重跑）。
+    const holdRef = useRef<{ timer: ReturnType<typeof setTimeout>; origin: FlipOrigin } | null>(null);
+    const releasedOriginRef = useRef<FlipOrigin | null>(null);
+    const [holdRelease, setHoldRelease] = useState(0);
+    // 翻牌在放（含移除按住旧帧的那一段）：给 stage 根节点挂 data-bravais-settling，探针据此等墙落定再操作。
+    // 只在一次翻牌开始与结束时各 setState 一次（离散）。
+    const [isSettling, setIsSettling] = useState(false);
+    const settleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    /** B9：整墙出场 / 入场放到什么时候（这之前同一层的数据更新沿用整墙的那一步，只换目标）。 */
+    const waveUntilRef = useRef(0);
+    // B9：一次翻牌还没放完又来一次（整墙入场途中数据到达）时，落定时刻取两者里晚的那个，不被短的那次提前撤掉。
+    const settleUntilRef = useRef(0);
+    const markSettling = useCallback((planned: number | undefined) => {
+        if (!planned || planned <= 0) return;
+        // 降低动态效果：磁贴不错开、各自淡出淡入，0.18s 就落定。
+        const durationMs = latestControls.current.reducedTransitions ? BRAVAIS_REDUCED_FADE_MS : planned;
+        setIsSettling(true);
+        const now = performance.now();
+        const until = Math.max(settleUntilRef.current, now + durationMs + REMOVAL_SETTLE_MS * 2);
+        settleUntilRef.current = until;
+        if (settleTimerRef.current) clearTimeout(settleTimerRef.current);
+        settleTimerRef.current = setTimeout(() => {
+            settleTimerRef.current = null;
+            if (!holdRef.current) setIsSettling(false);
+        }, until - now);
+    }, []);
+
+    /**
+     * 换上新的显示。shift 给了就是一次换层（记下种类与序号、导航来源）；没给是同一层的数据更新，沿用上一次的 shift，
+     * 整墙入场还没放完时也沿用它（入场途中到达的数据照样落回，不重启）。
+     */
+    const commit = useCallback((next: BravaisDisplay, depth: number, shift?: BravaisShiftKind | 'first') => {
+        const previous = displayRef.current;
+        const now = performance.now();
+        const carried = previous?.entrance && now < previous.entrance.until ? previous.entrance : null;
+        const committed: BravaisDisplay = {
+            ...next,

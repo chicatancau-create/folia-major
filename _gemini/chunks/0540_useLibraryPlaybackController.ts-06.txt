@@ -1,0 +1,83 @@
+            throw new Error('Navidrome is not configured');
+        }
+
+        await navidromeApi.createPlaylist(config, name, [navidromeSong.navidromeData.id]);
+        setStatusMsg({ type: 'success', text: t('status.playlistUpdated') || '' });
+    }, [currentSong, setStatusMsg, t]);
+
+    const handleLocalSongMatch = useCallback(async (localSong: LocalSong): Promise<{ updatedLocalSong: LocalSong; matchedSongResult: SongResult | null; }> => {
+        let updatedLocalSong = localSong;
+        let matchedSongResult: SongResult | null = null;
+        const onlineFirst = useLyricSettingsStore.getState().localLyricsPriority === 'online';
+        const needsLyricsMatch = (
+            (onlineFirst || (!localSong.hasLocalLyrics && !localSong.hasEmbeddedLyrics))
+            && (!localSong.matchedLyrics && !localSong.matchedIsPureMusic
+                || shouldRefreshLocalSongLyricsFromMetadata(localSong))
+        );
+        const needsCoverMatch = !hasLocalSongCover(localSong) && !localSong.onlineMetadata?.coverUrl;
+
+        // 标记为纯音乐的歌 matchLyrics 整个不做（封面也是），这里就别提示「正在匹配歌词和封面」。
+        if (!localSong.markedPureMusic && (needsLyricsMatch || needsCoverMatch) && shouldRunLocalSongAutomaticMatch(localSong)) {
+            setStatusMsg({ type: 'info', text: t('status.matchingLyricsAndCover') || '' });
+            try {
+                const { matchLyrics } = await import('../services/localMusicService');
+                await matchLyrics(localSong);
+            } catch (error) {
+                console.warn('Auto-match failed:', error);
+            }
+            // 只把这一首的最新记录换进 localSongs。以前这里整表 loadLocalSongs，换掉了预热正在写的那批对象，
+            // 预热结果因此到不了下一次切歌；整表替换还会让依赖 localSongs 的曲库视图跟着全量重算。
+            const found = await getLocalSong(localSong.id);
+            if (found) {
+                updatedLocalSong = found;
+                patchLocalSongsInState([found]);
+            }
+        }
+
+        return { updatedLocalSong, matchedSongResult };
+    }, [patchLocalSongsInState, setStatusMsg]);
+
+    const resolveLocalMetadataUI = useCallback(async (localData: LocalSong, matchedSong: SongResult | null) => {
+        const localCoverUrl = getLocalCoverAssetUrl(localData.localCoverAssetId, 1024);
+        const preferOnlineCover = localData.useOnlineCover === true;
+        const coverUrl = preferOnlineCover
+            ? (localData.onlineMetadata?.coverUrl || localCoverUrl || null)
+            : localCoverUrl;
+
+        const resolvedLyrics = await resolveLocalSongLyrics(
+            localData,
+            useLyricSettingsStore.getState().localLyricsPriority,
+        );
+
+        const catalog = await getLocalLibraryCatalogSnapshot();
+        const unifiedSong = applyLocalLibraryEntityDisplay(buildUnifiedLocalSong({
+            localSong: localData,
+            matchedSong,
+            coverUrl,
+            preferOnlineMetadata: false,
+        }), catalog);
+
+        return { lyrics: resolvedLyrics.lyrics, lyricsSource: resolvedLyrics.source, coverUrl, unifiedSong, catalog };
+    }, []);
+
+    const loadCurrentSongLyricPreview = useCallback(async (): Promise<LyricData | null> => {
+        if (!currentSong) {
+            return null;
+        }
+
+        if (isLocalPlaybackSong(currentSong)) {
+            const localData = resolveLocalSongRecord(currentSong);
+            if (!localData) return lyrics;
+            const resolved = await resolveLocalSongLyrics(
+                localData,
+                useLyricSettingsStore.getState().localLyricsPriority,
+            );
+            return resolved.source ? resolved.lyrics : lyrics;
+        }
+
+        if (isNavidromePlaybackSong(currentSong)) {
+            const navidromeSong = resolveNavidromePlaybackCarrier(currentSong);
+            if (!navidromeSong) {
+                return lyrics;
+            }
+

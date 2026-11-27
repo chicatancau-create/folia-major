@@ -1,0 +1,64 @@
+            const { level, bitrate } = mapScrobbleQuality(report.quality);
+            const response = await neteaseApi.scrobbleV1({
+                id: toNeteaseId(song.id),
+                time: Math.round(report.playedSeconds),
+                name: song.name || undefined,
+                artist: metadata.artists.map(artist => artist.name).filter(Boolean).join(', ') || undefined,
+                level,
+                bitrate,
+                ...(report.totalSeconds ? { total: Math.round(report.totalSeconds) } : {}),
+            });
+            // Absence of a status code is a failure, not a success. `fetchWithCreds` does not check
+            // `res.ok`, so a gateway error page or an API build without this route comes back as
+            // perfectly valid JSON with no `code` at all - and defaulting that to 200 would print
+            // "reported a play" for a play that no server ever accepted.
+            const code = Number(response?.code);
+            if (!Number.isFinite(code)) {
+                throw new OnlineProviderError('unavailable', 'NetEase returned no status code for the listening report', 'netease');
+            }
+            if ([301, 401, 403].includes(code)) {
+                throw new OnlineProviderError('auth-required', 'NetEase rejected the listening report: not signed in', 'netease');
+            }
+            if (code !== 200) {
+                throw new OnlineProviderError('unavailable', `NetEase rejected the listening report: code ${code}`, 'netease');
+            }
+        },
+    },
+    lyrics: { getLyrics, getChorusRanges: getNeteaseChorusRanges },
+    auth: {
+        async getLoginStatus() {
+            const loginResponse = await neteaseApi.getLoginStatus();
+            const loginProfile = loginResponse?.data?.profile;
+            const loginCode = Number(loginResponse?.code ?? loginResponse?.data?.code);
+            if (!loginProfile || [301, 401, 403].includes(loginCode)) {
+                noteLoginStatusCheck(`login/status code=${loginCode} profile=${yesNo(Boolean(loginProfile))}`);
+                return null;
+            }
+
+            const accountResponse = await neteaseApi.getUserAccount();
+            const accountCode = Number(accountResponse?.code ?? accountResponse?.data?.code);
+            const accountProfile = accountResponse?.profile;
+            const accountId = accountResponse?.account?.id ?? accountProfile?.userId;
+            const loginId = loginProfile?.userId ?? loginProfile?.id;
+            if (!accountProfile || [301, 401, 403].includes(accountCode) || !accountId || !loginId || String(accountId) !== String(loginId)) {
+                noteLoginStatusCheck(`user/account code=${accountCode} profile=${yesNo(Boolean(accountProfile))} same-user=${yesNo(Boolean(accountId && loginId && String(accountId) === String(loginId)))}`);
+                return null;
+            }
+
+            if (typeof loginResponse?.cookie === 'string' && loginResponse.cookie) {
+                writeProviderSessionValue('netease', 'cookie', loginResponse.cookie);
+            }
+            noteLoginStatusCheck(`signed in (login/status code=${loginCode}, user/account code=${accountCode})`);
+            return normalizeUser({ ...loginProfile, ...accountProfile });
+        },
+        async logout() { await neteaseApi.logout(); },
+        // 扫码三步：要码（unikey）→ 生成二维码图片 → 轮询。没拿到 key 或图片就直接失败：空 key 去轮询只会换来
+        // 一个看不出原因的 code 400，空图片会让界面一直转圈。失败带上原始响应（cause），时间线里看得到网易回了什么。
+        async getQrKey() {
+            const response = await neteaseApi.getQrKey();
+            const unikey = String(response?.data?.unikey || '');
+            if (unikey) return unikey;
+            const failure = qrFailureOf(response);
+            const error = new OnlineProviderError('invalid-response', `NetEase QR key request failed: ${failure.message}`, 'netease', response);
+            throw Object.assign(error, {
+                ...(failure.reason ? { qrLoginReason: failure.reason } : {}),

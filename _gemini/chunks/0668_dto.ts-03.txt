@@ -1,0 +1,97 @@
+    const ref = `song-${refCounter.toString(36)}`;
+    refBySong.set(song, ref);
+    songByRef.set(ref, song);
+    if (songByRef.size > MAX_SONG_REFS) {
+        const oldest = songByRef.keys().next().value;
+        if (oldest !== undefined) songByRef.delete(oldest);
+    }
+    return ref;
+};
+
+/** The host song behind a DTO's `ref`, or null when unknown or expired. */
+export const resolveFoliumSongRef = (ref: unknown): SongResult | null => (
+    typeof ref === 'string' ? songByRef.get(ref) ?? null : null
+);
+
+export const toFoliumSong = (song: SongResult | null | undefined): FoliumSong | null => {
+    if (!song) return null;
+    return {
+        id: song.id === undefined || song.id === null ? null : String(song.id),
+        title: song.name ?? '',
+        artist: (song.artists ?? []).map((artist) => artist?.name).filter(Boolean).join(' / '),
+        album: song.album?.name ?? null,
+        source: describeSource(song),
+        ref: refFor(song),
+    };
+};
+
+/** Song DTO from the title/artist pair visualizers receive (no SongResult there). */
+export const toFoliumSongFromMeta = (
+    title: string | null | undefined,
+    artist: string | null | undefined,
+    album?: string | null,
+): FoliumSong | null => (
+    title || artist
+        ? { id: null, title: title ?? '', artist: artist ?? '', album: album ?? null, source: null, ref: null }
+        : null
+);
+
+// Mod-supplied objects: any shape until each field is checked.
+type RawRecord = Record<string, unknown>;
+
+const isTimed = (value: unknown): value is RawRecord & { startTime: number; endTime: number } => (
+    Boolean(value)
+    && Number.isFinite((value as { startTime?: unknown }).startTime)
+    && Number.isFinite((value as { endTime?: unknown }).endTime)
+);
+
+const hasText = (value: unknown): value is RawRecord & { text: string } => (
+    Boolean(value) && typeof (value as { text?: unknown }).text === 'string'
+);
+
+const optionalString = <K extends string>(key: K, value: unknown) => (
+    typeof value === 'string' ? { [key]: value } as Record<K, string> : {}
+);
+
+const optionalNumber = <K extends string>(key: K, value: unknown) => (
+    Number.isFinite(value) ? { [key]: value as number } as Record<K, number> : {}
+);
+
+const optionalBoolean = <K extends string>(key: K, value: unknown) => (
+    typeof value === 'boolean' ? { [key]: value } as Record<K, boolean> : {}
+);
+
+const hostSyllables = (value: unknown): LyricSyllable[] | undefined => {
+    if (!Array.isArray(value)) return undefined;
+    const syllables = value
+        .filter((syllable) => hasText(syllable) && isTimed(syllable))
+        .map((syllable): LyricSyllable => ({
+            text: syllable.text,
+            startTime: syllable.startTime,
+            endTime: syllable.endTime,
+            ...optionalBoolean('endsWithSpace', syllable.endsWithSpace),
+            ...(Array.isArray(syllable.ruby)
+                ? { ruby: (syllable.ruby.filter((ruby) => hasText(ruby) && isTimed(ruby)) as LyricRuby[]).map((ruby) => ({ text: ruby.text, startTime: ruby.startTime, endTime: ruby.endTime })) }
+                : {}),
+            ...optionalBoolean('obscene', syllable.obscene),
+            ...optionalNumber('emptyBeat', syllable.emptyBeat),
+        }));
+    return syllables.length > 0 ? syllables : undefined;
+};
+
+const hostWords = (value: unknown): Word[] => (
+    Array.isArray(value)
+        ? value
+            .filter((word) => hasText(word) && isTimed(word))
+            .map((word): Word => {
+                const syllables = hostSyllables(word.syllables);
+                return { text: word.text, startTime: word.startTime, endTime: word.endTime, ...(syllables ? { syllables } : {}) };
+            })
+        : []
+);
+
+const hostAlternateTexts = (value: unknown): LyricAlternateText[] | undefined => {
+    if (!Array.isArray(value)) return undefined;
+    const texts = value
+        .filter((alternate) => hasText(alternate) && typeof alternate.role === 'string')
+        .map((alternate): LyricAlternateText => {

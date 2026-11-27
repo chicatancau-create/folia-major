@@ -1,0 +1,86 @@
+        const bufferX = Math.max(0, containerSize.width / 2 - 2 * layoutConfig.spacingX);
+        const bufferY = Math.max(0, containerSize.height / 2 - 2 * layoutConfig.spacingY);
+        return {
+            left: -maxX - bufferX,
+            right: -minX + bufferX,
+            top: -maxY - bufferY,
+            bottom: -minY + bufferY,
+        };
+    }, [baseCoords, containerSize, layoutConfig.spacingX, layoutConfig.spacingY]);
+
+    // 「看到哪一项」以条目键写进浏览会话（TUI 也认），网格自己的布局另存一份。
+    const persistNavigationState = useCallback((index: number) => {
+        const safeIndex = Math.max(0, Math.min(index, Math.max(gridItems.length - 1, 0)));
+        const state: StoredArtistGridNavigationState = {
+            focusedIndex: safeIndex,
+            dragX: dragX.get(),
+            dragY: dragY.get(),
+        };
+        sessionStorage.setItem(navigationStorageKey, JSON.stringify(state));
+        useLibraryBrowseSessionStore.getState().setFocusedEntry(sessionKey, gridItemEntryKey(gridItems[safeIndex]));
+    }, [dragX, dragY, gridItems, navigationStorageKey, sessionKey]);
+
+    const centerOnIndex = (index: number, snap = true) => {
+        if (index < 0 || index >= baseCoords.length) return;
+        const targetX = -baseCoords[index].baseX;
+        const targetY = -baseCoords[index].baseY;
+
+        if (pendingTimeoutRef.current) {
+            clearTimeout(pendingTimeoutRef.current);
+            pendingTimeoutRef.current = null;
+        }
+        setFocusedIndex(index);
+        focusedIndexRef.current = index;
+        lastUpdateRef.current = performance.now();
+        updateRenderedIndexesForViewport(targetX, targetY, true);
+
+        if (snap) {
+            animate(dragX, targetX, { type: 'spring', stiffness: 220, damping: 28 });
+            animate(dragY, targetY, { type: 'spring', stiffness: 220, damping: 28 });
+        } else {
+            dragX.set(targetX);
+            dragY.set(targetY);
+        }
+    };
+
+    useEffect(() => {
+        if (!shouldApplyInitialGridFocus({
+            itemCount: gridItems.length,
+            hasAppliedInitialFocus: hasAppliedInitialFocusRef.current,
+            restoreApplied: hasRestoredNavigationRef.current,
+            restorePending: Boolean(pendingRestoreStateRef.current),
+        })) {
+            return;
+        }
+        hasAppliedInitialFocusRef.current = true;
+        // Focus on Bio Card (Index 1) initially to give a balanced newspaper view
+        centerOnIndex(1, false);
+    }, [gridItems.length]);
+
+    useEffect(() => {
+        if (hasRestoredNavigationRef.current) return;
+        const pending = pendingRestoreStateRef.current;
+        if (!pending || gridItems.length === 0 || baseCoords.length === 0) return;
+
+        // 会话里的条目键优先（另一个 suite 可能改过它），找不到再用布局记录里的下标。
+        const entryIndex = pending.entryKey
+            ? gridItems.findIndex(item => gridItemEntryKey(item) === pending.entryKey)
+            : -1;
+        const storedIndex = pending.stored ? pending.stored.focusedIndex : 1;
+        const restoredIndex = Math.max(0, Math.min(entryIndex >= 0 ? entryIndex : storedIndex, gridItems.length - 1));
+        // 相机位置只在布局记录指向的就是这张卡时沿用，否则把这张卡居中。
+        const stored = pending.stored;
+        const keepsStoredCamera = stored !== null && stored.focusedIndex === restoredIndex;
+        const restoredX = keepsStoredCamera && Number.isFinite(stored.dragX) ? stored.dragX : -baseCoords[restoredIndex].baseX;
+        const restoredY = keepsStoredCamera && Number.isFinite(stored.dragY) ? stored.dragY : -baseCoords[restoredIndex].baseY;
+
+        focusedIndexRef.current = restoredIndex;
+        setFocusedIndex(restoredIndex);
+        dragX.set(restoredX);
+        dragY.set(restoredY);
+        wheelTargetRef.current = { x: restoredX, y: restoredY };
+        updateRenderedIndexesForViewport(restoredX, restoredY, true);
+        hasRestoredNavigationRef.current = true;
+        pendingRestoreStateRef.current = null;
+    }, [baseCoords, dragX, dragY, gridItems, updateRenderedIndexesForViewport]);
+

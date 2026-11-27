@@ -1,0 +1,74 @@
+ * The two subsystems share one inference worker, and left to race they arrived in the wrong order:
+ * separation is asked for the instant a track starts, profiling trickles in behind the prefetcher, so
+ * two ten-second separations regularly landed ahead of the profile the transition could not choose a
+ * style without. Measured on a real session: a profile finished three seconds after the transition
+ * that needed it.
+ *
+ * Profiles win because of what each one gates, not what it costs. Without a profile the planner has no
+ * tempo, key or outro, so every transition collapses to the plain crossfade - whereas without stems a
+ * fully-planned transition still renders, just through the master fade. The cheaper input decides more.
+ */
+export const profilesSettled = (): Promise<unknown> => queue;
+
+const storageKey = (songKey: string) => `automix_profile_${songKey}`;
+
+const remember = (songKey: string, profile: TrackProfile | null) => {
+    profiles.delete(songKey);
+    profiles.set(songKey, profile);
+    while (profiles.size > MAX_PROFILES) {
+        const oldest = profiles.keys().next().value;
+        if (oldest === undefined) break;
+        profiles.delete(oldest);
+    }
+};
+
+/**
+ * Whether a profile we already have is worth measuring again because no model ever saw the track.
+ *
+ * All three clauses carry weight. The caller has to want a grid - crossfade does not. The model has to
+ * have never run - `gridless === false` means it ran, grid or not, and that is settled. And this build
+ * has to be able to run it now: drop that clause and a machine with no weights re-analyses every track
+ * on every prefetch pass forever, because what comes back is gridless too.
+ *
+ * `!== false` rather than `=== true` so profiles from before the field existed count. They have to:
+ * the weights are a new optional download, so every cache built before this was built without a model,
+ * and reading their silence as "already gridded" would mean downloading the model changed nothing for
+ * any cached track. It costs one re-measure per cached track, once, only on machines that have the weights.
+ */
+export const needsGrid = (request: ProfileRequest, profile: TrackProfile | null | undefined): boolean =>
+    request.wantGrid && !!profile && profile.gridless !== false && canRunBeatThis();
+
+/** What the planner reads. Synchronous on purpose: a plan cannot wait on a decode. */
+export const getTrackProfile = (song: SongResult | null | undefined): TrackProfile | null => (
+    song ? profiles.get(getPlaybackAnalysisKey(song)) ?? null : null
+);
+
+/**
+ * Splits the decode into mid and side.
+ *
+ * Mid - (L+R)/2 - is the mono sum every other measurement here wants. Side - (L-R)/2 - is what is left
+ * when the two channels cancel: everything the mix placed off-centre. Keeping it is what makes a voice
+ * findable - lead vocals are panned dead centre on essentially every commercial master, so they live
+ * almost entirely in mid and almost not at all in side. Cancelling one against the other is the same
+ * arithmetic karaoke machines have used to drop the lead vocal for decades.
+ *
+ * Null side for a mono file: no two channels to cancel, so the question cannot be asked.
+ */
+const toMidSide = (buffer: AudioBuffer): { mid: Float32Array; side: Float32Array | null } => {
+    const left = buffer.getChannelData(0);
+    if (buffer.numberOfChannels < 2) return { mid: Float32Array.from(left), side: null };
+
+    const right = buffer.getChannelData(1);
+    const mid = new Float32Array(buffer.length);
+    const side = new Float32Array(buffer.length);
+    for (let index = 0; index < mid.length; index += 1) {
+        mid[index] = (left[index] + right[index]) / 2;
+        side[index] = (left[index] - right[index]) / 2;
+    }
+    return { mid, side };
+};
+
+/**
+ * Decodes straight to the analysis rate.
+ *
+ * decodeAudioData resamples to the context's own sample rate, so a context created at 22.05kHz

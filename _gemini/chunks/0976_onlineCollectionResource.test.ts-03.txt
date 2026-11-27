@@ -1,0 +1,85 @@
+    it('treats an empty first page as a ready, empty collection without writing the cache', async () => {
+        const h = harness([]);
+        const resource = createOnlineCollectionResource('k', h.deps);
+        resource.ensure(playlist({ trackCount: 0 }), {});
+        await settle();
+        expect(resource.getSnapshot()).toMatchObject({ status: 'ready', tracks: [], error: null });
+        expect(h.writes).toEqual([]);
+    });
+
+    it('maps a not-public error separately from other failures, and keeps old tracks on a failed reload', async () => {
+        const notPublic = harness([], { getCollectionTracks: vi.fn(async () => { throw new OmniError('not-public', 'private', 'p'); }) });
+        const privateList = createOnlineCollectionResource('a', notPublic.deps);
+        privateList.ensure(playlist(), {});
+        await settle();
+        expect(privateList.getSnapshot()).toMatchObject({ status: 'error', error: { kind: 'not-public' } });
+
+        let fail = false;
+        const flaky = harness(songs(10), {
+            getCollectionTracks: vi.fn(async (_c, page) => {
+                if (fail) throw new Error('boom');
+                return pageOf(songs(10), page.limit, page.offset);
+            }),
+        });
+        const resource = createOnlineCollectionResource('b', flaky.deps);
+        resource.ensure(playlist({ trackCount: 10 }), {});
+        await settle();
+        fail = true;
+        resource.reload();
+        await settle();
+        expect(resource.getSnapshot()).toMatchObject({ status: 'error', error: { kind: 'generic', message: 'boom' } });
+        expect(resource.getSnapshot().tracks).toHaveLength(10);
+    });
+});
+
+describe('online collection resource: background sync', () => {
+    it('stops at a failed page and resumes from that offset', async () => {
+        const all = songs(400);
+        let failures = 4;
+        const h = harness(all, {
+            getCollectionTracks: vi.fn(async (_c, page) => {
+                h.pages.push(page);
+                if (page.offset === 150 && failures > 0) {
+                    failures -= 1;
+                    throw new Error('page down');
+                }
+                return pageOf(all, page.limit, page.offset);
+            }),
+        });
+        const resource = createOnlineCollectionResource('k', h.deps);
+        resource.ensure(playlist({ trackCount: 400 }), {});
+        await settle();
+        expect(resource.getSnapshot().sync).toEqual({ status: 'interrupted', message: 'page down', offset: 150 });
+        expect(resource.getSnapshot().tracks).toHaveLength(150);
+
+        h.pages.length = 0;
+        resource.resumeSync();
+        await settle();
+        expect(h.pages[0]?.offset).toBe(150);
+        expect(resource.getSnapshot().tracks).toHaveLength(400);
+        expect(resource.getSnapshot().sync).toEqual({ status: 'none' });
+    });
+
+    it('drops pages from a sync that a reload replaced, and reloads past the cache', async () => {
+        const all = songs(300);
+        const slowPage = deferred<OmniPage<SongResult>>();
+        const h = harness(all, {
+            getCollectionTracks: vi.fn(async (_c, page) => {
+                h.pages.push(page);
+                if (page.offset === 150 && h.pages.length === 2) return slowPage.promise;
+                return pageOf(all, page.limit, page.offset);
+            }),
+        }, { tracks: [], snapshotTime: 0, schemaVersion: 0 });
+        const resource = createOnlineCollectionResource('k', h.deps);
+        resource.ensure(playlist(), {});
+        await settle();
+        expect(resource.getSnapshot().sync.status).toBe('syncing');
+
+        resource.reload();
+        await settle();
+        const reloadedTracks = resource.getSnapshot().tracks;
+        slowPage.resolve(pageOf(songs(300, 'stale'), 1000, 150));
+        await settle();
+
+        expect(resource.getSnapshot().tracks).toBe(reloadedTracks);
+        expect(ids(resource.getSnapshot().tracks).some(id => id.startsWith('stale'))).toBe(false);

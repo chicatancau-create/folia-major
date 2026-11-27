@@ -1,0 +1,86 @@
+            kind: classifyParagraph(draft.lines, index, drafts.length),
+            boundary: draft.boundary,
+            startTime: index === 0 && !intro ? Math.min(0, firstStart) : draft.lines[0]!.line.startTime,
+            endTime: next ? next.lines[0]!.line.startTime : programEnd,
+            lyricEndTime: draft.lines.at(-1)!.renderEndTime,
+        });
+    });
+    return { plans, paragraphGapThreshold, lyricEndTime, programEnd };
+};
+
+/** 纯音乐的段落计划：duration 等分成约 INSTRUMENTAL_PARAGRAPH 秒的段落。 */
+const planInstrumentalParagraphs = (duration: number): ParagraphPlan[] => {
+    const count = Math.max(1, Math.round(duration / INSTRUMENTAL_PARAGRAPH));
+    return Array.from({ length: count }, (_, index) => {
+        const startTime = (duration * index) / count;
+        const endTime = index === count - 1 ? duration : (duration * (index + 1)) / count;
+        return { lines: [], kind: 'break' as const, boundary: index === 0 ? 'song-start' as const : 'instrumental' as const, startTime, endTime, lyricEndTime: endTime };
+    });
+};
+
+/**
+ * 编译整首歌。lines 是统一歌词（按时间排序），seed 缺省为 'lumiere'；params 覆盖切块参数；
+ * options.duration 为歌曲总时长（见 LumiereProgramOptions）。纯函数：同样的输入得到逐字段相同的程序。
+ */
+export const compileLumiereProgram = (
+    lines: readonly Line[],
+    seed: string | number | undefined,
+    params: Partial<LumiereParams> = {},
+    options: LumiereProgramOptions = {},
+): LumiereProgram => {
+    const resolvedParams: LumiereParams = { ...DEFAULT_LUMIERE_PARAMS, ...params };
+    const resolvedSeed = String(seed ?? 'lumiere');
+    const instrumental = lines.length === 0;
+    const lyric = instrumental ? null : planLyricParagraphs(lines, resolvedParams, options.duration);
+    const instrumentalDuration = Math.max(1, options.duration && options.duration > 0 ? options.duration : INSTRUMENTAL_DURATION);
+    const plans = lyric ? lyric.plans : planInstrumentalParagraphs(instrumentalDuration);
+
+    const chain: LumiereChain = { recent: [], family: null };
+    let previousTransition: LumiereTransitionKind | null = null;
+    const paragraphs: LumiereParagraph[] = plans.map((plan, index) => {
+        const planned = splitLongBridges(planShots(plan.lines, plan.startTime, plan.endTime, resolvedParams));
+        const shots: LumiereShot[] = planned.map((shot, shotIndex) => {
+            const kind = castShot({
+                seed: resolvedSeed,
+                paragraphIndex: index,
+                shotIndex,
+                kind: plan.kind,
+                isBridge: shot.isBridge,
+                chain,
+            });
+            advanceChain(chain, kind);
+            return {
+                id: `p${index}-lu${shotIndex}`,
+                kind,
+                lineIndices: shot.lines.map(line => line.sourceIndex),
+                startTime: shot.startTime,
+                endTime: shot.endTime,
+                lyricEndTime: shot.lyricEndTime,
+                isBridge: shot.isBridge,
+            };
+        });
+
+        // 段落转场：结束在下一段开始（= 本段 endTime），时长按与下一段之间的空隙定。
+        const next = plans[index + 1];
+        let transitionOut: LumiereParagraph['transitionOut'] = null;
+        if (next) {
+            const kind = chooseLumiereTransition(resolvedSeed, index, previousTransition);
+            previousTransition = kind;
+            const gap = next.startTime - plan.lyricEndTime;
+            transitionOut = {
+                kind,
+                startTime: Math.max(plan.startTime, plan.endTime - LUMIERE_TRANSITIONS[kind].duration(gap)),
+                endTime: plan.endTime,
+            };
+        }
+
+        // 星空点亮的开场只在第一段、或与上一段唱完之间有明显空隙时播放；否则每段都从全黑重来，太频繁。
+        const previous = plans[index - 1];
+        const opening = !previous || plan.startTime - previous.lyricEndTime >= REOPEN_GAP;
+        const lineIndices = plan.lines.map(line => line.sourceIndex);
+        return {
+            id: `lumiere-p${index}`,
+            index,
+            kind: plan.kind,
+            boundary: plan.boundary,
+            startTime: plan.startTime,

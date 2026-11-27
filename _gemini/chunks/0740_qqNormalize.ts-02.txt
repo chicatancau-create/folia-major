@@ -1,0 +1,85 @@
+    // songmid is the stable playback identity; the numeric song id is only a lyric/detail request parameter.
+    const songMid = text(pick(item, 'qqMid', 'mid', 'songmid') ?? sourceRef?.mediaId ?? pick(providerData, 'songMid'));
+    const rawSongId = pick(item, 'songid', 'songId') ?? pick(providerData, 'songId') ?? item.id;
+    const numericSongId = Number(rawSongId);
+    const songId: MediaId = Number.isFinite(numericSongId) && numericSongId > 0 ? numericSongId : songMid;
+    // `/getAlbumInfo` 的曲目条目没有嵌套的 album 节点，albummid 平铺在顶层，所以两处都要看。
+    const albumMid = text(
+        pick(album, 'mid', 'albummid', 'albumMid', 'albumMID')
+        ?? pick(item, 'albummid', 'albumMid')
+        ?? pick(providerData, 'albumMid'),
+    ) || catalogRefMid(album, 'album');
+    const albumRef = qqCatalogRef('album', albumMid);
+    const mediaMid = text(
+        pick(file, 'media_mid', 'mediaMid')
+        ?? pick(item, 'mediaMid')
+        ?? pick(providerData, 'mediaMid'),
+    );
+
+    const durationMs = Number(item.durationMs);
+    const intervalSeconds = Number(pick(item, 'interval', 'duration'));
+    const coverUrl = normalizeQqCoverUrl(pick(album, 'coverUrl', 'picUrl')) || getQqAlbumCoverUrl(albumMid);
+
+    return {
+        id: songId,
+        name: text(pick(item, 'title', 'name', 'songname')) || 'Unknown Song',
+        artists: normalizeArtists(item),
+        album: {
+            // albummid 优先于数字 albumid：后者只在上游一个 mid 都不给时留作显示用的键，
+            // 而那种条目不会带 catalogRef，导航层也就不会把它当成可查询的专辑 id。
+            id: (albumMid || pick(album, 'id', 'albumid') || '') as MediaId,
+            name: text(pick(album, 'name', 'title', 'albumname')),
+            ...(coverUrl ? { coverUrl } : {}),
+            ...(albumRef ? { catalogRef: albumRef } : {}),
+        },
+        durationMs: Number.isFinite(durationMs) && durationMs > 0
+            ? durationMs
+            : Number.isFinite(intervalSeconds) ? intervalSeconds * 1000 : 0,
+        ...(songMid ? { qqMid: songMid } : {}),
+        sourceRef: {
+            kind: 'online',
+            providerId: 'qq',
+            mediaId: songMid || String(songId),
+            providerData: jsonData([
+                ['songId', songId],
+                ['songMid', songMid],
+                ['albumMid', albumMid],
+                ['mediaMid', mediaMid],
+            ]),
+        },
+    };
+};
+
+// 微信凭据的 `musicid` 是占位的 `0`，真正的账号 ID 只在 `str_musicid` 里 —— 后端每一条上游调用
+// 认的都是后者，所以这里跟着同一个优先序，并且把占位值当成「这个字段没给」。
+const ACCOUNT_ID_PLACEHOLDER = '0';
+
+const accountId = (raw: any, ...keys: string[]): string | number | undefined => {
+    for (const key of keys) {
+        const value = pick(raw, key);
+        if (value === undefined || text(value) === ACCOUNT_ID_PLACEHOLDER) continue;
+        if (typeof value === 'string' || typeof value === 'number') return value;
+    }
+    return undefined;
+};
+
+// Reads `/login/status` (`{ data: { profile } }`), `/user/detail` (`{ profile }`) and a cached ProviderUser.
+export const normalizeQqUser = (raw: unknown): ProviderUser => {
+    const source = record(raw);
+    const profile = record(source.data?.profile ?? source.profile ?? source.data ?? source);
+    // GetLoginUserInfo keeps the account fields under `info`; its top level only carries banners and portals.
+    const info = record(profile.info);
+
+    const id = accountId(profile, 'str_musicid', 'musicid', 'uin', 'id')
+        ?? accountId(info, 'str_musicid', 'musicid', 'uin');
+    // Display-name candidates observed while probing the upstream API; the acceptance test account returned none of them.
+    const nickname = text(
+        pick(profile, 'nickname', 'nick', 'name', 'userName')
+        ?? pick(info, 'nickname', 'nick', 'name', 'userName'),
+    );
+    // 头像在 `info.logo`，是一条完整的 https URL（`.../qqmusic/avatar/<hash>-<ts>/140`），
+    // 上游整个响应里没有 `avatarUrl` 这个名字 —— 那是后端凭据兜底路径给的字段名，
+    // 也是正规化结果自己回填时的字段名，所以两个都要认，缓存水合才不会把头像洗掉。
+    const avatarUrl = text(pick(profile, 'avatarUrl') ?? pick(info, 'logo', 'avatarUrl'));
+
+    return {

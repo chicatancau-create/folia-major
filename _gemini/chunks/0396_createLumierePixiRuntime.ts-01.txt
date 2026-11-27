@@ -1,0 +1,102 @@
+// Copyright (c) 2026 chthollyphile
+import type { MotionValue } from 'framer-motion';
+import type { Filter } from 'pixi.js';
+import type { AudioBands, LumiereTuning, Theme } from '../../../types';
+import { loadPixi } from '../loadPixi';
+import { PixiSceneCache } from '../pixiSceneCache';
+import { createLumiereAudioSampler, type LumiereAudioSampler } from './lumiereAudio';
+import { findLumiereParagraphIndexAtTime, type LumiereProgram } from './lumiereProgram';
+import {
+    resolveLumiereBloomLevelDrop,
+    resolveLumiereGraphicsResolution,
+    resolveLumiereRenderResolution,
+    requiresLumiereSceneRebuild,
+    toLumiereSceneTuning,
+} from './lumiereRuntimeTuning';
+import { resolveLumiereSceneFrames } from './lumiereSceneFrames';
+import {
+    applyLumiereLayerFrame,
+    applyLumiereSceneQuality,
+    buildLumiereSceneEntry,
+    destroyLumiereSceneEntry,
+    type LumiereSceneEntry,
+    type LumiereSceneQuality,
+} from './lumiereSceneEntry';
+import { LumiereCreditsLayer } from './lumiereCreditsLayer';
+import { LumiereDarkFieldLayer } from './lumiereDarkField';
+import { PixiSongSwap } from '../pixiSongSwap';
+import { buildLumiereOverlay } from './overlay';
+import { createLightSprites, type LightSprites } from './light/sprites';
+import type { LumiereSceneTuning } from './types';
+
+// src/components/visualizer/lumiere/createLumierePixiRuntime.ts
+// 绘光的 Pixi 运行时：建一次，换歌就地交接（pixiRuntimeHost.ts）。每帧只读 currentTime 这个 MotionValue，
+// 按 lumiereSceneFrames 决定画哪几个段落场景，场景缓存当前段 ±1（同 tempera），一帧最多做一件贵的事
+// （建一个场景 / 建片尾卡 / 销毁一个被换下的场景）。帧率跟随全局限帧（Pixi ticker 走被 frameRateLimiter
+// 接管的 requestAnimationFrame）。只支持 WebGL：光场、bloom 都是 GLSL。
+type PixiModule = typeof import('pixi.js');
+
+export interface LumiereSongMetadata {
+    title?: string | null;
+    artist?: string | null;
+    album?: string | null;
+}
+
+/** 一首歌的全部输入；identity 变了就交给 swapSong。 */
+export interface LumiereSongContext {
+    /** 曲目身份；只有它变了才是真正的换歌，其余字段变（主题、歌词晚到）直接替换。 */
+    seed: string | number | undefined;
+    program: LumiereProgram;
+    theme: Theme;
+}
+
+export interface LumiereRuntimeOptions {
+    host: HTMLDivElement;
+    song: LumiereSongContext;
+    tuning: LumiereTuning;
+    currentTime: MotionValue<number>;
+    audioPower: MotionValue<number>;
+    audioBands: AudioBands;
+    staticMode: boolean;
+    showText: boolean;
+    paused: boolean;
+    metadata: LumiereSongMetadata;
+    signal?: AbortSignal;
+}
+
+/** 场景要重建时等多久（滑块拖动、窗口拖拽缩放时不每帧重建）。 */
+const REBUILD_DEBOUNCE_MS = 220;
+const MIN_WIDTH = 320;
+const MIN_HEIGHT = 240;
+
+export class LumierePixiRuntime {
+    /** 换歌时换下来的场景进缓存的 retired 队列，之后一帧销毁一个，免得交接那一帧卡住。 */
+    private readonly sceneCache = new PixiSceneCache<LumiereSceneEntry>({
+        count: () => this.options.song.program.paragraphs.length,
+        build: index => {
+            const entry = this.buildEntry(this.options.song, index);
+            this.sceneLayer.addChild(entry.holder);
+            return entry;
+        },
+        destroy: entry => this.destroyEntry(entry),
+        detach: entry => entry.holder.parent?.removeChild(entry.holder),
+    });
+    private activeIndex = -1;
+    private destroyed = false;
+    private resizeObserver: ResizeObserver | null = null;
+    private width = 0;
+    private height = 0;
+    private renderResolution = 1;
+    private readonly quality: LumiereSceneQuality = {
+        bloom: 1, textBloom: 1, graphicsResolution: null, bloomLevelDrop: 0, passthrough: null,
+    };
+    /** 所有场景共用、就地修改的场景 tuning：每帧现读的字段改了立刻生效（见 LUMIERE_LIVE_SCENE_KEYS）。 */
+    private readonly sceneTuning: LumiereSceneTuning;
+    private rebuildTimer: ReturnType<typeof setTimeout> | null = null;
+    private rebuildDue = false;
+    private readonly songSwap = new PixiSongSwap<LumiereSongContext, LumiereSceneEntry>({
+        stage: song => this.stageSong(song),
+        commit: (song, staged) => this.commitSong(song, staged),
+        discard: entry => this.destroyEntry(entry),
+    });
+    private readonly audio: LumiereAudioSampler;

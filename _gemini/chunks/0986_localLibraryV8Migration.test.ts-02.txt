@@ -1,0 +1,53 @@
+        expect(artistOnly.assignments[0]).toMatchObject({
+            artistOrigin: 'manual',
+            albumOrigin: 'import',
+        });
+        expect(artistOnly.assignments[0].albumEntityId).toBeTruthy();
+
+        const albumOnly = migrateLegacyLocalSongRecords([legacySong({
+            manualAlbumName: 'Manual Album',
+        })]);
+        expect(albumOnly.assignments[0]).toMatchObject({
+            artistOrigin: 'import',
+            albumOrigin: 'manual',
+        });
+        expect(albumOnly.assignments[0].artistEntityIds).toHaveLength(1);
+    });
+
+    it('atomically upgrades a native v6 database and persists invalid-cover cleanup', async () => {
+        const databaseName = `local-library-v6-${crypto.randomUUID()}`;
+        const legacyDatabase = new Dexie(databaseName);
+        legacyDatabase.version(0.6).stores({
+            session: '',
+            api_cache: 'key',
+            user_cache: 'key',
+            media_cache: 'key',
+            metadata_cache: 'key',
+            local_music: 'id',
+            theme_registry: 'fingerprint',
+        });
+        await legacyDatabase.open();
+        await legacyDatabase.table('local_music').put(legacySong({
+            embeddedTitle: 'Migrated Title',
+            embeddedArtist: 'Migrated Artist',
+            embeddedCover: { size: 5, type: 'image/png' },
+        }));
+        legacyDatabase.close();
+
+        const migratedDatabase = new AppDatabase(databaseName);
+        await migratedDatabase.open();
+        const persistedSong = await migratedDatabase.local_music.get('legacy-song');
+        expect(persistedSong).toMatchObject({
+            title: 'Migrated Title',
+            titleOrigin: 'import',
+        });
+        expect(persistedSong).not.toHaveProperty('embeddedCover');
+        expect(await migratedDatabase.local_library_assignments.get('legacy-song')).toMatchObject({
+            artistOrigin: 'import',
+            albumOrigin: 'import',
+        });
+        expect(await migratedDatabase.local_library_entities.count()).toBe(2);
+        migratedDatabase.close();
+        await Dexie.delete(databaseName);
+    });
+});

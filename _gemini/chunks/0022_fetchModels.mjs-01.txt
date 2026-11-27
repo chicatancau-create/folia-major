@@ -1,0 +1,81 @@
+import { createHash } from 'node:crypto';
+import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { unzipSync } from 'fflate';
+import { downloadables, resolveRuntimeDir, RUNTIME_BIN } from '../electron/analysis/modelPaths.cjs';
+
+// build/fetchModels.mjs
+// Puts the model weights where a dev checkout expects them, and refuses to hand over a file it
+// cannot vouch for.
+//
+// WHICH files, WHERE from, and what they should hash to all live in shared/modelManifest.json -
+// the same file the app reads when a listener downloads them. There is one description of a model
+// in this project, because two would eventually disagree and the way they'd tell us is a beat grid
+// that is confidently wrong.
+//
+// The weights are NOT in git: 240MB in an object store that every clone pays for forever, to hold
+// files that never change and are downloadable in seconds. What this script is for is a developer
+// checkout and a build machine, which is why it writes into the repo's models/.
+//
+// The hash is the point of this script, not the download; the manifest's own comment says why.
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const MODELS = join(HERE, '..', 'models');
+const manifest = JSON.parse(await readFile(join(HERE, '..', 'shared', 'modelManifest.json'), 'utf8'));
+
+/**
+ * What THIS machine can install. The runtime is a different archive per platform, so a checkout on
+ * a Mac and one on Windows want different files - and on a platform with no build there is nothing
+ * to fetch, which is a skip rather than a failure.
+ *
+ * The same function the app resolves with, imported rather than reimplemented: a dev checkout that
+ * fetched something other than what the app looks for is the drift this manifest exists to prevent.
+ */
+const WANTED = downloadables(manifest);
+
+/**
+ * How long a mirror gets to START answering. Deliberately NOT a budget for the whole download.
+ *
+ * It was one total budget of 120s, and that judged a working mirror dead. The first fetch of
+ * beat_this landed seconds after it was uploaded, so hf-mirror had to cold-pull 83MB from the
+ * origin before it could serve a byte - and the clock was running on the transfer as well as on
+ * the wait. It fell through to GitHub, the one route our mainland users cannot use, and said
+ * nothing about having done so.
+ *
+ * "Not answering" and "slow" are different failures, and only the first is worth abandoning a
+ * mirror over. So this deadline covers the headers and the transfer gets its own.
+ */
+const RESPOND_TIMEOUT_MS = 45_000;
+
+/** Backstop for the transfer, sized for 166MB on a bad connection rather than a good one. */
+const TRANSFER_TIMEOUT_MS = 15 * 60_000;
+
+const sha256 = (buffer) => createHash('sha256').update(buffer).digest('hex');
+
+const verified = (buffer, model) => buffer.length === model.bytes && sha256(buffer) === model.sha256;
+
+const alreadyThere = async (path, model) => (model.unpack
+    // A directory, and its contents were verified as an archive before they were ever unpacked.
+    // Re-hashing 1400 loose files to answer "did I already do this" is not worth the disk.
+    ? resolveRuntimeDir([MODELS]) !== null
+    : existsSync(path) && verified(await readFile(path), model));
+
+const urlsFor = (model) => manifest.mirrors.map(template => template.replace('{file}', model.file));
+
+const reason = (error) => error?.cause?.message || error?.message || String(error);
+
+await mkdir(MODELS, { recursive: true });
+
+for (const model of WANTED) {
+    if (!model.supported) {
+        console.log(`[models] ${model.name} has no build for this platform, skipping`);
+        continue;
+    }
+    const path = join(MODELS, model.file);
+    if (await alreadyThere(path, model)) {
+        console.log(`[models] ${model.file} already present and verified`);
+        continue;
+    }
+

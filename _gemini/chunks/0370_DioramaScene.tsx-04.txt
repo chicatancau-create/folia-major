@@ -1,0 +1,52 @@
+    // segment is still in the sequencer (the outgoing scene); everything on screen is one of the two.
+    const activeSeg = sequencer.segments[sequencer.segments.length - 1] ?? null;
+    const total = totalGlobalLines(sequencer);
+    // The sequencer is a mutable ref-held object, so nothing downstream of it can be memoised on its
+    // identity. `total` covers a lyric load that changes the LINE COUNT; this covers one that does not
+    // (a reprocess, a provider swap, a translation landing) - same key, same span, different words.
+    const linesEpoch = activeSeg?.linesEpoch ?? 0;
+
+    // Which GLOBAL indices to mount. Normally a small forward-weighted window around the current line;
+    // during a transition ALSO a tighter window around the outgoing line, so the departing corridor stays
+    // on screen and recedes into the fog instead of vanishing - two spatially-separated clusters, one
+    // scene. The outgoing cluster may be a different segment (song change) or the far end of the SAME
+    // segment (loop back to start), so membership is by index proximity, not by segment.
+    const mountedIndices = useMemo(
+        () => resolveDioramaMountedIndices(globalIndex, transitionOutgoingIndex, total),
+        [globalIndex, transitionOutgoingIndex, total],
+    );
+
+    const visibleLines = useMemo(
+        () => buildDioramaVisibleLines(sequencer, mountedIndices, globalIndex, transitionOutgoingIndex, motion.weaveScale),
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+        [mountedIndices, sequencer, linesEpoch, transitionOutgoingIndex, globalIndex, motion.weaveScale],
+    );
+
+    // Which shape the point-cloud layer takes: independent per-line formations, or one path tunnel.
+    const geometryMode = geometryVisibility.mode ?? 'clouds';
+
+    // Corridor mode only: one point tunnel threaded along the path. Each line contributes a span keyed by
+    // its ABSOLUTE global index (pathStart), and each span's nextFrame comes from its own segment so it
+    // never bridges a graft. The corridor uses its OWN, longer window than the text (see the constants):
+    // it has to reach past the point fade-in distance or its far end reads as a hole - most visibly at a
+    // song's start, where the camera sits at line 0 and stares straight down the tunnel.
+    // During a song change the outgoing window is included too, so both tunnels exist: the departing one
+    // recedes and disperses while the incoming one is born in the fog and gathers as the camera arrives.
+    const corridorSpans = useMemo(
+        () => buildDioramaCorridorSpans(sequencer, globalIndex, transitionOutgoingIndex, geometryVisibility, geometryMode),
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+        [geometryVisibility.enabled, geometryMode, globalIndex, transitionOutgoingIndex, sequencer, linesEpoch],
+    );
+
+    // Clouds mode only: per-line point-cloud anchors matched to each camera move and kept outside the
+    // lyric/camera rail. The stable particleSeed excludes GLOBAL indices so a loop rebuilds the same
+    // local cloud pattern even though the world segment has advanced.
+    // Built in ASCENDING line order over the mounted window PLUS a short margin behind it, and NEVER
+    // ranked by distance from the current line: the collision pass resolves a tie by earlier line, so
+    // every possible blocker of a mounted cluster must be present for its verdict to come out the same
+    // wherever the camera is. Ranking by the current line instead re-ran that pass in a different order on
+    // every line advance and silently re-shuffled the whole surrounding composition. The margin clusters
+    // only vote; they are dropped again below.
+    const particleClusters = useMemo(
+        () => buildDioramaParticleClusters(sequencer, mountedIndices, geometryMode, motion, geometryVisibility, particleScale),
+        // eslint-disable-next-line react-hooks/exhaustive-deps

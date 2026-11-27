@@ -1,0 +1,87 @@
+export const getDioramaKeywordDisplayedContrastRatio = (
+    color: THREE.Color,
+    background: THREE.Color,
+): number => wcagContrastRatio(asDisplayedText(color, background), background);
+
+/** Smallest lerp toward `target` that clears `minimum`, or the full lerp if even that cannot. */
+const nudgeUntil = (
+    color: THREE.Color,
+    target: THREE.Color,
+    minimum: number,
+    measure: (candidate: THREE.Color) => number,
+): THREE.Color => {
+    if (measure(color) >= minimum) return color.clone();
+    let low = 0;
+    let high = 1;
+    for (let iteration = 0; iteration < 10; iteration += 1) {
+        const amount = (low + high) * 0.5;
+        if (measure(color.clone().lerp(target, amount)) >= minimum) high = amount;
+        else low = amount;
+    }
+    return color.clone().lerp(target, high);
+};
+
+/**
+ * Bring a theme's keyword colour into the scene: distinguishable from the ordinary lyric colour, and
+ * legible against the background - the smallest correction that achieves each, so a theme's palette is
+ * bent no further than the two things a keyword must do.
+ *
+ * Order matters. Separation runs first and legibility second, so legibility always has the final say:
+ * a keyword you cannot read is a worse failure than one that merely fails to stand out.
+ *
+ * That ordering has a known, measured cost. Legibility can undo separation, because on a light theme
+ * every legible colour is dark and so is the lyric text: a keyword set to the background colour lands
+ * at 0.32 separation, under the target. It stays legible and still reads as a different colour, and the
+ * alternative - letting separation win - would mean an unreadable keyword. Only a theme that sets a
+ * keyword to its own background reaches this, and no iteration is attempted for it: two corrections
+ * chasing each other would oscillate for a case nobody configures on purpose.
+ */
+export const resolveDioramaKeywordColor = (
+    keyword: THREE.Color,
+    primary: THREE.Color,
+    accent: THREE.Color,
+    background: THREE.Color,
+): THREE.Color => {
+    // 1. A keyword that looks like ordinary text is not a keyword. Nudge toward the theme's ACCENT -
+    //    its own designated emphasis colour, and what Fume already falls back to for emphasis - rather
+    //    than inventing a hue the theme never chose. If the accent is degenerate too this cannot help,
+    //    and the colour is left as the theme set it rather than fabricated.
+    const separated = nudgeUntil(
+        keyword,
+        accent,
+        KEYWORD_MIN_PRIMARY_SEPARATION,
+        (candidate) => separationFromPrimary(candidate, primary),
+    );
+    // 2. Legibility against the scene, on the displayed pixel: toward whichever pole the background
+    //    contrasts with more, so dark scenes brighten their keywords and light scenes darken them.
+    const lightTarget = new THREE.Color(0xffffff);
+    const darkTarget = new THREE.Color(0x050505);
+    const pole = getDioramaKeywordDisplayedContrastRatio(lightTarget, background)
+        >= getDioramaKeywordDisplayedContrastRatio(darkTarget, background)
+        ? lightTarget
+        : darkTarget;
+    return nudgeUntil(
+        separated,
+        pole,
+        KEYWORD_MIN_BG_CONTRAST,
+        (candidate) => getDioramaKeywordDisplayedContrastRatio(candidate, background),
+    );
+};
+
+export const prepareDioramaKeywordMatchers = (
+    wordColors: Theme['wordColors'],
+    enabled: boolean,
+): WordColorMatcher[] => prepareWordColorMatchers(wordColors, enabled);
+
+/**
+ * Scene-ready keyword colour for each unit of a line, by unit index. Absent = an ordinary unit that
+ * keeps the plain lyric colour. Empty whenever the toggle is off or the theme defines no keywords, so
+ * the scene falls back to exactly its original colouring.
+ */
+export const resolveDioramaKeywordUnitColors = (
+    lineText: string,
+    units: { charStart: number; charEnd: number }[],
+    matchers: WordColorMatcher[],
+    primary: THREE.Color,
+    accent: THREE.Color,
+    background: THREE.Color,

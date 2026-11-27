@@ -1,0 +1,63 @@
+        hash = CAST(((CAST(theme_buckets.hash AS INTEGER) | CAST(excluded.hash AS INTEGER)) - (CAST(theme_buckets.hash AS INTEGER) & CAST(excluded.hash AS INTEGER))) AS TEXT),
+        updated_at = MAX(theme_buckets.updated_at, excluded.updated_at)
+    `).bind(
+      bucketId,
+      diff.countDelta,
+      String(diff.hashDelta >>> 0),
+      diff.maxUpdatedAt,
+    ));
+  });
+
+  await c.env.FOLIA_SYNC_DB.batch(batchStatements);
+  
+  console.log(`[Sync] Saved ${validThemes.length} themes (batch update)`);
+  return c.json({ ok: true, savedCount: validThemes.length });
+});
+
+api.post('/themes/bucket', async (c) => {
+  const body = await c.req.json<{ bucketIds?: unknown[] }>().catch(() => null);
+  const bucketIds = Array.from(new Set((body?.bucketIds ?? []).filter((value): value is number => (
+    typeof value === 'number' && Number.isInteger(value) && value >= 0 && value < THEME_BUCKET_COUNT
+  )))).slice(0, MAX_THEME_BUCKET_REQUEST_SIZE);
+  if (bucketIds.length === 0) return c.json({ themes: [] });
+
+  const placeholders = bucketIds.map(() => '?').join(',');
+  const rows = await c.env.FOLIA_SYNC_DB
+    .prepare(`
+      SELECT fingerprint, theme_json, source, updated_at
+      FROM themes
+      WHERE bucket_id IN (${placeholders})
+      ORDER BY fingerprint ASC
+    `)
+    .bind(...bucketIds)
+    .all<{ fingerprint: string; theme_json: string; source: string; updated_at: string }>();
+  return c.json({ themes: (rows.results ?? []).map(mapThemeRow) });
+});
+
+api.post('/themes/list', async (c) => {
+  const body = await c.req.json<{ cursor?: unknown; limit?: unknown }>().catch(() => null);
+  const cursor = typeof body?.cursor === 'string' ? body.cursor : '';
+  const requestedLimit = typeof body?.limit === 'number' && Number.isFinite(body.limit)
+    ? Math.trunc(body.limit)
+    : DEFAULT_THEME_LIST_LIMIT;
+  const limit = Math.max(1, Math.min(MAX_THEME_LIST_LIMIT, requestedLimit));
+  const rows = await c.env.FOLIA_SYNC_DB
+    .prepare(`
+      SELECT fingerprint, theme_json, source, updated_at
+      FROM themes
+      WHERE fingerprint > ?
+      ORDER BY fingerprint ASC
+      LIMIT ?
+    `)
+    .bind(cursor, limit)
+    .all<{ fingerprint: string; theme_json: string; source: string; updated_at: string }>();
+  const themes = (rows.results ?? []).map(mapThemeRow);
+  return c.json({
+    themes,
+    cursor: themes.length === limit ? themes[themes.length - 1].fingerprint : null,
+  });
+});
+
+app.route('/', api);
+
+export default app;

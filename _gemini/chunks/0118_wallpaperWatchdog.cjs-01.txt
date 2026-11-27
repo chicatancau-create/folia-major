@@ -1,0 +1,99 @@
+// electron/wallpaperWatchdog.cjs
+// Desktop wallpaper mode (Wayland wlr-layer-shell via windowtolayer / X11 desktop window):
+// liveness watchdog and recovery-to-normal-window plumbing, extracted from main.cjs so the
+// recovery paths can be unit-tested and simulated without an Electron runtime or a compositor.
+//
+// Process model: a "jumpboard" Folia spawns windowtolayer (wtl); wtl spawns the real wrapped
+// Folia child with WAYLAND_SOCKET=<fd>. The wrapped child's parent is wtl. If wtl dies the
+// socketpair EOFs and Chromium usually crashes in milliseconds — the watchdog cannot beat that.
+// Its value is (a) recovering when the main process survives wtl exiting for a non-fatal reason,
+// and (b) the crash-loop breaker stopping a persistent re-wrap loop on the next launch.
+
+const WALLPAPER_MODE_SETTING_KEY = 'wallpaper_mode';
+const WALLPAPER_WRAPPED_CRASH_COUNT_KEY = 'wallpaper_wrapped_crash_count';
+
+function isWallpaperModeEnabled(store) {
+  return store.get(WALLPAPER_MODE_SETTING_KEY) === true;
+}
+
+function isWallpaperWrapped(env) {
+  return env.FOLIA_WRAPPED_BY_WINDOWTOLAYER === '1';
+}
+
+function isX11WallpaperMode({ platform, env, store }) {
+  return platform === 'linux' && !env.WAYLAND_DISPLAY && isWallpaperModeEnabled(store);
+}
+
+function createWallpaperWatchdog(options = {}) {
+  const {
+    store,
+    env = process.env,
+    spawnFn,
+    execPath = () => process.execPath,
+    argv = () => process.argv.slice(1),
+    getPpid = () => process.ppid,
+    exit,
+    killFn = process.kill.bind(process),
+    logWarn = console.warn.bind(console),
+    logError = console.error.bind(console),
+    setIntervalFn = setInterval,
+    clearIntervalFn = clearInterval,
+    setTimeoutFn = setTimeout,
+    clearTimeoutFn = clearTimeout,
+    probeIntervalMs = 2000,
+    healthyUptimeMs = 60_000,
+    crashThreshold = 3,
+  } = options;
+
+  let recovering = false;
+  let parentProbeHandle = null;
+
+  // Relaunches Folia as a plain (non-wrapped) process without touching the stored mode.
+  function relaunchSelfNormal() {
+    const childEnv = { ...env, FOLIA_RELAUNCH: '1' }; // marker lets the new process win the lock race
+    delete childEnv.WAYLAND_SOCKET;
+    delete childEnv.FOLIA_WRAPPED_BY_WINDOWTOLAYER;
+    const child = spawnFn(execPath(), argv(), { env: childEnv, detached: true, stdio: 'ignore' });
+    child.on('error', (err) => {
+      // The current process keeps running; just log so the half-state is visible in the console.
+      logError('[Wallpaper] relaunch failed, staying in current window', err);
+    });
+    child.on('spawn', () => exit(0));
+  }
+
+  function recoverToNormalWindow() {
+    if (recovering) {
+      return false;
+    }
+    recovering = true;
+    if (parentProbeHandle) {
+      clearIntervalFn(parentProbeHandle);
+      parentProbeHandle = null;
+    }
+    // The setting must be cleared first, otherwise the next launch enters the wrapper branch again.
+    logWarn('[Wallpaper] windowtolayer lost, recovering to a normal window');
+    store.set(WALLPAPER_MODE_SETTING_KEY, false);
+    relaunchSelfNormal();
+    return true;
+  }
+
+  // Watchdog trigger point 1 (window build failure): recover only while wrapped. The caller logs
+  // the failure itself — the original main.cjs printed it unconditionally, wrapped or not.
+  function handleWindowBuildFailure() {
+    if (!isWallpaperWrapped(env)) {
+      return false;
+    }
+    return recoverToNormalWindow();
+  }
+
+  // Watchdog trigger point 1 (renderer crash): recover only while wrapped, and only on a real
+  // crash — 'oom' / 'killed' / manual termination are not treated as wtl failures.
+  function handleRendererGone(details) {
+    if (!isWallpaperWrapped(env) || details?.reason !== 'crashed') {
+      return false;
+    }
+    return recoverToNormalWindow();
+  }
+
+  // Watchdog trigger point 2: while wrapped the parent is wtl. Probe its liveness and recover to
+  // a normal window if it died. parentPid is captured once at startup: on Linux the kernel

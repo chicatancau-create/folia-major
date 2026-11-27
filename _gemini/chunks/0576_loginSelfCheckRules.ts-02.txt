@@ -1,0 +1,76 @@
+    if (dnsFailures.length > 0) {
+        return verdict('dns-failed', dnsFailures.map(host => `${host.host}: ${errorLabel(host.dns.error)}`).join(', '));
+    }
+
+    for (const host of result.hosts) {
+        const unreachable = unreachableHost(host);
+        if (unreachable) return { ...unreachable, proxy };
+    }
+
+    for (const host of result.hosts) {
+        const v4 = host.connections.find(connection => connection.family === 4);
+        const v6 = host.connections.find(connection => connection.family === 6);
+        if (v4 && !v4.error && v6?.error) {
+            return verdict('ipv6-failed', `${host.host} ${v6.address}: ${errorLabel(v6.error)}${v6.error.phase ? ` at ${v6.error.phase}` : ''}`);
+        }
+    }
+
+    const httpsFailure = result.hosts.find(host => host.https?.error);
+    if (httpsFailure) return verdict('https-failed', `${httpsFailure.host}: ${errorLabel(httpsFailure.https?.error)}`);
+
+    const skewed = result.hosts.find(host => Math.abs(host.https?.clockSkewMs ?? 0) > LOGIN_SELF_CHECK_CLOCK_SKEW_LIMIT_MS);
+    // 界面只说差了多少分钟；方向（快还是慢）在报告里的原始值上看。
+    if (skewed) return verdict('clock-skew', String(Math.abs(Math.round((skewed.https?.clockSkewMs ?? 0) / 60_000))));
+
+    return verdict('network-ok');
+};
+
+const familyItem = (result: LoginSelfCheckResult, family: 4 | 6): LoginSelfCheckItem => {
+    const id = family === 4 ? 'ipv4' : 'ipv6';
+    const connections = connectionsOf(result, family);
+    if (connections.length === 0) return { id, state: 'skip', detail: null };
+    const failed = connections.find(({ connection }) => connection.error);
+    return failed
+        ? { id, state: 'fail', detail: `${failed.host}: ${errorLabel(failed.connection.error)}${failed.connection.error?.phase ? ` (${failed.connection.error.phase})` : ''}` }
+        : { id, state: 'ok', detail: null };
+};
+
+/** 界面上逐项显示的检查结果；网页版只有一项（远端 API）。 */
+export const summarizeLoginSelfCheck = (result: LoginSelfCheckResult): LoginSelfCheckItem[] => {
+    const backend = backendProblem(result);
+    const items: LoginSelfCheckItem[] = [{
+        id: 'backend',
+        state: result.backend ? (backend === undefined ? 'ok' : 'fail') : 'skip',
+        detail: backend ?? null,
+    }];
+    if (result.runtime === 'web') return items;
+
+    const credentialStore = credentialStoreProblem(result);
+    if (result.providerId === 'qq') items.push({ id: 'credential-store', state: credentialStore ? 'fail' : 'ok', detail: credentialStore });
+
+    const dnsFailure = result.hosts.find(host => host.dns.error);
+    items.push(result.hosts.length === 0
+        ? { id: 'dns', state: 'skip', detail: null }
+        : { id: 'dns', state: dnsFailure ? 'fail' : 'ok', detail: dnsFailure ? `${dnsFailure.host}: ${errorLabel(dnsFailure.dns.error)}` : null });
+    items.push(familyItem(result, 4), familyItem(result, 6));
+
+    const httpsHosts = result.hosts.filter(host => host.https);
+    const httpsFailure = httpsHosts.find(host => host.https?.error);
+    items.push(httpsHosts.length === 0
+        ? { id: 'https', state: 'skip', detail: null }
+        : { id: 'https', state: httpsFailure ? 'fail' : 'ok', detail: httpsFailure ? `${httpsFailure.host}: ${errorLabel(httpsFailure.https?.error)}` : null });
+
+    // 系统代理只是一条信息：内嵌后端的请求不走它（Node 不读系统代理）；fake-ip 接管与环境变量代理才会影响登录请求。
+    const proxy = resolveProxyKind(result);
+    items.push({
+        id: 'proxy',
+        state: proxy === 'fake-ip' || proxy === 'env' ? 'warn' : 'ok',
+        detail: proxy === 'system' ? result.proxy?.system ?? null : proxy,
+    });
+
+    const skews = result.hosts.map(host => host.https?.clockSkewMs).filter((value): value is number => typeof value === 'number');
+    const worst = skews.reduce((max, value) => (Math.abs(value) > Math.abs(max) ? value : max), 0);
+    items.push(skews.length === 0
+        ? { id: 'clock', state: 'skip', detail: null }
+        : Math.abs(worst) > LOGIN_SELF_CHECK_CLOCK_SKEW_LIMIT_MS
+            ? { id: 'clock', state: 'warn', detail: `${Math.abs(Math.round(worst / 60_000))} min` }

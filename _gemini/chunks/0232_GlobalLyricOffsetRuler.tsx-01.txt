@@ -1,0 +1,122 @@
+import React, { useCallback, useEffect, useMemo, useRef } from 'react';
+
+// src/components/modal/settings/GlobalLyricOffsetRuler.tsx
+// 全局时间偏移的刻度尺：中线固定高亮，刻度带跟着指针走，像收音机调谐盘 / 音游延迟校准那样
+// 把目标刻度对到中线上。直接操作语义：向右拖 = 刻度带跟着手往右 = 中线落在更小的值上。
+
+const PX_PER_MS = 0.6;
+const MINOR_STEP_MS = 25;
+const MAJOR_STEP_MS = 100;
+const LABEL_STEP_MS = 200;
+const KEY_STEP_MS = 1;
+const KEY_COARSE_STEP_MS = 10;
+/** 单次 wheel 事件最多推动的像素，避免鼠标滚轮一格就跳掉几百毫秒 */
+const WHEEL_PX_CAP = 20;
+const EDGE_FADE = 'linear-gradient(to right, transparent 0%, #000 12%, #000 88%, transparent 100%)';
+
+type TickKind = 'minor' | 'major' | 'label';
+
+type Tick = {
+    ms: number;
+    kind: TickKind;
+};
+
+type GlobalLyricOffsetRulerProps = {
+    valueMs: number;
+    limitMs: number;
+    isDaylight: boolean;
+    ariaLabel: string;
+    onChange: (nextMs: number) => void;
+};
+
+const TICK_HEIGHT: Record<TickKind, number> = { minor: 8, major: 16, label: 22 };
+/** 标签行距刻度带顶端的固定距离，跟最长的那根刻度线留出间隙 */
+const LABEL_TOP_PX = TICK_HEIGHT.label + 12;
+
+const formatTickLabel = (ms: number) => (ms > 0 ? `+${ms}` : `${ms}`);
+
+const resolveTickKind = (ms: number): TickKind => {
+    if (ms % LABEL_STEP_MS === 0) {
+        return 'label';
+    }
+
+    return ms % MAJOR_STEP_MS === 0 ? 'major' : 'minor';
+};
+
+const GlobalLyricOffsetRuler: React.FC<GlobalLyricOffsetRulerProps> = ({
+    valueMs,
+    limitMs,
+    isDaylight,
+    ariaLabel,
+    onChange,
+}) => {
+    const trackRef = useRef<HTMLDivElement>(null);
+    const dragRef = useRef<{ pointerId: number; startX: number; startValueMs: number; } | null>(null);
+    // wheel/键盘的连续调整要基于最新值，但回调本身不该让 effect 反复重绑
+    const valueRef = useRef(valueMs);
+    const onChangeRef = useRef(onChange);
+    valueRef.current = valueMs;
+    onChangeRef.current = onChange;
+
+    const clamp = useCallback(
+        (next: number) => Math.round(Math.max(-limitMs, Math.min(limitMs, next))),
+        [limitMs],
+    );
+
+    const ticks = useMemo(() => {
+        const result: Tick[] = [];
+        for (let ms = -limitMs; ms <= limitMs; ms += MINOR_STEP_MS) {
+            result.push({ ms, kind: resolveTickKind(ms) });
+        }
+        return result;
+    }, [limitMs]);
+
+    // wheel 必须用非 passive 的原生监听才能 preventDefault，否则会连带滚动外层设置面板
+    useEffect(() => {
+        const track = trackRef.current;
+        if (!track) {
+            return;
+        }
+
+        const handleWheel = (event: WheelEvent) => {
+            const rawDelta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+            if (rawDelta === 0) {
+                return;
+            }
+
+            event.preventDefault();
+            const cappedPx = Math.max(-WHEEL_PX_CAP, Math.min(WHEEL_PX_CAP, rawDelta));
+            onChangeRef.current(Math.round(Math.max(-limitMs, Math.min(limitMs, valueRef.current + cappedPx / PX_PER_MS))));
+        };
+
+        track.addEventListener('wheel', handleWheel, { passive: false });
+        return () => track.removeEventListener('wheel', handleWheel);
+    }, [limitMs]);
+
+    const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+        if (event.button !== 0) {
+            return;
+        }
+
+        dragRef.current = { pointerId: event.pointerId, startX: event.clientX, startValueMs: valueMs };
+        event.currentTarget.setPointerCapture(event.pointerId);
+        trackRef.current?.focus();
+    };
+
+    const handlePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+        const drag = dragRef.current;
+        if (!drag || drag.pointerId !== event.pointerId) {
+            return;
+        }
+
+        // 刻度带跟手：手指右移 delta 像素，落在中线上的就是原来偏左 delta 像素的那个刻度
+        onChange(clamp(drag.startValueMs - (event.clientX - drag.startX) / PX_PER_MS));
+    };
+
+    const endDrag = (event: React.PointerEvent<HTMLDivElement>) => {
+        if (dragRef.current?.pointerId !== event.pointerId) {
+            return;
+        }
+
+        dragRef.current = null;
+        if (event.currentTarget.hasPointerCapture(event.pointerId)) {

@@ -1,0 +1,98 @@
+      getStoredBounds: () => ({ x: 2000, y: 100, width: 800, height: 600 }),
+      getMainWindow: () => createFakeWindow(SECONDARY.bounds, { __wallpaperGeometry: true }),
+    });
+
+    expect(resolver.resolve()).toEqual(SECONDARY);
+  });
+
+  it('falls back to the primary display when the stored geometry intersects nothing', () => {
+    const screen = createScreen([PRIMARY, SECONDARY]);
+    const resolver = createWindowsWallpaperTargetResolver({
+      screen,
+      // The monitor this geometry was on has been unplugged.
+      getStoredBounds: () => ({ x: -3840, y: 0, width: 1920, height: 1080 }),
+      getMainWindow: () => null,
+    });
+
+    expect(resolver.resolve()).toEqual(PRIMARY);
+  });
+
+  it('falls back to the primary display when the stored geometry has no origin', () => {
+    const screen = createScreen([PRIMARY, SECONDARY]);
+    const resolver = createWindowsWallpaperTargetResolver({
+      screen,
+      getStoredBounds: () => ({ width: 1200, height: 800 }) as Bounds,
+      getMainWindow: () => null,
+    });
+
+    expect(resolver.resolve()).toEqual(PRIMARY);
+  });
+
+  it('keeps the session target across rebuilds and moves onto another display after clear', () => {
+    const displays = [PRIMARY, SECONDARY];
+    const screen = createScreen(displays);
+    let liveWindow: FakeWindow | null = null;
+    const resolver = createWindowsWallpaperTargetResolver({
+      screen,
+      getStoredBounds: () => ({ x: 2000, y: 100, width: 800, height: 600 }),
+      getMainWindow: () => liveWindow,
+    });
+
+    // Entering wallpaper mode: the outgoing ordinary window decides.
+    resolver.rememberFromWindow(createFakeWindow({ x: 2000, y: 100, width: 800, height: 600 }));
+    expect(resolver.resolve()).toEqual(SECONDARY);
+
+    // Session tear-down: the next entry re-derives from wherever the window is then.
+    resolver.clear();
+    expect(resolver.resolve()).toEqual(SECONDARY); // stored geometry still points at the secondary
+
+    liveWindow = createFakeWindow({ x: 100, y: 100, width: 800, height: 600 });
+    expect(resolver.resolve()).toEqual(PRIMARY);
+  });
+
+  it('re-resolves to the primary display when the remembered display is unplugged', () => {
+    const displays = [PRIMARY, SECONDARY];
+    const resolver = createWindowsWallpaperTargetResolver({
+      screen: createScreen(displays),
+      getStoredBounds: () => SECONDARY.bounds,
+      getMainWindow: () => null,
+    });
+
+    resolver.rememberFromWindow(createFakeWindow({ x: 2000, y: 100, width: 800, height: 600 }));
+    expect(resolver.resolve()).toEqual(SECONDARY);
+
+    // Unplug it: the session target can no longer be matched, and the stored geometry is off-screen
+    // as well, so the wallpaper must land on the primary display.
+    displays.splice(0, displays.length, PRIMARY);
+    expect(resolver.resolve()).toEqual(PRIMARY);
+  });
+
+  it('matches the remembered display by geometry when the platform reports no usable id', () => {
+    const unidentifiable: FakeDisplay = { id: -1, bounds: { x: 1920, y: 0, width: 1707, height: 960 }, scaleFactor: 1.5 };
+    const resolver = createWindowsWallpaperTargetResolver({
+      screen: createScreen([PRIMARY, unidentifiable]),
+      getStoredBounds: () => PRIMARY.bounds,
+      getMainWindow: () => null,
+    });
+
+    resolver.rememberFromWindow(createFakeWindow(unidentifiable.bounds));
+    expect(resolver.resolve()).toEqual(unidentifiable);
+  });
+
+  it('survives screen lookups that throw while the topology changes', () => {
+    const resolver = createWindowsWallpaperTargetResolver({
+      screen: {
+        getAllDisplays: () => {
+          throw new Error('topology changing');
+        },
+        getDisplayMatching: () => {
+          throw new Error('topology changing');
+        },
+        getPrimaryDisplay: () => PRIMARY,
+      },
+      getStoredBounds: () => PRIMARY.bounds,
+      getMainWindow: () => null,
+    });
+
+    // Window creation goes through this call, so it must resolve to something usable instead of
+    // propagating the error.

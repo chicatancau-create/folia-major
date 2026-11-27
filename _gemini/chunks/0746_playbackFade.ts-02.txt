@@ -1,0 +1,103 @@
+     * still under way is left to finish its own short return to unity.
+     */
+    cancel: () => void;
+    /**
+     * For a track change while a pause is still fading out. The old song is still sounding (only
+     * its gain was ramped), and the new one may take seconds to load, so dropping the pause would
+     * leave the old song at full volume under a PAUSED UI. Runs the pending pause now with reason
+     * 'flushed', then restores unity once the paused element has drained (PAUSE_DRAIN_MS).
+     * With nothing pending it is the same as cancel().
+     */
+    flush: () => void;
+};
+
+// Builds a controller around injected graph access, so the scheduling is testable without React.
+export const createPlaybackFadeController = ({
+    getGraph,
+    isEnabled,
+    setTimer = (callback, ms) => setTimeout(callback, ms),
+    clearTimer = handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
+    durationSec = PLAYBACK_FADE_SECONDS,
+}: PlaybackFadeDeps): PlaybackFadeController => {
+    let generation = 0;
+    let timer: unknown = null;
+    let pendingOut = false;
+    let pendingAction: ((reason: PlaybackFadeSettleReason) => void) | null = null;
+    // The deferred return to unity after a pause; whoever takes over the node next clears it.
+    let restoreTimer: unknown = null;
+
+    const clearPendingTimer = () => {
+        if (timer !== null) {
+            clearTimer(timer);
+            timer = null;
+        }
+    };
+
+    const clearRestoreTimer = () => {
+        if (restoreTimer !== null) {
+            clearTimer(restoreTimer);
+            restoreTimer = null;
+        }
+    };
+
+    // Only a graph that can actually play out a ramp: a suspended context never advances it, which
+    // would hold the pause for a fade that is not happening.
+    const resolveUsableGraph = (): PlaybackFadeGraph | null => {
+        if (!isEnabled()) return null;
+        const graph = getGraph();
+        if (!graph || graph.context.state !== 'running') return null;
+        return graph;
+    };
+
+    const snapToUnity = () => {
+        clearRestoreTimer();
+        const graph = getGraph();
+        if (graph) rampGain(graph.context, graph.gain, 1, 0);
+    };
+
+    // Unity again once the paused element has stopped feeding the graph, not the moment pause() returns.
+    const restoreAfterDrain = () => {
+        clearRestoreTimer();
+        restoreTimer = setTimer(() => {
+            restoreTimer = null;
+            const graph = getGraph();
+            if (graph) rampGain(graph.context, graph.gain, 1, RESTORE_RAMP_SECONDS);
+        }, PAUSE_DRAIN_MS);
+    };
+
+    // For a track change with no pause of its own to run: a drain already under way is left to
+    // finish (the old element may still be emptying into the graph), otherwise unity right away.
+    const settleToUnity = () => {
+        if (restoreTimer === null) snapToUnity();
+    };
+
+    // Retires the pending pause and hands back its action, without running it.
+    const takePending = () => {
+        generation += 1;
+        clearPendingTimer();
+        pendingOut = false;
+        const action = pendingAction;
+        pendingAction = null;
+        return action;
+    };
+
+    const runAndRestore = (action: (reason: PlaybackFadeSettleReason) => void, reason: PlaybackFadeSettleReason) => {
+        try {
+            action(reason);
+        } finally {
+            // Paused (or discarded): unity again so whatever plays next is not silent - after the drain.
+            restoreAfterDrain();
+        }
+    };
+
+    const fadeOutThen = (action: (reason: PlaybackFadeSettleReason) => void) => {
+        if (pendingOut) return true;
+        const graph = resolveUsableGraph();
+        if (!graph) return false;
+
+        clearRestoreTimer();
+        const token = ++generation;
+        pendingOut = true;
+        pendingAction = action;
+        // Reads the current gain, so a pause landing mid fade-in turns around from where it is.
+        rampGain(graph.context, graph.gain, 0, durationSec);

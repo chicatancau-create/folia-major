@@ -1,0 +1,66 @@
+    layer.rankFrom = startSlot ? { x: startSlot.cx, y: startSlot.cy } : null;
+    layer.order = computeOrder(anchor, layer.items.length, layer.seamTarget, layer);
+    layer.positions = null;
+    assignFinite(layer);
+}
+function contentFor(slot, layer = cur()) {
+    if (!layer) return null;
+    if (layer.mode === 'infinite') {
+        const n = layer.items.length;
+        return n ? layer.items[mod(wrapIndex(slot, n) + (layer.wrapOffset || 0), n)] : null;
+    }
+    return layer.assign.get(slot.key) || null;
+}
+
+/* ───────────── 磁贴渲染 ───────────── */
+
+const KIND_LABEL = { playlist: '歌单', album: '专辑', artist: '歌手', folder: '文件夹', track: '' };
+function tileHTML(item, slot, layer, focused = false) {
+    if (!item) {
+        const rank = layer && layer.rankOfSlot ? layer.rankOfSlot.get(slot.key) : undefined;
+        return opts.showRank && rank !== undefined && rank < 400 ? `<span class="wall-rank">${rank + 1}</span>` : '';
+    }
+    let badge;
+    if (layer.mode === 'finite') {
+        const idx = layer.kind === 'search' ? layer.positions.indexOf(item) : layer.items.indexOf(item);
+        badge = (item.kind !== 'track' ? KIND_LABEL[item.kind] + ' · ' : '') + String(idx + 1).padStart(2, '0');
+    } else {
+        const numbered = layer.kind === 'queue' || layer.kind === 'collection' || layer.kind === 'artist';
+        badge = numbered ? (item.kind !== 'track' ? KIND_LABEL[item.kind] + ' · ' : '') + String(layer.items.indexOf(item) + 1).padStart(2, '0') : KIND_LABEL[item.kind];
+    }
+    if (item.key === state.nowKey) badge = '正在播放 · ' + badge;
+    const sub = item.kind === 'artist' ? item.roman : item.kind === 'playlist' ? `${item.tracks.length} 首 · ${item.artist}` :
+        item.kind === 'album' ? `${item.artist} · ${item.tracks.length} 首` : item.kind === 'folder' ? `${item.tracks.length} 首 · ${item.virtual ? '所有本地文件' : item.artist}` : item.artist;
+    return `<div class="cover"><span class="glyph" style="font-size:${Math.min(slot.w, slot.h) * .9}px">${item.title[0]}</span></div>
+        <div class="shade"></div><div class="tint"></div><div class="badge">${badge}</div>
+        <div class="copy"><div class="t">${item.title}</div>${focused ? focusHTML(item) : `<div class="a">${sub}</div>`}</div>`;
+}
+// 聚焦卡底部：可点击的歌手 / 专辑链接 + 时长，以及「立即播放」「加入队列」两个按钮（对齐 GridView 聚焦卡的按钮排）
+function focusHTML(item) {
+    const queued = state.queue.some(t => t.key === item.key);
+    return `<div class="f-links"><span data-fact="artist">${item.artist}</span><i>·</i><span data-fact="album">${item.album}</span><i>·</i>${fmtDur(item.dur)}</div>
+        <div class="f-btns"><button data-fact="play">▶ 立即播放</button><button data-fact="enqueue" class="ghost">${queued ? '✓ 已在队列' : '＋ 加入队列'}</button></div>`;
+}
+function setContent(rec, item) {
+    const layer = cur();
+    const r = tileRect(rec.slot);
+    const html = tileHTML(item, { ...rec.slot, w: r.w, h: r.h }, layer, !!focus && focus.key === rec.slot.key);
+    for (const [el, inner] of [[rec.elL, rec.innerL], [rec.elR, rec.innerR]]) {
+        inner.innerHTML = html;
+        inner.className = 'tile-inner' + (item ? ' kind-' + item.kind : '');
+        inner.style.setProperty('--h', item ? item.hue : 0);
+        el.classList.toggle('is-wall', !item);
+        el.classList.toggle('is-playing', !!item && item.key === state.nowKey);
+        el.classList.toggle('is-selected', !!item && state.selected.has(item.key));
+        el.classList.toggle('is-linked', !!item && item.key === linkedKey);
+        el.classList.toggle('is-kbfocus', rec.slot.key === kbKey);
+    }
+    rec.item = item;
+    rec.shownKey = item ? item.key : 'wall';
+}
+const squeezing = (layer = cur()) => !!(layer && layer.cutThrough && layer.anchor && opts.fallback === 'squeeze');
+// 磁贴的实际矩形：挤压模式下跨缝的磁贴按中心归属保留在一侧，靠缝的那条边退到缝边（至少保留一半宽度）
+// 聚焦（放大）状态：{ key: 槽位 key, bx, by, s }。同一时间全局只有一张；块外的磁贴不受影响
+let focus = null;
+function focusRect(slot) {
+    if (!focus || slot.bx !== focus.bx || slot.by !== focus.by) return null;

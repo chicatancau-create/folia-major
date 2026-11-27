@@ -1,0 +1,66 @@
+    // Cinematic transition flight: on an epoch change the camera snapshots its current pose and flies a
+    // bowed eased arc to the incoming scene's live follow pose over TRANSITION_DURATION, then releases
+    // back to the normal SmoothDamp follow (which continues seamlessly from the arrival pose).
+    const flightRef = useRef({
+        flying: false,
+        epoch: 0,
+        start: 0,
+        perp: new THREE.Vector3(),
+        side: 1,
+        flightLen: 1,
+    });
+    const posRef = useRef(new THREE.Vector3(0, 0.6, 9));
+    const posVelRef = useRef(new THREE.Vector3(0, 0, 0));
+    const lookRef = useRef(new THREE.Vector3(0, 0, -10));
+    const lookVelRef = useRef(new THREE.Vector3(0, 0, 0));
+    // Smoothed reading-alignment weight (0 = free spatial look, 1 = fully squared on the lyric plane).
+    const alignRef = useRef(0);
+    // Smoothed alignment ORIENTATION: the target text-plane pose jumps instantly at a line change (new
+    // frame basis + new roll/yaw), so the camera never chases it directly - it chases this quaternion,
+    // which slerps toward the target every frame. Squaring up on a newly-tilted line thereby plays as a
+    // smooth pan/roll move (the re-alignment IS a camera move), never a cut.
+    const alignQuatRef = useRef(new THREE.Quaternion());
+    const alignQuatInitRef = useRef(false);
+    // The orientation FOLLOWER (see ORIENT_FOLLOW_RATE): the only state that reaches camera.quaternion.
+    const orientRef = useRef(new THREE.Quaternion());
+    const orientInitRef = useRef(false);
+
+    // Resolve the sticky global index to its segment/local line/world frame in the continuous tunnel.
+    // Everything downstream reads the LOCAL index + segment seed, so each song keeps its own
+    // deterministic shot language even though the camera flies one unbroken path across all of them.
+    const resolved = useMemo(() => resolveGlobal(sequencer, globalIndex), [sequencer, globalIndex]);
+
+    // Grapheme timeline, assigned shot and text placement for the current line - rebuilt only when the
+    // resolved line (or the weave scale) changes, never per frame.
+    const line = resolved?.line ?? null;
+    const timeline = useMemo(() => (line ? buildLineGraphemeTimeline(line) : []), [line]);
+    const shotKind: DioramaShotKind = useMemo(
+        () => (resolved ? getDioramaShot(resolved.localIndex, resolved.segment.lines, resolved.segment.seed, motion.subMode) : 'hold'),
+        [resolved, motion.subMode]
+    );
+    const placement = useMemo(
+        () => getDioramaTextPlacement(resolved?.localIndex ?? 0, resolved?.segment.seed, motion.weaveScale),
+        [resolved, motion.weaveScale]
+    );
+
+    useFrame((state, delta) => {
+        // Frame-lock: if the index can't resolve to a real path frame this frame (a transient during a
+        // song swap), HOLD the current pose rather than compute one from the origin default frame - a
+        // held pose is invisible, an origin snap is a twitch. The camera never renders a default pose.
+        if (!resolved) return;
+        const now = currentTime.get();
+        const wordProgress = line ? resolveWordProgress(line, timeline, now) : 0;
+        // Time-progress through the line (0 at start, 1 once fully sung / held in a gap) - drives the arc.
+        let progress = line ? 1 : 0;
+        if (line) {
+            const renderEndTime = getLineRenderEndTime(line);
+            const span = renderEndTime - line.startTime;
+            progress = span > 0 ? clamp01((now - line.startTime) / span) : now >= line.startTime ? 1 : 0;
+        }
+
+        const camera = state.camera as THREE.PerspectiveCamera;
+        const aspect = camera.isPerspectiveCamera ? camera.aspect : 1;
+        const fov = camera.isPerspectiveCamera ? camera.fov : 55;
+        const visibleHalf = frameHalfWidth(DIORAMA_HERO_DISTANCE, fov, aspect) * DIORAMA_SAFE_FRAME_FRACTION;
+
+        // Local frame of the current line on the winding path. Everything below is composed in it.

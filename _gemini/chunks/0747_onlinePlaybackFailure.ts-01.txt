@@ -1,0 +1,99 @@
+import { OnlineProviderError, type OnlineProviderId, type ProviderErrorCode } from '../../types/onlineMusic';
+import type { PlaybackFailure, PlaybackFailureReason, PlaybackFailureStage } from '../../types/playbackFailure';
+
+// src/services/playbackRecovery/onlinePlaybackFailure.ts
+// 把一次播放请求的失败（OmniError、普通异常、空 URL、媒体元素错误）归一成 PlaybackFailure。
+// 纯函数：不读 store、不写缓存。只有 code 为 'taken-down' 才可能得到 taken-down。
+
+export interface PlaybackFailureClassifyContext {
+    stage: PlaybackFailureStage;
+    providerId?: OnlineProviderId;
+    /** 请求发出之前的账号快照（useOnlineProviderAccountStore.accounts[providerId]）；鉴权失败后 transport 可能已清理会话，事后读会失真。 */
+    account?: { status?: 'unknown' | 'authenticated' | 'anonymous' | 'error'; error?: string };
+}
+
+const MEDIA_ERR_ABORTED = 1;
+const MEDIA_ERR_NETWORK = 2;
+const MEDIA_ERR_DECODE = 3;
+const MEDIA_ERR_SRC_NOT_SUPPORTED = 4;
+
+const FETCH_FAILURE_MESSAGE = /Failed to fetch|NetworkError|Load failed|fetch failed/i;
+
+const RATE_LIMIT_CARRIER_CODES: ReadonlySet<ProviderErrorCode> = new Set<ProviderErrorCode>(['network', 'service-unavailable', 'unavailable']);
+
+// 去掉值为 undefined 的字段，让诊断对象只留下真实存在的证据。
+const compact = <T extends object>(value: T): T => (
+    Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== undefined)) as T
+);
+
+// auth-required 的拆分：adapter 给出的 details.auth 优先；否则看请求前的账号快照，
+// 曾经持有会话（authenticated / error，或上次就是鉴权失败）才算“已失效”，其余一律按“未登录”。
+const resolveAuthReason = (
+    error: OnlineProviderError,
+    account: PlaybackFailureClassifyContext['account'],
+): PlaybackFailureReason => {
+    if (error.details?.auth === 'signed-out') return 'not-signed-in';
+    if (error.details?.auth === 'expired') return 'session-expired';
+    if (account?.status === 'authenticated' || account?.status === 'error' || account?.error === 'auth-required') {
+        return 'session-expired';
+    }
+    return 'not-signed-in';
+};
+
+// network code 的细分：带 upstreamCode 说明上游有应答（业务拒绝），其余按 HTTP 状态区分。
+const resolveNetworkReason = (error: OnlineProviderError): PlaybackFailureReason => {
+    if (error.details?.upstreamCode !== undefined) return 'unknown';
+    const status = error.httpStatus;
+    if (status === 504) return 'timeout';
+    if (typeof status === 'number' && status >= 500) return 'service-unavailable';
+    if (typeof status === 'number' && status >= 400 && status < 500) return 'invalid-response';
+    return 'network';
+};
+
+const isRateLimitedProviderError = (error: OnlineProviderError): boolean => (
+    error.code === 'rate-limited'
+    || (RATE_LIMIT_CARRIER_CODES.has(error.code)
+        && (error.httpStatus === 429 || (typeof error.retryAfterMs === 'number' && error.retryAfterMs > 0)))
+);
+
+// 把 OmniError 的 code（加上 HTTP 状态与账号快照）映射到播放失败原因；switch 穷举 ProviderErrorCode。
+const resolveProviderErrorReason = (
+    error: OnlineProviderError,
+    account: PlaybackFailureClassifyContext['account'],
+): PlaybackFailureReason => {
+    if (isRateLimitedProviderError(error)) return 'rate-limited';
+
+    const code: ProviderErrorCode = error.code;
+    switch (code) {
+        case 'auth-required':
+            return resolveAuthReason(error, account);
+        case 'network':
+            return resolveNetworkReason(error);
+        case 'timeout':
+            return 'timeout';
+        case 'unavailable':
+        case 'service-unavailable':
+            return 'service-unavailable';
+        case 'invalid-response':
+            return 'invalid-response';
+        case 'rate-limited':
+            return 'rate-limited';
+        case 'preview-only':
+        case 'region-restricted':
+        case 'membership-required':
+        case 'purchase-required':
+        case 'entitlement-required':
+        case 'taken-down':
+            return code;
+        case 'not-playable':
+        case 'unsupported':
+        case 'not-public':
+            return 'unknown';
+        default: {
+            const exhaustive: never = code;
+            return exhaustive;
+        }
+    }
+};
+
+const isTimeoutDomException = (error: unknown): boolean => (

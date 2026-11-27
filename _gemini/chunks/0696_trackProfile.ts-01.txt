@@ -1,0 +1,91 @@
+import { gridFromBeats, type BeatGrid } from './beatThis';
+import { YIELD_BUDGET_MS, yieldToUi } from './uiYield';
+import {
+    estimateDownbeat,
+    estimateTempo,
+    fft,
+    kWeight,
+    rmsDb,
+    spectralFlux,
+    BEATS_PER_BAR,
+    LUFS_OFFSET_DB,
+    SILENCE_DB,
+    TONE_EDGE_HZ,
+} from './signalAnalysis';
+
+// src/services/automix/trackProfile.ts
+// One pass over a decoded track, producing the couple of hundred bytes a transition needs to know
+// about a song it has not played yet. Pure: a mono Float32Array in, a plain object out.
+//
+// This is the half the live analyser can never do. An AnalyserNode can only describe the track that is
+// currently sounding, and the whole problem with a song change is that the interesting track is the one
+// that has not started. Everything here - where the silence is, whether the ends are loud or decaying,
+// the beat grid, the key - is about the *incoming* song.
+
+/** Bumped whenever the maths changes, so stored profiles from an older build are re-measured. */
+export const TRACK_PROFILE_VERSION = 9;
+
+/**
+ * What the analysis runs at.
+ *
+ * Everything measured here lives well under 11kHz, and decodeAudioData resamples to whatever rate
+ * the context was created at, so asking for 22.05kHz turns a four-minute track from ~80MB of
+ * float samples into ~10MB for free - no second render pass, no resampler of our own.
+ */
+export const PROFILE_SAMPLE_RATE = 22050;
+
+const FFT_SIZE = 2048;
+const HOP = 512;
+/** Onsets live below ~5kHz; above it is mostly cymbal wash, which blurs the beat. */
+const FLUX_CEILING_HZ = 5000;
+/** Chroma from C2 up: below it the bins are too wide to tell one semitone from the next. */
+const CHROMA_MIN_HZ = 65;
+/** Above this it is mostly harmonics and noise, which flatten the profile. */
+const CHROMA_MAX_HZ = 2000;
+/** Relative to the track's own loudest frame - a threshold in absolute dBFS would be a guess. */
+const SILENCE_BELOW_PEAK_DB = 40;
+/** How much of each end the slope is measured over. Long enough to see a fade develop. */
+const EDGE_WINDOW_SEC = 10;
+/**
+ * How much of each end decides whether it is "hot".
+ *
+ * Deliberately much shorter than the slope window: the question is whether the track is at full
+ * level *at the moment it stops*, and averaging that over ten seconds of a twelve-second track
+ * compares the edge against itself and answers yes every time.
+ */
+const HOT_WINDOW_SEC = 1.5;
+/** Within this of the track's own average level, an edge counts as being at full level. */
+const HOT_EDGE_DB = 6;
+/**
+ * The band a lead vocal lives in.
+ *
+ * Bottom end above the kick and the bass fundamental, top end at the edge of speech - the same
+ * range a telephone was built around, for the same reason. Everything outside it is mostly other
+ * instruments, and including it only makes them louder in the answer.
+ */
+const VOCAL_LOW_HZ = 300;
+const VOCAL_HIGH_HZ = 3400;
+/** A voice holds. A centred snare or a stab does not, and this is what tells them apart. */
+const VOCAL_MIN_SEC = 0.8;
+/** The centre-ness curve is a ratio of two noisy sums; unsmoothed it never holds a threshold. */
+const VOCAL_SMOOTH_SEC = 0.5;
+/**
+ * How far up the track's own range of centre-ness counts as a voice arriving.
+ *
+ * A fixed ratio would be a guess about mastering width, which varies more than the thing being
+ * measured. Halfway between the track's quietest-centred and most-centred moment is a statement
+ * about THIS mix and needs no such guess.
+ */
+const VOCAL_RISE = 0.5;
+
+/**
+ * Ceiling for the onset envelope the downbeat is read off.
+ *
+ * The bar line is marked by the kick drum on essentially all of this music, and the kick is the only
+ * thing down here. Including anything above it lets the snare - which marks the BACKbeat, the exact
+ * phase we are trying to rule out - vote on where the "one" is.
+ */
+const DOWNBEAT_CEILING_HZ = 150;
+/** How much of each end gets its own key. Long enough to be a section, short enough to be an end. */
+const ENDPOINT_CHROMA_SEC = 20;
+/**

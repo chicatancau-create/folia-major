@@ -1,0 +1,60 @@
+        await expect(shortcutsGroup(page)).toHaveCount(0);
+
+        // 回到 probe-a 又有；退出登录（未登录：墙空着）就没有。
+        expect(await page.evaluate(id => window.__homeProbe!.switchProvider(id), PROBE_PROVIDER_A)).toBe(true);
+        await expect(shortcut(page, 'liked')).toBeVisible();
+        await page.evaluate(id => window.__homeProbe!.signOut(id), PROBE_PROVIDER_A);
+        await expect(page.locator('.bravais-tile[data-library-card]')).toHaveCount(0);
+        await expect(shortcutsGroup(page)).toHaveCount(0);
+    });
+
+    test('a jump-in opens its collection like its card: from the card on the wall, and Personal FM plays straight away', async ({ page }) => {
+        const before = await wallContent(page);
+        const likedSlots = Object.entries(before).filter(([, entry]) => entry === 'card:playlist:public').map(([slot]) => slot);
+        expect(likedSlots.length).toBeGreaterThan(0);
+        await watchFlipOrigin(page);
+        await shortcut(page, 'liked').click();
+        await expect.poll(() => stack(page)).toEqual(['Public Playlist']);
+        expect(await lastOpened(page)).toMatchObject({ source: 'online', providerId: PROBE_PROVIDER_A, type: 'playlist', id: 'public' });
+        await expect(page.locator('[data-library-surface="collection"][data-library-renderer="bravais"]')).toHaveCount(1);
+        await expect(stage(page)).not.toHaveAttribute('data-bravais-layer', 'home:playlist');
+        await expect(stage(page)).toHaveAttribute('data-bravais-shift', 'push');
+        await settled(page);
+        // 起点磁贴是墙上那张「我喜欢的音乐」（翻牌从它开始），它原地成了新层的第 1 项。
+        const origin = await flipOrigin(page);
+        expect(origin.slot).not.toBeNull();
+        expect(likedSlots).toContain(origin.slot);
+        await expect(page.locator(`.bravais-tile[data-bravais-slot="${origin.slot}"] .lattice-poster-badge`)).toHaveText('01');
+
+        // 返回首页；电台页签的私人 FM：直接播放，不进新层。
+        await seam(page).locator('[data-bravais-seam-action="back"]').first().click();
+        await expect.poll(() => stack(page)).toEqual([]);
+        await settled(page);
+        await showTab(page, 'radio');
+        await page.evaluate(() => window.__homeProbe!.clearLog());
+        await shortcut(page, 'personal-fm').click();
+        await expect.poll(() => calls(page, 'playSong')).toHaveLength(1);
+        const fmKeys = Array.from({ length: HOME_FM_COUNT }, (_, index) => onlinePlaybackKey(PROBE_PROVIDER_A, onlineSongId(HOME_FM_PREFIX, index)));
+        expect((await calls(page, 'playSong'))[0]).toMatchObject({ ids: [fmKeys[0]], isFm: true });
+        expect(await stack(page)).toEqual([]);
+        await expect(stage(page)).toHaveAttribute('data-bravais-layer', 'home:radio');
+    });
+
+    test('local and Navidrome jump-ins reach their collections from any section, centred on the seam when the card is not on the wall', async ({ page }) => {
+        await showTab(page, 'local');
+        expect((await shortcutKinds(page)).map(([kind, name]) => [kind, name])).toEqual([
+            ['all-songs', 'All Songs'],
+            ['local-favorites', 'Liked Songs'],
+        ]);
+        // 二级切换与入口之间一道分隔线；入口排在二级切换下面（fb11：贴在中段底部，二级切换仍在上面居中）。
+        await expect(shortcut(page, 'all-songs')).toHaveText('All Songs');
+        await expect(shortcut(page, 'local-favorites')).toHaveText('Favorites');
+        // 与激活的二级切换区分：字号小一级、字重轻、颜色不是强调色。
+        const activeLabel = await seam(page).locator('[data-bravais-home-body] .bravais-seam-section.is-active .is-label').evaluate(node => {
+            const style = getComputedStyle(node);
+            return { size: parseFloat(style.fontSize), weight: Number(style.fontWeight), color: getComputedStyle(node.parentElement!).color };
+        });
+        const jumpLabel = await shortcut(page, 'all-songs').evaluate(node => {
+            const style = getComputedStyle(node.querySelector('.is-label')!);
+            return { size: parseFloat(style.fontSize), weight: Number(style.fontWeight), color: getComputedStyle(node).color };
+        });

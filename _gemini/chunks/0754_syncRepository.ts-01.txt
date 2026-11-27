@@ -1,0 +1,121 @@
+import type { SongResult, DualTheme } from '../../types';
+import { getCacheEntriesByPrefix, getFromCache, saveToCache } from '../db';
+import { sanitizeDualTheme } from '../themeSanitizer';
+import { getSyncConfig, isSyncConfigured, setSyncStatus } from './syncConfig';
+import {
+    getRemoteState,
+    getRemoteSettings,
+    getRemoteThemes,
+    getRemoteThemeManifest,
+    getRemoteThemesByBuckets,
+    listRemoteThemes,
+    putRemoteSettings,
+    putRemoteThemes,
+} from './syncClient';
+import { createSongSyncFingerprint, createSongSyncFingerprintCandidates } from './syncFingerprint';
+import { getPlaybackSongKey } from '../../utils/appPlaybackGuards';
+import { buildThemeBucketSummaries, getThemeBucketId } from './syncMerkle';
+import {
+    createLegacyNeteaseThemeSyncRecord,
+    readThemeSyncRegistry,
+    getThemeCacheKeyFromFingerprint,
+    getThemeSyncRegistryRecords,
+    registerThemeSyncRecordForSong,
+    upsertThemeSyncRecord,
+    upsertThemeSyncRecords,
+    type ThemeSyncRegistryRecord,
+} from './themeSyncRegistry';
+import type {
+    SyncLibraryExportBundle,
+    SyncRemoteState,
+    SyncedSettingsRecord,
+    SyncedThemeRecord,
+    SyncedThemeSource,
+} from './syncTypes';
+
+// src/services/sync/syncRepository.ts
+// High-level sync operations for settings and row-addressed AI theme records.
+
+const DUAL_THEME_CACHE_PREFIX = 'dual_theme_';
+const THEME_SYNC_WATERMARK_KEY = 'folia_sync_theme_watermark_v1';
+const THEME_BATCH_SIZE = 100;
+const THEME_BUCKET_FETCH_SIZE = 32;
+const LIST_PAGE_SIZE = 500;
+
+type ThemeSyncWatermark = {
+    remoteThemesUpdatedAt: string | null;
+    remoteThemeCount: number;
+    localRegistrySignature: string;
+};
+
+export type ThemeSyncUploadResult = {
+    uploadedCount: number;
+    downloadedCount: number;
+    checkedLocalThemeCount: number;
+    diffBucketCount: number;
+    skippedRemoteThemeScan: boolean;
+};
+
+const isBrowser = () => typeof window !== 'undefined';
+
+const getConfiguredSync = () => {
+    const config = getSyncConfig();
+    return isSyncConfigured(config) ? config : null;
+};
+
+const isRemoteNewer = (remoteUpdatedAt: string | null | undefined, localUpdatedAt: string | null | undefined) => {
+    if (!remoteUpdatedAt) {
+        return false;
+    }
+    return !localUpdatedAt || Date.parse(remoteUpdatedAt) > Date.parse(localUpdatedAt);
+};
+
+const readThemeSyncWatermark = (): ThemeSyncWatermark | null => {
+    if (!isBrowser()) {
+        return null;
+    }
+
+    try {
+        const parsed = JSON.parse(window.localStorage.getItem(THEME_SYNC_WATERMARK_KEY) ?? 'null') as Partial<ThemeSyncWatermark> | null;
+        if (!parsed || typeof parsed.localRegistrySignature !== 'string') {
+            return null;
+        }
+
+        return {
+            remoteThemesUpdatedAt: typeof parsed.remoteThemesUpdatedAt === 'string' ? parsed.remoteThemesUpdatedAt : null,
+            remoteThemeCount: typeof parsed.remoteThemeCount === 'number' ? parsed.remoteThemeCount : -1,
+            localRegistrySignature: parsed.localRegistrySignature,
+        };
+    } catch {
+        return null;
+    }
+};
+
+const writeThemeSyncWatermark = (watermark: ThemeSyncWatermark) => {
+    if (isBrowser()) {
+        window.localStorage.setItem(THEME_SYNC_WATERMARK_KEY, JSON.stringify(watermark));
+    }
+};
+
+const getLocalThemeRegistrySignature = (records: ThemeSyncRegistryRecord[]) => {
+    let latestUpdatedAt = '';
+    let hash = 2166136261;
+    const tokens = records
+        .map(record => `${record.fingerprint}\u0000${record.cacheKey}\u0000${record.updatedAt}\u0000${record.source}`)
+        .sort();
+
+    tokens.forEach((token) => {
+        for (let index = 0; index < token.length; index += 1) {
+            hash ^= token.charCodeAt(index);
+            hash = Math.imul(hash, 16777619);
+        }
+    });
+    records.forEach((record) => {
+        if (record.updatedAt > latestUpdatedAt) {
+            latestUpdatedAt = record.updatedAt;
+        }
+    });
+
+    return `${records.length}:${latestUpdatedAt}:${hash >>> 0}`;
+};
+

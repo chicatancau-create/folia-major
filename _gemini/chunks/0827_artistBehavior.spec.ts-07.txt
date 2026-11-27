@@ -1,0 +1,65 @@
+            await artistScreen(page, suite).getByRole('button', { name: 'Queue top songs' }).click();
+            await expect.poll(() => calls(page, 'addAllToQueue')).toHaveLength(1);
+            expect(await lastCall(page, 'addAllToQueue')).toMatchObject({ ids: playable, suppressToast: true, accepted: playable.length - 2 });
+            await expectTopSongsReport(page, suite, `Added ${playable.length - 2} top songs to the play queue`);
+        });
+    });
+
+    test.describe(`[${suite}] nested opens`, () => {
+        test('an album opens the provider album, and going back returns to the artist', async ({ mount, page }) => {
+            await mountProbe(mount, page, suite);
+            await openArtist(page, 'artist-main');
+            await waitForArtist(page, main.albumCount);
+            const album = (await artist(page))!.albums[3];
+            expect(album.link).toEqual({ source: 'online', providerId: PROBE_PROVIDER_A, type: 'album' });
+
+            expect(await page.evaluate(id => window.__libraryProbe!.openArtistAlbum(id), album.id)).toBe(true);
+            await expect.poll(() => stack(page)).toEqual([main.name, artistAlbumName(3)]);
+            expect(await topDescriptor(page)).toEqual({ source: 'online', providerId: PROBE_PROVIDER_A, type: 'album', id: album.id, name: album.name });
+            await expect(artistLayer(page)).toHaveCount(0);
+            await expect.poll(() => requests(page, 'albumTracks', `${PROBE_PROVIDER_A}:album:${album.id}`)).not.toEqual([]);
+
+            // 返回歌手页：复用宿主持有的资源，不重新请求。
+            await clearLog(page);
+            await back(page);
+            await expect.poll(() => stack(page)).toEqual([main.name]);
+            await waitForArtist(page, main.albumCount);
+            expect((await artist(page))!.detail?.name).toBe(main.name);
+            expect(await requests(page, 'artistDetail', mainTarget)).toEqual([]);
+            expect(await requests(page, 'artistAlbums', mainTarget)).toEqual([]);
+        });
+
+        test('a song\'s album link opens that album with its tracks', async ({ mount, page }) => {
+            await mountProbe(mount, page, suite);
+            await openArtist(page, 'artist-main');
+            await waitForArtist(page, main.albumCount);
+
+            await (await revealSongLink(page, suite, onlineSongId(main.topSongPrefix, 22), PROBE_ALBUM.name)).dispatchEvent('click');
+            await expect.poll(() => stack(page)).toEqual([main.name, PROBE_ALBUM.name]);
+            expect(await topDescriptor(page)).toMatchObject({ source: 'online', providerId: PROBE_PROVIDER_A, type: 'album', id: PROBE_ALBUM.id });
+            await expect.poll(() => scopeCount(page)).toBe(PROBE_ALBUM.rawIndexes.length);
+
+            await back(page);
+            await waitForArtist(page, main.albumCount);
+        });
+
+        test('a Navidrome album opens the Navidrome album', async ({ mount, page }) => {
+            await mountProbe(mount, page, suite);
+            await openArtist(page, 'navi-artist');
+            await waitForArtist(page, NAVIDROME_ARTIST_ALBUMS['navi-ar-1'].length);
+
+            expect(await page.evaluate(() => window.__libraryProbe!.openArtistAlbum('navi-al-3'))).toBe(true);
+            await expect.poll(async () => (await topDescriptor(page))?.id).toBe('navi-al-3');
+            expect(await topDescriptor(page)).toMatchObject({ source: 'navidrome', type: 'album', id: 'navi-al-3' });
+            await expect.poll(() => scopeCount(page)).toBe(NAVIDROME_ALBUM_TRACKS['navi-al-3'].length);
+
+            await back(page);
+            await waitForArtist(page, NAVIDROME_ARTIST_ALBUMS['navi-ar-1'].length);
+        });
+
+        test('a local album opens the album entity with its songs', async ({ mount, page }) => {
+            await mountProbe(mount, page, suite);
+            await openArtist(page, 'local-artist');
+            await waitForArtist(page, LOCAL_ALBUM_NAMES.length);
+            const beta = (await artist(page))!.albums.find(album => album.name === 'Beta Album')!;
+

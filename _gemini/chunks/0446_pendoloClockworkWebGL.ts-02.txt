@@ -1,0 +1,110 @@
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+        console.warn('[pendoloClockworkWebGL] program link', gl.getProgramInfoLog(program));
+        gl.deleteProgram(program);
+        return null;
+    }
+    return program;
+};
+
+const colorToRgb = (color: string): [number, number, number] => {
+    const ch = parseColorChannels(color);
+    if (!ch) return [0, 0, 0];
+    return [ch.r / 255, ch.g / 255, ch.b / 255];
+};
+
+
+/**
+ * Lightweight WebGL2 clockwork renderer; the canvas component falls back to Canvas2D when it is
+ * not ready. Gear geometry is cached per layout and theme, and each frame only uploads the part
+ * transforms, so steady-state frames make no buffer uploads.
+ */
+export class PendoloClockworkRenderer {
+    private gl: WebGL2RenderingContext | null = null;
+
+    private meshProgram: WebGLProgram | null = null;
+
+    private gradProgram: WebGLProgram | null = null;
+
+    private coverProgram: WebGLProgram | null = null;
+
+    private meshVbo: WebGLBuffer | null = null;
+
+    private meshVao: WebGLVertexArrayObject | null = null;
+
+    private coverVbo: WebGLBuffer | null = null;
+
+    private coverVao: WebGLVertexArrayObject | null = null;
+
+    private fullscreenVao: WebGLVertexArrayObject | null = null;
+
+    private coverTex: WebGLTexture | null = null;
+
+    /** The image currently in `coverTex`; uploads are keyed on the image, not its URL. */
+    private coverSource: CanvasImageSource | null = null;
+
+    /**
+     * An image whose upload threw (a cross-origin cover without CORS taints WebGL, where Canvas2D
+     * would still draw it). It is not retried, so a bad cover costs one failed upload, not one
+     * per frame.
+     */
+    private failedCoverSource: CanvasImageSource | null = null;
+
+    /** The cover quad as last uploaded: centre and radius in CSS pixels. */
+    private coverQuadKey = '';
+
+    private cachedScene: PendoloCachedScene | null = null;
+
+    private meshUniformRes: WebGLUniformLocation | null = null;
+
+    private meshUniformDpr: WebGLUniformLocation | null = null;
+
+    private meshUniformOrigins: WebGLUniformLocation | null = null;
+
+    private meshUniformRotations: WebGLUniformLocation | null = null;
+
+    private gradUniformCenter: WebGLUniformLocation | null = null;
+
+    private gradUniformRadius: WebGLUniformLocation | null = null;
+
+    private gradUniformRes: WebGLUniformLocation | null = null;
+
+    private gradUniformBg: WebGLUniformLocation | null = null;
+
+    private coverUniformRes: WebGLUniformLocation | null = null;
+
+    private coverUniformDpr: WebGLUniformLocation | null = null;
+
+    private coverUniformTex: WebGLUniformLocation | null = null;
+
+    private coverUniformOpacity: WebGLUniformLocation | null = null;
+
+    private originTable = new Float32Array(PENDOLO_MAX_PARTS * 2);
+
+    private rotationTable = new Float32Array(PENDOLO_MAX_PARTS);
+
+    private coverVerts = new Float32Array(16);
+
+    constructor(readonly canvas: HTMLCanvasElement) {
+        const gl = canvas.getContext('webgl2', {
+            alpha: true,
+            premultipliedAlpha: true,
+            antialias: true,
+            powerPreference: 'high-performance',
+        });
+        if (!gl) return;
+        this.gl = gl;
+        this.meshProgram = linkProgram(gl, VERT, FRAG);
+        this.gradProgram = linkProgram(gl, GRAD_VERT, GRAD_FRAG);
+        this.coverProgram = linkProgram(gl, COVER_VERT, COVER_FRAG);
+        if (this.meshProgram) {
+            this.meshUniformRes = gl.getUniformLocation(this.meshProgram, 'u_resolution');
+            this.meshUniformDpr = gl.getUniformLocation(this.meshProgram, 'u_dpr');
+            this.meshUniformOrigins = gl.getUniformLocation(this.meshProgram, 'u_origins');
+            this.meshUniformRotations = gl.getUniformLocation(this.meshProgram, 'u_rotations');
+        }
+        if (this.gradProgram) {

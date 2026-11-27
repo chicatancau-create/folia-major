@@ -1,0 +1,70 @@
+        await expect(stage(page)).toHaveAttribute('data-bravais-shift', 'exit');
+        await expect.poll(async () => (await tileAnimations(page)).length).toBeGreaterThan(0);
+        expect((await tileAnimations(page)).some(animation => animation.lifts)).toBe(true);
+        expect((await tileAnimations(page)).some(animation => animation.rotates)).toBe(false);
+        await expect(stage(page)).toHaveAttribute('data-bravais-layer', 'home:playlist');
+        await settled(page);
+        await page.waitForTimeout(400);
+        expect(await shifts(page)).toEqual(['enter', 'exit']);
+        const after = await wallContent(page);
+        const shared = Object.keys(before).filter(slot => slot in after);
+        expect(shared.length).toBeGreaterThan(0);
+        for (const slot of shared) expect(after[slot], slot).toBe(before[slot]);
+    });
+});
+
+// 合并 B10：账户的登录态 / 确认态不属于任何一层——换层（压栈、返回、来源整墙入场 / 出场，降低动效时的淡入淡出）途中与
+// 之后缝都还是账户变体，面包屑不出现；切 suite 的 reset 不碰账户表单；答复后缝回到当前层自己的开口（面包屑回来）。
+test.describe('[bravais-only] the account seam over layer shifts', () => {
+    const confirmForm = (page: Page) => seam(page).locator('[data-bravais-account-confirm]');
+    const askSwitch = async (page: Page) => {
+        await seam(page).locator('[data-bravais-account-toggle="strip"]').click();
+        await stage(page).locator(`[data-bravais-account-list] [data-bravais-account-provider="${PROBE_PROVIDER_B}"] [role="menuitemradio"]`).click();
+        await expect(confirmForm(page)).toHaveAttribute('data-bravais-account-confirm', PROBE_PROVIDER_B);
+    };
+    const expectAccountSeam = async (page: Page) => {
+        await expect(seam(page)).toHaveAttribute('data-bravais-seam', 'confirm');
+        await expect(confirmForm(page)).toBeVisible();
+        await expect(seam(page).locator('[data-bravais-crumbs]')).toHaveCount(0);
+    };
+    const closeAll = (page: Page) => page.evaluate(async () => {
+        const modulePath = '/src/stores/useCollectionNavigationStore.ts';
+        const { notifyCollectionPop, useCollectionNavigationStore } = await import(/* @vite-ignore */ modulePath);
+        notifyCollectionPop(null);
+        useCollectionNavigationStore.getState().clear();
+    });
+    const openFromSearch = (page: Page, descriptor: unknown) => page.evaluate(async collection => {
+        const modulePath = '/src/stores/useCollectionNavigationStore.ts';
+        const { useCollectionNavigationStore } = await import(/* @vite-ignore */ modulePath);
+        useCollectionNavigationStore.getState().openRoot(collection, 'search');
+    }, descriptor);
+    const firstDescriptor = (page: Page) => page.evaluate(async () => {
+        const modulePath = '/src/stores/useCollectionNavigationStore.ts';
+        const { useCollectionNavigationStore } = await import(/* @vite-ignore */ modulePath);
+        return useCollectionNavigationStore.getState().snapshot!.stack[0] as unknown;
+    });
+
+    const walkShifts = async (page: Page) => {
+        await askSwitch(page);
+        await expectAccountSeam(page);
+
+        // 压栈（首页卡片）→ 返回：缝一直是确认态。
+        await card(page, 'card:playlist:owned').locator('article').dispatchEvent('click');
+        await expect.poll(async () => (await stack(page)).length).toBe(1);
+        await expect(stage(page)).toHaveAttribute('data-bravais-shift', 'push');
+        await expectAccountSeam(page);
+        await settled(page);
+        await expectAccountSeam(page);
+        const descriptor = await firstDescriptor(page);
+        await closeAll(page);
+        await expect(stage(page)).toHaveAttribute('data-bravais-shift', 'back');
+        await expect(stage(page)).toHaveAttribute('data-bravais-layer', 'home:playlist');
+        await expectAccountSeam(page);
+        await settled(page);
+
+        // 来源是搜索：整墙入场 → 出场，缝同样不动。
+        await openFromSearch(page, descriptor);
+        await expect(stage(page)).toHaveAttribute('data-bravais-shift', 'enter');
+        await expectAccountSeam(page);
+        await settled(page);
+        await expectAccountSeam(page);

@@ -1,0 +1,111 @@
+import { EventEmitter } from 'node:events';
+import { describe, expect, it, vi } from 'vitest';
+
+// test/unit/electron/qqApiStartup.test.ts
+
+const { QQ_API_MODULE, isModuleNotFound, startQqApi } = require('../../../electron/qqApiStartup.cjs') as {
+    QQ_API_MODULE: string;
+    isModuleNotFound: (error: unknown) => boolean;
+    startQqApi: (options: Record<string, unknown>) => Promise<{
+        port: number;
+        stateFilePath: string | null;
+        server: FakeServer;
+        close: () => Promise<void>;
+    }>;
+};
+
+/** The shape node throws when a package is absent; the startup helper classifies on `code`. */
+function moduleNotFoundError(specifier: string) {
+    const error = new Error(`Cannot find module '${specifier}'`) as Error & { code: string };
+    error.code = 'MODULE_NOT_FOUND';
+    return error;
+}
+
+// Stands in for the http.Server the package exports: listening flips only once the caller lets the
+// 'listening' event fire, which is what the startup helper is supposed to wait for.
+class FakeServer extends EventEmitter {
+    listening = false;
+
+    closeCalls = 0;
+
+    bind() {
+        this.listening = true;
+        this.emit('listening');
+    }
+
+    failToBind(error: Error) {
+        this.emit('error', error);
+    }
+
+    close(callback: () => void) {
+        this.closeCalls += 1;
+        this.listening = false;
+        callback();
+    }
+}
+
+/** Mimics the package: requiring it starts the listen, which settles on a later tick. */
+function moduleThatBinds(server: FakeServer) {
+    return () => {
+        setImmediate(() => server.bind());
+        return { server };
+    };
+}
+
+describe('QQ API startup', () => {
+    it('hands the port, state path and explorer opt-out to the package', async () => {
+        const env: Record<string, string | undefined> = {};
+        const server = new FakeServer();
+        const authSessionRepository = { kind: 'test-encrypted-repository' };
+        const configureAuthSessionRepository = vi.fn();
+        const loadModule = vi.fn(() => {
+            expect(env.PORT).toBe('45123');
+            expect(env.QQ_AUTH_STATE_PATH).toBe('/tmp/qq/qq-device.json');
+            expect(env.AUTO_OPEN_EXPLORER).toBe('false');
+            // Packaged desktop builds must never spawn npm to check for a newer version.
+            expect(env.QQ_DISABLE_UPDATE_CHECK).toBe('true');
+            setImmediate(() => server.bind());
+            return { server, configureAuthSessionRepository };
+        });
+
+        const result = await startQqApi({
+            port: 45123,
+            stateFilePath: '/tmp/qq/qq-device.json',
+            authSessionRepository,
+            loadModule,
+            env,
+        });
+
+        // Loaded by package specifier, not by a path into a build output directory.
+        expect(loadModule).toHaveBeenCalledWith('@yakult-green-tea/qq-music-api');
+        expect(QQ_API_MODULE).toBe('@yakult-green-tea/qq-music-api');
+        expect(result.port).toBe(45123);
+        expect(result.stateFilePath).toBe('/tmp/qq/qq-device.json');
+        expect(result.server).toBe(server);
+        expect(configureAuthSessionRepository).toHaveBeenCalledWith(authSessionRepository);
+    });
+
+    it('rejects an outdated package when encrypted persistence was requested', async () => {
+        const server = new FakeServer();
+
+        await expect(startQqApi({
+            port: 45123,
+            authSessionRepository: { kind: 'test-encrypted-repository' },
+            loadModule: () => ({ server }),
+            env: {},
+        })).rejects.toThrow(/does not support auth session persistence/);
+    });
+
+    it('resolves only once the socket is actually bound', async () => {
+        const server = new FakeServer();
+        let settled = false;
+
+        const pending = startQqApi({
+            port: 45123,
+            loadModule: () => ({ server }),
+            env: {},
+        }).then((value) => {
+            settled = true;
+            return value;
+        });
+

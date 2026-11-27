@@ -1,0 +1,81 @@
+import { useEffect, useState } from 'react';
+import type { ProbeDefinition } from './definition';
+import type { SongResult } from '../../src/types';
+import { WallToolsSurface } from '../../src/components/wall/WallToolsButton';
+import { WallToolsHostContext, type WallToolsHost, type WallToolsHostSnapshot } from '../../src/components/wall/wallToolsHost';
+import { usePlaybackStore } from '../../src/stores/usePlaybackStore';
+import { useLatticeSettingsStore } from '../../src/stores/useLatticeSettingsStore';
+import { getPlaybackSongKey } from '../../src/utils/appPlaybackGuards';
+import { moveQueueItem, moveQueueItemToNext } from '../../src/utils/queueReorder';
+import { resolveTextOnAccent } from '../../src/components/app/presentation/buildAppStyle';
+import type { IslandProbeApi, IslandProbeCall } from './wallToolsIsland/islandProbeApi';
+
+// dev/probes/wallToolsIsland.probe.tsx
+// 墙面工具面板的队列浮岛（components/wall/WallToolsQueueIsland）：就地挂一份 WallToolsSurface（没有 dock），外面包一个
+// 假宿主——队列动作直接改 usePlaybackStore（与真 App 的 createQueueMutations 一样的语义），每一次调用记进
+// window.__wallToolsIslandProbe.calls()。缺省 200 首在线歌、第 0 首在播；seed({ local: true }) 换成全是本地歌的队列
+// （能存为本地歌单）。用例经 window.__wallToolsIslandProbe 切私人 FM、外部舞台、日光与让下一次保存失败；
+// setAccentMatchesText 把强调色换成正文色（缺省暗色主题就是这样），--text-on-accent 与真 App 一样由 buildAppStyle 的
+// resolveTextOnAccent 从底色与正文色里挑。
+
+// 可用性：外部舞台播放时不能洗牌（与真 App 的 selectQueueShufflable 一致），其余时候都能。
+let snapshot: WallToolsHostSnapshot = { themeGeneration: 'ready', canShuffleQueue: true };
+const snapshotListeners = new Set<() => void>();
+const setProbeStage = (on: boolean) => {
+    usePlaybackStore.getState().setActivePlaybackContext(on ? 'stage' : 'main');
+    snapshot = { ...snapshot, canShuffleQueue: !on };
+    for (const listener of snapshotListeners) listener();
+};
+
+const buildQueue = (count: number, local: boolean): SongResult[] => Array.from({ length: count }, (_, index) => {
+    const id = `${local ? 'local' : 'island'}-${index}`;
+    const base = {
+        id,
+        name: `Island Track ${index}`,
+        artists: [{ id: index % 7, name: `Island Artist ${index % 7}` }],
+        album: { id: 1, name: 'Island Album' },
+        durationMs: 180_000,
+    };
+    if (local) {
+        return { ...base, isLocal: true, localRef: { songId: id }, sourceRef: { kind: 'local', mediaId: id } } as unknown as SongResult;
+    }
+    return {
+        ...base,
+        sourceRef: { kind: 'online', providerId: 'netease', mediaId: id },
+        // 第 3 首在网易云上不可用（privilege.st < 0）：行上带「不可用」标签。
+        ...(index === 3 ? { privilege: { st: -200 } } : {}),
+    } as SongResult;
+});
+
+let calls: IslandProbeCall[] = [];
+let failNextSave = false;
+const record = (call: IslandProbeCall) => {
+    calls = [...calls, call];
+};
+const editQueue = (edit: (queue: SongResult[]) => SongResult[]) => {
+    const { playQueue } = usePlaybackStore.getState();
+    const next = edit(playQueue);
+    if (next !== playQueue) usePlaybackStore.getState().setPlayQueue(next);
+};
+
+/** 假宿主：身份稳定（模块级），队列动作改播放 store，其余只记账。 */
+const PROBE_HOST: WallToolsHost = {
+    getSnapshot: () => snapshot,
+    subscribe: listener => {
+        snapshotListeners.add(listener);
+        return () => snapshotListeners.delete(listener);
+    },
+    shuffleQueue: () => record({ kind: 'shuffleQueue' }),
+    generateTheme: () => record({ kind: 'generateTheme' }),
+    previewVolume: () => record({ kind: 'previewVolume' }),
+    openPlayer: () => record({ kind: 'openPlayer' }),
+    playQueueSong: song => {
+        record({ kind: 'playQueueSong', id: String(song.id) });
+        usePlaybackStore.getState().setCurrentSong(song);
+    },
+    playQueueSongNext: index => {
+        record({ kind: 'playQueueSongNext', index });
+        editQueue(queue => {
+            const { currentSong } = usePlaybackStore.getState();
+            const currentKey = currentSong ? getPlaybackSongKey(currentSong) : null;
+            const currentIndex = currentKey ? queue.findIndex(song => getPlaybackSongKey(song) === currentKey) : -1;

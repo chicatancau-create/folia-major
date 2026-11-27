@@ -1,0 +1,79 @@
+import { WallTitle } from '../../wall/WallTitle';
+import { lazy, memo, Suspense, useMemo } from 'react';
+import { motion, type TransformProperties, type Variants } from 'framer-motion';
+import { useTranslation } from 'react-i18next';
+import { useRef, type KeyboardEvent, type MouseEvent, type MutableRefObject, type PointerEvent } from 'react';
+import type { ReflowTile } from '../../wall/layout';
+import type { LatticeTile } from './latticeModel';
+import { useLatticeChromeDisclosure } from './useLatticeChromeDisclosure';
+import LatticePlaybackControls from './LatticePlaybackControls';
+import { useLatticeExpansionSettled } from './useLatticeExpansionSettled';
+import { prewarmLatticeLyrics } from './lyrics/prewarmLatticeLyrics';
+import { prewarmWallPosterArtwork, useWallPosterArtwork } from '../../wall/useWallPosterArtwork';
+import { countRender } from '../../../dev/renderCount';
+import {
+    WALL_HANDOFF_FLIP_IN_MS,
+    WALL_HANDOFF_FLIP_OUT_MS,
+    WALL_HANDOFF_IN_EASE,
+    WALL_HANDOFF_OUT_EASE,
+    WALL_HANDOFF_PERSPECTIVE_PX,
+} from '../../wall/wallHandoff';
+import type { LatticePosterHandoff } from './useLatticeWallHandoff';
+import { WALL_REFLOW_CONTROLS_REVEAL, WALL_REFLOW_SPRING } from '../../wall/wallReflowMotion';
+
+// Renders one poster and its expanded Player Chrome controls.
+const LatticeLyrics = lazy(() => import('./lyrics/LatticeLyrics'));
+
+type LatticePosterProps = {
+    instanceId: string;
+    isFocused: boolean;
+    tile: LatticeTile;
+    rect: Omit<ReflowTile, 'instanceId'>;
+    /** Empty world-space distance between neighbouring poster slots. */
+    gap: number;
+    /** World units to device pixels: the camera's scale times the display's pixel ratio. */
+    pixelScale: number;
+    /** World-space edge of the gear an expanded card takes, so a press can warm that variant. */
+    expandedSize: number;
+    /** Seconds this poster waits before dropping into its slot, or null outside the opening wave. */
+    entranceDelay: number | null;
+    /**
+     * Reverse-wave delay for the moment the complete wall leaves the viewport. A function, not a
+     * number, because it measures from a corner that moves with the camera: a card is not
+     * re-rendered before it leaves, and a number handed down per render would either go stale or
+     * re-render every mounted card on each re-cull. Identity must stay stable.
+     */
+    getExitDelay: (rect: { x: number; y: number }) => number;
+    /**
+     * 翻牌交接（设计稿 §7「进入队列」）里这张海报的排期：hold = 侧立着等开翻；in / out = 过 delay 秒后翻进 / 翻出半圈；
+     * static = 淡入淡出交叉里进来（不跑入场）。不在交接里为 null。同一段里是同一个对象（PosterWall 缓存）。
+     */
+    handoff: LatticePosterHandoff | null;
+    expanded: boolean;
+    reducedMotion: boolean | null;
+    didDragRef: MutableRefObject<boolean>;
+    onExpand: (instanceId: string) => void;
+    onPlay: (tile: LatticeTile) => void;
+    onTogglePlayback: () => void;
+    onSeek: (time: number) => void;
+    onOpenPlayer: () => void;
+};
+
+// How far above its slot a landing tile starts, in world units.
+const ENTRANCE_LIFT = 90;
+
+// Resolved at exit time from the card's own `custom`, so the leaving wave reads the live camera.
+const LEAVING: Variants = {
+    leaving: (resolve: () => { y: number; delay: number }) => {
+        const { y, delay } = resolve();
+        return { y, opacity: 0, scale: 0.88, scaleX: 1, scaleY: 1,
+            transition: { duration: 0.28, delay, ease: [0.4, 0, 1, 1] } };
+    },
+};
+
+// Lift for the card under the pointer or the wall's keyboard cursor. It scales the whole article,
+// which is why it has to run through Framer Motion - Framer owns the inline transform, so CSS
+// cannot add to it. Zooming only the artwork inside a fixed frame was tried and abandoned: the wall
+// carries a fractional scale, so a card's box sits on fractional device pixels, and a composited
+// child snaps to them independently of the card itself. That left a 1px seam of unmasked artwork
+// along the card outline on roughly half the frames of every hover. Measured across inset, clip-path

@@ -1,0 +1,121 @@
+        for (let i = 1; i <= m; i++) {
+            for (let j = 1; j <= n; j++) {
+                if (text1[i - 1] === text2[j - 1]) {
+                    dp[i][j] = dp[i - 1][j - 1] + 1;
+                } else {
+                    dp[i][j] = Math.max(dp[i - 1][j], dp[i][j - 1]);
+                }
+            }
+        }
+        const lcsLen = dp[m][n];
+        return (2 * lcsLen) / (m + n);
+    };
+
+    const m = list1.length;
+    const n = list2.length;
+    const dp = Array.from({ length: m + 1 }, () => new Float32Array(n + 1));
+    const parent = Array.from({ length: m + 1 }, () => new Int32Array(n + 1));
+
+    const MATCH_THRESHOLD = 0.45;
+
+    for (let i = 1; i <= m; i++) {
+        for (let j = 1; j <= n; j++) {
+            let bestScore = dp[i - 1][j];
+            let choice = 1; // 1 = skip list1
+
+            if (dp[i][j - 1] > bestScore) {
+                bestScore = dp[i][j - 1];
+                choice = 2; // 2 = skip list2
+            }
+
+            const sim = getSimilarity(list1[i - 1], list2[j - 1]);
+            if (sim >= MATCH_THRESHOLD) {
+                const matchScore = dp[i - 1][j - 1] + sim;
+                if (matchScore > bestScore) {
+                    bestScore = matchScore;
+                    choice = 3; // 3 = match
+                }
+            }
+
+            dp[i][j] = bestScore;
+            parent[i][j] = choice;
+        }
+    }
+
+    const matchMap = new Map<string, string>();
+    let i = m;
+    let j = n;
+    while (i > 0 && j > 0) {
+        const choice = parent[i][j];
+        if (choice === 3) {
+            matchMap.set(list1[i - 1].key, list2[j - 1].key);
+            i--;
+            j--;
+        } else if (choice === 2) {
+            j--;
+        } else {
+            i--;
+        }
+    }
+
+    return matchMap;
+};
+
+/**
+ * 忽略 target 歌词开头未与参考歌词（网易云）匹配的元数据或前奏歌词行，
+ * 以参考歌词的第一句匹配行为基准，裁剪 target 歌词。
+ */
+const trimMetadataLines = (
+    refLyrics: LyricData | null,
+    targetLyrics: LyricData | null,
+    normalizeLyricMatchText: (value: string) => string,
+): LyricData | null => {
+    if (!refLyrics || !targetLyrics || refLyrics.lines.length === 0 || targetLyrics.lines.length === 0) {
+        return targetLyrics;
+    }
+
+    const refKeyed = createMatchedLineKeys(refLyrics, normalizeLyricMatchText);
+    const targetKeyed = createMatchedLineKeys(targetLyrics, normalizeLyricMatchText);
+
+    if (refKeyed.length === 0 || targetKeyed.length === 0) {
+        return targetLyrics;
+    }
+
+    const alignment = alignLyricsPairwise(refKeyed, targetKeyed, normalizeLyricMatchText);
+
+    // 寻找参考歌词中第一个在 target 歌词中拥有匹配项的行
+    for (const refEntry of refKeyed) {
+        const matchedKey = alignment.get(refEntry.key);
+        if (matchedKey) {
+            const matchedEntry = targetKeyed.find(entry => entry.key === matchedKey);
+            if (matchedEntry) {
+                const matchedIndex = targetLyrics.lines.findIndex(line => line === matchedEntry.line);
+                if (matchedIndex > 0) {
+                    return {
+                        ...targetLyrics,
+                        lines: targetLyrics.lines.slice(matchedIndex),
+                    };
+                }
+            }
+            break;
+        }
+    }
+
+    return targetLyrics;
+};
+
+/**
+ * 比对并整理不同歌词源中相同行（通过归一化文本匹配）的详细时间戳与持续时间。
+ */
+const buildMatchedLines = (
+    neteaseLyrics: LyricData | null,
+    qqLyrics: LyricData | null,
+    kugouLyrics: LyricData | null,
+    normalizeLyricMatchText: (value: string) => string,
+): MatchedLineDetail[] => {
+    const neteaseSummary = summarizeLyrics(neteaseLyrics, normalizeLyricMatchText);
+    const qqSummary = summarizeLyrics(qqLyrics, normalizeLyricMatchText);
+    const kugouSummary = summarizeLyrics(kugouLyrics, normalizeLyricMatchText);
+
+    // Align NetEase -> QQ, NetEase -> Kugou, and QQ -> Kugou
+    const alignNeteaseQq = alignLyricsPairwise(neteaseSummary.keyedLines, qqSummary.keyedLines, normalizeLyricMatchText);

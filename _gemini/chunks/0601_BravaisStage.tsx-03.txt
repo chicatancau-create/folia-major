@@ -1,0 +1,81 @@
+    const home = useBravaisStageStore(state => state.home);
+    const top = useBravaisStageStore(state => state.top);
+    const previousLayerRef = useRef<BravaisLayer | null>(null);
+    const { layer, owned } = resolveCurrentLayer({ depth: navigation.depth, home, top, previous: previousLayerRef.current });
+    previousLayerRef.current = layer;
+
+    // B7：缝此刻的开口——等级之上还有表单态、列表面板与过滤输入位的临时展开（bravaisSeamTarget；正在输入过滤词时
+    // 书脊 / 折叠的缝展开成完整信息条，首页是窄缝）。
+    const seamLevel = useBravaisSeamStore(state => state.level);
+    const panelFor = useBravaisUiStore(state => state.panelFor);
+    const linkedKey = useBravaisUiStore(state => state.linkedKey);
+    const isFilterOpen = useBravaisUiStore(state => state.filterEditing);
+    const isSearchOpen = useBravaisHomeUiStore(state => state.searchOpen);
+    // B10：账户的登录态 / 确认态（account surface 经 bravaisAccountStore 交来）压过层上的一切开口。
+    const accountVariant = useBravaisAccountStore(selectBravaisAccountVariant);
+    const seamInputFor = useCallback((
+        target: BravaisLayer,
+        live?: { level: BravaisSeamLevel; panelFor: string | null; filterOpen: boolean; searchOpen: boolean },
+    ): BravaisSeamTargetInput => {
+        const current = live ?? {
+            level: useBravaisSeamStore.getState().level,
+            panelFor: useBravaisUiStore.getState().panelFor,
+            filterOpen: useBravaisUiStore.getState().filterEditing,
+            searchOpen: useBravaisHomeUiStore.getState().searchOpen,
+        };
+        return {
+            surface: target.surface,
+            level: current.level,
+            viewportWidth: frameRef.current.view?.width ?? window.innerWidth,
+            formOpen: Boolean(target.seam.collection?.form),
+            panelOpen: current.panelFor === target.key && Boolean(target.entries?.hasPanel),
+            filterOpen: current.filterOpen,
+            searchOpen: current.searchOpen,
+        };
+    }, [frameRef]);
+    const resolvedSeamTarget = layer
+        ? resolveStageSeamTarget({
+            ...seamInputFor(layer, { level: seamLevel, panelFor, filterOpen: isFilterOpen && owned, searchOpen: isSearchOpen }),
+            viewportWidth: view?.width ?? 0,
+        }, accountVariant)
+        : { width: 0, variant: 'none' as const };
+    // 交接时缝合上：只把开口目标换成 0，内容不换（缝里画的仍是这一层，开口补间让它随宽度淡出 / 淡入）。
+    const seamTarget = handoff.seamClosed ? { width: 0, variant: resolvedSeamTarget.variant } : resolvedSeamTarget;
+    const openWidthFor = useCallback((target: BravaisLayer) => (
+        resolveStageSeamTarget(seamInputFor(target), selectBravaisAccountVariant(useBravaisAccountStore.getState())).width
+    ), [seamInputFor]);
+
+    const camera = useBravaisCamera({ frameRef, renderFrame, fieldRef, reducedMotion });
+    const seam = useBravaisSeam({
+        frameRef,
+        renderFrame,
+        layer,
+        target: seamTarget,
+        viewportWidth: view?.width ?? 0,
+        contentRef: seamContentRef,
+        reducedMotion,
+        reducedTransitions,
+        tweenCamera: camera.tweenTo,
+        checkCull: camera.checkCull,
+    });
+    const { bottomPx, getBottomInset } = useBravaisPlayerSafeArea();
+
+    // 量到视口（或尺寸变了）：写进帧状态，相机保持视图中心不动，重新裁剪；跨过窄屏阈值时缝回到新宽度的默认等级。
+    useLayoutEffect(() => {
+        if (!view) return;
+        frameRef.current.view = view;
+        useBravaisSeamStore.getState().syncViewport(view.width);
+        camera.moveTo(frameRef.current.center, true);
+    }, [camera.moveTo, frameRef, view]);
+
+    const slots = useMemo<readonly WallSlot[]>(() => (
+        camera.bounds ? collectWallSlots(expandBounds(camera.bounds, BRAVAIS_OVERSCAN), BRAVAIS_METRICS, FLIP_MAX_TILES) : []
+    ), [camera.bounds]);
+    const slotsRef = useRef(slots);
+    slotsRef.current = slots;
+
+    // 键盘焦点换了：把 slot 换成条目 key 交给层描述（集合页据此写回浏览会话）。
+    const displayBridgeRef = useRef<BravaisDisplay | null>(null);
+    const onFocusEntry = useCallback((slotKey: string | null) => {
+        const current = displayBridgeRef.current;
+        const slot = bravaisSlotFromKey(slotKey);

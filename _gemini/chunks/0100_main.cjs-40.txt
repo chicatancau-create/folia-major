@@ -1,0 +1,117 @@
+// account credentials are owned by the API and cross this boundary only through an encrypted
+// main-process repository. The renderer continues to receive only an opaque session token.
+const qqBackend = createQqBackend({
+  broadcast: broadcastToWindows,
+  networkRecorder,
+  getStateFilePath: () => path.join(app.getPath('userData'), 'qq-auth-state', 'qq-device.json'),
+  authSessionRepository: qqAuthSessionRepository,
+});
+
+function isElectronDevRuntime() {
+  return process.env.ELECTRON_DEV === 'true' || process.env.NODE_ENV === 'development';
+}
+
+function loadAppEntry(win, query = {}) {
+  if (isElectronDevRuntime()) {
+    const url = new URL('http://localhost:3000');
+    Object.entries(query).forEach(([key, value]) => {
+      url.searchParams.set(key, String(value));
+    });
+    win.loadURL(url.toString());
+    return;
+  }
+
+  win.loadFile(path.join(__dirname, '../dist/index.html'), { query });
+}
+
+function getStaticContentType(filePath) {
+  const extension = path.extname(filePath).toLowerCase();
+  if (extension === '.html') return 'text/html; charset=utf-8';
+  if (extension === '.js' || extension === '.mjs') return 'text/javascript; charset=utf-8';
+  if (extension === '.css') return 'text/css; charset=utf-8';
+  if (extension === '.json') return 'application/json; charset=utf-8';
+  if (extension === '.svg') return 'image/svg+xml';
+  if (extension === '.png') return 'image/png';
+  if (extension === '.jpg' || extension === '.jpeg') return 'image/jpeg';
+  if (extension === '.webp') return 'image/webp';
+  if (extension === '.woff2') return 'font/woff2';
+  if (extension === '.woff') return 'font/woff';
+  return 'application/octet-stream';
+}
+
+function sendObsJson(res, statusCode, payload) {
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': '*',
+  });
+  res.end(JSON.stringify(payload));
+}
+
+function sendObsText(res, statusCode, text, contentType = 'text/plain; charset=utf-8') {
+  res.writeHead(statusCode, {
+    'Content-Type': contentType,
+    'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': '*',
+  });
+  res.end(text);
+}
+
+function matchesObsBrowserSourceToken(requestUrl) {
+  const expectedToken = getObsBrowserSourceToken({ generateIfMissing: false });
+  if (!expectedToken) {
+    return false;
+  }
+  return requestUrl.searchParams.get('token') === expectedToken;
+}
+
+function sendObsEvent(res, eventName, payload) {
+  res.write(`event: ${eventName}\n`);
+  res.write(`data: ${JSON.stringify(payload)}\n\n`);
+}
+
+function sendSerializedObsEvent(res, eventName, serializedPayload) {
+  res.write(`event: ${eventName}\n`);
+  res.write(`data: ${serializedPayload}\n\n`);
+}
+
+function broadcastObsBrowserSourceEvent(eventName, payload) {
+  const serializedPayload = JSON.stringify(payload);
+  for (const client of Array.from(obsBrowserSourceClients)) {
+    sendSerializedObsEvent(client, eventName, serializedPayload);
+  }
+}
+
+function sendObsBrowserSourceBootstrapEvents(res) {
+  if (latestObsBrowserSourceConfig) {
+    sendObsEvent(res, 'config', latestObsBrowserSourceConfig);
+  }
+  if (latestObsBrowserSourceClock) {
+    sendObsEvent(res, 'clock', latestObsBrowserSourceClock);
+  }
+  if (latestObsBrowserSourceAudio) {
+    sendObsEvent(res, 'audio', latestObsBrowserSourceAudio);
+  }
+}
+
+async function serveObsStaticFile(req, res, pathname) {
+  const distRoot = path.resolve(__dirname, '../dist');
+  const normalizedPath = pathname === '/' || pathname === '/obs'
+    ? '/index.html'
+    : pathname;
+  const requestedPath = path.resolve(distRoot, `.${decodeURIComponent(normalizedPath)}`);
+
+  if (!requestedPath.startsWith(distRoot)) {
+    sendObsText(res, 403, 'Forbidden');
+    return;
+  }
+
+  try {
+    const stat = await fs.promises.stat(requestedPath);
+    if (!stat.isFile()) {
+      sendObsText(res, 404, 'Not found');
+      return;
+    }
+
+    res.writeHead(200, {
+      'Content-Type': getStaticContentType(requestedPath),

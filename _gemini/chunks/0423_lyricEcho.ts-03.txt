@@ -1,0 +1,67 @@
+    let keywordFor = -1;
+    const keywordTint = (color: number, keyword: Rgb) => {
+        if (color !== keywordFor) {
+            keywordHex.clear();
+            keywordFor = color;
+        }
+        let hex = keywordHex.get(keyword);
+        if (hex === undefined) {
+            const light: Rgb = [((color >> 16) & 255) / 255, ((color >> 8) & 255) / 255, (color & 255) / 255];
+            hex = hexOf(keywordEchoColor(light, keyword));
+            keywordHex.set(keyword, hex);
+        }
+        return hex;
+    };
+
+    const update = ({ time, beams, color, intensity }: LyricEchoFrame) => {
+        prepare(time);
+        // 主光束（第一束）的几何：原点、方向、半宽；没有光束时退回画面顶部中央竖直向下。
+        const beam = beams[0];
+        const ox = beam?.ox ?? (options.width / height) / 2;
+        const oy = beam?.oy ?? 0;
+        const bx = beam?.dx ?? 0;
+        const by = beam?.dy ?? 1;
+        const halfAt = (distance: number) => (beam ? beam.halfWidth + distance * beam.tanSpread : 0.08) + 0.04;
+
+        fragments.forEach((fragment, index) => {
+            const holder = holders[index]!;
+            const age = time - fragment.birth;
+            const presence = smooth(age / 0.9) * (1 - smooth((age - (LIFE - 2.5)) / 2.5));
+            const alpha = presence * intensity * options.opacity;
+            holder.visible = age >= 0 && age <= LIFE && alpha > 0.003;
+            if (!holder.visible) return;
+            // 沿光束漂：离光源的距离随时间增长，横向位置按光束在那里的半宽换算（光束摆动时跟着走）。
+            const distance = BIRTH_DISTANCE + SPEED * fragment.speed * age;
+            const across = fragment.across * halfAt(distance);
+            const x = (ox + bx * distance - by * across) * height;
+            const y = (oy + by * distance + bx * across) * height;
+            holder.position.set(x, y);
+            holder.rotation = fragment.rotation + fragment.spin * age;
+            holder.scale.set(fragment.scale * fragment.stretch, fragment.scale);
+            holder.skew.set(fragment.shear * age, 0);
+            // 拆开：字彼此散开（按 age^1.3 加速）、各自转动。
+            const split = 0.05 * age ** 1.3;
+            const lit = compressLight(lightAt(beams, x / height, y / height));
+            const glyphAlpha = alpha * (0.05 + 0.4 * lit);
+            for (const glyph of fragment.glyphs) {
+                if (!glyph.sprite) continue;
+                glyph.sprite.position.set(
+                    glyph.offset + glyph.dx * fontPx * split * glyph.speed,
+                    glyph.dy * fontPx * split * glyph.speed,
+                );
+                glyph.sprite.rotation = glyph.spin * split * 4;
+                glyph.sprite.alpha = glyphAlpha;
+                glyph.sprite.tint = hasKeywords && glyph.keyword ? keywordTint(color, glyph.keyword) : color;
+            }
+        });
+    };
+
+    return {
+        view,
+        update,
+        destroy: () => {
+            view.destroy({ children: true });
+            echoLines.forEach(echoLine => echoLine.layout?.destroy());
+        },
+    };
+};

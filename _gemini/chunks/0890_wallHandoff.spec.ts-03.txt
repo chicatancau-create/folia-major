@@ -1,0 +1,66 @@
+    await expect(stage(page)).not.toHaveAttribute('data-wall-handoff', /.*/, { timeout: 10_000 });
+    samples = await stopSampling(page);
+    const overlapOut = samples.filter(sample => sample.homeRole === 'in' && sample.latticeRole === 'out');
+    expect(overlapOut.length).toBeGreaterThan(0);
+    expect(overlapOut.some(sample => sample.homePhase === 'flipping')).toBe(true);
+    // Lattice 在翻完时卸载（AnimatePresence 的零时长退场要一两帧），缝张开（opening）的其余时间只剩资料库墙。
+    const opening = samples.filter(sample => sample.homePhase === 'opening');
+    expect(opening.length).toBeGreaterThan(0);
+    expect(opening.filter(sample => sample.lattice > 0).every(sample => sample.t - opening[0].t < 120)).toBe(true);
+    expect(opening[opening.length - 1].lattice).toBe(0);
+    expect(samples[samples.length - 1]).toMatchObject({ stage: 1, lattice: 0, homeRole: null });
+    expectToolsSteady(samples, before);
+    await bravaisSettled(page);
+});
+
+test('[bravais] the tools panel goes to Lattice through the host entry: the same flip handoff and the same tools button', async ({ page }) => {
+    await boot(page, { suite: 'bravais', look: 'solid', motion: 'full' });
+    await seedQueue(page);
+    await bravaisSettled(page);
+    const before = await toolsRect(page);
+
+    // 工具面板顶部「前往 Lattice」：宿主的 onOpenLattice（首页工具格「队列拼贴」同一个入口），面板先收起。
+    await page.getByRole('button', { name: 'Wall tools', exact: true }).click();
+    const lattice = page.getByRole('menu', { name: 'Wall tools', exact: true }).locator('[data-wall-tools-quick="open-lattice"]');
+    await expect(lattice).toHaveAccessibleName('Go to Lattice');
+    await startSampling(page);
+    await lattice.click();
+    await expect(stage(page)).toHaveCount(0, { timeout: 10_000 });
+    await expect(latticeRoot(page)).not.toHaveAttribute('data-wall-handoff', /.*/);
+    const samples = await stopSampling(page);
+    expect(samples.filter(sample => sample.homeRole === 'out' && sample.latticeRole === 'in').length).toBeGreaterThan(0);
+    expect(new Set(samples.map(sample => sample.homePhase))).toEqual(new Set(['closing', 'flipping', null]));
+    expectToolsSteady(samples, before);
+    await expect(page.getByRole('menu', { name: 'Wall tools', exact: true })).toHaveCount(0);
+    expect(await page.evaluate(() => window.location.hash)).toBe('#lattice');
+});
+
+test('[bravais] with reduced motion the walls cross-fade instead of flipping', async ({ page }) => {
+    await boot(page, { suite: 'bravais', look: 'solid', motion: 'reduced' });
+    await seedQueue(page);
+    await bravaisSettled(page);
+
+    await startSampling(page);
+    await setView(page, 'lattice');
+    await expect(stage(page)).toHaveCount(0, { timeout: 10_000 });
+    let samples = await stopSampling(page);
+    let overlap = samples.filter(sample => sample.homeRole === 'out' && sample.latticeRole === 'in');
+    expect(overlap.length).toBeGreaterThan(0);
+    // 没有合缝、没有翻牌：等 Lattice 画出来（closing）之后整层淡入（flipping 这一段就是 0.18s 的交叉）。
+    expect(overlap.every(sample => sample.homeMode === 'fade')).toBe(true);
+    const crossFade = overlap.filter(sample => sample.homePhase === 'flipping');
+    expect(crossFade.length).toBeGreaterThan(0);
+    expect(crossFade[crossFade.length - 1].t - crossFade[0].t).toBeLessThan(450);
+    expect(await page.locator('.lattice-poster').first().evaluate(node => getComputedStyle(node).transform)).not.toContain('matrix3d');
+
+    await startSampling(page);
+    await setView(page, 'home');
+    await expect(latticeRoot(page)).toHaveCount(0, { timeout: 10_000 });
+    await expect(stage(page)).not.toHaveAttribute('data-wall-handoff', /.*/, { timeout: 10_000 });
+    samples = await stopSampling(page);
+    overlap = samples.filter(sample => sample.homeRole === 'in' && sample.latticeRole === 'out');
+    expect(overlap.length).toBeGreaterThan(0);
+    expect(samples.every(sample => sample.homeMode === null || sample.homeMode === 'fade')).toBe(true);
+    expect(samples.some(sample => sample.homePhase === 'opening')).toBe(false);
+});
+

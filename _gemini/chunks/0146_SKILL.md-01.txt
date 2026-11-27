@@ -1,0 +1,89 @@
+---
+name: frontend-runtime-guardrails
+description: Use when adding, refactoring, or reviewing frontend runtime behavior in this repository, especially visualizers, lyrics animation, Framer Motion usage, useMotionValueEvent, requestAnimationFrame, ResizeObserver, high CPU reports, jank, per-character or per-frame animation, React state update frequency, and performance-sensitive UI paths.
+---
+
+# Frontend Runtime Guardrails
+
+## Purpose
+
+这个 skill 用于在前端运行时敏感路径中保持低 CPU、低重渲染和稳定时序，尤其是歌词 visualizer、全屏播放、预览面板和动画密集组件。
+
+核心目标：
+
+- 区分“离散 UI 状态”和“逐帧运动数据”
+- 复用现有 visualizer 的运行时模式
+- 保持歌词时序、排版和动画之间的边界清晰
+- 在代码进入 React render path 前检查性能风险
+
+## First Pass
+
+开始写或审查前，先快速定位这次改动属于哪类路径：
+
+- 普通 UI 状态：可以用 `useState`，但仍要避免无意义重复更新。
+- 歌词时序状态：优先使用离散状态，例如 `waiting | active | passed`。
+- 播放中连续变化的运动值：优先使用 Framer Motion variants、MotionValue、CSS transition/keyframes、`useRef`、canvas 或 DOM 同步。
+- 布局测量和缓存：优先使用 `useMemo`、`useRef`、`ResizeObserver`，并做缓存 key、尺寸变化和清理保护。
+- 歌词解析、分词、时序映射：优先从 `types.ts`、`utils/lyrics/parserCore.ts` 和已有 lyrics utilities 理解数据真源。
+
+## Hard Rules
+
+### React State
+
+高频路径里不要无条件 `setState`：
+
+- `useMotionValueEvent(currentTime, 'change', ...)`
+- `requestAnimationFrame` callback
+- `ResizeObserver` callback
+- audio analyser / playback polling callback
+- pointer move / scroll / resize 高频事件
+
+绝对禁止用高频 `useState`、store setter 或等价 React 更新去追踪“当前精确时间”。例如不要把 `currentTime.get()`、`audio.currentTime`、RAF 时间戳或 MotionValue 的每次变化写入 state 来驱动歌词、进度、逐字强度或动画相位。连续时间必须优先参考现有方案：`MotionValue` / `useTransform` / CSS 或 Framer Motion 动画 / canvas draw loop / `useRef` 保存瞬时值；只有当前行、播放状态、可见段落这类离散变化可以进入 React state。
+
+如果必须在高频回调里更新 React state，必须满足至少一条：
+
+- 只更新离散状态，并先比较新旧值，例如 `current === next ? current : next`
+- 限流到明确的低频节奏
+- 只在可见、active、mounted 且确实变化时更新
+- 更新的是少量稳定标量，而不是按字、按词、按像素展开的数组或对象
+
+不要把每帧变化的 `scale`、`opacity`、`transform`、坐标、逐字符强度数组放进 `useState`。这些更适合由 MotionValue、CSS、Framer Motion variants、canvas draw loop，或 `useRef` 驱动的非 React 渲染层处理。
+
+### Visualizer Patterns
+
+优先参考现有模式：
+
+- `classic` / `partita`：每个词只持有 `waiting | active | passed` 这种粗粒度状态，状态变化时才 `setState`；入口都经过 `src/components/visualizer/registry.tsx`。
+- `cappella`：字符数量和时间戳可进入 state，但 setter 需要做相等保护，只在计数真正变化时更新。
+- `cadenza` / `fume`：重动画和高频渲染使用 refs、缓存、canvas、DOM overlay、RAF draw loop，而不是逐帧 React rerender。
+- `claddagh`：用 `buildLineGraphemeTimeline` 保留逐字时间，使用 `pretext` 做字符间距测量，并在 `useLayoutEffect` 中直接写入有限数量 ring line 的 DOM 样式；中心线的音频响应由独立 RAF 驱动，必须清理订阅和 RAF。
+- `diorama`：React Three Fiber / canvas 场景负责粒子、相机和光栅化文字；不要把每帧场景数据提升到 React state。
+- `pendolo`：`PendoloClockworkCanvas`、timeline 和 bounded text layout 负责连续动画；React 只保留 tuning 与离散歌词切换。
+- `sonnet`：`VisualizerSonnet` 负责 React 外壳，`createSonnetPixiRuntime` 与 `sonnet*` helpers 负责 Pixi director；销毁 Pixi runtime、纹理池和 RAF。
+- `VisPlayground`：预览时间可以推进 MotionValue，但派生到 React state 时必须只更新当前行等低频状态。
+
+共享运行时边界是 `VisualizerRenderer.tsx` -> `runtime.ts` / `registry.tsx` / `VisualizerShell.tsx`；它同时被 App、ThemePark、VisPlayground 和 OBS source 复用。新增模式应沿 `entry.tsx` registry 接入，不要在各宿主复制渲染分支。
+
+所有 visualizer 的歌词和字幕字重都必须通过 `src/utils/fontStacks.ts` 的 `resolveThemeFontWeight(theme, modeFallback)` 获取。模式设计字重只能作为 fallback，不能用 `font-bold`、`font-medium`、固定内联 `fontWeight` 或字体规格中的硬编码数字覆盖用户设置。DOM、Canvas、pretext 和光栅化路径必须使用同一个最终字重。
+
+新增 visualizer 时，先决定：
+
+- 这段动画是入场/离场动画，还是播放期间持续动画？
+- 它需要 React 参与渲染吗，还是可以由 CSS/Motion/canvas 自己完成？
+- 当前实现的每秒 React 更新次数大概是多少？
+- 长歌词、重复歌词、CJK grapheme、移动端和 Electron 下是否仍然可接受？
+
+### Strict Constraint: Protect Project Comments
+
+- Keep all comments prefixed with `@note` exactly as they are. These comments mark critical annotations and must not be translated, shortened, modified, or removed.
+- If refactoring significantly changes the code structure, preserve these comments as close as possible to the code they are logically associated with.
+
+### Lyrics Timing
+
+歌词显示文本、布局单元和 `Line.words` 时序是三层不同数据。不要在 visualizer 里临时猜测它们之间的关系。
+
+### Visualizer Lyrics Contract
+
+写 visualizer 时，把输入视为已经整理好的统一歌词对象，而不是原始歌词文本：
+
+- renderer 接收的是 `LyricData` / `Line` / `Word`，不直接处理 `.lrc`、`.vtt`、`yrc`、`qrc`。

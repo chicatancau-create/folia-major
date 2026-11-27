@@ -1,0 +1,64 @@
+import { describe, expect, it } from 'vitest';
+import {
+    classifyMediaPlaybackFailure,
+    classifyMissingAudioUrl,
+    classifyPlaybackError,
+    isTransientPlaybackFailure,
+    type PlaybackFailureClassifyContext,
+} from '@/services/playbackRecovery/onlinePlaybackFailure';
+import { OnlineProviderError, type ProviderErrorCode } from '@/types/onlineMusic';
+import type { PlaybackFailureReason } from '@/types/playbackFailure';
+
+// test/unit/playback/onlinePlaybackFailure.test.ts
+// 播放失败分类器：只有显式的 taken-down code 能得出“已下架”，其余证据不足一律 unknown。
+
+const ctx: PlaybackFailureClassifyContext = { stage: 'resolve-url', providerId: 'kugou' };
+
+const providerError = (
+    code: ProviderErrorCode,
+    extra: { httpStatus?: number; retryAfterMs?: number; details?: OnlineProviderError['details']; providerId?: string } = {},
+) => new OnlineProviderError(code, `failed: ${code}`, extra.providerId, undefined, extra.httpStatus, extra.retryAfterMs, extra.details);
+
+const ALL_CODES: ProviderErrorCode[] = [
+    'auth-required', 'unsupported', 'not-public', 'unavailable', 'not-playable', 'preview-only',
+    'region-restricted', 'network', 'invalid-response', 'timeout', 'rate-limited', 'service-unavailable',
+    'membership-required', 'purchase-required', 'entitlement-required', 'taken-down',
+];
+
+describe('classifyPlaybackError: auth-required', () => {
+    it.each([
+        ['signed-out', 'not-signed-in'],
+        ['expired', 'session-expired'],
+    ] as const)('trusts details.auth %s over the account snapshot', (auth, reason) => {
+        const error = providerError('auth-required', { details: { auth } });
+        expect(classifyPlaybackError(error, { ...ctx, account: { status: 'authenticated' } }).reason).toBe(reason);
+        expect(classifyPlaybackError(error, { ...ctx, account: { status: 'anonymous' } }).reason).toBe(reason);
+    });
+
+    it.each([
+        ['authenticated', { status: 'authenticated' }, 'session-expired'],
+        ['error', { status: 'error' }, 'session-expired'],
+        ['anonymous after an auth failure', { status: 'anonymous', error: 'auth-required' }, 'session-expired'],
+        ['anonymous', { status: 'anonymous' }, 'not-signed-in'],
+        ['unknown', { status: 'unknown' }, 'not-signed-in'],
+        ['missing', undefined, 'not-signed-in'],
+    ] as const)('reads the pre-request snapshot (%s) when the adapter gave no auth state', (_label, account, reason) => {
+        const failure = classifyPlaybackError(providerError('auth-required'), { ...ctx, account });
+        expect(failure.reason).toBe(reason);
+    });
+});
+
+describe('classifyPlaybackError: provider codes', () => {
+    it.each<[string, OnlineProviderError, PlaybackFailureReason]>([
+        ['network with HTTP 429', providerError('network', { httpStatus: 429 }), 'rate-limited'],
+        ['network with retryAfterMs', providerError('network', { retryAfterMs: 25_000 }), 'rate-limited'],
+        ['service-unavailable with HTTP 429', providerError('service-unavailable', { httpStatus: 429 }), 'rate-limited'],
+        ['unavailable with retryAfterMs', providerError('unavailable', { retryAfterMs: 1_000 }), 'rate-limited'],
+        ['rate-limited', providerError('rate-limited'), 'rate-limited'],
+        ['network with HTTP 504', providerError('network', { httpStatus: 504 }), 'timeout'],
+        ['network with HTTP 503', providerError('network', { httpStatus: 503 }), 'service-unavailable'],
+        ['network with HTTP 500', providerError('network', { httpStatus: 500 }), 'service-unavailable'],
+        ['network with HTTP 400', providerError('network', { httpStatus: 400 }), 'invalid-response'],
+        ['network with HTTP 404', providerError('network', { httpStatus: 404 }), 'invalid-response'],
+        ['network with an upstream code', providerError('network', { details: { upstreamCode: 20028 } }), 'unknown'],
+        ['network with an upstream code and HTTP 503', providerError('network', { httpStatus: 503, details: { upstreamCode: 1 } }), 'unknown'],

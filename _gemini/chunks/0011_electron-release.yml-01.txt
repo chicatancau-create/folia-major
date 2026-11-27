@@ -1,0 +1,86 @@
+name: Publish Realeco
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - realeco-release
+  workflow_dispatch:
+    inputs:
+      publish_aur_only:
+        description: 'Skip desktop builds and only publish the AUR package'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: realeco-release
+  cancel-in-progress: false
+
+jobs:
+  validate-release:
+    name: Validate Realeco release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.validate.outputs.version }}
+      tag: ${{ steps.validate.outputs.tag }}
+      version_valid: ${{ steps.validate.outputs.version_valid }}
+      should_build: ${{ steps.validate.outputs.should_build }}
+
+    steps:
+      - name: Check out Git repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Validate commit message and version sources
+        id: validate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            RELEASE_FILE_VERSION="$(node -e "const version=require('./package.json').version; if (!/^[0-9]+\\.[0-9]+\\.[0-9]+$/.test(version)) throw new Error('package.json version must be a stable A.B.C version for a manual Realeco release.'); process.stdout.write(version);")"
+          else
+            COMMIT_MESSAGE="$(git log -1 --format=%B)"
+            RELEASE_FILE_VERSION="$(COMMIT_MESSAGE="${COMMIT_MESSAGE}" node -e "const fs=require('fs'); const { validateRealecoReleaseMetadata }=require('./shared/realecoReleaseMetadata.cjs'); process.stdout.write(validateRealecoReleaseMetadata({ commitMessage: process.env.COMMIT_MESSAGE, releaseFileContent: fs.readFileSync('realeco-release', 'utf8'), packageVersion: require('./package.json').version }));")"
+          fi
+
+          RELEASES_FILE="$(mktemp)"
+          trap 'rm -f "${RELEASES_FILE}"' EXIT
+          gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > "${RELEASES_FILE}"
+          RELEASE_FILE_VERSION="${RELEASE_FILE_VERSION}" RELEASES_FILE="${RELEASES_FILE}" node <<'NODE'
+          const fs = require('fs');
+          const target = process.env.RELEASE_FILE_VERSION;
+          const releases = JSON.parse(fs.readFileSync(process.env.RELEASES_FILE, 'utf8'));
+          const parse = (tag) => {
+            const match = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(tag || '');
+            return match ? match.slice(1).map(Number) : null;
+          };
+          const compare = (left, right) => left.findIndex((part, index) => part !== right[index]);
+          const compareVersions = (left, right) => {
+            const index = compare(left, right);
+            return index === -1 ? 0 : left[index] > right[index] ? 1 : -1;
+          };
+          const targetParts = parse(target);
+          const existing = releases.find((release) => release.tag_name === `v${target}`);
+          const publicReleases = releases.filter((release) => !release.draft && !release.prerelease && parse(release.tag_name));
+          const latest = publicReleases.reduce((current, release) => {
+            if (!current || compareVersions(parse(release.tag_name), parse(current.tag_name)) > 0) return release;
+            return current;
+          }, null);
+
+          if (existing && !existing.draft && !existing.prerelease) {
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `version=${target}\ntag=v${target}\nversion_valid=true\nshould_build=false\n`);
+            process.exit(0);
+          }
+          if (existing && !existing.draft) {
+            throw new Error(`v${target} already exists as a pre-release; Realeco tags must be stable releases.`);
+          }
+          if (latest && compareVersions(targetParts, parse(latest.tag_name)) <= 0) {
+            throw new Error(`Realeco version ${target} must be higher than published ${latest.tag_name}.`);
+          }

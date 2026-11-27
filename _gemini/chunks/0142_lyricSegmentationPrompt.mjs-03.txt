@@ -1,0 +1,119 @@
+/** The exact instructions shown to the user for the copy-and-paste path. */
+const buildSegmentationSystemPrompt = () => SEGMENTATION_SYSTEM_PROMPT;
+
+/** The numbered lyric block. Numbering makes a dropped line visible in the model's own output. */
+const buildSegmentationSourcePrompt = (lines) => {
+  const numbered = lines
+    .map((text, index) => `${index + 1}. ${text}`)
+    .join('\n');
+  return `Segment these ${lines.length} lyric lines.\n\n${numbered}`;
+};
+
+/** What the user copies to a model site: the rules, the lines, and the fallback text format. */
+const buildSegmentationManualPrompt = (lines) => [
+  SEGMENTATION_SYSTEM_PROMPT,
+  '',
+  `If you cannot produce JSON, answer with ${lines.length} plain lines instead, separating words`,
+  `with "${SEGMENTATION_DELIMITER}" and nothing else.`,
+  '',
+  buildSegmentationSourcePrompt(lines),
+].join('\n');
+
+const stripCodeFence = (text) => {
+  const trimmed = String(text == null ? '' : text).trim();
+  if (!trimmed.startsWith('```')) {
+    return trimmed;
+  }
+  return trimmed.replace(/^```(?:json)?\s*\n?/, '').replace(/\n?```$/, '');
+};
+
+const WHITESPACE = /\s/;
+
+const MAX_DIAGNOSTIC_CHARS = 160;
+
+const clip = (text) => (
+  text.length > MAX_DIAGNOSTIC_CHARS ? `${text.slice(0, MAX_DIAGNOSTIC_CHARS)}…` : text
+);
+
+/** First index where two strings diverge, or -1 when they are equal. */
+const firstDifference = (expected, got) => {
+  const limit = Math.min(expected.length, got.length);
+  for (let index = 0; index < limit; index += 1) {
+    if (expected[index] !== got[index]) {
+      return index;
+    }
+  }
+  return expected.length === got.length ? -1 : limit;
+};
+
+/**
+ * Rebuilds the model's split points as slices of the original line.
+ *
+ * Models reliably get the *split points* right and just as reliably normalise whitespace on the
+ * way back — a trailing space dropped, a full-width space folded to an ASCII one, a double space
+ * collapsed. Comparing the joined string to the line rejected all of that, which meant one
+ * cosmetic difference on one line threw away the whole song.
+ *
+ * So instead of trusting the returned text, only its boundaries are trusted: walk the original,
+ * consume each segment's non-whitespace characters from it, and let the original's own whitespace
+ * fall wherever it actually is. Every emitted segment is therefore a slice of `text`, and their
+ * concatenation is `text` by construction rather than by the model's good behaviour.
+ *
+ * Returns null when the non-whitespace content genuinely differs — a rewritten, translated or
+ * dropped word — which is the case that must still fail.
+ */
+const realignSegmentsToText = (boundaries, text) => {
+  if (boundaries.join('') === text) {
+    return boundaries;
+  }
+
+  const slices = [];
+  let cursor = 0;
+
+  for (const boundary of boundaries) {
+    const wanted = boundary.replace(/\s+/gu, '');
+    // A whitespace-only segment carries no content of its own; the surrounding slices pick up
+    // whatever whitespace the original actually has at that position.
+    if (!wanted) {
+      continue;
+    }
+
+    const start = cursor;
+    let matched = 0;
+    while (cursor < text.length && matched < wanted.length) {
+      const char = text[cursor];
+      if (WHITESPACE.test(char)) {
+        cursor += 1;
+        continue;
+      }
+      if (char !== wanted[matched]) {
+        return null;
+      }
+      matched += 1;
+      cursor += 1;
+    }
+
+    if (matched < wanted.length) {
+      return null;
+    }
+    slices.push(text.slice(start, cursor));
+  }
+
+  if (slices.length === 0) {
+    return null;
+  }
+
+  // Whatever is left must be whitespace; it belongs to the final segment.
+  const tail = text.slice(cursor);
+  if (tail.trim()) {
+    return null;
+  }
+  slices[slices.length - 1] += tail;
+
+  return slices;
+};
+
+/**
+ * Turns a model response into boundary rows, one per input line.
+ *
+ * Rows the model got wrong come back as `null` rather than throwing. Whose model this is cannot be

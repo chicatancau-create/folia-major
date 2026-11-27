@@ -1,0 +1,61 @@
+    const inBlock = (block: string) => (track: Track) => blockOf(track.key) === block;
+    /** 中心点在视口里（避开缝与底部一带）、最上层就是它自己的歌曲磁贴，可排除一块。 */
+    const topmostTrack = (page: Page, excludeBlock: string | null = null) => page.evaluate((skip) => {
+        const seamRect = document.querySelector('[data-bravais-seam]')?.getBoundingClientRect();
+        const found = [...document.querySelectorAll<HTMLElement>('.bravais-tile[data-library-entry]')].find((element) => {
+            if (skip && element.dataset.bravaisSlot!.startsWith(`${skip},`)) return false;
+            const rect = element.getBoundingClientRect();
+            const x = rect.left + rect.width / 2;
+            const y = rect.top + rect.height / 2;
+            if (x < 40 || y < 40 || x > window.innerWidth - 40 || y > window.innerHeight - 160) return false;
+            if (seamRect && seamRect.width > 0 && x > seamRect.left - 60 && x < seamRect.right + 60) return false;
+            const hit = document.elementFromPoint(x, y);
+            return Boolean(hit && element.contains(hit));
+        });
+        return found?.dataset.bravaisSlot ?? null;
+    }, excludeBlock);
+
+    test.beforeEach(async ({ mount, page }) => {
+        await page.route(LOCAL_MUSIC_SERVICE_ROUTE, route => route.fulfill({ contentType: 'text/javascript', body: buildServiceStubModule() }));
+        await mount('homeBehavior');
+        await expect.poll(() => page.evaluate(() => window.__homeProbe?.ready() ?? false), { timeout: 30_000 }).toBe(true);
+        await page.evaluate(() => window.__homeProbe!.setSuite('bravais'));
+        await expect(stage(page)).toHaveAttribute('data-bravais-layer', 'home:playlist', { timeout: 15_000 });
+        const card = page.locator('.bravais-tile[data-library-card]').first();
+        await expect(card).toBeAttached();
+        await expect(stage(page)).not.toHaveAttribute('data-bravais-settling', /.*/, { timeout: 10_000 });
+        // 进一个集合（歌曲铺满墙）。
+        const slot = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>('.bravais-tile[data-library-card]')].find((element) => {
+            const rect = element.getBoundingClientRect();
+            return rect.left > 8 && rect.top > 8 && rect.right < window.innerWidth - 400 && rect.bottom < window.innerHeight - 140;
+        })?.dataset.bravaisSlot ?? null);
+        expect(slot).not.toBeNull();
+        await tile(page, slot!).locator('article').click();
+        await expect(page.locator('.bravais-tile[data-library-entry]').first()).toBeAttached();
+        await expect(stage(page)).not.toHaveAttribute('data-bravais-settling', /.*/, { timeout: 10_000 });
+        await page.waitForTimeout(300);
+    });
+
+    test('expanding, folding back and switching blocks all ride the Lattice spring, without overshoot', async ({ page }) => {
+        const track = await topmostTrack(page);
+        expect(track).not.toBeNull();
+        const block = blockOf(track!);
+        /** 让位放完（每段采样前都等上一段放完）：没有磁贴还挂着 data-bravais-reflowing。 */
+        const reflowSettled = () => expect(page.locator('.bravais-tile[data-bravais-reflowing]')).toHaveCount(0, { timeout: 5_000 });
+
+        // 展开：块里换位的磁贴（含展开的那张）。
+        await startSampling(page, 'bravais');
+        await tile(page, track!).locator('article').click();
+        await expect(tile(page, track!)).toHaveAttribute('data-bravais-expanded', 'true');
+        const expandTracks = tracksOf(await collectSamples(page)).filter(inBlock(block));
+        expectLatticeSpring(expandTracks, 'expand');
+        // 展开的那张自己的宽高也走同一条弹簧。
+        expect(expandTracks.some(item => item.key === track && item.channel >= 2)).toBe(true);
+
+        await reflowSettled();
+        // 换到另一块：旧块收回、新块展开，两块同时、同一条弹簧。
+        const other = await topmostTrack(page, block);
+        expect(other).not.toBeNull();
+        await startSampling(page, 'bravais');
+        await tile(page, other!).locator('article').click();
+        await expect(tile(page, other!)).toHaveAttribute('data-bravais-expanded', 'true');

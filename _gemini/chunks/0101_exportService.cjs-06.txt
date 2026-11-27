@@ -1,0 +1,95 @@
+            return;
+        }
+        const onError = (error) => {
+            stdin.removeListener('drain', onDrain);
+            reject(error);
+        };
+        const onDrain = () => {
+            stdin.removeListener('error', onError);
+            resolve();
+        };
+        const canContinue = stdin.write(buffer);
+        if (canContinue) {
+            stdin.removeListener('error', onError);
+            resolve();
+        } else {
+            stdin.once('drain', onDrain);
+            stdin.once('error', onError);
+        }
+    });
+
+    /*
+     * Checks whether the captured bitmap actually carries an alpha channel:
+     * samples the four corners (lyric-safe areas) and reports success only
+     * when at least one of them is below opaque. BGRA layout puts alpha in the
+     * 4th byte of each pixel; RGBA (macOS) puts it first.
+     */
+    const probeBitmapAlpha = (bitmap, width, height) => {
+        if (!bitmap || bitmap.length < width * height * 4) {
+            return false;
+        }
+        const stride = Math.floor(bitmap.length / (width * height)) >= 4 ? 4 : 0;
+        if (stride === 0) {
+            return false;
+        }
+        // Determine byte order from the resolved raw pixel format: bgra on
+        // Windows/Linux puts alpha at offset 3, rgba on macOS at offset 0.
+        const alphaOffset = process.platform === 'darwin' ? 0 : 3;
+        const sampleAlpha = (x, y) => bitmap.readUInt8(((y * width) + x) * stride + alphaOffset);
+        const corners = [
+            sampleAlpha(0, 0),
+            sampleAlpha(Math.max(0, width - 1), 0),
+            sampleAlpha(0, Math.max(0, height - 1)),
+            sampleAlpha(Math.max(0, width - 1), Math.max(0, height - 1)),
+        ];
+        const minAlpha = Math.min(...corners);
+        return minAlpha < 250;
+    };
+
+    /*
+     * Deterministic cleanup: kill ffmpeg when it is still alive, destroy the
+     * hidden window, and remove a partial output file for cancelled/failed
+     * runs so no half-encoded MOV is ever left behind.
+     */
+    const settleTeardown = (exportWindow, ffmpegProcess, outputPath, keepOutput) => {
+        if (exportWindow && !exportWindow.isDestroyed()) {
+            try {
+                exportWindow.webContents.executeJavaScript('window.__foliaModExport && window.__foliaModExport.dispose?.()');
+            } catch {
+                // The page may already be gone; disposal is best-effort only.
+            }
+            exportWindow.destroy();
+        }
+        if (ffmpegProcess && !ffmpegProcess.killed) {
+            try {
+                ffmpegProcess.stdin.end();
+                ffmpegProcess.kill('SIGKILL');
+            } catch {
+                // Process already exited.
+            }
+        }
+        if (!keepOutput) {
+            try {
+                if (fs.existsSync(outputPath)) {
+                    fs.unlinkSync(outputPath);
+                }
+            } catch {
+                // Partial file cleanup is best-effort.
+            }
+        }
+    };
+
+    const isExportRunning = () => Boolean(activeSession);
+
+    const cancelActiveExport = () => {
+        if (!activeSession) {
+            return false;
+        }
+        activeSession.cancel();
+        return true;
+    };
+
+    return { runExport, cancelActiveExport, isExportRunning };
+};
+
+module.exports = { createExportService, EXPORT_LIMITS };

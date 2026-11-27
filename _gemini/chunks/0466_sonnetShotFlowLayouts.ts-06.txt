@@ -1,0 +1,78 @@
+            right: heroBox.x + heroBox.measuredWidth / 2,
+            top: heroBox.y - heroBox.measuredHeight / 2,
+            bottom: heroBox.y + heroBox.measuredHeight / 2,
+        }];
+        let angle = Math.PI / 4;
+        let supportIndex = 0;
+        for (let i = 0; i < boxes.length; i++) {
+            if (i === heroIndex) continue;
+            const box = boxes[i];
+            let radius = baseRadius;
+            if (variant === 1) {
+                // Archimedean spiral drifting outward with the timeline.
+                radius += (35 + (supportIndex / count) * 150) * globalScale;
+            } else if (variant === 2) {
+                // Staggered double ring.
+                radius += ((supportIndex % 2 === 1) ? 140 : 50) * globalScale;
+            } else {
+                // Classic ring with deterministic radial jitter.
+                radius += (45 + ((supportIndex * 23) % 90)) * globalScale;
+            }
+            supportIndex += 1;
+            let candidate = angle;
+            let rect: PlacedRect = { left: 0, right: 0, top: 0, bottom: 0 };
+            // Sweep the ring for a free slot; when a full sweep finds none, step
+            // the radius outward and sweep again so crowded shots never drop a
+            // box onto an occupied spot.
+            let resolvedRadius = radius;
+            let placedClear = false;
+            for (let ring = 0; ring < 14 && !placedClear; ring += 1) {
+                for (let attempt = 0; attempt < 400; attempt++) {
+                    rect = {
+                        left: Math.cos(candidate) * resolvedRadius - box.measuredWidth / 2,
+                        right: Math.cos(candidate) * resolvedRadius + box.measuredWidth / 2,
+                        top: Math.sin(candidate) * resolvedRadius * squash - box.measuredHeight / 2,
+                        bottom: Math.sin(candidate) * resolvedRadius * squash + box.measuredHeight / 2,
+                    };
+                    if (placed.every(entry => rectSeparation(entry, rect) >= flowGap)) {
+                        placedClear = true;
+                        break;
+                    }
+                    candidate += 0.07;
+                }
+                if (!placedClear) resolvedRadius += (36 + ring * 12) * globalScale;
+            }
+            angle = candidate + 0.02;
+            placed.push(rect);
+            box.x = heroBox.x + Math.cos(candidate) * resolvedRadius;
+            box.y = heroBox.y + Math.sin(candidate) * resolvedRadius * squash;
+            box.layoutDirection = Math.abs(Math.cos(candidate)) >= Math.abs(Math.sin(candidate))
+                ? 'vertical'
+                : 'horizontal';
+            box.enterX = Math.cos(candidate) * -60;
+            box.enterY = Math.sin(candidate) * -60;
+        }
+    });
+};
+
+// Dynamic cross (type-impact / mask-reveal): top column -> left row -> hero ->
+// right row -> bottom column. The band split keeps the scan order equal to the
+// timeline order by construction.
+export const layoutCrossStack = <T extends SonnetFlowLayoutBox>(
+    ctx: SonnetFlowLayoutContext<T>,
+) => {
+    const { boxes, heroIndex, height, flowGap, stackGap } = ctx;
+    const heroBox = boxes[heroIndex];
+    const beforeCount = heroIndex;
+    const topCount = Math.floor(beforeCount / 2);
+    const afterCount = boxes.length - 1 - heroIndex;
+    const rightCount = Math.ceil(afterCount / 2);
+
+    // Column bands used to stack support-scale words tightly against the hero, so
+    // a short column left most of its vertical band empty. Grow undersized column
+    // words (capped below the hero hierarchy) and justify the column across the
+    // available span. Runs inside the fit callback because only the current rung's
+    // (possibly shrunk) hero height tells us how much band is actually free.
+    const fillColumn = (column: T[]) => {
+        if (column.length === 0) return 0;
+        const available = Math.max(0, height * 0.46 - heroBox.measuredHeight / 2 - stackGap);

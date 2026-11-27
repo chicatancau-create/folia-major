@@ -1,0 +1,88 @@
+    const measure = (box: T) => {
+        const useVertical = space.orientation === 'vertical'
+            && typeof box.verticalMeasuredWidth === 'number'
+            && typeof box.verticalMeasuredHeight === 'number'
+            && typeof box.verticalFontScale === 'number';
+        const baseScale = useVertical ? box.verticalFontScale! : box.fontScale;
+        const width = (useVertical ? box.verticalMeasuredWidth! : box.measuredWidth) * globalScale;
+        const height = (useVertical ? box.verticalMeasuredHeight! : box.measuredHeight) * globalScale;
+        return { useVertical, baseScale, width, height };
+    };
+    const toFlowSize = (width: number, height: number) => (
+        space.orientation === 'horizontal'
+            ? { uSize: width, vSize: height }
+            : { uSize: height, vSize: width }
+    );
+
+    const pruneFloats = () => {
+        for (let index = floats.length - 1; index >= 0; index--) {
+            if (floats[index].vBottom <= vCursor) floats.splice(index, 1);
+        }
+    };
+
+    items.forEach((item, itemIndex) => {
+        pruneFloats();
+        if (item.kind === 'group') {
+            const reservedU = floats.reduce((sum, entry) => sum + entry.extent, 0);
+            const capacity = Math.max(chipGap * 2, space.u - reservedU);
+            const uStart = reservedU;
+            const chips = item.group!.map(box => {
+                const dims = measure(box);
+                const flow = toFlowSize(dims.width, dims.height);
+                return { box, dims, uSize: flow.uSize, vSize: flow.vSize, shrink: 1 };
+            });
+
+            // Greedy wrap in reading order, then justify each line so supports
+            // spread across the band instead of clustering on one side.
+            let line: typeof chips = [];
+            let lineUsedU = 0;
+            const flushLine = () => {
+                if (line.length === 0) return;
+                const lineV = Math.max(...line.map(chip => chip.vSize * chip.shrink));
+                const leftover = capacity - lineUsedU;
+                const spread = line.length > 1 && leftover > 0
+                    ? Math.min(leftover / (line.length - 1), chipGap * 2.5)
+                    : 0;
+                let uCursor = uStart;
+                line.forEach(chip => {
+                    const finalScale = chip.dims.baseScale * globalScale * chip.shrink;
+                    placements.push({
+                        box: chip.box,
+                        rect: {
+                            u: uCursor,
+                            v: vCursor,
+                            uSize: chip.uSize * chip.shrink,
+                            vSize: chip.vSize * chip.shrink,
+                        },
+                        scale: finalScale,
+                        vertical: chip.dims.useVertical,
+                    });
+                    uCursor += chip.uSize * chip.shrink + chipGap + spread;
+                });
+                vCursor += lineV + lineGap;
+                pruneFloats();
+                line = [];
+                lineUsedU = 0;
+            };
+
+            chips.forEach(chip => {
+                const needed = lineUsedU + (line.length > 0 ? chipGap : 0) + chip.uSize;
+                if (needed > capacity && line.length > 0) flushLine();
+                if (chip.uSize > capacity) {
+                    // A lone oversized chip shrinks into the band instead of wrapping.
+                    chip.shrink = Math.max(0.5, capacity / chip.uSize);
+                    lineUsedU = 0;
+                    line.push(chip);
+                    flushLine();
+                    return;
+                }
+                lineUsedU += (line.length > 0 ? chipGap : 0) + chip.uSize;
+                line.push(chip);
+            });
+            flushLine();
+            return;
+        }
+
+        // Zone placement: never overlap a previous zone's float span.
+        const zone = item.zone!;
+        vCursor = Math.max(vCursor, ...floats.map(entry => entry.vBottom), 0);

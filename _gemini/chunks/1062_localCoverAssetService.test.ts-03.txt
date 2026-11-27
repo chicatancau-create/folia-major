@@ -1,0 +1,80 @@
+        vi.mocked(writeLocalCoverBinary).mockRejectedValueOnce(new Error('quota exceeded'));
+
+        await migrateLegacyLocalCoverAssetsInBackground();
+
+        expect((await appDatabase.local_cover_assets.get(assetId))?.blob).toBeInstanceOf(Blob);
+    });
+
+    it('replaces a migrated IndexedDB Blob with a lightweight descriptor', async () => {
+        const assetId = `sha256:${'9'.repeat(64)}`;
+        const cover = new Blob(['legacy-cover'], { type: 'image/webp' });
+        await appDatabase.local_cover_assets.put({
+            id: assetId,
+            blob: cover,
+            mimeType: cover.type,
+            size: cover.size,
+            createdAt: 1,
+        });
+
+        await migrateLegacyLocalCoverAssetsInBackground();
+
+        expect(await appDatabase.local_cover_assets.get(assetId)).toMatchObject({
+            id: assetId,
+            backend: 'opfs',
+            mimeType: 'image/webp',
+        });
+        expect(await appDatabase.local_cover_assets.get(assetId)).not.toHaveProperty('blob');
+    });
+
+    it('continues migration after a complete batch of legacy assets fails', async () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const records = Array.from({ length: 21 }, (_, index) => {
+            const id = `sha256:${index.toString(16).padStart(64, '0')}`;
+            const blob = new Blob([`legacy-cover-${index}`], { type: 'image/png' });
+            return { id, blob, mimeType: blob.type, size: blob.size, createdAt: index + 1 };
+        });
+        const failedIds = new Set(records.slice(0, 20).map(record => record.id));
+        await appDatabase.local_cover_assets.bulkPut(records);
+        vi.mocked(writeLocalCoverBinary).mockImplementation(async (assetId, blob) => {
+            if (failedIds.has(assetId)) throw new Error('permanent legacy failure');
+            return { backend: 'opfs', mimeType: (blob as Blob).type, size: (blob as Blob).size };
+        });
+
+        await migrateLegacyLocalCoverAssetsInBackground();
+
+        expect(writeLocalCoverBinary).toHaveBeenCalledTimes(21);
+        expect(await appDatabase.local_cover_assets.get(records[20].id)).toMatchObject({
+            id: records[20].id,
+            backend: 'opfs',
+        });
+        expect(await appDatabase.local_cover_assets.get(records[20].id)).not.toHaveProperty('blob');
+    });
+
+    it('cancels an in-flight migration and removes the external orphan before clearing data', async () => {
+        const assetId = `sha256:${'c'.repeat(64)}`;
+        const cover = new Blob(['cancelled-cover'], { type: 'image/png' });
+        let finishWrite!: (value: { backend: 'opfs'; mimeType: string; size: number }) => void;
+        const writeStarted = new Promise<void>(resolve => {
+            vi.mocked(writeLocalCoverBinary).mockImplementationOnce(async () => {
+                resolve();
+                return await new Promise(writeResolve => { finishWrite = writeResolve; });
+            });
+        });
+        await appDatabase.local_cover_assets.put({
+            id: assetId,
+            blob: cover,
+            mimeType: cover.type,
+            size: cover.size,
+            createdAt: 1,
+        });
+
+        const migration = migrateLegacyLocalCoverAssetsInBackground();
+        await writeStarted;
+        const cancellation = cancelLocalCoverAssetMigration();
+        finishWrite({ backend: 'opfs', mimeType: cover.type, size: cover.size });
+        await Promise.all([migration, cancellation]);
+
+        expect(removeLocalCoverBinary).toHaveBeenCalledWith(assetId);
+        expect((await appDatabase.local_cover_assets.get(assetId))?.blob).toBeInstanceOf(Blob);
+    });
+});

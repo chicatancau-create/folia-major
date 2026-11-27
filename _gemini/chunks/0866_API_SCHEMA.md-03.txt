@@ -1,0 +1,159 @@
+| `queueCapabilities` | `StagePlayerQueueCapabilities` | 当前上下文允许的队列操作。 |
+| `queue` | `StagePlayerQueueSummary` | 队列摘要；`GET /stage/player/status` 不返回完整 `items`。 |
+| `StagePlayerQueueDiff.baseRevision` | `string` | 本次编辑前的队列 revision。客户端本地 revision 不一致时应重新拉取队列。 |
+| `StagePlayerQueueDiff.revision` | `string` | 本次编辑后的队列 revision。 |
+| `StagePlayerQueueDiff.ops` | `StagePlayerQueueDiffOp[]` | 可顺序应用到 `baseRevision` 队列上的紧凑操作。 |
+| `StagePlayerQueueDiff.requiresReload` | `true` 可选 | 当前变化无法用紧凑 diff 安全表达；客户端应忽略 `ops` 并调用 `GET /stage/player/queue` 重拉。 |
+
+## `GET /stage/health`
+
+用于最轻量的连通性探测。该接口不需要鉴权；即使 Stage 未启用，也会返回当前配置状态。
+
+### 请求
+
+无请求体、无查询参数。
+
+### 响应 `200`
+
+```ts
+interface StageHealthResponse {
+  enabled: boolean;
+  modeEnabled: boolean;
+  source: StageSource | null;
+  port: number;
+  activeEntryKind: StageActiveEntryKind | null;
+}
+```
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `enabled` | `boolean` | Stage API 服务是否启用。 |
+| `modeEnabled` | `boolean` | Folia 舞台模式是否启用。 |
+| `source` | `StageSource \| null` | 当前舞台输入来源。 |
+| `port` | `number` | 当前端口。 |
+| `activeEntryKind` | `'lyrics' \| 'media' \| null` | 当前外部注入状态。 |
+
+## `GET /stage/status`
+
+读取当前外部 Stage 输入状态。
+
+### 请求
+
+无请求体、无查询参数。
+
+### 响应 `200`
+
+返回 `StageStatus`。
+
+## `POST /stage/lyrics`
+
+写入 parser-compatible 歌词载荷。该接口会把当前 Stage 输入切换为 `activeEntryKind: "lyrics"`，并清空媒体会话。
+
+### 请求
+
+```ts
+interface StageLyricsRequest {
+  title?: string;
+  artist?: string;
+  album?: string;
+  lyricSource: StageLyricSource;
+}
+```
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `title` | `string` | 否 | 歌名。空字符串会被忽略。 |
+| `artist` | `string` | 否 | 艺术家。空字符串会被忽略。 |
+| `album` | `string` | 否 | 专辑。空字符串会被忽略。 |
+| `lyricSource` | `StageLyricSource` | 是 | 歌词来源对象，见公共 schema。 |
+
+### 响应 `200`
+
+返回 `StageStatus`，其中：
+
+- `activeEntryKind` 为 `'lyrics'`
+- `lyricsSession` 为本次标准化后的歌词会话
+- `mediaSession` 为 `null`
+
+### 主要错误
+
+| HTTP | `code` | 条件 |
+| --- | --- | --- |
+| `400` | `INVALID_STAGE_LYRICS_JSON` | JSON 无法解析。 |
+| `400` | `INVALID_STAGE_LYRICS` | `lyricSource` 缺失、`type` 不合法或对应变体缺少必要内容。 |
+| `413` | `STAGE_BODY_TOO_LARGE` | JSON 请求体超过 2 MiB。 |
+
+## `POST /stage/session`
+
+写入媒体会话。可以传 JSON 描述，也可以用 multipart 上传音频、歌词、封面文件。该接口会把当前 Stage 输入切换为 `activeEntryKind: "media"`，并清空歌词会话。
+
+### JSON 请求
+
+```ts
+interface StageSessionJsonRequest {
+  title?: string;
+  artist?: string;
+  album?: string;
+  coverUrl?: string;
+  audioUrl: string;
+  lyricsText?: string;
+  lyricsFormat?: 'lrc' | 'enhanced-lrc' | 'vtt' | 'yrc';
+}
+```
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `title` | `string` | 否 | 歌名。 |
+| `artist` | `string` | 否 | 艺术家。 |
+| `album` | `string` | 否 | 专辑。 |
+| `coverUrl` | `string` | 否 | 外部封面 URL。 |
+| `audioUrl` | `string` | 是 | 外部音频 URL。JSON 模式不能上传 `audioFile`。 |
+| `lyricsText` | `string` | 否 | 歌词文本。 |
+| `lyricsFormat` | `'lrc' \| 'enhanced-lrc' \| 'vtt' \| 'yrc'` | 否 | 歌词格式。不传时会尝试自动检测。 |
+
+### Multipart 请求
+
+```ts
+interface StageSessionMultipartFields {
+  title?: string;
+  artist?: string;
+  album?: string;
+  coverUrl?: string;
+  audioUrl?: string;
+  lyricsText?: string;
+  lyricsFormat?: 'lrc' | 'enhanced-lrc' | 'vtt' | 'yrc';
+}
+
+interface StageSessionMultipartFiles {
+  audioFile?: File;
+  lyricsFile?: File;
+  coverFile?: File;
+}
+```
+
+| 字段 / 文件 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `title` | form field `string` | 否 | 歌名。 |
+| `artist` | form field `string` | 否 | 艺术家。 |
+| `album` | form field `string` | 否 | 专辑。 |
+| `coverUrl` | form field `string` | 否 | 外部封面 URL。 |
+| `audioUrl` | form field `string` | 条件必填 | 与 `audioFile` 二选一，不能同时提供。 |
+| `lyricsText` | form field `string` | 否 | 与 `lyricsFile` 不能同时提供。 |
+| `lyricsFormat` | form field enum | 否 | `lrc`、`enhanced-lrc`、`vtt`、`yrc`。 |
+| `audioFile` | file | 条件必填 | 与 `audioUrl` 二选一。上传后服务端会尝试读取内嵌歌词、封面和 metadata。 |
+| `lyricsFile` | file | 否 | 独立歌词文件，按 UTF-8 读取。 |
+| `coverFile` | file | 否 | 独立封面文件。 |
+
+限制：
+
+- JSON 请求体上限：2 MiB
+- 单个 multipart field 上限：2 MiB
+- 单个文件上限：1 GiB
+- 最多 3 个文件、10 个 field、10 个 part
+
+### 响应 `200`
+
+返回 `StageStatus`，其中：
+
+- `activeEntryKind` 为 `'media'`
+- `mediaSession` 为本次标准化后的媒体会话

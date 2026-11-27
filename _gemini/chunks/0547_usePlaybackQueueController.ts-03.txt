@@ -1,0 +1,74 @@
+    localSongs,
+    localLibraryCatalog,
+    userId,
+    setLyrics,
+    setIsLyricsLoading,
+    navigateToPlaybackView,
+    navigateToSearch,
+    persistLastPlaybackCache,
+    restoreCachedThemeForSong,
+    interruptStagePlaybackForMainTransition,
+    onPlayLocalSong,
+    onPlayNavidromeSong,
+    onAddLocalSongToQueue,
+    onAddNavidromeSongsToQueue,
+    searchDeps,
+    audioRef,
+    blobUrlRef,
+    shouldAutoPlayRef,
+    currentSongRef,
+    playbackGenerationRef,
+    mainPlaybackSnapshotRef,
+    playbackAutoSkipCountRef,
+    pendingResumeTimeRef,
+    currentOnlineAudioUrlFetchedAtRef,
+    lastAudioRecoverySourceRef,
+    getDisplaySong,
+    endHeldTransition,
+}: UsePlaybackQueueControllerParams) {
+    // Owned here, not passed in: nothing outside this hook reads or writes them. They were declared
+    // in App.tsx only because everything about playback used to be.
+    /** Rising id that lets a newer load invalidate an in-flight older one. */
+    const playbackRequestIdRef = useRef(0);
+    /** Rising id per playSong call: a newer call supersedes an older one still awaiting `beforePlay`. */
+    const playSongCallIdRef = useRef(0);
+    /** FM state from before the oldest play request that has not landed yet; a failed latest request puts it back. */
+    const fmModeBeforePendingPlayRef = useRef<boolean | null>(null);
+    const pendingUnavailableSkipTimerRef = useRef<number | null>(null);
+    const pendingUnavailableSkipIntervalRef = useRef<number | null>(null);
+
+    // Stage 接管同一个 audio 元素：还没落地的主播放请求就此作废（loader 不再重试，迟到的结果按陈旧丢弃）。否则迟到的失败
+    // 会暂停 Stage 的音频并在 Stage 上弹出重试 / 跳过，迟到的成功会落进 Stage 上下文、离开 Stage 时又被旧主快照盖掉。
+    // 进入 Stage 的入口（openStagePlayer 各分支、restoreStagePlaybackHandoff）都在碰 audio 之前同步切换 context，订阅 store
+    // 能一并覆盖；作废靠递增请求 id，离开 Stage 后旧请求也不会重新变成「最新」。
+    useEffect(() => usePlaybackStore.subscribe((state, previous) => {
+        if (state.activePlaybackContext !== 'stage' || previous.activePlaybackContext === 'stage') return;
+        playbackRequestIdRef.current += 1;
+        // 被作废的请求不会再跑 restoreFmModeIfNotLanded：openStagePlayer 刚存的主快照可能带着它写进去的 FM 状态，改回请求之前的值。
+        const fmModeBeforeRequest = fmModeBeforePendingPlayRef.current;
+        fmModeBeforePendingPlayRef.current = null;
+        const mainSnapshot = mainPlaybackSnapshotRef.current;
+        if (fmModeBeforeRequest !== null && mainSnapshot && mainSnapshot.isFmMode !== fmModeBeforeRequest) {
+            mainPlaybackSnapshotRef.current = { ...mainSnapshot, isFmMode: fmModeBeforeRequest };
+        }
+    }), [mainPlaybackSnapshotRef]);
+
+    // Read here rather than passed in: every one of these lives in a store, a module-level setter or
+    // i18n, and App.tsx was naming 15 of them purely to hand them straight back.
+    const { t } = useTranslation();
+    const audioQuality = useAudioSettingsStore(state => state.audioQuality);
+    const queueAddBehavior = useAudioSettingsStore(state => state.queueAddBehavior);
+    const loopMode = useAudioSettingsStore(state => state.loopMode);
+    const activePlaybackContext = usePlaybackStore(state => state.activePlaybackContext);
+    const currentSong = usePlaybackStore(state => state.currentSong);
+    const playQueue = usePlaybackStore(state => state.playQueue);
+    const playerState = usePlaybackStore(state => state.playerState);
+    const isFmMode = usePlaybackStore(state => state.isFmMode);
+    const searchQuery = useSearchNavigationStore(state => state.searchQuery);
+    const searchSourceTab = useSearchNavigationStore(state => state.searchSourceTab);
+    const searchReturnView = useSearchNavigationStore(state => state.searchReturnView);
+
+    const [pendingUnavailableReplacement, setPendingUnavailableReplacement] = useState<UnavailableReplacementRequest | null>(null);
+
+    const appendOnlineSongsToMainQueue = useCallback((songs: SongResult[], options?: { suppressToast?: boolean }) => {
+        if (songs.length === 0) {

@@ -1,0 +1,72 @@
+        const catalog = await getLocalLibraryCatalogSnapshot();
+        const resolvedMetadata = resolveLocalSongMetadata(song.id, catalog);
+        const matchContext = buildLocalSongLyricMatchContext(song, {
+            artistNames: resolvedMetadata.artists.map(artist => artist.name),
+            albumName: resolvedMetadata.album?.name,
+        });
+        const searchQuery = buildLyricSearchQuery(matchContext.title, matchContext.artist, matchContext.album);
+        const hasLocalOrEmbeddedLyrics = Boolean(
+            (song.hasLocalLyrics && song.localLyricsContent)
+            || (song.hasEmbeddedLyrics && song.embeddedLyricsContent)
+        );
+  const settingsLyricSettings = useLyricSettingsStore.getState();
+        const onlineFirst = settingsLyricSettings.localLyricsPriority === 'online';
+
+        console.log(`[LocalMusic] Searching lyrics for: "${searchQuery}"`);
+
+        // A selected GridView metadata identity is authoritative and must not be replaced by lyric fallback metadata.
+        if (!hasLocalOrEmbeddedLyrics || onlineFirst) {
+            const shouldUseBestLyric = settingsLyricSettings.autoUseBestLyric;
+            if (shouldUseBestLyric || matchContext.metadataCandidate) {
+                const bestMatch = await autoMatchBestLyric(
+                    matchContext.title,
+                    matchContext.artist,
+                    matchContext.durationMs,
+                    {
+                        album: matchContext.album,
+                        preferredSource: shouldUseBestLyric ? settingsLyricSettings.preferredAlternativeLyricSource : undefined,
+                        metadataCandidate: matchContext.metadataCandidate,
+                        exactMatchOnly: Boolean(matchContext.metadataCandidate && !shouldUseBestLyric),
+                    },
+                );
+
+                if (bestMatch && 'isPureMusic' in bestMatch) {
+                    song.matchedIsPureMusic = true;
+                    song.matchedLyrics = undefined;
+                    song.matchedLyricsSongId = bestMatch.id ?? matchContext.metadataCandidate?.songId;
+                    song.matchedLyricsSource = bestMatch.source ?? matchContext.metadataCandidate?.source;
+                    await applyMatchedMetadata(song.id, {}, { lyricsOnly: true, songPatch: song, skipIfMarkedPureMusic: true });
+                    return null;
+                }
+
+                if (bestMatch && 'lyrics' in bestMatch) {
+                    song.matchedLyricsSongId = bestMatch.id;
+                    song.matchedLyricsSource = bestMatch.source;
+                    song.matchedLyricsProviderPlatform = bestMatch.matchedLyricsProviderPlatform;
+                    song.matchedLyrics = bestMatch.lyrics;
+                    song.matchedIsPureMusic = false;
+
+                    if (matchContext.metadataCandidate) {
+                        await applyMatchedMetadata(song.id, {}, { lyricsOnly: true, songPatch: song, skipIfMarkedPureMusic: true });
+                        return bestMatch.lyrics;
+                    }
+
+                    const matchedMetadata = normalizeLyricMatchMetadataCandidate(
+                        bestMatch.source,
+                        bestMatch.song,
+                        {
+                            title: matchContext.title,
+                            artist: matchContext.artist,
+                            album: matchContext.album,
+                            durationMs: matchContext.durationMs,
+                        },
+                    );
+                    const coverUrl = matchedMetadata.coverUrl;
+                    await applyMatchedMetadata(song.id, {
+                        source: matchedMetadata.source,
+                        songId: matchedMetadata.songId,
+                        title: matchedMetadata.title,
+                        artists: matchedMetadata.artists,
+                        album: matchedMetadata.album,
+                        coverUrl,
+                    }, {

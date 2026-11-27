@@ -1,0 +1,80 @@
+    const [elL, innerL] = make(worldL), [elR, innerR] = make(worldR);
+    const rec = { slot, elL, elR, innerL, innerR, anims: [], token: 0 };
+    tiles.set(slot.key, rec);
+    applyRect(rec, false);
+    setContent(rec, contentFor(slot));
+    return rec;
+}
+function removeTile(rec) {
+    rec.anims.forEach(a => a.cancel());
+    rec.elL.remove(); rec.elR.remove();
+    tiles.delete(rec.slot.key);
+}
+
+/* ───────────── 相机与裁剪 ───────────── */
+
+const seamLineX = () => state.vw * opts.seamPos;
+const useSplit = (layer = cur()) => opts.seamCut === 'split' || !!(layer && layer.cutThrough);
+// 断开模式下两半各让出 w/2，再多让半个 GAP：裂缝停在块间隙中线上，这样纸条两侧到磁贴的距离正好等于磁贴间距
+function halfOffsets() {
+    const w = seamGeom().w;
+    if (!useSplit()) return [0, 0];
+    const pad = (GAP / 2) * state.scale * Math.min(1, w / 16);
+    return [-w / 2 - pad, w / 2 + pad];
+}
+function cameraRange(layer = cur()) {
+    if (!layer || layer.mode !== 'finite') return null;
+    const s = state.scale, a = layer.anchor, line = seamLineX(), w = layer.seamTarget;
+    const WL = (line - w / 2) / s, WR = (state.vw - line - w / 2) / s, H = state.vh / 2 / s, pad = 60;
+    const b = layer.bbox || { x0: a.x, x1: a.x, y0: a.y, y1: a.y };
+    let xlo = b.x0 + WL - pad, xhi = b.x1 - WR + pad, ylo = b.y0 + H - pad, yhi = b.y1 - H + pad;
+    if (xlo > xhi || couplingFor(layer) === 'axis') xlo = xhi = a.x;
+    if (ylo > yhi) ylo = yhi = a.y;
+    const half = (state.vw / 2 - w / 2 - SEAM_EDGE) / s;
+    return { xlo: Math.min(xlo, a.x - half), xhi: Math.max(xhi, a.x + half), ylo: Math.min(ylo, a.y), yhi: Math.max(yhi, a.y) };
+}
+const clampToRange = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+// 缝的屏幕几何：follow 模式下缝锚定在层锚点（世界坐标）上随墙移动；
+// 靠近屏幕边缘时外缘贴住边距逐渐被挤窄，出屏即完全收起（w = 0）
+const SEAM_EDGE = 14;
+function seamGeom(layer = cur()) {
+    const line = seamLineX();
+    if (!layer || !layer.anchor || couplingFor(layer) !== 'follow') return { x: line, w: state.seamW };
+    const x = line + (layer.anchor.x - state.cam.x) * state.scale;
+    const space = Math.min(x, state.vw - x) - SEAM_EDGE;
+    return { x, w: Math.max(0, Math.min(state.seamW, space * 2)) };
+}
+const seamScreenX = layer => seamGeom(layer).x;
+const seamCollapsed = (layer = cur()) => !!layer && layer.seamTarget > 0 && state.seamW > 1 && seamGeom(layer).w < 2;
+// 离视口中心最近的块边界（块之间的缝隙没有磁贴跨过，新缝裂在这里不会切断磁贴）
+const nearestBoundaryX = () => Math.round((state.cam.x + GAP / 2) / BW) * BW - GAP / 2;
+// 在当前视口里找一条裂缝线：候选是块边界和屏内磁贴的边缘，只接受放得下整条缝且不切断磁贴的线，取离缝基准线最近的；
+// 一条都没有时直接在基准线处从磁贴中切开（cut = true，强制按「断开」处理）
+// 一条裂缝线的代价：被切到的有内容磁贴「空出来的面积」之和（挤压时保留较大的一侧，空出较小的一侧；切开时较小的一侧成为碎片），
+// 保留部分不足一格的再加重罚；屏外 overscan 里的磁贴按较低权重计入（上下拖动时会露出来）；空画框不计
+function seamLineCost(X) {
+    let cost = 0;
+    for (const rec of tiles.values()) {
+        const sl = rec.slot;
+        if (!(sl.x < X && sl.x + sl.w > X) || !contentFor(sl)) continue;
+        const lost = Math.min(X - sl.x, sl.x + sl.w - X), kept = sl.w - lost;
+        cost += (isOnScreen(sl) ? 1 : .35) * (lost * sl.h + (kept < CELL ? 4 * CELL * sl.h : 0));
+    }
+    return cost;
+}
+// 在当前视口里找一条裂缝线。候选是块边界和磁贴的左右边缘（代价函数分段线性，极小值只会落在这些断点上），且必须放得下整条缝。
+// 先找不切断任何磁贴的线，取离基准线最近的；没有（或 forceCut）时取「空出面积 + 离基准线距离」最小的线，cut = true
+function findSeamLineX(target, { forceCut = false } = {}) {
+    const s = state.scale, line = seamLineX(), need = target / 2 + SEAM_EDGE;
+    const all = [...tiles.values()].map(r => r.slot), vis = all.filter(isOnScreen);
+    const cands = new Set([nearestBoundaryX(), state.cam.x]);
+    all.forEach(sl => { cands.add(sl.x - GAP / 2); cands.add(sl.x + sl.w + GAP / 2); });
+    const fits = x => { const sx = line + (x - state.cam.x) * s; return sx >= need && sx <= state.vw - need; };
+    const crossesAny = x => vis.some(sl => sl.x < x && sl.x + sl.w > x);
+    if (!forceCut) {
+        let clean = null;
+        for (const x of cands) {
+            if (!fits(x) || crossesAny(x)) continue;
+            const d = Math.abs(x - state.cam.x);
+            if (!clean || d < clean.d) clean = { x, d };
+        }

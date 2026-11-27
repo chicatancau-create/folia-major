@@ -1,0 +1,85 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { WholeWord } from 'lucide-react';
+import type { LyricData, StatusMessage, Theme } from '../../../types';
+import type { LyricSegmentationRecord, LyricSegmentationSource } from '../../../types/lyricSegmentation';
+import {
+    SegmentationImportError,
+    buildSegmentationExportText,
+    countAppliedSegmentationLines,
+    getLyricLineSegmentationKey,
+    parseSegmentationImport,
+} from '../../../utils/lyrics/lyricSegmentationRecord';
+import {
+    SEGMENTATION_BATCH_SIZE,
+    buildLyricSegmentationPrompt,
+    segmentLyricsWithAi,
+    type SegmentationProgress,
+} from '../../../services/lyricSegmentationAi';
+import LyricSegmentationActionBar from './LyricSegmentationActionBar';
+import { registerLyricSegmentationHandle } from './lyricSegmentationSurface';
+import type { LyricSegmentationAction } from '../lyricSegmentationQuery';
+import LyricSegmentationLineList from './LyricSegmentationLineList';
+
+// src/components/command-palette/surfaces/LyricSegmentationSurfaceView.tsx
+// The lyric segmentation editor. Two ways in — run the configured model, or paste a result back
+// from one the user ran themselves — plus a reset to the default split (icu-folia, see
+// utils/lyrics/icuFolia; plain Intl.Segmenter until its engines have loaded).
+//
+// Height is CSS-resolved throughout: the palette body is a fixed box and nothing here measures it.
+
+type LyricSegmentationSurfaceViewProps = {
+    isDaylight: boolean;
+    theme: Theme;
+    t: (key: string, fallback?: string) => string;
+    lyrics: LyricData | null;
+    setStatusMsg: React.Dispatch<React.SetStateAction<StatusMessage | null>>;
+    record: LyricSegmentationRecord | null;
+    isAiAvailable: boolean;
+    onSave: (lines: Record<string, string[]>, source: LyricSegmentationSource) => Promise<void>;
+    onReset: () => Promise<void>;
+    /** The flag the user is part-way through typing, so the matching button can be highlighted. */
+    pendingAction?: LyricSegmentationAction | null;
+    refocusInput?: () => void;
+};
+
+/** Lines the model is asked about. Blank lines are skipped so they cannot shift the row mapping. */
+const readSegmentableLines = (lyrics: LyricData) => lyrics.lines.filter(line => Boolean(line.fullText));
+
+const LyricSegmentationSurfaceView: React.FC<LyricSegmentationSurfaceViewProps> = ({
+    isDaylight,
+    theme,
+    t,
+    lyrics,
+    setStatusMsg,
+    record,
+    isAiAvailable,
+    onSave,
+    onReset,
+    pendingAction,
+}) => {
+    const [isRunningAi, setIsRunningAi] = useState(false);
+    const [progress, setProgress] = useState<SegmentationProgress | null>(null);
+    // The batch counter only moves when a batch comes back. A song short enough to fit one batch
+    // would therefore sit on "0 / 12" for the whole run and read as frozen, so the elapsed second
+    // count is what actually shows the request is alive.
+    const [elapsedSec, setElapsedSec] = useState(0);
+    // Batches run in sequence, so leaving the surface has to stop the ones not sent yet.
+    const abortRef = useRef<AbortController | null>(null);
+    const [isImporting, setIsImporting] = useState(false);
+    const [error, setError] = useState<string | null>(null);
+    // An in-flight request must not write a record after the surface is gone or the song changed.
+    //
+    // The setup line is load-bearing, not decoration. The app renders under React.StrictMode
+    // (src/bootstrap.tsx), so in dev every effect runs mount → cleanup → mount on the same
+    // instance. Without re-arming here the cleanup's `false` stuck for the component's whole life,
+    // which silently disabled every guard below: progress never advanced, the result was never
+    // saved, and `finally` never cleared the spinner.
+    const isMountedRef = useRef(true);
+    useEffect(() => {
+        isMountedRef.current = true;
+        return () => {
+            isMountedRef.current = false;
+            abortRef.current?.abort();
+        };
+    }, []);
+

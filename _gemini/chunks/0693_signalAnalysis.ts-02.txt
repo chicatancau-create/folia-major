@@ -1,0 +1,82 @@
+ * Spectral flux: how much energy appeared since the previous frame.
+ *
+ * Only rises count. A note or drum hit starts as energy arriving across many bins at once, while energy
+ * leaving is just the previous sound decaying - counting decay too would smear every onset into the
+ * sustain that follows it and leave nothing periodic to find.
+ */
+export const spectralFlux = (current: Float32Array, previous: Float32Array, bins: number): number => {
+    const limit = Math.min(bins, current.length, previous.length);
+    let flux = 0;
+    for (let index = 0; index < limit; index += 1) {
+        const now = Number.isFinite(current[index]) ? current[index] : SILENCE_DB;
+        const before = Number.isFinite(previous[index]) ? previous[index] : SILENCE_DB;
+        if (now > before) flux += now - before;
+    }
+    return flux;
+};
+
+export interface TempoEstimate {
+    bpm: number;
+    periodSec: number;
+    /** 0..1, from how far the winning lag stands above the average lag. */
+    confidence: number;
+    /** Hops before the newest envelope sample where the most recent beat fell. */
+    beatOffsetHops: number;
+}
+
+/**
+ * Weight on a candidate tempo before its correlation is judged.
+ *
+ * Autocorrelation cannot tell a tempo from half or double of it - both are genuinely periodic -
+ * and picking the raw peak lands on the wrong octave often enough to be useless. A bump centred
+ * on 120 BPM is the standard tie-breaker and costs one exponential per lag.
+ */
+const tempoPrior = (bpm: number) => Math.exp(-0.5 * (Math.log2(bpm / 120) / 0.55) ** 2);
+
+/**
+ * How many multiples of a candidate period have to agree with it before it is believed.
+ *
+ * The prior above handles the octave, and `foldRatio` downstream forgives what is left of it. What
+ * neither touches is the 3:2 and the 4:3, which were actually costing us the tempo: a tresillo - 3+3+2
+ * sixteenths, most of what modern pop is built on - is genuinely periodic at three quarters of the
+ * beat, so the single strongest lag has no reason to prefer the beat over it. Real logs carried "92
+ * BPM, 123 at the end", 4:3 to within a rounding error, and `settledBpm` then correctly threw BOTH
+ * readings away. One window locking onto a subdivision is why so many tracks ended up with no tempo at
+ * all - and with no tempo there is no bend, no grid, no bar line and no entry alignment.
+ *
+ * What separates them: a true beat period repeats at every multiple of itself, so its 2x, 3x and 4x
+ * lags sit on real peaks too; three quarters of a beat has exactly one of its first four multiples on a
+ * peak. Summing the multiples is the entire discrimination, and it reuses correlations this pass
+ * already computes.
+ */
+const TEMPO_HARMONICS = 4;
+
+/**
+ * How many beats back from the anchor the beat phase is measured over.
+ *
+ * Same bound and same reason as `DOWNBEAT_WINDOW_BARS`, one layer earlier: a phase is only as good
+ * as the grid it was summed along, and that grid is straight while the music is not.
+ */
+const PHASE_BEATS = 96;
+
+/**
+ * Tempo and beat phase from an onset-strength envelope.
+ *
+ * Autocorrelation rather than a comb filter bank: one pass over a few hundred samples, no
+ * dependency, and the by-product we actually need - the lag of the strongest self-similarity - is
+ * the beat period directly. Returns null rather than a guess when the envelope is too short or
+ * carries no periodicity at all, because a wrong grid is worse than no grid.
+ */
+export const estimateTempo = (envelope: readonly number[], hopSec: number): TempoEstimate | null => {
+    if (!(hopSec > 0)) return null;
+    const count = envelope.length;
+    const minLag = Math.max(2, Math.round(60 / (MAX_BPM * hopSec)));
+    const maxLag = Math.round(60 / (MIN_BPM * hopSec));
+    // Three periods of the slowest tempo, or the longest lags are measured over a handful of
+    // samples and win on noise alone.
+    if (count < maxLag * 3) return null;
+
+    let mean = 0;
+    for (const value of envelope) mean += value;
+    mean /= count;
+

@@ -1,0 +1,112 @@
+    const previewBoxBg = isDaylight ? 'bg-black/[0.02] border-black/5' : 'bg-white/[0.02] border-white/5';
+    
+    const activeColor = isDaylight ? '#2563eb' : '#60a5fa';
+    const mutedColor = isDaylight ? 'rgba(0, 0, 0, 0.35)' : 'rgba(255, 255, 255, 0.3)';
+
+    // 获取并解析预览歌词
+    useEffect(() => {
+        if (!selectedResult) {
+            setLyricData(null);
+            setError(null);
+            setIsLoading(false);
+            return;
+        }
+
+        let isCancelled = false;
+
+        const loadPreview = async () => {
+            setIsLoading(true);
+            setError(null);
+            try {
+                const processed = await fetchLyricsForMatchSource(source, selectedResult);
+                if (isCancelled) return;
+
+                if (isCancelled) return;
+
+                if (processed && processed.lyrics) {
+                    setLyricData(processed.lyrics);
+                } else if (processed && processed.isPureMusic) {
+                    setLyricData({
+                        lines: [
+                            {
+                                startTime: 0,
+                                endTime: 999,
+                                fullText: t('status.bestLyricsPureMusic'),
+                                words: []
+                            }
+                        ]
+                    });
+                } else {
+                    setError(t('localMusic.noLyricsAvailable'));
+                }
+            } catch (e) {
+                console.error('Failed to load lyric preview:', e);
+                if (!isCancelled) {
+                    setError(t('localMusic.matchFailed'));
+                }
+            } finally {
+                if (!isCancelled) {
+                    setIsLoading(false);
+                }
+            }
+        };
+
+        loadPreview();
+
+        return () => {
+            isCancelled = true;
+        };
+    }, [selectedResult?.id, source, retryTrigger, t]);
+
+    /**
+     * 测量并记录滚动参数，计算各个字符/单词的中点，防范 text-center 下的溢出截断
+     */
+    const measureScrollTargets = useCallback(() => {
+        const container = containerRef.current;
+        if (!container) {
+            wordCentersRef.current = [];
+            scrollMetricsRef.current = { containerWidth: 0, maxScroll: 0 };
+            return;
+        }
+
+        // 临时将对齐方式重置为 left，以便准确测算容器原生的 scrollWidth
+        container.style.textAlign = 'left';
+
+        const containerWidth = container.clientWidth;
+        const scrollWidth = container.scrollWidth;
+        const maxScroll = Math.max(0, scrollWidth - containerWidth);
+        scrollMetricsRef.current = { containerWidth, maxScroll };
+
+        if (maxScroll > 0) {
+            // 长度超出时采用靠左对齐，并记录各个字符的中点偏移
+            container.style.textAlign = 'left';
+            wordCentersRef.current = wordRefs.current.map(child => {
+                if (!child) return 0;
+                return child.offsetLeft + child.offsetWidth / 2;
+            });
+        } else {
+            // 长度较短时直接居中对齐，不跑滚动
+            container.style.textAlign = 'center';
+            container.scrollLeft = 0;
+            wordCentersRef.current = [];
+        }
+    }, []);
+
+    /**
+     * 根据当前播放时间更新 DOM 节点上的渐变进度 (防范 React 重新渲染时序)
+     */
+    const updateLineProgress = useCallback((latest: number) => {
+        // 利用 DOM 自定义属性读取该单词的 start 和 end 字段，不受 React render 时序阻碍
+        wordRefs.current.forEach(node => {
+            if (!node) return;
+            const start = parseFloat(node.getAttribute('data-start') || '0');
+            const end = parseFloat(node.getAttribute('data-end') || '0');
+            const progress = end > start
+                ? clampProgress(((latest - start) / (end - start)) * 100)
+                : (latest >= start ? 100 : 0);
+            node.style.backgroundImage = buildGradient(activeColor, mutedColor, progress);
+        });
+
+        if (singleLineRef.current) {
+            const node = singleLineRef.current;
+            const start = parseFloat(node.getAttribute('data-start') || '0');

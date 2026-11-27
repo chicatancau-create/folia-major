@@ -1,0 +1,89 @@
+    let mut scan = WorkerScan {
+        collected: Vec::new(),
+        mode: AttachMode::Classic,
+    };
+    let data = LPARAM(&mut scan as *mut WorkerScan as isize);
+    let _ = EnumWindows(Some(collect_worker), data);
+    if let Some(progman) = find_progman() {
+        scan.mode = AttachMode::Raised;
+        let _ = EnumChildWindows(Some(progman), Some(collect_worker), data);
+    }
+    scan.collected
+}
+
+fn overlap_area(a: RECT, b: RECT) -> i64 {
+    let width = (a.right.min(b.right) - a.left.max(b.left)) as i64;
+    let height = (a.bottom.min(b.bottom) - a.top.max(b.top)) as i64;
+    if width <= 0 || height <= 0 {
+        0
+    } else {
+        width * height
+    }
+}
+
+/// The WorkerW that hosts the wallpaper of `monitor`, if the shell keeps one per monitor.
+///
+/// On Windows 11 24H2+ the desktop is "raised": Progman holds one WorkerW per display. Parenting
+/// the window into the wrong one puts the wallpaper on *that* display — SetParent keeps the child's
+/// parent-client coordinates, so the window visually jumps to its host's monitor, and any geometry
+/// pass that afterwards asks where the window is follows the host instead of the target.
+unsafe fn worker_for_monitor(monitor: HMONITOR) -> Option<WorkerCandidate> {
+    if monitor.is_invalid() {
+        return None;
+    }
+    let mut info = MONITORINFO::default();
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+        return None;
+    }
+
+    let monitor_rect = info.rcMonitor;
+    let monitor_area =
+        (monitor_rect.right - monitor_rect.left) as i64 * (monitor_rect.bottom - monitor_rect.top) as i64;
+    let mut best: Option<(WorkerCandidate, i64)> = None;
+    for candidate in collect_wallpaper_workers() {
+        let mut rect = RECT::default();
+        if GetWindowRect(candidate.0, &mut rect).is_err() {
+            continue;
+        }
+        let overlap = overlap_area(rect, monitor_rect);
+        // A host that does not essentially cover this monitor is not its wallpaper layer.
+        if overlap * 10 < monitor_area * 8 {
+            continue;
+        }
+        if best.map_or(true, |(_, best_overlap)| overlap > best_overlap) {
+            best = Some((candidate, overlap));
+        }
+    }
+    best.map(|(candidate, _)| candidate)
+}
+
+/// The WorkerW to parent into for a window sitting on `monitor`: its per-monitor host when the
+/// shell has one, otherwise the legacy single-WorkerW detection (the classic WorkerW spans the
+/// whole virtual screen, so one host serves every monitor).
+unsafe fn detect_worker_for_monitor(monitor: HMONITOR) -> Option<WorkerCandidate> {
+    match worker_for_monitor(monitor) {
+        Some(worker) => Some(worker),
+        None => detect_worker_w(),
+    }
+}
+
+/// Attaches `hwnd` below the desktop icons, returning the WorkerW it was parented into and the
+/// desktop architecture. The window itself decides which monitor is filled: the main process
+/// creates it on the display the app window was on (see electron/windowsWallpaperTarget.cjs).
+/// 0x052C is sent **only when no WorkerW exists**: re-sending while a raised WorkerW is alive
+/// makes Explorer tear down and rebuild the whole hierarchy, destroying our attached window
+/// and looping forever (Seelen UI trap fix).
+pub unsafe fn attach_window(hwnd: HWND) -> Result<(HWND, AttachMode), String> {
+    if !IsWindow(Some(hwnd)).as_bool() {
+        return Err("folia window no longer exists".to_string());
+    }
+
+    // The monitor the window is on *before* the re-parent is the target: SetParent preserves the
+    // child's parent-client coordinates, so the window visually jumps to the host's monitor and
+    // asking afterwards would only report where the host lives.
+    let target_monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+
+    let mut worker_w = detect_worker_for_monitor(target_monitor);
+    if worker_w.is_none() {
+        let progman = find_progman().ok_or_else(|| "Progman not found".to_string())?;

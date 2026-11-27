@@ -1,0 +1,76 @@
+    return tile?.dataset.bravaisSlot ?? null;
+}, selector);
+
+const tile = (page: Page, slotKey: string) => page.locator(`[data-bravais-slot="${slotKey}"]`);
+
+/** 墙面颗粒噪点叠层（.lattice-root::after）的 display。 */
+const noiseOverlay = (page: Page) => stage(page).evaluate(element => getComputedStyle(element, '::after').display);
+
+/** 打开一张首页卡片，等集合层的曲目铺满墙。 */
+const openCollection = async (page: Page) => {
+    const slot = await visibleSlot(page, '.bravais-tile[data-library-card]');
+    expect(slot).not.toBeNull();
+    await tile(page, slot!).locator('article').click();
+    await expect(stage(page)).not.toHaveAttribute('data-bravais-layer', 'home:playlist');
+    await expect(page.locator('.bravais-tile[data-library-card]')).toHaveCount(0);
+    await expect(page.locator('.bravais-tile[data-library-entry]').first()).toBeAttached();
+};
+
+/**
+ * 每次块底板的路径被写（MutationObserver 的微任务，与写入同一帧）：记下是哪一块，并把路径里的洞对照块里窗磁贴
+ * 此刻的实际位置（getBoundingClientRect；磁贴越出块外框的部分先裁掉，洞本来就裁到外框里）。
+ */
+const watchPlateWrites = (page: Page, blockKey: string) => page.evaluate((key) => {
+    const countWindow = window as CountWindow;
+    countWindow.__plateWrites = [];
+    countWindow.__reflowError = [];
+    const measure = (svg: SVGSVGElement) => {
+        const box = svg.getBoundingClientRect();
+        const ratio = box.width / svg.viewBox.baseVal.width;
+        const holes = [...svg.querySelector('path')!.getAttribute('d')!.matchAll(/M(-?[\d.]+) (-?[\d.]+)h(-?[\d.]+)v(-?[\d.]+)/g)]
+            .slice(1)
+            .map(match => ({
+                left: box.left + Number(match[1]) * ratio,
+                top: box.top + Number(match[2]) * ratio,
+                right: box.left + (Number(match[1]) + Number(match[3])) * ratio,
+                bottom: box.top + (Number(match[2]) + Number(match[4])) * ratio,
+            }));
+        let worst = 0;
+        document.querySelectorAll<HTMLElement>(`.bravais-tile[data-bravais-slot^="${key},"][data-bravais-kind="window"]`).forEach((tile) => {
+            const rect = tile.getBoundingClientRect();
+            const clipped = {
+                left: Math.max(box.left, rect.left),
+                top: Math.max(box.top, rect.top),
+                right: Math.min(box.right, rect.right),
+                bottom: Math.min(box.bottom, rect.bottom),
+            };
+            worst = Math.max(worst, Math.min(...holes.map(hole => Math.max(
+                Math.abs(hole.left - clipped.left), Math.abs(hole.top - clipped.top),
+                Math.abs(hole.right - clipped.right), Math.abs(hole.bottom - clipped.bottom),
+            ))));
+        });
+        countWindow.__reflowError!.push(worst);
+    };
+    new MutationObserver((records) => {
+        const written = new Set<SVGSVGElement>();
+        for (const record of records) {
+            const svg = (record.target as Element).closest<SVGSVGElement>('[data-bravais-plate-block]');
+            if (!svg) continue;
+            countWindow.__plateWrites!.push(svg.dataset.bravaisPlateBlock!);
+            written.add(svg);
+        }
+        written.forEach(svg => { if (svg.dataset.bravaisPlateBlock === key) measure(svg); });
+    }).observe(document.querySelector('[data-library-stage="bravais"]')!, { attributes: true, subtree: true, attributeFilter: ['d'] });
+}, blockKey);
+
+test.describe('[bravais] default look', () => {
+    test('with nothing stored the info strip is see-through over the solid wall, so the backdrop stays open', async ({ mount, page }) => {
+        await mountBravais(mount, page, null, { seamClear: null });
+        await expect(stage(page)).toHaveAttribute('data-bravais-look', 'solid');
+        await expect(stage(page)).toHaveClass(/\bhas-clear-seam\b/);
+        await expect(stage(page)).toHaveClass(/\bis-backdrop-open\b/);
+        await expect.poll(() => windowsPerRenderedBlock(page)).toEqual([0]);
+    });
+
+    test('with nothing stored the wall is solid: no windows, no plates, the root paints the wall', async ({ mount, page }) => {
+        await mountBravais(mount, page, null);

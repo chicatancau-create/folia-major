@@ -1,0 +1,87 @@
+ * Where the drums change hands, as a fraction of the window.
+ *
+ * Snapped to a real bar line when one is in reach; this is only the target it reaches towards.
+ */
+const SWAP_TARGET = 0.42;
+/**
+ * How much blend may be left AFTER the low end has changed hands, in bars.
+ *
+ * SWAP_TARGET is a fraction and the gesture that follows it is a fixed size - one bar to the bass, one
+ * to the incoming voice - so the part of the blend after the handover grows with the window while the
+ * handover itself does not. Past that point the outgoing track has given up its drums, bass and voice;
+ * what is left is residue, and residue does not get better with time. Measured across one session:
+ * every blend that sounded right left between 0.1 and 1.1 bars behind the handover, and the one that
+ * did not left 3.6.
+ *
+ * Two bars, so no blend that already worked moves by a sample. When the bound bites it moves the whole
+ * gesture later rather than shortening the blend - a long overlap then spends its extra time BEFORE the
+ * handover, with the outgoing track still leading and the incoming one rising under it, which is what a
+ * long mix is supposed to be.
+ */
+const MAX_TAIL_BARS = 2;
+/** Room left after the last stem move so nothing is still changing as the window ends. */
+const TAIL_GUARD_SEC = 0.3;
+
+export interface VocalExit {
+    /** Seconds into the window where the outgoing voice starts leaving. */
+    from: number;
+    /** Seconds into the window where it is gone. */
+    to: number;
+    /** Which branch fired. Reported so the log can say WHY a transition sounded the way it did. */
+    kind: 'rest' | 'recede' | 'release';
+    /** How loud the quietest reachable half-second was, in dB below the window's median. */
+    loudDb: number;
+    /**
+     * The held note the voice is on as it leaves, if it is on one. Null when it is not.
+     *
+     * Reported whether or not it changed the exit, because it is the measurement this branch was
+     * chosen against and the only way to find out whether the detector sees what a listener hears.
+     */
+    held: VocalSustain | null;
+}
+
+/**
+ * A note the outgoing voice is holding: where it starts, where it lets go, how loud it sits.
+ *
+ * The object this exists to name is the one the exit search cannot see. `planVocalExit` looks for the
+ * QUIETEST half-second - a rest to cut in - and when it finds none it falls back to fading across
+ * whatever is there. A sustained note is the worst possible thing to fade across: nothing about it
+ * changes, so the only thing moving is the fader, and a fader on a held note is the one gesture an ear
+ * reads as an edit rather than as music. It is also, held against a compatible sustain on the other
+ * side, the most beautiful handover there is - the same fact.
+ */
+export interface VocalSustain {
+    /** Seconds into the window where the note is first held. */
+    from: number;
+    /** Where it lets go - the first moment it has fallen out of its own band. */
+    to: number;
+    /** How far the note sits above the mix's median level, in dB. */
+    holdDb: number;
+}
+
+export interface StemHandover {
+    /** Seconds into the window where drums change hands. */
+    swap: number;
+    /** Where the bass follows, one bar later. Kept apart on purpose - see below. */
+    bassAt: number;
+    /** Where the incoming voice arrives. */
+    vocalIn: number;
+    /**
+     * Where the choreography alone would have put it - reported, like `VocalExit.held`, so the log
+     * can say WHETHER the ride moved the entry rather than leaving a reader to re-derive a bar
+     * length and subtract. Equal to `vocalIn` on every blend that does not ride a note out.
+     */
+    dueAt: number;
+    exit: VocalExit;
+}
+
+/**
+ * Per-cell RMS of one stem over a window.
+ *
+ * Mono-summed: the question is how loud a stem is, and a voice panned off centre is not quieter.
+ */
+export const envelopeOf = (
+    channels: readonly Float32Array[],
+    sampleRate: number,
+    cellSec = CELL_SEC,
+): Float32Array => {

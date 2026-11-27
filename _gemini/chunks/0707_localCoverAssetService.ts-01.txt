@@ -1,0 +1,103 @@
+import type { LocalSong } from '../types';
+import type { LocalCoverAsset } from '../types/localCover';
+import { isBlob } from '../utils/blobGuards';
+import { hashLocalCoverBlobAsync } from '../utils/localMetadataWorkerClient';
+import { appDatabase } from './appDatabase';
+import {
+  hasLocalCoverBinary,
+  isValidLocalCoverAssetId,
+  normalizeLocalCoverMimeType,
+  removeLocalCoverBinary,
+  writeLocalCoverBinary,
+} from './localCoverBinaryStore';
+
+// src/services/localCoverAssetService.ts
+// Owns one-time cover hashing, external persistence, lightweight descriptors, and resumable Blob migration.
+
+const MIGRATION_BATCH_SIZE = 20;
+const ASSET_WRITE_CONCURRENCY = 3;
+const pendingPayloads = new Map<string, Blob>();
+let migrationPromise: Promise<void> | null = null;
+let migrationAbortController: AbortController | null = null;
+
+type LegacyLocalSongRecord = LocalSong & { embeddedCover?: Blob };
+
+export interface PreparedLocalCoverBlob {
+  assetId?: string;
+  blob: Blob;
+}
+
+export const resetLocalCoverAssetRuntime = (): void => {
+  pendingPayloads.clear();
+  migrationAbortController?.abort();
+};
+
+const normalizeLocalCoverBlob = (blob: Blob): Blob | null => {
+  if (!isBlob(blob) || blob.size === 0) return null;
+  const mimeType = normalizeLocalCoverMimeType(blob.type);
+  if (mimeType) return blob.type === mimeType ? blob : blob.slice(0, blob.size, mimeType);
+  if (typeof File === 'undefined' || !(blob instanceof File)) return null;
+  const extension = blob.name.split('.').pop()?.toLowerCase();
+  const inferredMimeType = extension === 'png'
+    ? 'image/png'
+    : extension === 'jpg' || extension === 'jpeg'
+      ? 'image/jpeg'
+      : undefined;
+  return inferredMimeType ? blob.slice(0, blob.size, inferredMimeType) : null;
+};
+
+export const stageLocalCoverAsset = (assetId: string | undefined, blob: Blob | undefined): boolean => {
+  const normalizedBlob = blob ? normalizeLocalCoverBlob(blob) : null;
+  if (!isValidLocalCoverAssetId(assetId) || !normalizedBlob) return false;
+  if (!pendingPayloads.has(assetId)) pendingPayloads.set(assetId, normalizedBlob);
+  return true;
+};
+
+// Hashes a cover once and stages its original full-resolution payload for the owning save operation.
+export const prepareLocalCoverBlob = async (blob: Blob): Promise<PreparedLocalCoverBlob | null> => {
+  const normalizedBlob = normalizeLocalCoverBlob(blob);
+  if (!normalizedBlob) return null;
+  try {
+    const hashed = await hashLocalCoverBlobAsync(normalizedBlob);
+    if (!hashed) return { blob: normalizedBlob };
+    stageLocalCoverAsset(hashed.coverAssetId, hashed.cover);
+    return { assetId: hashed.coverAssetId, blob: hashed.cover };
+  } catch (error) {
+    console.warn('[LocalCoverAsset] Failed to hash a local cover', error);
+    return { blob: normalizedBlob };
+  }
+};
+
+const toDescriptor = (
+  assetId: string,
+  result: Awaited<ReturnType<typeof writeLocalCoverBinary>>,
+  previous?: LocalCoverAsset,
+): LocalCoverAsset | null => result ? {
+  id: assetId,
+  mimeType: result.mimeType,
+  size: result.size,
+  createdAt: previous?.createdAt || Date.now(),
+  backend: result.backend,
+  migratedAt: Date.now(),
+} : null;
+
+const persistOneAsset = async (assetId: string, record?: LocalCoverAsset): Promise<boolean> => {
+  if (record?.backend && await hasLocalCoverBinary(assetId)) {
+    pendingPayloads.delete(assetId);
+    return true;
+  }
+  const payload = pendingPayloads.get(assetId) || (isBlob(record?.blob) ? record.blob : undefined);
+  if (!payload) return false;
+  try {
+    const result = await writeLocalCoverBinary(assetId, payload);
+    const descriptor = toDescriptor(assetId, result, record);
+    if (!descriptor) return false;
+    await appDatabase.local_cover_assets.put(descriptor);
+    return true;
+  } finally {
+    // A failed write is retried by re-reading the source file, not by retaining an unbounded Blob queue.
+    pendingPayloads.delete(assetId);
+  }
+};
+
+// Persists large binary payloads with a fixed worker count so Electron IPC copies stay bounded.

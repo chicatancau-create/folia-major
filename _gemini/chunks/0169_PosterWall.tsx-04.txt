@@ -1,0 +1,93 @@
+    // Only the block holding the open card is re-geared; every other poster keeps its base rect.
+    const layout = useMemo(() => (
+        activePoster
+            ? layoutExpandedBlock(geometry, tiles.length, activePoster.instance, METRICS)
+            : new Map<string, { x: number; y: number; width: number; height: number }>()
+    ), [activePoster, geometry, tiles.length]);
+
+    useEffect(() => {
+        const currentSongKey = currentSong ? getPlaybackSongKey(currentSong) : null;
+        const isTracking = measured && Boolean(currentSongKey);
+        const rect = activePoster && activePoster.tile.id === currentSongKey
+            ? layout.get(activePoster.instance.instanceId) ?? activePoster.instance
+            : null;
+        trackedCurrentPosterRef.current = { enabled: isTracking, rect };
+        publishCurrentPosterVisibility(cameraRef.current);
+    }, [activePoster, currentSong, layout, measured, publishCurrentPosterVisibility]);
+
+    useEffect(() => () => {
+        currentPosterVisibleRef.current = true;
+        setLatticeCurrentSongPosterVisible(true);
+    }, []);
+
+    const { focused, setFocused, handleKeyDown, handleFocusCapture, handleBlurCapture } = useWallKeyboardFocus({
+        activePoster,
+        containerRef,
+        geometry,
+        getViewportCenter,
+        instances,
+        metrics: METRICS,
+        panTo,
+        rendered: layout,
+        setActivePoster,
+        tiles,
+        worldRef,
+        onBack,
+    });
+
+    // Permanent identities for the two handlers every poster receives. An arrow per poster is
+    // re-created on each wall render, which alone would defeat LatticePoster's memo and put all
+    // 50+ poster bodies back on the critical path of every unrelated App re-render.
+    const latestWall = useRef({ geometry, instances, tiles });
+    latestWall.current = { geometry, instances, tiles };
+    const expandPoster = useCallback((instanceId: string) => {
+        const { geometry: currentGeometry, instances: currentInstances, tiles: currentTiles } = latestWall.current;
+        const instance = currentInstances.find(item => item.instanceId === instanceId);
+        const tile = instance ? currentTiles[instance.queueIndex] : undefined;
+        if (!instance || !tile) return;
+        setFocused(instance);
+        setActivePoster({ instance, tile });
+        // Expansion reflows both the position and size of the selected slot.
+        const expandedRect = layoutExpandedBlock(currentGeometry, currentTiles.length, instance, METRICS).get(instanceId);
+        if (expandedRect) panTo(expandedRect);
+    }, [panTo, setActivePoster, setFocused]);
+    const collapsePoster = useCallback(() => setActivePoster(null), [setActivePoster]);
+
+    useLatticePlaybackFocus({
+        currentSong,
+        ready: measured,
+        tiles,
+        geometry,
+        metrics: METRICS,
+        getViewportCenter,
+        setActivePoster,
+        setFocused,
+        panTo,
+    });
+    const currentSongKey = currentSong ? getPlaybackSongKey(currentSong) : null;
+    const handoff = useLatticeWallHandoff({
+        containerRef,
+        cameraRef,
+        applyCamera,
+        measured,
+        metrics: METRICS,
+        activePoster,
+        layout,
+        focused,
+        waitingForFocus: autoFocusOnSongChange && !activePoster && currentSongKey !== null
+            && tiles.some(tile => tile.id === currentSongKey),
+    });
+    return (
+        <div
+            ref={containerRef}
+            className="lattice-field"
+            tabIndex={-1}
+            onKeyDown={handleKeyDown}
+            onFocusCapture={handleFocusCapture}
+            onBlurCapture={handleBlurCapture}
+            onPointerDown={onPointerDown}
+            onPointerMove={onPointerMove}
+            onPointerUp={onPointerUp}
+            onPointerCancel={onPointerCancel}
+            onLostPointerCapture={event => {
+                // Touch transfers implicit capture from the poster to the field when dragging.

@@ -1,0 +1,68 @@
+    });
+
+    it.each([false, true])('accepts an always-thinking GLM model (stream=%s)', async (stream) => {
+        const { calls, customFetch } = makeFetch((call) => (
+            call.body.reasoning_effort !== undefined
+            || call.body.thinking !== undefined
+            || call.body.chat_template_kwargs !== undefined
+        )
+            ? json({ error: { message: '该模型始终思考，不支持关闭思考，请使用 low、high 或 max。' } }, 400)
+            : stream
+                ? sse({ choices: [{ delta: { content: 'hi' }, finish_reason: 'stop' }] }, '[DONE]')
+                : json({ choices: [{ message: { content: 'hi' }, finish_reason: 'stop' }] }));
+        const result = await client.runAiConnectionTest(openai({
+            apiUrl: 'https://open.bigmodel.cn/api/paas/v4/', model: 'glm-5.3-flash', stream,
+        }), { customFetch });
+        expect(calls).toHaveLength(1);
+        expect(calls[0].url).toBe('https://open.bigmodel.cn/api/paas/v4/chat/completions');
+        expect(result).toMatchObject({ ok: true, text: 'hi' });
+    });
+
+    it('leaves DeepSeek thinking at the provider default', async () => {
+        const { calls, customFetch } = makeFetch(() => json({ choices: [{ message: { content: 'hi' } }] }));
+        await client.runAiConnectionTest(openai({ apiUrl: 'https://api.deepseek.com/v1' }), { customFetch });
+        expect(calls[0].body.thinking).toBeUndefined();
+        expect(calls[0].body.reasoning_effort).toBeUndefined();
+        expect(calls[0].body.chat_template_kwargs).toBeUndefined();
+    });
+
+    it('scrubs echoed Authorization, x-goog-api-key and key= values from errors', async () => {
+        const { customFetch } = makeFetch(() => json({ error: { message: 'bad Authorization: Bearer zzz-other x-goog-api-key: abc123 at /x?key=qq1&a=1' } }, 401));
+        const result = await client.runAiConnectionTest(openai(), { customFetch });
+        const text = JSON.stringify(result);
+        expect(text).not.toContain('zzz-other');
+        expect(text).not.toContain('abc123');
+        expect(text).not.toContain('qq1');
+    });
+
+    it('reports an empty reply caused by reasoning as a success with a reason', async () => {
+        const { calls, customFetch } = makeFetch(() => json({
+            choices: [{ message: { content: '', reasoning_content: 'thinking...' }, finish_reason: 'length' }],
+            usage: { completion_tokens_details: { reasoning_tokens: 64 } },
+        }));
+        const result = await client.runAiConnectionTest(openai(), { customFetch });
+        expect(result).toMatchObject({ ok: true, text: '', emptyReason: 'reasoning' });
+        expect(calls).toHaveLength(1);
+    });
+
+    it('reports a plain empty reply as a success with the generic reason', async () => {
+        const { customFetch } = makeFetch(() => json({ choices: [{ message: { content: '' }, finish_reason: 'stop' }] }));
+        const result = await client.runAiConnectionTest(openai(), { customFetch });
+        expect(result).toMatchObject({ ok: true, emptyReason: 'empty' });
+    });
+
+    it('truncates long replies', async () => {
+        const { customFetch } = makeFetch(() => json({ choices: [{ message: { content: 'a'.repeat(2000) } }] }));
+        const result = await client.runAiConnectionTest(openai(), { customFetch });
+        expect(result.text.length).toBeLessThanOrEqual(501);
+        expect(result.text.endsWith('…')).toBe(true);
+    });
+
+    it('maps a 401 to a failure carrying the status and provider message', async () => {
+        const { customFetch } = makeFetch(() => json({ error: { message: 'Incorrect API key provided' } }, 401));
+        const result = await client.runAiConnectionTest(openai(), { customFetch });
+        expect(result).toMatchObject({ ok: false, status: 401, errorKind: 'http' });
+        expect(result.error).toContain('Incorrect API key provided');
+    });
+
+    it('never leaks the key or URL query in error text', async () => {

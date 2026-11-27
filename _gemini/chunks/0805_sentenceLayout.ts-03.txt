@@ -1,0 +1,113 @@
+            { open: /《/, close: /》/ },
+            { open: /【/, close: /】/ },
+            { open: /｛/, close: /｝/ },
+            { open: /［/, close: /］/ },
+            { open: /\[/, close: /\]/ },
+            { open: /（/, close: /）/ },
+            { open: /\(/, close: /\)/ },
+            { openStr: '"', closeStr: '"' },
+            { openStr: "'", closeStr: "'" },
+        ];
+
+        const result = SentenceLayout.extractOutermostPairs(text, allPairedSymbols);
+        return result.length > 1 ? result : [text];
+    }
+
+    private static extractOutermostPairs(text: string, defs: PairedSymbolDef[]): string[] {
+        const best = SentenceLayout.findOutermostPair(text, defs);
+
+        if (!best) {
+            return [text];
+        }
+
+        const before = text.slice(0, best.openStart);
+        const pairedContent = text.slice(best.openStart, best.closeEnd);
+        const remainder = text.slice(best.closeEnd);
+
+        const result: string[] = [];
+
+        if (before.length > 0) {
+            result.push(...SentenceLayout.extractOutermostPairs(before, defs));
+        }
+
+        result.push(pairedContent);
+
+        if (remainder.length > 0) {
+            result.push(...SentenceLayout.extractOutermostPairs(remainder, defs));
+        }
+
+        return result.filter(p => p.length > 0);
+    }
+
+    private static findOutermostPair(text: string, defs: PairedSymbolDef[]): OutermostMatch | null {
+        let best: OutermostMatch | null = null;
+
+        for (const def of defs) {
+            const openMatch = def.openStr !== undefined
+                ? findStringMatch(def.openStr!, text)
+                : findRegexMatch(def.open!, text);
+
+            if (!openMatch) continue;
+
+            const searchFrom = openMatch.end;
+            const closeMatch = def.closeStr !== undefined
+                ? findStringMatch(def.closeStr!, text, searchFrom)
+                : findRegexMatch(def.close!, text, searchFrom);
+
+            if (!closeMatch) continue;
+
+            const candidate: OutermostMatch = {
+                openStart: openMatch.start,
+                openEnd: openMatch.end,
+                closeStart: closeMatch.start,
+                closeEnd: closeMatch.end,
+            };
+
+            if (!best || candidate.openStart < best.openStart) {
+                best = candidate;
+            } else if (candidate.openStart === best.openStart && candidate.closeEnd > best.closeEnd) {
+                best = candidate;
+            }
+        }
+
+        return best;
+    }
+
+    private static splitCJKBySpace(text: string): string[] {
+        if (!hasCjkText(text)) {
+            return [text];
+        }
+
+        const segments: string[] = [];
+        let currentSegment = '';
+        let inCjkBlock = false;
+
+        for (let i = 0; i < text.length; i++) {
+            const char = text[i];
+            const isCJK = CJK_REGEX.test(char);
+            const isWestern = /[a-zA-Z0-9]/.test(char);
+            const isSpace = /\s/.test(char);
+
+            if (isCJK) {
+                currentSegment += char;
+                inCjkBlock = true;
+            } else if (isWestern) {
+                // Western 字符跟随当前块（不做边界分割）
+                currentSegment += char;
+            } else if (isSpace) {
+                // 空格处理：
+                // - 全角空格 → 总是触发分割，附到前段末尾
+                // - 半角空格在 CJK 后 → 分割；其他情况跟随
+                const isFullWidthSpace = char === '\u3000';
+                
+                if (isFullWidthSpace && currentSegment.length > 0) {
+                    // 全角空格：完成当前段
+                    currentSegment += char;
+                    segments.push(currentSegment);
+                    currentSegment = '';
+                    inCjkBlock = false;
+                } else if (inCjkBlock && currentSegment.length > 0) {
+                    // 半角空格在 CJK 块中：检查前一个字符
+                    const lastChar = currentSegment[currentSegment.length - 1];
+                    if (CJK_REGEX.test(lastChar)) {
+                        currentSegment += char;

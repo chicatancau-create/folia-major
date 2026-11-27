@@ -1,0 +1,59 @@
+            const rx = attrs.rx !== undefined ? num(attrs.rx) : num(attrs.ry);
+            const ry = attrs.ry !== undefined ? num(attrs.ry) : rx;
+            return [{ points: rectPoints(num(attrs.x), num(attrs.y), w, h, rx, ry), closed: true }];
+        }
+        case 'polyline':
+        case 'polygon': {
+            const points = pointList(attrs.points);
+            if (tag === 'polygon' && points.length > 2) points.push(points[0]!);
+            return points.length > 1 ? [{ points, closed: tag === 'polygon' }] : [];
+        }
+        default:
+            return [];
+    }
+};
+
+/** 图标节点（lucide 的 IconNode：[tag, attrs, children?][]）→ 折线，坐标在 24×24 viewBox 里；带子节点的（g）递归展开。 */
+export const iconNodeToPolylines = (node: IconNode): IconPolyline[] => (
+    node.flatMap(entry => {
+        const [tag, attrs, children] = entry as unknown as [string, Record<string, unknown>, unknown?];
+        return [
+            ...nodeToPolylines(tag, attrs),
+            ...(Array.isArray(children) ? iconNodeToPolylines(children as IconNode) : []),
+        ];
+    })
+);
+
+/**
+ * 取 lucide-react 图标组件里的 IconNode：组件是 forwardRef，它的 render 只是
+ * createElement(Icon, { iconNode, ... })（1.48 起是 { icon: { node, ... } }），不跑 hooks，直接调用即可拿到节点数据，
+ * 不必渲染 SVG 再解析。
+ */
+const readIconNode = (name: string): IconNode | null => {
+    const icon = resolveLucideIcon(name) as unknown as { render?: (props: object, ref: null) => unknown } | null;
+    if (!icon || typeof icon.render !== 'function') return null;
+    try {
+        const element = icon.render({}, null) as { props?: { iconNode?: unknown; icon?: { node?: unknown } } } | null;
+        const node = element?.props?.iconNode ?? element?.props?.icon?.node;
+        return Array.isArray(node) ? node as IconNode : null;
+    } catch {
+        return null;
+    }
+};
+
+const cache = new Map<string, IconPolyline[] | null>();
+
+/**
+ * 按图标名（lucide 的 PascalCase 导出名）取折线；未知图标返回 null。结果按名字缓存。
+ * 图标按需加载（loadLucideIcons）：取不到节点的（未知名字、还没加载完、加载失败）返回 null 但不进缓存，
+ * 加载完再取就有了。
+ */
+export const lucideIconPolylines = (name: string): IconPolyline[] | null => {
+    if (cache.has(name)) return cache.get(name)!;
+    const node = readIconNode(name);
+    if (!node) return null;
+    const polylines = iconNodeToPolylines(node).filter(polyline => polyline.points.length > 1);
+    const value = polylines.length > 0 ? polylines : null;
+    cache.set(name, value);
+    return value;
+};

@@ -1,0 +1,85 @@
+        if (previous && !segment.isWordLike && !/^\s+$/u.test(segment.text)) {
+            previous.text += segment.text;
+            previous.endOffset = segment.endOffset;
+            // A punctuation mark has no timing of its own: the parser's words never cover it,
+            // so the grapheme timeline pins it zero-length to the *next* word's start. Merging
+            // it here without re-timing makes a comma arrive with the word after the one it is
+            // attached to, and drags this segment's end forward to that word's start with it.
+            // Only the timing-less ones are moved; a mark the parser did cover keeps its own.
+            const tail = previous.endTime;
+            const merged = segment.graphemes.map(grapheme => (
+                grapheme.endTime > grapheme.startTime
+                    ? grapheme
+                    : { ...grapheme, startTime: tail, endTime: tail }
+            ));
+            previous.graphemes.push(...merged);
+            previous.endTime = Math.max(previous.endTime, ...merged.map(grapheme => grapheme.endTime));
+        } else {
+            sticky.push({ ...segment, graphemes: [...segment.graphemes] });
+        }
+    }
+    return sticky;
+};
+
+interface ParagraphDraft {
+    lines: TemperaCompiledLine[];
+    boundary: TemperaParagraphBoundary;
+}
+
+const splitOversizedDraft = (draft: ParagraphDraft): ParagraphDraft[] => {
+    const output: ParagraphDraft[] = [];
+    let remaining = draft.lines;
+    let boundary = draft.boundary;
+    let loopGuard = 0;
+    while (remaining.length > 6 || (remaining.length > 1 && (remaining.at(-1)!.renderEndTime - remaining[0].line.startTime) > 18)) {
+        if (loopGuard++ > 1000) {
+            console.error('splitOversizedDraft: Infinite loop detected, breaking');
+            break;
+        }
+        const candidates = remaining.slice(2, -1).map((line, offset) => ({
+            splitIndex: offset + 2,
+            gap: line.line.startTime - remaining[offset + 1].renderEndTime,
+        }));
+        const validCandidates = candidates.filter(candidate => !Number.isNaN(candidate.gap));
+        const rawSplitIndex = validCandidates.sort((a, b) => b.gap - a.gap)[0]?.splitIndex ?? Math.min(4, remaining.length - 1);
+        const splitIndex = Math.max(1, rawSplitIndex);
+
+        output.push({ lines: remaining.slice(0, splitIndex), boundary });
+        remaining = remaining.slice(splitIndex);
+        boundary = output.at(-1)!.lines.length >= 6 ? 'line-cap' : 'duration-cap';
+    }
+    output.push({ lines: remaining, boundary });
+    return output;
+};
+
+const classifyParagraph = (lines: TemperaCompiledLine[], index: number, total: number): TemperaParagraphKind => {
+    if (lines.some(item => item.line.isChorus || /chorus|副歌/i.test(item.line.songPart ?? ''))) return 'chorus';
+    if (lines.some(item => /bridge|break|間奏|ブリッジ/i.test(item.line.songPart ?? ''))) return 'break';
+    if (index === total - 1) return 'outro';
+    const duration = lines.at(-1)!.renderEndTime - lines[0].line.startTime;
+    const segmentCount = lines.reduce((sum, line) => sum + line.segments.filter(segment => segment.isWordLike).length, 0);
+    const punctuationCount = lines.reduce((sum, line) => sum + (line.line.fullText.match(/[!?！？…]/g)?.length ?? 0), 0);
+    if (duration <= 3.5 || segmentCount <= 3) return 'breath';
+    if (punctuationCount >= 2 || segmentCount / Math.max(duration, 1) > 2.5) return 'lift';
+    return 'verse';
+};
+
+interface ShotChunk {
+    lineIndex: number;
+    segmentStart: number;
+    segmentEnd: number;
+    startTime: number;
+    endTime: number;
+    /** Survives the tiling pass below; see TemperaShot.lyricEndTime. */
+    lyricEndTime: number;
+}
+
+export interface TemperaProgramOptions {
+    /** Keep each source lyric line in one shot instead of slicing it into half-phrases. */
+    wholeLineLyrics?: boolean;
+}
+
+const isRenderableSegment = (segment: TemperaSegment) => (
+    segment.text.trim().length > 0 && segment.graphemes.length > 0
+);
+

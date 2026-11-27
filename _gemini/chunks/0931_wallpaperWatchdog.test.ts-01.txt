@@ -1,0 +1,109 @@
+import { EventEmitter } from 'events';
+import { createRequire } from 'module';
+import { describe, expect, it, vi } from 'vitest';
+
+// test/unit/electron/wallpaperWatchdog.test.ts
+// Locks down the desktop-wallpaper watchdog: trigger point 1 recovery (window build failure /
+// renderer crash), the captured-pid parent liveness probe (trigger point 2), and the crash-loop
+// breaker. The module is dependency-injected so none of this needs an Electron runtime.
+
+const require = createRequire(import.meta.url);
+const {
+  WALLPAPER_MODE_SETTING_KEY,
+  WALLPAPER_WRAPPED_CRASH_COUNT_KEY,
+  isWallpaperModeEnabled,
+  isWallpaperWrapped,
+  isX11WallpaperMode,
+  createWallpaperWatchdog,
+} = require('../../../electron/wallpaperWatchdog.cjs') as {
+  WALLPAPER_MODE_SETTING_KEY: string;
+  WALLPAPER_WRAPPED_CRASH_COUNT_KEY: string;
+  isWallpaperModeEnabled: (store: StoreLike) => boolean;
+  isWallpaperWrapped: (env: Record<string, string | undefined>) => boolean;
+  isX11WallpaperMode: (state: { platform: string; env: Record<string, string | undefined>; store: StoreLike }) => boolean;
+  createWallpaperWatchdog: (options: WatchdogOptions) => Watchdog;
+};
+
+interface StoreLike {
+  get: (key: string) => unknown;
+  set: (key: string, value: unknown) => void;
+  delete: (key: string) => void;
+}
+
+type Env = Record<string, string | undefined>;
+
+interface SpawnOptions {
+  env: Record<string, string>;
+  detached: boolean;
+  stdio: string;
+}
+interface SpawnCall {
+  cmd: string;
+  args: string[];
+  opts: SpawnOptions;
+}
+
+interface WatchdogOptions {
+  store: StoreLike;
+  env?: Env;
+  spawnFn: (cmd: string, args: string[], opts: SpawnOptions) => EventEmitter;
+  execPath?: () => string;
+  argv?: () => string[];
+  getPpid?: () => number;
+  exit?: (code: number) => void;
+  killFn?: (pid: number, signal: number) => void;
+  logWarn?: (...args: unknown[]) => void;
+  logError?: (...args: unknown[]) => void;
+  setIntervalFn?: (fn: () => void, ms: number) => { id: number; unref: () => void };
+  clearIntervalFn?: (handle: { id: number }) => void;
+  setTimeoutFn?: (fn: () => void, ms: number) => { id: number; unref: () => void };
+  clearTimeoutFn?: (handle: { id: number }) => void;
+  probeIntervalMs?: number;
+  healthyUptimeMs?: number;
+  crashThreshold?: number;
+}
+
+interface Watchdog {
+  recoverToNormalWindow: () => void;
+  relaunchSelfNormal: () => void;
+  handleWindowBuildFailure: () => boolean;
+  handleRendererGone: (details: { reason?: string }) => boolean;
+  startParentLivenessProbe: (options?: { parentPid?: number }) => { stop: () => void };
+  getWrappedCrashCount: () => number;
+  recordWrappedLaunch: () => number;
+  resetWrappedCrashCount: () => void;
+  shouldDisableWallpaperMode: () => boolean;
+}
+
+const createMemoryStorage = (): StoreLike => {
+  const data = new Map<string, unknown>();
+  return {
+    get: (key) => data.get(key),
+    set: (key, value) => { data.set(key, value); },
+    delete: (key) => { data.delete(key); },
+  };
+};
+
+// Deterministic clock: advance(ms) fires due timeouts once and due intervals the right number of
+// times, so probe/breaker timing is asserted without real timers.
+const createFakeClock = () => {
+  let now = 0;
+  let nextId = 1;
+  const intervals: Array<{ id: number; fn: () => void; ms: number; last: number }> = [];
+  const timeouts: Array<{ id: number; fn: () => void; firedAt: number }> = [];
+
+  const setIntervalFn = (fn: () => void, ms: number) => {
+    const entry = { id: nextId++, fn, ms, last: now };
+    intervals.push(entry);
+    return { id: entry.id, unref: () => {} };
+  };
+  const clearIntervalFn = (handle: { id: number }) => {
+    const index = intervals.findIndex((entry) => entry.id === handle.id);
+    if (index >= 0) intervals.splice(index, 1);
+  };
+  const setTimeoutFn = (fn: () => void, ms: number) => {
+    const entry = { id: nextId++, fn, firedAt: now + ms };
+    timeouts.push(entry);
+    return { id: entry.id, unref: () => {} };
+  };
+  const clearTimeoutFn = (handle: { id: number }) => {

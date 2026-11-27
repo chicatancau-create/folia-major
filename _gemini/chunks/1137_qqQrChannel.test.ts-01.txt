@@ -1,0 +1,102 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { MqttConnect, MqttSocketHandlers } from '@yakult-green-tea/qq-music-api/mqtt';
+import { QqQrChannel, cloudflareMqttConnect } from '../../../worker/qqQrChannel';
+
+// test/unit/worker/qqQrChannel.test.ts
+// QQ 扫码登录通道的 Durable Object。
+//
+// 它是这条通道在 Cloudflare 上唯一持有 MQTT 连接的地方，所以这里守的是三件会真的出问题的事：
+// 订阅要在二维码显示之前就位（clean session + unicast，之前发生的事不会补送）；一个二维码只能有
+// 一条 socket（多一条就是同一次登录多一份 wall-clock 计费）；以及连接一定关得掉。
+//
+// 用的是真的 codec：注入的是一个会按协议应答的假 broker，不是把监听器整个 mock 掉。
+
+const varint = (value: number): Uint8Array => {
+    const bytes: number[] = [];
+    let rest = value;
+    do {
+        let digit = rest % 128;
+        rest = Math.floor(rest / 128);
+        if (rest > 0) digit |= 0x80;
+        bytes.push(digit);
+    } while (rest > 0);
+    return Uint8Array.from(bytes);
+};
+
+const concat = (...parts: Uint8Array[]): Uint8Array => {
+    const total = parts.reduce((sum, part) => sum + part.length, 0);
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const part of parts) {
+        out.set(part, offset);
+        offset += part.length;
+    }
+    return out;
+};
+
+const utf8 = (value: string): Uint8Array => {
+    const data = new TextEncoder().encode(value);
+    return concat(Uint8Array.from([data.length >> 8, data.length & 0xff]), data);
+};
+
+const properties = (entries: Array<[string, string]> = []): Uint8Array => {
+    const body = concat(...entries.map(([key, value]) => concat(Uint8Array.from([0x26]), utf8(key), utf8(value))));
+    return concat(varint(body.length), body);
+};
+
+const frame = (header: number, body: Uint8Array): Uint8Array =>
+    concat(Uint8Array.from([header]), varint(body.length), body);
+
+const CONNACK = frame(0x20, concat(Uint8Array.from([0x00, 0x00]), properties()));
+const SUBACK = frame(0x90, concat(Uint8Array.from([0x00, 0x01]), properties(), Uint8Array.from([0x00])));
+const publish = (type: string, payload: Record<string, unknown>): Uint8Array =>
+    frame(
+        0x30,
+        concat(utf8('management.qrcode_login/x'), properties([['type', type]]), new TextEncoder().encode(JSON.stringify(payload))),
+    );
+
+const tick = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 0));
+
+/** 一个按协议应答的假 broker：收到 CONNECT 回 CONNACK，收到 SUBSCRIBE 回 SUBACK。 */
+const createBroker = () => {
+    const sockets: Array<{ handlers: MqttSocketHandlers; closed: boolean }> = [];
+    const connect: MqttConnect = async (_url, _protocol, handlers) => {
+        const socket = { handlers, closed: false };
+        sockets.push(socket);
+        return {
+            send: data => {
+                const kind = data[0] >> 4;
+                if (kind === 1) queueMicrotask(() => handlers.message(CONNACK));
+                if (kind === 8) queueMicrotask(() => handlers.message(SUBACK));
+            },
+            close: () => {
+                if (socket.closed) return;
+                socket.closed = true;
+                handlers.close();
+            },
+        };
+    };
+    return { connect, sockets, deliver: (bytes: Uint8Array) => sockets[0].handlers.message(bytes) };
+};
+
+const createState = () => ({
+    storage: { setAlarm: vi.fn().mockResolvedValue(undefined), deleteAlarm: vi.fn().mockResolvedValue(undefined) },
+});
+
+const call = async (channel: QqQrChannel, operation: string, body: unknown = {}) =>
+    channel.fetch(
+        new Request(`https://qq-qr-channel${operation}`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+        }),
+    );
+
+const open = async (channel: QqQrChannel, ttlMs = 60_000) =>
+    call(channel, '/open', { qrcodeId: 'qr-fixture', image: 'data:image/png;base64,AAAA', ttlMs });
+
+describe('cloudflareMqttConnect', () => {
+    afterEach(() => vi.unstubAllGlobals());
+
+    it('uses the WebSocket constructor and resolves only after the MQTT socket opens', async () => {
+        const listeners = new Map<string, Set<(event?: unknown) => void>>();

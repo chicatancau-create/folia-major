@@ -1,0 +1,61 @@
+import { createRequire } from 'node:module';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { toBodianProviderError, type BodianBridgeError } from '@/services/onlineMusic/bodianErrors';
+import { classifyPlaybackError } from '@/services/playbackRecovery/onlinePlaybackFailure';
+import { OnlineProviderError, type OnlineProviderErrorDetails, type ProviderErrorCode } from '@/types/onlineMusic';
+import type { PlaybackFailureReason } from '@/types/playbackFailure';
+
+// test/unit/onlineMusic/bodianErrors.test.ts — bodian-music-api@0.1.2 的 message 模板映射；契约部分驱动真实的包。
+
+const require = createRequire(import.meta.url);
+const { createBodianApiBridge } = require('../../../electron/bodianApiBridge.cjs');
+const { createSessionRepository } = require('../../../electron/bodian/session.cjs');
+const { createWire } = require('../../helpers/bodianWire.cjs');
+const createStore = () => {
+    const values = new Map<string, unknown>();
+    return { get: (key: string) => values.get(key), set: (key: string, value: unknown) => values.set(key, value), delete: (key: string) => values.delete(key) };
+};
+const cipher = () => ({ isEncryptionAvailable: () => true,
+    encryptString: (text: string) => Buffer.from(Buffer.from(text).map(byte => byte ^ 0xa5)),
+    decryptString: (data: Buffer) => Buffer.from(data.map(byte => byte ^ 0xa5)).toString() });
+const account = { uid: '123', token: 'fixture-private', user: { id: '123', nickname: 'Fixture', avatarUrl: '' } };
+
+const REGION_MESSAGE = '由于版权保护，该资源仅限中国大陆地区使用';
+
+interface Expected {
+    code: ProviderErrorCode;
+    details?: OnlineProviderErrorDetails;
+    httpStatus?: number;
+}
+
+const expectMapped = (error: OnlineProviderError, source: BodianBridgeError, expected: Expected) => {
+    expect(error).toBeInstanceOf(OnlineProviderError);
+    expect(error.code).toBe(expected.code);
+    expect(error.providerId).toBe('bodian');
+    expect(error.message).toBe(source.message);
+    expect(error.details).toEqual(expected.details);
+    expect(error.httpStatus).toBe(expected.httpStatus);
+    expect(error.retryAfterMs).toBeUndefined();
+};
+
+describe('toBodianProviderError (§11.4 table)', () => {
+    it.each<[string, BodianBridgeError, Expected]>([
+        ['anonymous status 7', { code: 'auth-required', message: 'Bodian requires additional playback rights' },
+            { code: 'auth-required', details: { auth: 'signed-out' } }],
+        ['anonymous missing status', { code: 'auth-required', message: 'Bodian playback rights are unavailable' },
+            { code: 'auth-required', details: { auth: 'signed-out' } }],
+        ['HTTP 401', { code: 'auth-required', message: 'Bodian HTTP 401' },
+            { code: 'auth-required', details: { auth: 'expired' }, httpStatus: 401 }],
+        ['business code 11012', { code: 'auth-required', message: 'Bodian rejected the request (code 11012)' },
+            { code: 'auth-required', details: { auth: 'expired', upstreamCode: 11012 } }],
+        ['signed-in status 7', { code: 'not-playable', message: 'Bodian requires additional playback rights' },
+            { code: 'entitlement-required' }],
+        ['business code 20018', { code: 'not-playable', message: 'Bodian rejected the request (code 20018)' },
+            { code: 'entitlement-required', details: { upstreamCode: 20018 } }],
+        ['status 3 without audition', { code: 'not-playable', message: 'Bodian preview is unavailable' },
+            { code: 'preview-only' }],
+        ['signed-in missing status', { code: 'not-playable', message: 'Bodian playback rights are unavailable' },
+            { code: 'not-playable' }],
+        ['timeout', { code: 'network', message: 'Bodian request timed out' }, { code: 'timeout' }],
+        ['HTTP 503', { code: 'network', message: 'Bodian HTTP 503' }, { code: 'network', httpStatus: 503 }],
+        ['HTTP 429', { code: 'network', message: 'Bodian HTTP 429' }, { code: 'network', httpStatus: 429 }],

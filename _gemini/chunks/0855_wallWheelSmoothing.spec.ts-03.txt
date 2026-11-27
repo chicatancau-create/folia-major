@@ -1,0 +1,68 @@
+        await page.mouse.wheel(0, 100);
+        expectSmooth(await readSamples(page), 'y', -100);
+    });
+
+    test('line-mode wheel deltas glide as well', async ({ page }) => {
+        await startSampler(bravaisWorld(page));
+        await page.locator('.bravais-field').evaluate(node => {
+            node.dispatchEvent(new WheelEvent('wheel', { deltaY: -3, deltaMode: 1, bubbles: true, cancelable: true }));
+        });
+        expectSmooth(await readSamples(page), 'y', 48);
+    });
+
+    test('trackpad-style small deltas follow in the same frame', async ({ page }) => {
+        const before = await bravaisY(page);
+        const positions = await page.locator('.bravais-field').evaluate(node => {
+            const world = document.querySelector('[data-bravais-half="left"]')!;
+            const read = () => new DOMMatrix(getComputedStyle(world).transform).m42;
+            return [8, 16, 12].map(delta => {
+                node.dispatchEvent(new WheelEvent('wheel', { deltaY: delta, bubbles: true, cancelable: true }));
+                return read();
+            });
+        });
+        expect(positions[0]).toBeCloseTo(before - 8, 3);
+        expect(positions[1]).toBeCloseTo(before - 24, 3);
+        expect(positions[2]).toBeCloseTo(before - 36, 3);
+    });
+
+    test('a filtered (finite) collage keeps the wheel clamped inside its range, and a reverse notch moves at once', async ({ page }) => {
+        // 打开一张歌单，过滤出全部曲目（「Track」）：墙退化为有限拼贴，内容比一屏大，相机范围有余地。
+        const slot = await page.evaluate(() => {
+            const seamRect = document.querySelector('[data-bravais-seam]')?.getBoundingClientRect();
+            const tiles = [...document.querySelectorAll<HTMLElement>('.bravais-tile[data-library-card^="card:playlist:"]')];
+            const fits = (rect: DOMRect) => rect.left > 8 && rect.top > 8 && rect.right < window.innerWidth - 8 && rect.bottom < window.innerHeight - 140
+                && (!seamRect || seamRect.width < 1 || rect.right < seamRect.left - 4 || rect.left > seamRect.right + 4);
+            return tiles.find(tile => fits(tile.getBoundingClientRect()))?.dataset.bravaisSlot ?? null;
+        });
+        expect(slot).not.toBeNull();
+        await page.locator(`[data-bravais-slot="${slot}"] article`).click();
+        await expect.poll(() => page.evaluate(() => window.__homeProbe!.stack().length)).toBe(1);
+        await expect(page.locator('.bravais-tile[data-library-card]')).toHaveCount(0);
+        await settled(page);
+        await expect.poll(() => page.evaluate(() => window.__homeProbe!.setQuery('track'))).toBe(true);
+        await expect(page.locator('[data-bravais-mode]').first()).toHaveAttribute('data-bravais-mode', 'finite');
+        await settled(page);
+        await page.waitForTimeout(600);
+        const resting = await bravaisY(page);
+        // 往下连滚 40 格（4000px）：相机一路单调往下，到范围的边上停住，不会滚出有限拼贴。
+        await startSampler(bravaisWorld(page), 100_000);
+        for (let notch = 0; notch < 40; notch++) await page.mouse.wheel(0, 100);
+        await page.waitForTimeout(800);
+        const edge = await bravaisY(page);
+        const pushed = await readSamples(page, 2);
+        for (let index = 1; index < pushed.length; index++) expect(pushed[index].y).toBeLessThanOrEqual(pushed[index - 1].y + 0.01);
+        expect(pushed[pushed.length - 1].y).toBeCloseTo(edge, 1);
+        expect(edge).toBeLessThan(resting - 100);
+        expect(edge).toBeGreaterThan(resting - 4000 + 100);
+        await page.waitForTimeout(300);
+        expect(await bravaisY(page)).toBeCloseTo(edge, 1);
+        // 顶在边上多滚的不攒着：反向一格立刻平滑地离开边缘，正好一格。
+        await startSampler(bravaisWorld(page), 60);
+        await page.mouse.wheel(0, -100);
+        expectSmooth(await readSamples(page, 60), 'y', 100);
+    });
+});
+
+test.describe('[bravais] reduced motion wheel', () => {
+    test('reduced motion lands a wheel notch in one frame', async ({ mount, page }) => {
+        await page.addInitScript(() => localStorage.setItem('reduce_motion_lattice', 'true'));

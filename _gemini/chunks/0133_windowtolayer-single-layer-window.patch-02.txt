@@ -1,0 +1,110 @@
++            XdgWmBaseEvtIDs::Ping => {
++                check_space!((0, 0), (length_xdg_wm_base_req_pong(), 0), dst, reverse_dst);
++                let serial = parse_xdg_wm_base_evt_ping(msg)?;
++                write_xdg_wm_base_req_pong(reverse_dst, object_id, serial);
++                Ok(Done)
++            }
++        }
+     } else if intf.uid == WL_CALLBACK.uid {
+         assert!(matches!(
+             parse_wl_callback_evt_ids(opcode).unwrap(),
+@@ -580,6 +635,137 @@ fn process_event_w2l(
+         Ok(Done)
+     }
+ }
++/** Give an existing downstream-only object an upstream counterpart, as done when an
++ * xdg_surface turns out to belong to a window that is forwarded to xdg-shell instead of
++ * being translated into a layer surface. */
++fn attach_upstream_object(
++    objs: &mut ObjectTracker,
++    downstream_id: DownstreamID,
++    upstream_id: UpstreamID,
++    intf: &'static WaylandInterface,
++    version: u32,
++) -> Result<(), WaylandError> {
++    let Some(obj) = objs.down_to_up.get_mut(&downstream_id) else {
++        return Err(WaylandError::Other(format!(
++            "Tried to attach an upstream object to unknown downstream object {}",
++            downstream_id
++        )));
++    };
++    obj.alt = Some(upstream_id);
++    if objs
++        .up_to_down
++        .insert(
++            upstream_id,
++            UpstreamObject {
++                alt: Some(downstream_id),
++                intf,
++                version,
++                zombie: false,
++            },
++        )
++        .is_some()
++    {
++        return Err(WaylandError::Other(format!(
++            "ID collision when inserting upstream object {}#{}",
++            intf.name, upstream_id
++        )));
++    }
++    Ok(())
++}
++
++/** Create the upstream xdg_surface for a downstream xdg_surface that was kept downstream only
++ * until its role was known, and link the two. Callers must have reserved
++ * [length_xdg_wm_base_req_get_xdg_surface] bytes in `dst` beforehand. */
++fn create_upstream_xdg_surface(
++    state: &mut WindowToLayer,
++    object_id: DownstreamID,
++    wm_base_id: UpstreamID,
++    version: u32,
++    dst: &mut OutputQueue,
++) -> Result<UpstreamID, WaylandError> {
++    let Some(wl_surface_id) = state.xdg_to_wl_surface_map.get(&object_id) else {
++        return Err(WaylandError::Other(
++            "Unexpected xdg_surface: created without associated wl_surface".to_string(),
++        ));
++    };
++    let upstream_wl_surface_id = state.objs.down_to_up[wl_surface_id].alt.unwrap();
++    let upstream_surface_id = get_new_upstream_client_id(&mut state.objs)?;
++    write_xdg_wm_base_req_get_xdg_surface(
++        dst,
++        wm_base_id,
++        upstream_surface_id,
++        upstream_wl_surface_id,
++    );
++    attach_upstream_object(
++        &mut state.objs,
++        object_id,
++        upstream_surface_id,
++        &XDG_SURFACE,
++        version,
++    )?;
++    Ok(upstream_surface_id)
++}
++
++/** Translate and forward a request unchanged; the generic handling of the last branch of
++ * [process_request_w2l], used for the xdg-shell objects that this program passes through. */
++#[allow(clippy::too_many_arguments)]
++fn forward_request(
++    state: &mut WindowToLayer,
++    msg: &[u8],
++    meth: &WaylandMethod,
++    object_id: DownstreamID,
++    alt_id: UpstreamID,
++    version: u32,
++    fds: &mut ArrayVec<OwnedFd, FD_IN_QUEUE_SIZE>,
++    dst: &mut OutputQueue,
++    reverse_dst: &mut OutputQueue,
++) -> Result<ProcResult, WaylandError> {
++    check_space!((msg.len(), meth.fd_count.into()), (0, 0), dst, reverse_dst);
++    create_objects(msg, version, meth, false, &mut state.objs)?;
++    write_translate(msg, meth, false, &state.objs, fds, dst)?;
++    if meth.destructor {
++        generic_destroy_object(&mut state.objs, alt_id, object_id)?;
++    }
++    Ok(ProcResult::Done)
++}
++
++/** The xdg_wm_base to forward passed-through xdg-shell objects to, if it can serve a
++ * downstream object bound at `version`. The client's own xdg_wm_base is advertised at the

@@ -1,0 +1,122 @@
+          timeoutMs,
+          'xeapi public key refresh',
+        );
+        if (!hasUsableXeapiPublicKey(refreshedPublicKey)) {
+          throw new Error('xeapi public key response missing sk');
+        }
+        return refreshedPublicKey;
+      },
+      {
+        ...retryOptions,
+        onRetry: (error, attempt) => {
+          logger.warn(
+            `[Netease API] Failed to refresh xeapi public key (attempt ${attempt}), retrying: ${getErrorMessage(error)}`,
+          );
+          retryOptions?.onRetry?.(error, attempt);
+        },
+      },
+    );
+
+    return { publicKey, refreshed: true };
+  } catch (error) {
+    onFailure?.(error);
+    if (!hasUsableXeapiPublicKey(currentPublicKey)) {
+      throw error;
+    }
+
+    logger.warn(
+      `[Netease API] Failed to refresh xeapi public key, using cached key: ${getErrorMessage(error)}`,
+    );
+    return { publicKey: currentPublicKey, refreshed: false };
+  }
+}
+
+// Refreshes the anonymous token without making this optional credential block startup.
+async function refreshAnonymousToken({
+  registerAnonymous,
+  cookieToJson,
+  persistToken,
+  logger = console,
+  retryOptions,
+  timeoutMs = DEFAULT_OPERATION_TIMEOUT_MS,
+  // 所有重试都失败时调用；匿名 token 是可选凭据，失败不阻塞启动，只把原因交给启动步骤记录。
+  onFailure,
+}) {
+  try {
+    await retryStartupOperation(async () => {
+      const registration = await withTimeout(
+        registerAnonymous(),
+        timeoutMs,
+        'anonymous registration',
+      );
+      const anonymousCookie = getAnonymousCookie(registration);
+      if (!anonymousCookie.trim()) {
+        throw new Error(
+          `anonymous registration response missing cookie${describeAnonymousRegistration(registration)}`,
+        );
+      }
+
+      const cookieObject = cookieToJson(anonymousCookie);
+      if (typeof cookieObject.MUSIC_A !== 'string' || !cookieObject.MUSIC_A.trim()) {
+        throw new Error('anonymous registration response missing MUSIC_A');
+      }
+
+      await persistToken(cookieObject.MUSIC_A);
+    }, {
+      ...retryOptions,
+      onRetry: (error, attempt) => {
+        logger.warn(
+          `[Netease API] Failed to refresh anonymous token (attempt ${attempt}), retrying: ${getErrorMessage(error)}`,
+        );
+        retryOptions?.onRetry?.(error, attempt);
+      },
+    });
+    return true;
+  } catch (error) {
+    onFailure?.(error);
+    logger.warn(
+      `[Netease API] Failed to refresh anonymous token, keeping existing token: ${getErrorMessage(error)}`,
+    );
+    return false;
+  }
+}
+
+// 与 Docker 镜像（deploy/docker/scripts/patch-music-api-client-ip.mjs）同一策略：只有显式传了
+// randomCNIP 的请求才带伪造的来源 IP，其余请求不写 X-Real-IP / X-Forwarded-For，由网易按连接本身
+// 识别真实公网出口。上游默认会把本机请求的 127.0.0.1 写进去，从 ::1 进来的还会换成随机国内 IP；
+// 后者与手机扫码时的位置对不上，会让扫码确认失败。
+function withoutImplicitClientIp(request) {
+  return (uri, data, options = {}) => request(uri, data, options.randomCNIP ? options : { ...options, ip: '' });
+}
+
+// 替换上游 module/login_qr_check.js。上游的 catch 分支引用了 try 块里的 result，请求一旦被拒
+// （连接被重置的 502、风控 8821 等）就抛 ReferenceError，server 只能回一个 `404 Not Found`，
+// 扫码时间线上看不到真实原因。这里发同样的请求，被拒时把 request 的 answer 原样抛出，
+// server 会按它的状态码和正文（{ code, msg }）回给渲染进程。
+function createLoginQrCheck(createOption) {
+  return async (query, request) => {
+    const result = await request(
+      '/api/login/qrcode/client/login',
+      { key: query.key, type: 3 },
+      createOption(query),
+    );
+    return {
+      status: 200,
+      body: { ...result.body, cookie: result.cookie.join(';') },
+      cookie: result.cookie,
+    };
+  };
+}
+
+// 扫码的两步：要码与轮询。两者都可以安全地重发：重发要码只是换一把新 key，重发轮询只是多问一次同一把 key。
+const QR_RETRY_URIS = new Set(['/api/login/qrcode/unikey', '/api/login/qrcode/client/login']);
+const DEFAULT_QR_RETRY_DELAY_MS = 300;
+
+/** 上游 request 的网络层失败：axios 没拿到响应时上游 reject 成 { status: 502, body: { code: 502, msg } }。 */
+const isUpstreamNetworkFailure = (error) => Boolean(
+  error
+  && typeof error === 'object'
+  && Number(error.status) === 502
+  && isNetworkFailureMessage(error.body?.msg),
+);
+

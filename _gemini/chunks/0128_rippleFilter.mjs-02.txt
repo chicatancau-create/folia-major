@@ -1,0 +1,83 @@
+    if (window.y < window.x) return 0.0;
+    float rawDistance = fieldAt(field, cell) * uCell;
+    // Negative: inside the gap a source keeps clear around itself.
+    if (rawDistance < 0.0) return 0.0;
+    // Uneven growth, like wood: fixed in space, so each ring wobbles the same way
+    // as it travels, and stronger the farther it is from the glyphs.
+    float distancePx = rawDistance + grain * min(rawDistance, 600.0) * 0.22;
+    if (distancePx >= uFadeDistance) return 0.0;
+    float age = distancePx / uSpeed;
+    float birth = uTime - age;
+    if (birth < uHistoryStart) return 0.0;
+    // Soft edges where the slot started / stopped emitting.
+    float inWindow = smoothstep(window.x - 0.02, window.x + 0.25, birth)
+        * (1.0 - smoothstep(window.y - 0.25, window.y + 0.02, birth));
+    if (inWindow <= 0.0) return 0.0;
+
+    float energy = stripAt(uHistory, birth);
+    // Distance to the ring born on the nearest beat, in pixels on screen.
+    float fromLinePx = stripAt(uBeats, birth) * uSpeed;
+    // Thin lines, 1-5 px wide depending on how loud the beat was.
+    float halfWidthPx = mix(0.5, 2.4, pow(energy, 1.5));
+    float line = 1.0 - smoothstep(halfWidthPx, halfWidthPx + 1.2, fromLinePx);
+    float band = energy * energy * 0.05;
+    // Faded by distance, not age, so rings are gone by the screen edge at any speed.
+    float fade = pow(1.0 - distancePx / uFadeDistance, 1.8)
+        * smoothstep(0.0, 24.0, rawDistance);   // rings surface softly at the gap's edge
+    nearestOut = min(nearestOut, distancePx);
+    return (line * (0.25 + 0.75 * energy) + band) * fade * inWindow;
+}
+
+void main(void) {
+    vec2 screenUv = vTextureCoord * uInputSize.xy / max(uOutputFrame.zw, vec2(1.0));
+    vec2 cell = screenUv * uScreen / uCell;
+    vec2 grainUv = screenUv * uScreen / 260.0;
+    float grain = valueNoise(grainUv) * 0.7 + valueNoise(grainUv * 2.3 + 7.1) * 0.3 - 0.5;
+    float nearest = 1e9;
+    float total = rings(uField0, uWindow0, cell, grain, nearest)
+        + rings(uField1, uWindow1, cell, grain, nearest)
+        + rings(uField2, uWindow2, cell, grain, nearest)
+        + rings(uField3, uWindow3, cell, grain, nearest);
+    float alpha = (1.0 - exp(-total * 1.6)) * uOpacity;
+    vec3 color = mix(uColorNear, uColorFar, clamp(nearest / uFadeDistance * 1.6, 0.0, 1.0));
+    finalColor = vec4(color * alpha, alpha);
+}
+`;
+
+const createFloatSource = (pixi, data, width, height) => new pixi.BufferImageSource({
+  resource: data,
+  width,
+  height,
+  format: 'r32float',
+  scaleMode: 'nearest',
+  autoGenerateMipmaps: false,
+  alphaMode: 'no-premultiply-alpha',
+});
+
+/** A field source for one slot (grid-sized, all "infinitely far" until filled). */
+export const createFieldSource = (pixi, width, height) => {
+  const data = new Float32Array(width * height).fill(1e6);
+  return createFloatSource(pixi, data, width, height);
+};
+
+export const createHistorySource = (pixi) => createFloatSource(pixi, new Float32Array(HISTORY_SIZE), HISTORY_SIZE, 1);
+
+/** "No beat anywhere near": larger than any gap the shader could draw a line in. */
+export const FAR_FROM_BEAT = 99;
+
+export const createRippleFilter = (pixi, { fieldSources, historySource, beatSource }) => {
+  const uniforms = new pixi.UniformGroup({
+    uScreen: { value: new Float32Array([1, 1]), type: 'vec2<f32>' },
+    uCell: { value: 4, type: 'f32' },
+    uWindow0: { value: new Float32Array([1, 0]), type: 'vec2<f32>' },
+    uWindow1: { value: new Float32Array([1, 0]), type: 'vec2<f32>' },
+    uWindow2: { value: new Float32Array([1, 0]), type: 'vec2<f32>' },
+    uWindow3: { value: new Float32Array([1, 0]), type: 'vec2<f32>' },
+    uTime: { value: 0, type: 'f32' },
+    uHistoryStart: { value: 0, type: 'f32' },
+    uSpeed: { value: 120, type: 'f32' },
+    uFadeDistance: { value: 800, type: 'f32' },
+    uOpacity: { value: 0.85, type: 'f32' },
+    uColorNear: { value: new Float32Array([1, 1, 1]), type: 'vec3<f32>' },
+    uColorFar: { value: new Float32Array([1, 1, 1]), type: 'vec3<f32>' },
+  });

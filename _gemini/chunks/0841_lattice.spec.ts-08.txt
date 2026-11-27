@@ -1,0 +1,66 @@
+    await settle(page);
+    const chrome = wall.locator('.lattice-chrome');
+    await wall.locator('.is-expanded').hover({ position: { x: 100, y: 80 } });
+    await chrome.getByRole('button', { name: 'Next track', exact: true }).click();
+    await expect(wall.locator('.is-expanded')).toHaveAttribute('aria-label', 'Poster 1 · Artist');
+    await expectExpandedCentered(wall);
+    await wall.locator('.is-expanded').hover({ position: { x: 100, y: 80 } });
+    await chrome.getByRole('button', { name: 'Previous track', exact: true }).click();
+    await expect(wall.locator('.is-expanded')).toHaveAttribute('aria-label', 'Poster 0 · Artist');
+    await expectExpandedCentered(wall);
+    // 循环按钮的名字跟随当前模式（Loop all / Loop one / Loop off），所以按 data-action 找它。
+    const loop = chrome.locator('[data-action=loop]');
+    for (const [mode, name] of [['one', 'Loop one'], ['off', 'Loop off'], ['all', 'Loop all']]) {
+        await wall.locator('.is-expanded').hover({ position: { x: 100, y: 80 } });
+        await loop.click();
+        await expect(wall.locator('[data-loop]')).toHaveAttribute('data-loop', mode);
+        await expect(loop).toHaveAttribute('aria-pressed', String(mode !== 'off'));
+        await expect(loop).toHaveAccessibleName(name);
+    }
+});
+
+test('expanded chrome uses the configured main-bar slot to open volume', async ({ mount, page }) => {
+    await page.addInitScript(() => {
+        localStorage.setItem('player_control_slot_primary', 'prev');
+        localStorage.setItem('player_control_slot_secondary', 'volume');
+    });
+    const wall = await mount('lattice');
+    await settle(page);
+    await wall.locator('.is-expanded').hover({ position: { x: 100, y: 80 } });
+    expect(await wall.locator('.lattice-chrome-actions button').evaluateAll(nodes => nodes.map(node => node.getAttribute('data-action'))))
+        .toEqual(['prev', 'prev', 'volume', 'next']);
+    await wall.locator('.lattice-chrome [data-action=volume]').click();
+    await expect(wall.locator('[data-command]')).toHaveAttribute('data-command', 'playback-volume');
+    await expect(wall.locator('.lattice-chrome [data-action=lyrics-timeline]')).toHaveCount(0);
+});
+
+test('pause, resume and duration updates re-render no poster', async ({ mount, page }) => {
+    const wall = await mount('lattice');
+    await settle(page);
+    const transport = wall.locator('.lattice-poster.is-expanded .lattice-transport-button');
+    const playing = await transport.getAttribute('aria-label');
+    await expect(wall.locator('.lattice-poster')).not.toHaveCount(0);
+
+    const counts = () => page.evaluate(() => (window as unknown as { __renderCounts: Record<string, number> }).__renderCounts);
+    const resetCounts = () => page.evaluate(() => { (window as unknown as { __renderCounts: Record<string, number> }).__renderCounts = {}; });
+    // Armed after the wall has settled so the opening wave's own renders are not counted. On a
+    // loaded machine the wave can still be re-rendering posters after `settle`, so wait for a quiet
+    // 300ms window rather than trusting the fixed wait. Renders that never stop still fail here.
+    await expect.poll(async () => {
+        await resetCounts();
+        await page.waitForTimeout(300);
+        return (await counts()).LatticePoster ?? 0;
+    }, { intervals: [0], timeout: 10_000 }).toBe(0);
+    await resetCounts();
+    await wall.getByRole('button', { name: 'Toggle player state' }).click();
+    await wall.getByRole('button', { name: 'Bump duration' }).click();
+
+    // The expanded card's chrome still follows the transport...
+    await expect(transport).not.toHaveAttribute('aria-label', playing!);
+    // ...and the update reached it through the wall, not around it.
+    expect((await counts()).Lattice ?? 0).toBeGreaterThan(0);
+    expect((await counts()).LatticePoster ?? 0).toBe(0);
+});
+
+// bravais 的集合叠页边（--lattice-poster-elevation 接进共享海报的阴影列表）与缝的叠色 / 熄灯只在 bravais 的样式里：
+// Lattice 的海报仍是四条阴影（三条透明的聚焦环位 + 抬升投影），没有向右下错开的页边。

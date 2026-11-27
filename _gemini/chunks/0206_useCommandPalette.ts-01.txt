@@ -1,0 +1,68 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { isCommandPaletteCommandEnabled, rankCommands, COMMAND_PALETTE_COMMANDS } from './commandRegistry';
+import { OPEN_HOTKEY_INDEX, openHotkeyStroke } from './commands';
+import { findCommandsByTrigger } from './search/commandSearchIndex';
+import { useTranslation } from 'react-i18next';
+import { isRecordableRecentCommand, readRecentCommandIds, recordRecentCommandId, resolveRecentCommandToRecord } from './recentCommands';
+import { readCommandFrequencyState, recordCommandUse, type CommandFrequencyState } from './commandFrequency';
+import type { CommandPaletteContext, CommandPaletteCommand, CommandPaletteMatch } from './types';
+import { resolvePinnedCommandSlots } from './pinnedCommandPreferences';
+import { FILTER_VIEW_COMMAND_ID } from './commands/filterViewCommand';
+import { isPrimaryModifierPressed, isSecondaryModifierPressed } from '../../utils/platform';
+import { useSettingsModalStore } from '../../stores/useSettingsModalStore';
+import { useAppViewStore } from '../../stores/useAppViewStore';
+import { useInteractionSettingsStore } from '../../stores/useInteractionSettingsStore';
+import { resolveCustomShortcutCommand } from './customShortcut';
+
+// src/components/command-palette/useCommandPalette.ts
+import { effectiveKeyCode, isTextEntryTarget } from '../../utils/keyboardTargets';
+
+// Manages palette state, keyboard opening, and selected autocomplete item.
+
+// 实现已移到 src/utils/keyboardTargets.ts（hooks 层也要用，不能让它依赖命令面板模块）。
+// 这里保留再导出，原有的 import 点不必改。
+export { isTextEntryTarget };
+
+type UseCommandPaletteParams = {
+    isBlocked: boolean;
+    context: CommandPaletteContext;
+};
+
+export const useCommandPalette = ({
+    isBlocked,
+    context,
+}: UseCommandPaletteParams) => {
+    // The palette used to refuse to open anywhere but the player. That gate is gone: a command
+    // decides for itself whether it applies, through `isAvailable` and `context.scope`.
+    //
+    // Modifier-free keys are the one thing still contended, and the contender is not the view —
+    // it is whether something on screen reads typed characters as input. Nothing does on the
+    // player, and nothing does on the home shelf either, so bare `s` opens the palette on both.
+    // Inside a grid the filter owns them, or one press would fire two things at once.
+    const ownsBareKeys = !context.scope.filter;
+
+    // The search index carries the active locale's title and description alongside English
+    // and the generated pinyin, so it is bucketed per language. Only the language tag is read
+    // here — displayed text still goes through getCommandTitle / getCommandDescription.
+    const { i18n } = useTranslation();
+    const locale = i18n.language;
+    // Memoized because this hook lives in App: without it the registry was scanned on every
+    // single App render, not just when a filter appeared or went away.
+    const filterCommand = useMemo(() => (
+        context.scope.filter
+            ? COMMAND_PALETTE_COMMANDS.find(command => command.id === FILTER_VIEW_COMMAND_ID) ?? null
+            : null
+    ), [context.scope.filter]);
+    // Opt-in: `s` normally goes to the filter like any other letter, and the listener who wants it
+    // back for the command list has to say so.
+    const paletteHotkeyOnFilteringSurface = useInteractionSettingsStore(state => state.gridCommandPaletteHotkey);
+    const customShortcutLetter = useInteractionSettingsStore(state => state.customShortcutLetter);
+    const customShortcutCommandId = useInteractionSettingsStore(state => state.customShortcutCommandId);
+    const customShortcutCommand = useMemo(() => resolveCustomShortcutCommand(
+        customShortcutLetter,
+        customShortcutCommandId,
+        COMMAND_PALETTE_COMMANDS,
+    ), [customShortcutLetter, customShortcutCommandId]);
+    const [isOpen, setIsOpen] = useState(false);
+    const [query, setQuery] = useState('');
+    const [matchQuery, setMatchQuery] = useState('');

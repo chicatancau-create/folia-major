@@ -1,0 +1,83 @@
+        const hasCurrentSong = Boolean(nextCurrentSong);
+        const audioElement = audioRef.current;
+        const audioCurrentTimeSec = Number.isFinite(audioElement?.currentTime) ? audioElement?.currentTime ?? 0 : currentTime.get();
+        const audioDurationSec = Number.isFinite(audioElement?.duration) && (audioElement?.duration ?? 0) > 0
+            ? audioElement?.duration ?? 0
+            : 0;
+        const fallbackDurationMs = getStageSnapshotSongDurationMs(nextCurrentSong, audioDurationSec);
+
+        return buildStagePlayerSnapshot({
+            activePlaybackContext,
+            isExternalPlaybackSourceActive: isNowPlayingStageActive,
+            currentSong: nextCurrentSong,
+            playQueue: nextQueue,
+            playerState,
+            positionMs: Math.max(0, Math.floor(audioCurrentTimeSec * 1000)),
+            durationMs: fallbackDurationMs,
+            canGoPrevious: hasCurrentSong && (queueCurrentIndex > 0 || (loopMode === 'all' && hasQueueNeighbors)),
+            canGoNext: hasCurrentSong && (
+                isFmMode
+                || queueCurrentIndex >= 0 && queueCurrentIndex < nextQueue.length - 1
+                || (loopMode === 'all' && hasQueueNeighbors)
+            ),
+            coverUrl: getProviderSongMetadata(nextCurrentSong).coverUrl || null,
+        });
+    }, [activePlaybackContext, audioRef, currentTime, isFmMode, isNowPlayingStageActive, loopMode, playerState]);
+
+    const buildReloadQueueDiffDraft = useCallback((): StagePlayerQueueDiffDraft => ({
+        ops: [],
+        requiresReload: true,
+    }), []);
+
+    const buildStageQueueAddDiffDraft = useCallback((
+        action: 'append' | 'insert-next',
+        baseQueue: SongResult[],
+        nextQueue: SongResult[],
+        affectedSongs: SongResult[],
+        snapshot: StagePlayerSnapshot,
+    ): StagePlayerQueueDiffDraft => {
+        const workingQueue = [...baseQueue];
+        const ops: StagePlayerQueueDiffOp[] = [];
+        const orderedAffectedSongs = action === 'append' ? [...affectedSongs].reverse() : affectedSongs;
+
+        for (const song of orderedAffectedSongs) {
+            const songKey = getPlaybackSongKey(song);
+            const targetIndex = nextQueue.findIndex(candidate => getPlaybackSongKey(candidate) === songKey);
+            if (targetIndex < 0 || targetIndex > workingQueue.length) {
+                return buildReloadQueueDiffDraft();
+            }
+
+            const currentIndex = workingQueue.findIndex(candidate => getPlaybackSongKey(candidate) === songKey);
+            if (currentIndex < 0) {
+                const item = snapshot.queue.items[targetIndex];
+                if (!item) {
+                    return buildReloadQueueDiffDraft();
+                }
+                ops.push({ op: 'insert', index: targetIndex, item });
+                workingQueue.splice(targetIndex, 0, song);
+                continue;
+            }
+
+            if (currentIndex !== targetIndex) {
+                const [movedSong] = workingQueue.splice(currentIndex, 1);
+                workingQueue.splice(targetIndex, 0, movedSong);
+                ops.push({ op: 'move', from: currentIndex, to: targetIndex });
+            }
+        }
+
+        const matchesNextQueue = workingQueue.length === nextQueue.length
+            && workingQueue.every((song, index) => (
+                Boolean(nextQueue[index])
+                && getPlaybackSongKey(song) === getPlaybackSongKey(nextQueue[index])
+            ));
+        return matchesNextQueue ? { ops } : buildReloadQueueDiffDraft();
+    }, [buildReloadQueueDiffDraft]);
+
+    const handleStageExternalPlayRequest = useCallback(async (request: { requestId: string; songId: number; appendToQueue?: boolean; }) => {
+        try {
+            const song = await omni.getSongDetail('netease', request.songId);
+            if (!song) {
+                throw new Error(`Song ${request.songId} was not found.`);
+            }
+
+            let actionData: any = undefined;

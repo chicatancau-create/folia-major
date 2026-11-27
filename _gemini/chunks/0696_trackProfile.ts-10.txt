@@ -1,0 +1,73 @@
+    const magnitudes = new Float64Array(bins);
+
+    // The vocal band, as bin indices. Sums over it are the only thing the side channel is for.
+    const side = options.side && options.side.length >= mono.length ? options.side : null;
+    const vocalLowBin = Math.max(1, Math.floor(VOCAL_LOW_HZ / binHz));
+    const vocalHighBin = Math.min(bins - 1, Math.ceil(VOCAL_HIGH_HZ / binHz));
+    const sideReal = new Float64Array(side ? FFT_SIZE : 0);
+    const sideImag = new Float64Array(side ? FFT_SIZE : 0);
+
+    const levels: number[] = [];
+    const envelope: number[] = [];
+    const lowEnvelope: number[] = [];
+    const centre: number[] = [];
+    const chroma = new Array<number>(12).fill(0);
+    const binCount = Math.max(1, Math.ceil(duration / NOVELTY_BIN_SEC));
+    // The same chroma again, but kept per second rather than summed over the track. One is the
+    // key, the second is the shape the structural analysis compares against itself, and the third
+    // is what the two ENDS are in - which is the only part a transition ever asks about.
+    const sectionBins: Float64Array[] = Array.from({ length: binCount }, () => new Float64Array(12));
+    /** Energy in each of the three regions, per second. Summed over an end, that end's tone. */
+    const toneBins: Float64Array[] = Array.from({ length: binCount }, () => new Float64Array(3));
+    // The fourth use of the same chroma: this frame's alone, as a share, against the last frame
+    // that had any. Its flux is the second evidence for where the bar line is - see
+    // `estimateDownbeat`, which is blind to four-on-the-floor without it.
+    const frameChroma = new Float64Array(12);
+    const previousChroma = new Float64Array(12);
+    const chromaEnvelope: number[] = [];
+    let frames = 0;
+    let yieldBy = performance.now() + YIELD_BUDGET_MS;
+
+    for (let start = 0; start + FFT_SIZE <= mono.length; start += HOP) {
+        frame.set(mono.subarray(start, start + FFT_SIZE));
+        levels.push(rmsDb(weighted.subarray(start, start + FFT_SIZE)));
+
+        for (let index = 0; index < FFT_SIZE; index += 1) {
+            real[index] = frame[index] * window[index];
+            imag[index] = 0;
+        }
+        fft(real, imag);
+
+        const binIndex = Math.min(binCount - 1, Math.floor((start / sampleRate) / NOVELTY_BIN_SEC));
+        const sectionBin = sectionBins[binIndex];
+        const toneBin = toneBins[binIndex];
+
+        let midBand = 0;
+        let peak = 0;
+        for (let index = 0; index < bins; index += 1) {
+            const magnitude = Math.hypot(real[index], imag[index]);
+            magnitudes[index] = magnitude;
+            // dB domain, matching the live analyser's input so the same flux maths applies.
+            spectrum[index] = magnitude > 0 ? Math.max(SILENCE_DB, 20 * Math.log10(magnitude)) : SILENCE_DB;
+            const power = magnitude * magnitude;
+            if (index < toneEdgeBins[0]) toneBin[0] += power;
+            else if (index < toneEdgeBins[1]) toneBin[1] += power;
+            else toneBin[2] += power;
+            if (index >= vocalLowBin && index <= vocalHighBin) midBand += power;
+            if (binPitchClass[index] >= 0 && magnitude > peak) peak = magnitude;
+        }
+
+        // How noise-like this frame is over the chroma range: the geometric mean of the spectrum
+        // against its arithmetic mean. One for white noise, near zero for a held chord.
+        //
+        // Floored 60dB under the frame's own peak first, and that floor is what makes the number mean
+        // anything: without it the geometric mean is dominated by the hundreds of essentially empty
+        // bins, every frame reads as perfectly tonal, and the test never fires.
+        const floor = peak * 1e-3;
+        let arithmetic = 0;
+        let logSum = 0;
+        for (const index of chromaBinList) {
+            const magnitude = Math.max(magnitudes[index], floor);
+            arithmetic += magnitude;
+            logSum += Math.log(magnitude);
+        }

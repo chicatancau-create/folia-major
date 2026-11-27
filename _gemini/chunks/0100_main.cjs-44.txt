@@ -1,0 +1,90 @@
+      contextIsolation: true,
+      webSecurity: true,
+      backgroundThrottling: false,
+    },
+  });
+
+  remoteControlWindow = win;
+  broadcastPlaybackSyncBridgeStatus();
+  win.on('page-title-updated', (event) => {
+    event.preventDefault();
+    win.setTitle(REMOTE_CONTROL_WINDOW_TITLE);
+  });
+  applyRemoteControlAlwaysOnTop(win);
+  applyRemoteControlMouseIgnore(win, remoteControlClickThroughEnabled);
+  loadAppEntry(win, { remote: '1' });
+
+  win.once('ready-to-show', () => {
+    win.setTitle(REMOTE_CONTROL_WINDOW_TITLE);
+    applyRemoteControlAlwaysOnTop(win);
+    applyRemoteControlWindowPresentation(win);
+    if (latestRemoteControlSnapshot) {
+      sendRemoteControlSnapshot(latestRemoteControlSnapshot);
+    }
+  });
+
+  win.on('closed', () => {
+    if (remoteControlWindow === win) {
+      remoteControlWindow = null;
+    }
+    broadcastPlaybackSyncBridgeStatus();
+    refreshTrayMenu();
+  });
+
+  refreshTrayMenu();
+  return win;
+}
+
+function sanitizeVideoExportSize(size) {
+  const width = Math.round(Number(size?.width));
+  const height = Math.round(Number(size?.height));
+
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width < 320 || height < 320) {
+    return null;
+  }
+
+  return {
+    width: Math.min(width, 3840),
+    height: Math.min(height, 3840),
+  };
+}
+
+// Resize the main window so that its *bounds* (the area the capture source
+// actually records, which includes Windows' frameless-window DWM decoration)
+// yields a content physical size >= the requested export size. We use a snap
+// search around the ideal CSS size to find a value where getContentSize() * dpr
+// exceeds the preset (overshoot), then the frontend Canvas crops the excess
+// pixels with integer symmetric cropping — no scaling, no black bars.
+// After sizing, we enter a decoration-removal loop: if DWM adds asymmetric
+// borders that shift content off-center inside bounds, we grow the window by
+// 1px on each edge and retry until bounds == content (decoration eliminated).
+function fitMainWindowBoundsToExportSize(exportSize) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return null;
+  }
+
+  const exportDpr = mainWindow.__dpr && mainWindow.__dpr > 0 ? mainWindow.__dpr : 1;
+
+  // Size the window so its *bounds* (the area the capture source actually records —
+  // a whole-window capture includes the ~1px frameless-window DWM decoration) matches
+  // the preset in physical pixels exactly. If the bounds physical size differed from the
+  // preset, the capture source aspect ratio would mismatch the output and crop-and-scale
+  // would add black bars. We set the rounded CSS content size, then read back the bounds
+  // physical size and nudge by +/-1 CSS px until it equals the preset. The content area
+  // ends up ~decoration px smaller than the preset (a minor crop), but the recording has
+  // no scaling black bars and the output is exactly the requested resolution.
+  let cssWidth = Math.max(1, Math.round(exportSize.width / exportDpr));
+  let cssHeight = Math.max(1, Math.round(exportSize.height / exportDpr));
+  mainWindow.setContentSize(cssWidth, cssHeight, false);
+
+  // Keep the window on whichever display it already lives on instead of forcing
+  // it to the primary display. getDisplayMatching resolves the display containing
+  // the window's current bounds, so the export stays put (no surprise jump).
+  const workArea = screen.getDisplayMatching(mainWindow.getBounds()).workArea;
+  // Center the window and snap its position to a whole physical pixel. Under a non-100% DPI
+  // the CSS position times dpr can land on a half-pixel, and Chromium's crop-and-scale
+  // capture derives its crop rect from the window's physical bounds; a half-pixel offset
+  // between the reported bounds and where the window is actually composited can leave a
+  // 1-2px black strip. Aligning the physical position to whole pixels removes that drift.
+  const center = (w, h) => {
+    let x = Math.round(workArea.x + (workArea.width - w) / 2);

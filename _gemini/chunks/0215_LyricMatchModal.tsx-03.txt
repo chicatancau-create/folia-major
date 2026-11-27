@@ -1,0 +1,90 @@
+            song.onlineMetadata?.artists.map(item => item.name).join(', ') || song.importedMetadata.artistNames.join(', '),
+            song.onlineMetadata?.album?.name || song.importedMetadata.albumName || '',
+        );
+        setSearchQuery(initialQuery);
+        void runSearch(initialQuery, source);
+    }, [song]);
+
+    // Source changes should reuse the user's current query instead of resetting it.
+    useEffect(() => {
+        void runSearch(searchQuery, source);
+    }, [source]);
+
+    const handleSearch = async (query?: string) => {
+        await runSearch(query || searchQuery, source);
+    };
+
+    const handleConfirm = async () => {
+        if (!selectedResult) return;
+
+        setIsMatching(true);
+        try {
+            const candidate = normalizeLyricMatchMetadataCandidate(
+                source,
+                selectedResult,
+                buildLocalSongMetadataSearchTarget(song),
+            );
+            const selection = resolveLyricMatchMetadataSelection(source, candidate, { useOnlineMetadata, useOnlineCover });
+            if (selection.metadata === 'online') {
+                const assignment = await getLocalLibraryAssignment(song.id);
+                const protectedOrigins = new Set(['manual', 'split']);
+                const replacesProtectedArtist = Boolean(
+                    candidate.artists.length
+                    && assignment
+                    && protectedOrigins.has(assignment.artistOrigin),
+                );
+                const replacesProtectedAlbum = Boolean(
+                    candidate.album?.name
+                    && assignment
+                    && protectedOrigins.has(assignment.albumOrigin),
+                );
+                if ((replacesProtectedArtist || replacesProtectedAlbum)
+                    && !window.confirm(t('localMusic.replaceProtectedEntityConfirm'))) return;
+            }
+            let processed = null;
+            let lyricsFailed = false;
+            if (lyricsSource === 'online') {
+                try {
+                    processed = await fetchLyricsForMatchSource(source, selectedResult);
+                    lyricsFailed = !processed?.isPureMusic && !hasRenderableLyrics(processed?.lyrics);
+                } catch (error) {
+                    console.warn('[LocalMusic] Lyrics failed while applying metadata selection:', error);
+                    lyricsFailed = true;
+                }
+            }
+            // 选中的结果本身是纯音乐（没有歌词行）时按纯音乐标记保存；以前这种结果在歌词上什么都不存。
+            const pickedPureMusic = lyricsSource === 'online' && Boolean(processed?.isPureMusic) && !processed?.lyrics;
+            const applied = await applyLocalSongMatchSelection({
+                songId: song.id,
+                ...selection,
+                setPureMusicMark: pickedPureMusic ? true : undefined,
+                lyrics: lyricsSource || 'automatic',
+                onlineLyrics: processed?.lyrics ? {
+                    lyrics: processed.lyrics,
+                    songId: selectedResult.id,
+                    source,
+                    providerPlatform: processed.matchedLyricsProviderPlatform,
+                    isPureMusic: processed.isPureMusic,
+                } : undefined,
+                lyricsFailed,
+            });
+            onMatch();
+            if (applied.partialLyricsFailure) alert(t('localMusic.lyricsNotAppliedOtherSaved'));
+            else if (applied.coverAttempted && !applied.coverCached) alert(t('localMusic.coverCacheFailed'));
+        } catch (error) {
+            console.error('Failed to match or save song:', error);
+            alert(t('localMusic.matchFailed'));
+        } finally {
+            setIsMatching(false);
+        }
+    };
+
+    const handleNoMatch = async () => {
+        try {
+            await applyLocalSongMatchSelection({
+                songId: song.id,
+                metadata: 'imported',
+                cover: 'embedded',
+                lyrics: 'automatic',
+                setNoAutoMatch: true,
+            });

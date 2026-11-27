@@ -1,0 +1,95 @@
+    let runtimeSnapshot = null;   // last snapshot pushed by the renderer
+    let ffmpegStatus = { available: false, path: null, version: null, candidates: [] };
+    let ffmpegProbePromise = null;
+
+    const getMainWindowSafe = () => {
+        try {
+            return typeof getMainWindow === 'function' ? getMainWindow() : null;
+        } catch {
+            return null;
+        }
+    };
+
+    /*
+     * The experimental master switch (Lab settings). Fail closed: anything the
+     * caller cannot answer counts as off, and off means no mod is discovered,
+     * activated, or reachable through the mutating IPC handlers — hiding the UI
+     * alone would leave previously confirmed mods running with full privileges.
+     */
+    const isModSystemEnabled = () => {
+        try {
+            return typeof isFeatureEnabled === 'function' ? Boolean(isFeatureEnabled()) : false;
+        } catch {
+            return false;
+        }
+    };
+
+    const resolveDialogLocale = () => {
+        try {
+            const key = typeof getLocaleKey === 'function' ? getLocaleKey() : null;
+            return TRUST_DIALOG_LOCALE[key] ?? TRUST_DIALOG_LOCALE.en;
+        } catch {
+            return TRUST_DIALOG_LOCALE.en;
+        }
+    };
+
+    const sendToRenderer = (channel, payload) => {
+        const win = getMainWindowSafe();
+        if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+            win.webContents.send(channel, payload);
+        }
+    };
+
+    const emitLog = (modId, level, message, details) => {
+        const [method, fallback] = level === 'warn' ? ['warn', console.warn] : level === 'error' ? ['error', console.error] : ['log', console.log];
+        (typeof console[method] === 'function' ? console[method] : fallback)(`[Mod:${modId}] ${message}`, details ?? '');
+        sendToRenderer(IPC.fLog, { modId, level, message: String(message), details: details ? serializeError(details) : undefined });
+    };
+
+    const hostInfo = () => ({
+        folium: { major: FOLIUM_VERSION.major, minor: FOLIUM_VERSION.minor },
+        folia: typeof app.getVersion === 'function' ? app.getVersion() : null,
+    });
+
+    /*
+     * The Folium DTO half of the last snapshot the renderer pushed. The other
+     * half (`internal`) is host-private and only feeds the export service.
+     * The renderer pushes on changes, not every frame, so while playing the
+     * position is extrapolated from the push time (capped at the duration).
+     */
+    const getPublicSnapshot = () => {
+        if (!runtimeSnapshot?.public) {
+            return null;
+        }
+        const snapshot = cloneJson(runtimeSnapshot.public);
+        const capturedAt = Number(runtimeSnapshot.capturedAt);
+        if (snapshot.state === 'playing' && Number.isFinite(capturedAt)) {
+            const advanced = snapshot.position + Math.max(0, Date.now() - capturedAt) / 1000;
+            snapshot.position = snapshot.duration > 0 ? Math.min(snapshot.duration, advanced) : advanced;
+        }
+        return snapshot;
+    };
+
+    const buildModRuntime = (manifest, entries) => {
+        const dataDir = path.join(app.getPath('userData'), 'mods-data', manifest.id);
+        const dataStore = createModDataStore(dataDir);
+        const rpcHandlers = new Map();
+        const disposers = [];
+
+        const context = {
+            modId: manifest.id,
+            manifest,
+            dataStore,
+            hostInfo: hostInfo(),
+            emitLog: (level, message, details) => emitLog(manifest.id, level, message, details),
+            getPlaybackSnapshot: getPublicSnapshot,
+            registerDisposer: (disposer) => {
+                if (typeof disposer !== 'function') {
+                    throw new Error('lifecycle.onDeactivate requires a function');
+                }
+                disposers.push(disposer);
+            },
+            registerRpc: (name, handler) => {
+                if (rpcHandlers.has(name)) {
+                    throw new Error(`duplicate rpc handler "${name}"`);
+                }

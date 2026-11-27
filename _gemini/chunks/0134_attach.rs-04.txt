@@ -1,0 +1,92 @@
+        // Returns LRESULT (no Result) in windows-rs 0.62; a failed spawn is caught by the
+        // re-probe below instead.
+        SendMessageTimeoutW(
+            progman,
+            PROGMAN_SPAWN_WORKERW,
+            WPARAM(0xD),
+            LPARAM(0x1),
+            SMTO_NORMAL,
+            1000,
+            None,
+        );
+        // The spawn is asynchronous on Explorer's side (the WorkerW pair may not exist yet on a
+        // fresh desktop), so probe with the same retry budget the raised-desktop probe uses
+        // instead of a single immediate re-probe that races the creation.
+        let mut attempts = 0;
+        loop {
+            worker_w = detect_worker_for_monitor(target_monitor);
+            if worker_w.is_some() || attempts >= PROBE_RETRY_COUNT {
+                break;
+            }
+            attempts += 1;
+            std::thread::sleep(std::time::Duration::from_millis(PROBE_RETRY_DELAY_MS));
+        }
+    }
+    let (worker_w, mode) = worker_w.ok_or_else(|| "WorkerW not found after spawn".to_string())?;
+
+    normalize_styles(hwnd);
+    SetParent(hwnd, Some(worker_w)).map_err(|err| format!("SetParent failed: {err}"))?;
+    reassert_geometry_on_monitor(hwnd, target_monitor);
+    reassert_z_order_top(hwnd);
+    Ok((worker_w, mode))
+}
+
+/// Un-parents the window from WorkerW and restores normal styles.
+pub unsafe fn detach_window(hwnd: HWND) -> Result<(), String> {
+    if !IsWindow(Some(hwnd)).as_bool() {
+        return Err("folia window no longer exists".to_string());
+    }
+    SetParent(hwnd, None).map_err(|err| format!("SetParent(NULL) failed: {err}"))?;
+    restore_styles(hwnd);
+    Ok(())
+}
+pub unsafe fn refresh_desktop_wallpaper() -> Result<(), String> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_SETDESKWALLPAPER, SPIF_UPDATEINIFILE,
+    };
+    let ok = SystemParametersInfoW(
+        SPI_SETDESKWALLPAPER,
+        0,
+        None,
+        SPIF_UPDATEINIFILE,
+    );
+    ok.map_err(|err| format!("SPI_SETDESKWALLPAPER refresh failed: {err}"))
+}
+
+/// Forces a full repaint of `hwnd`. Called on the WorkerW after our window leaves it: a window
+/// destroyed while still parented (app exit racing the detach) otherwise leaves its last frame
+/// stuck on the desktop layer until something else happens to invalidate that region.
+pub unsafe fn invalidate_window(hwnd: HWND) {
+    use windows::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow};
+    if !IsWindow(Some(hwnd)).as_bool() {
+        return;
+    }
+    let _ = InvalidateRect(Some(hwnd), None, true);
+    let _ = UpdateWindow(hwnd);
+}
+
+/// Runs `f` with the calling thread switched to per-monitor-DPI-aware context and restores
+/// the previous context afterwards. The process already runs PMv2 (see main.rs) — this wrapper is
+/// the belt-and-braces re-assertion for the geometry work, which must express the window rect in
+/// physical pixels: from a virtualized (DPI-unaware) context a scaled display leaves the wallpaper
+/// inset by a few pixels (measured ~9 px at 150% scaling).
+fn with_physical_dpi<T>(f: impl FnOnce() -> T) -> T {
+    use windows::Win32::UI::HiDpi::{
+        SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+    unsafe {
+        let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let result = f();
+        if !previous.is_invalid() {
+            SetThreadDpiAwarenessContext(previous);
+        }
+        result
+    }
+}
+
+/// Re-asserts per-monitor-v2 DPI awareness for the calling thread *without* restoring it: the
+/// message-loop thread reads cursor positions for the mouse reports (mouse_forward.rs) and must
+/// keep reporting physical pixels for the process lifetime. The process-level switch happens in
+/// main.rs before any window exists; this only covers the platform refusing that call.
+pub(crate) fn ensure_thread_dpi_awareness() {
+    use windows::Win32::UI::HiDpi::{

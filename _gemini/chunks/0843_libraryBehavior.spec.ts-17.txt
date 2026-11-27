@@ -1,0 +1,76 @@
+        await expect(focusedEntry(page)).toHaveAttribute('data-library-entry', `${focusedKey}-0`);
+    });
+});
+
+// P4.5：「完成」与「离开」由宿主统一，两套 suite 同一个手势同一个含义——返回按钮 = 完成（清掉这一层的浏览会话，
+// 每套 suite 忘掉这一层的布局记录）；Escape 与浏览器后退 = 离开但保留。
+const PUBLIC_SESSION_KEY = `online:${PROBE_PROVIDER_A}:playlist:public`;
+const browseSession = (page: Page, sessionKey = PUBLIC_SESSION_KEY) => (
+    page.evaluate(key => window.__libraryProbe!.browseSession(key), sessionKey)
+);
+const gridLayoutRecord = (page: Page, sessionKey = PUBLIC_SESSION_KEY) => (
+    page.evaluate(key => sessionStorage.getItem(`folia_gridview_state:v2:${key}`), sessionKey)
+);
+/** 显式的返回按钮：网格是左上角的圆形按钮，TUI 是状态栏的 [← Back]，bravais 是缝面包屑行的 ‹。 */
+const pressBackButton = async (page: Page, renderer: Renderer) => {
+    if (renderer === 'bravais') {
+        await page.locator('[data-library-stage="bravais"] [data-bravais-seam-action="back"]').click();
+    } else if (renderer === 'grid') {
+        await page.locator('[data-library-renderer="grid"] button').filter({ has: page.locator('svg.lucide-chevron-left') }).first().click();
+    } else {
+        await page.locator('[data-library-renderer="tui"] [data-tui-back]').click();
+    }
+};
+
+for (const renderer of RENDERERS) {
+test.describe(`[${renderer}] done and leave`, () => {
+    /** 打开公开歌单、筛选、把焦点挪离第一项并播放它（焦点写进会话）；返回焦点那一项的条目键。 */
+    const openFilteredAndFocus = async (page: Page, query: string | null) => {
+        await open(page, 'online-public');
+        await waitForScope(page, expectedPlayableIndexes(fixture['online-public'].rawIndexes).length);
+        if (query) {
+            await setQuery(page, query);
+            await waitForScope(page, expectedPlayableIndexes(fixture['online-public'].rawIndexes, query).length);
+            await page.waitForTimeout(400);
+        }
+        await pressOnGrid(page, renderer === 'tui' ? 'ArrowDown' : 'ArrowRight');
+        await page.waitForTimeout(400);
+        await clearLog(page);
+        await playFocused(page, renderer);
+        await expect.poll(() => calls(page, 'playSong')).toHaveLength(1);
+        const focusedKey = (await lastCall(page, 'playSong'))!.ids[0];
+        await expect.poll(async () => (await browseSession(page))?.focusedEntryKey).toBe(`${focusedKey}-0`);
+        return focusedKey;
+    };
+
+    test('browser back keeps the filter and the focus', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        const focusedKey = await openFilteredAndFocus(page, 'amber');
+        await backAndSettle(page);
+        expect(await browseSession(page)).toEqual({ query: 'amber', focusedEntryKey: `${focusedKey}-0` });
+
+        await open(page, 'online-public');
+        await expect.poll(() => getQuery(page)).toBe('amber');
+        await waitForScope(page, expectedPlayableIndexes(fixture['online-public'].rawIndexes, 'amber').length);
+    });
+
+    test('Escape keeps the focus (the ladder only clears the filter first)', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        const focusedKey = await openFilteredAndFocus(page, null);
+        // bravais 的 Esc 是逐级的阶梯（聚焦卡 → 键盘焦点 → 返回），每按一次只处理一级。
+        for (let press = 0; press < (renderer === 'bravais' ? 4 : 1); press += 1) {
+            if ((await stack(page)).length === 0) break;
+            await pressOnGrid(page, 'Escape');
+        }
+        await expect.poll(() => stack(page)).toEqual([]);
+        await expect(page.locator('[data-library-renderer]')).toHaveCount(0);
+        expect((await browseSession(page))?.focusedEntryKey).toBe(`${focusedKey}-0`);
+    });
+
+    test('the back button forgets the filter and the focus', async ({ mount, page }) => {
+        await mountProbe(mount, page, renderer);
+        await openFilteredAndFocus(page, 'amber');
+        await pressBackButton(page, renderer);
+        await expect.poll(() => stack(page)).toEqual([]);
+        await expect(page.locator('[data-library-renderer]')).toHaveCount(0);
+        // TUI 卸载时会想把动过的焦点写回：会话的「代」挡住了它，清掉的会话不会被写出来。

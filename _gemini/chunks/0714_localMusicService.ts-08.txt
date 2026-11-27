@@ -1,0 +1,95 @@
+            const baseName = getSidecarLyricBasePath(snapshotFile.relativePath, snapshotFile.kind);
+            const priority = getLocalLyricFilePriority(snapshotFile.name, lyricFormatOrder);
+            const format = resolveExplicitFileTimedLyricFormat(snapshotFile.name);
+
+            if (snapshotFile.kind === 'translationLyric') {
+                const existingTranslationLyric = translationLyricCandidates.get(baseName);
+                if (!existingTranslationLyric || priority < existingTranslationLyric.priority) {
+                    translationLyricCandidates.set(baseName, { file: traversedFile.file, priority });
+                }
+            } else {
+                const existingLyric = lyricCandidates.get(baseName);
+                if (!existingLyric || priority < existingLyric.priority) {
+                    lyricCandidates.set(baseName, { file: traversedFile.file, priority, format });
+                }
+            }
+            continue;
+        }
+
+        if (snapshotFile.kind === 'cover') {
+            const folderKey = getParentRelativePath(snapshotFile.relativePath);
+            const priority = getFolderCoverPriority(snapshotFile.name);
+            const existingCover = coverCandidates.get(folderKey);
+
+            if (!existingCover || priority < existingCover.priority) {
+                coverCandidates.set(folderKey, { file: traversedFile.file, priority });
+            }
+            continue;
+        }
+
+        if (snapshotFile.kind !== 'audio') {
+            continue;
+        }
+
+        const existingSong = existingSongsByPath.get(snapshotFile.relativePath);
+
+        if (
+            changedAudioPaths.has(snapshotFile.relativePath)
+            || !existingSong
+            || existingSong.embeddedMetadataVersion !== EMBEDDED_METADATA_VERSION
+            || existingSong.localCoverNeedsAssetMigration
+        ) {
+            changedEntries.push({
+                handle: traversedFile.handle,
+                file: traversedFile.file,
+                folderName,
+                relativePath: snapshotFile.relativePath,
+                sidecarLyricFilesChanged: lyricFileChangedBasePaths.has(getAudioBasePath(snapshotFile.relativePath)),
+            });
+            continue;
+        }
+
+        fileHandleMap.set(existingSong.id, traversedFile.handle);
+        existingSong.fileHandle = traversedFile.handle;
+        existingSong.fileSize = snapshotFile.size;
+        existingSong.fileLastModified = snapshotFile.lastModified;
+        existingSong.fileSignature = snapshotFile.signature;
+        reusedSongs.push(existingSong);
+    }
+
+    return {
+        changedEntries,
+        reusedSongs,
+        removedSongs,
+        totalAudioFiles: currentAudioPaths.size,
+        relevantFileCount: traversalResult.relevantFileCount,
+        lrcMap: new Map(Array.from(lyricCandidates.entries()).map(([baseName, value]) => [baseName, { file: value.file, format: value.format }])),
+        tlrcMap: new Map(Array.from(translationLyricCandidates.entries()).map(([baseName, value]) => [baseName, value.file])),
+        coverMap: new Map(Array.from(coverCandidates.entries()).map(([folderKey, value]) => [folderKey, value.file])),
+        snapshot
+    };
+}
+
+async function buildImportedSong(
+    entry: FileEntryForImport,
+    lrcMap: Map<string, LocalLyricFileCandidate>,
+    tlrcMap: Map<string, File>,
+    coverMap: Map<string, File>,
+    coverBlobCache: Map<string, Promise<PreparedLocalCoverBlob | undefined>>,
+    includeEmbeddedMetadata = true,
+    existingSong?: LocalSong
+): Promise<{ song: LocalSong | null; metrics: ImportPreparationMetrics; }> {
+    const fileHandle = entry.handle;
+    const file = entry.file;
+    const getFileMs = 0;
+
+    if (!isAudioFile(file)) {
+        return {
+            song: null,
+            metrics: {
+                getFileMs,
+                lyricReadMs: 0,
+                coverReadMs: 0,
+                parseMetadataMs: 0,
+                durationFallbackMs: 0,
+                usedDurationFallback: false

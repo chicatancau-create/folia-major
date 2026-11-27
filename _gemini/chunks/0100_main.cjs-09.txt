@@ -1,0 +1,91 @@
+    mainWindow.setIgnoreMouseEvents(true, { forward: true });
+  } catch (error) {
+    // ignore
+  }
+  return true;
+}
+
+// True full-bleed: a plain setBounds(display.bounds) is clamped to the workArea on macOS, so a
+// menu-bar strip and dock gap would leak the real wallpaper. Simple full screen covers the whole
+// display. The caller re-asserts the ambient level afterwards (the presentation change rewrites
+// it). NOTE: simple full screen must be entered FIRST — setBounds(display.bounds) beforehand is
+// clamped by macOS to (0, menuBarHeight, displayW, displayH) (full height, bottom off-screen),
+// and the origin-shift animation into simple full screen can leave the web-contents view offset
+// by the menu-bar height inside the window (measured: the page paints full height, the screen
+// shows an empty menu-bar strip of the desktop behind it).
+function applyMacWallpaperFrame() {
+  const controller = getMacWallpaperController();
+  if (!controller || !mainWindow || mainWindow.isDestroyed()) {
+    return false;
+  }
+  try {
+    const target = screen.getPrimaryDisplay().bounds;
+    const current = mainWindow.getBounds();
+    const frameChanged = current.x !== target.x
+      || current.y !== target.y
+      || current.width !== target.width
+      || current.height !== target.height;
+    if (!isMacSimpleFullScreen(mainWindow)) {
+      // Enters simple full screen in ONE animation straight from the current frame: Electron
+      // frames the window to the full display itself, so no workArea-clamped intermediate
+      // frame exists for the content view to get stuck on.
+      mainWindow.setSimpleFullScreen(true);
+    }
+    if (frameChanged && isMacSimpleFullScreen(mainWindow)) {
+      // Only reached when the window was somehow already simple-full-screen at the wrong
+      // frame; re-framing it is safe (setBounds is not blocked in simple full screen).
+      mainWindow.setBounds(target, false);
+    }
+    return true;
+  } catch (error) {
+    console.warn('[WallpaperMac] apply wallpaper frame failed:', error && error.message);
+    return false;
+  }
+}
+
+// Drops every deferred-entry / settle timer the entry may have left behind. Called from the
+// exit path (toggle off, rollback, window closed) so a cancelled entry can never sink the
+// window after the fact.
+function clearMacWallpaperDeferredState() {
+  macWallpaperPendingEnter = false;
+  macWallpaperEnterPollElapsed = 0;
+  if (macWallpaperEnterPollTimer) {
+    clearTimeout(macWallpaperEnterPollTimer);
+    macWallpaperEnterPollTimer = null;
+  }
+  if (macWallpaperSettleTimer) {
+    clearTimeout(macWallpaperSettleTimer);
+    macWallpaperSettleTimer = null;
+  }
+  macWallpaperSettleAttempts = 0;
+}
+
+// One bounded, timer-driven re-assert of the full-bleed frame after the wallpaper posture
+// lands: the simple-full-screen entry animates, and any residual clamping shows up a beat
+// later. Single-flight and capped so it can never loop (a resize-event-driven re-assert was
+// an infinite loop once — never schedule this off events).
+function scheduleMacWallpaperFrameSettleVerify() {
+  if (macWallpaperSettleTimer) {
+    clearTimeout(macWallpaperSettleTimer);
+    macWallpaperSettleTimer = null;
+  }
+  if (macWallpaperSettleAttempts >= MAC_WALLPAPER_FRAME_SETTLE_MAX_ATTEMPTS) {
+    return;
+  }
+  macWallpaperSettleTimer = setTimeout(() => {
+    macWallpaperSettleTimer = null;
+    if (!isMacWallpaperActive || macWallpaperPendingEnter || !mainWindow || mainWindow.isDestroyed()) {
+      return;
+    }
+    if (mainWindow.isFullScreen()) {
+      return; // a full-screen transition owns the frame; nothing to settle
+    }
+    macWallpaperSettleAttempts += 1;
+    try {
+      const target = screen.getPrimaryDisplay().bounds;
+      const current = mainWindow.getBounds();
+      const frameMatches = current.x === target.x
+        && current.y === target.y
+        && current.width === target.width
+        && current.height === target.height;
+      if (!frameMatches) {

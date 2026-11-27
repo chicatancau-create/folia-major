@@ -1,0 +1,84 @@
+    const [selectedResult, setSelectedResult] = useState<SongResult | null>(null);
+    const [isMatching, setIsMatching] = useState(false);
+    const [isMarkingPureMusic, setIsMarkingPureMusic] = useState(false);
+    const searchRequestIdRef = useRef(0);
+
+    const [source, setSource] = useState<LyricMatchSource>('netease');
+
+    // Online data toggle state (dots)
+    const [lyricsSource, setLyricsSource] = useState<'local' | 'embedded' | 'online' | undefined>(song.lyricsSource || 'online');
+    const [useOnlineCover, setUseOnlineCover] = useState(song.useOnlineCover ?? !song.localCoverAssetId);
+    const [useOnlineMetadata, setUseOnlineMetadata] = useState(song.titleOrigin !== 'import');
+
+    // Derive song information for matching
+    const songInfo = useMemo(() => {
+        const title = song.title || song.fileName.replace(/\.(mp3|flac|m4a|wav|ogg|opus|aac)$/i, '');
+        const artist = song.onlineMetadata?.artists.map(item => item.name).join(', ')
+            || song.importedMetadata.artistNames.join(', ');
+        const durationMs = song.duration || 0;
+        const album = song.onlineMetadata?.album?.name || song.importedMetadata.albumName || '';
+        return { title, artist, album, durationMs };
+    }, [song]);
+
+    // Selecting a result defaults lyrics to online while metadata remains an all-or-nothing bundle.
+    useEffect(() => {
+        if (selectedResult) {
+            setLyricsSource('online');
+        }
+    }, [selectedResult]);
+
+    const previewCoverUrl = useMemo(() => {
+        const localCoverUrl = getLocalCoverAssetUrl(song.localCoverAssetId, 512);
+        if (!selectedResult) {
+            return song.useOnlineCover ? song.onlineMetadata?.coverUrl || localCoverUrl : localCoverUrl;
+        } else if (useOnlineCover) {
+            const selectedCoverUrl = getMatchResultCoverUrl(selectedResult, source);
+            return selectedCoverUrl || song.onlineMetadata?.coverUrl || localCoverUrl;
+        }
+        return localCoverUrl;
+    }, [selectedResult, useOnlineCover, song, source]);
+
+    // Derive lyrics source label
+    const lyricsSourceLabel = useMemo(() => {
+        if (lyricsSource === 'online') {
+            if (!selectedResult && song.markedPureMusic) return t('localMusic.statusPureMusic');
+            const src = selectedResult ? source : (song.matchedLyricsSource || 'netease');
+            const platform = selectedResult?.amllDbPlatform ?? song.matchedLyricsProviderPlatform;
+            return getLyricMatchSourceLabel(src, platform);
+        }
+        if (lyricsSource === 'embedded') return t('localMusic.statusEmbedded');
+        if (lyricsSource === 'local') return t('localMusic.statusLocal');
+        // Default: show what would be selected by priority
+        if (song.hasLocalLyrics) return t('localMusic.statusLocal');
+        if (song.hasEmbeddedLyrics) return t('localMusic.statusEmbedded');
+        return t('localMusic.statusNone');
+    }, [lyricsSource, song, t, source, selectedResult]);
+
+    const runSearch = async (query: string, activeSource: LyricMatchSource) => {
+        const q = query.trim();
+        if (!q) return;
+
+        const requestId = ++searchRequestIdRef.current;
+        setIsSearching(true);
+        setSearchResults([]);
+        setSelectedResult(null);
+
+        try {
+            const results = await searchLyricsByMatchSource(activeSource, q, songInfo);
+            if (requestId !== searchRequestIdRef.current) return;
+
+            setSearchResults(results);
+        } catch (error) {
+            console.error('Search failed:', error);
+        } finally {
+            if (requestId === searchRequestIdRef.current) {
+                setIsSearching(false);
+            }
+        }
+    };
+
+    // Initialize the query only when the target song changes.
+    useEffect(() => {
+        const title = song.title || song.fileName.replace(/\.(mp3|flac|m4a|wav|ogg|opus|aac)$/i, '');
+        const initialQuery = buildLyricSearchQuery(
+            title,

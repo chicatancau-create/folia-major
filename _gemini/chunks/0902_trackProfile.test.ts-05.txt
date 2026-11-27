@@ -1,0 +1,72 @@
+                clicks[at + index] = (1 - index / 220) * Math.sin((2 * Math.PI * 1000 * index) / RATE);
+            }
+        }
+        const profile = await analyseTrack(clicks, RATE);
+        expect(profile!.bpm).toBeGreaterThan(112);
+        expect(profile!.bpm).toBeLessThan(128);
+    });
+
+    it('leaves the tail unknown rather than describing where the file was cut off', async () => {
+        // A range request off the front of a file decodes as a short track. Everything about its
+        // "end" is the truncation, so it has to come back null and not merely wrong.
+        const profile = await analyseTrack(join(silence(1), tone(6, 220)), RATE, { partial: true });
+        expect(profile!.partial).toBe(true);
+        expect(profile!.leadIn).toBeGreaterThan(0.8);
+        expect(profile!.startsHot).toBe(true);
+        expect(profile!.endsHot).toBeNull();
+        expect(profile!.leadOut).toBeNull();
+        expect(profile!.outroSlope).toBeNull();
+    });
+
+    it('refuses to describe something too short to describe', async () => {
+        expect(await analyseTrack(tone(0.5, 220), RATE)).toBeNull();
+        expect(await analyseTrack(silence(4), RATE)).toBeNull();
+    });
+});
+
+describe('measureEdges', () => {
+    // The live path samples at 25ms, which is the case that has to hold: the file path's own hop is
+    // an order of magnitude finer, so a window sized in frames behaves differently at each.
+    const HOP = 0.025;
+    const levels = (...runs: { db: number; seconds: number }[]) =>
+        runs.flatMap(run => new Array(Math.round(run.seconds / HOP)).fill(run.db));
+
+    it('separates a track that stops at full level from one that decays out', () => {
+        const stops = measureEdges(levels({ db: -12, seconds: 40 }), HOP);
+        expect(stops).toMatchObject({ endsHot: true });
+        expect(stops!.outroSlope).toBeCloseTo(0, 2);
+
+        // A produced fade: the last ten seconds slide from full level down into the floor.
+        const fade = Array.from({ length: Math.round(10 / HOP) }, (_, index) =>
+            -12 - (index / (10 / HOP)) * 25);
+        const fades = measureEdges([...levels({ db: -12, seconds: 30 }), ...fade], HOP);
+        expect(fades).toMatchObject({ endsHot: false });
+        // Steeper than the chooser's -1.5 dB/s threshold, which is what makes it a fade-out.
+        expect(fades!.outroSlope).toBeLessThan(-1.5);
+    });
+
+    it('separates where a track stops holding its level from where it stops sounding', () => {
+        // The two fixtures above, asked the question a handover actually needs. The silence floor
+        // is forty dB under the PEAK, which on a real master is thirty under the music - so a blend
+        // aimed at `soundingEnd` spends its whole length inside the decay. A track that stops dead
+        // has one answer to both; a produced fade has two, and the gap between them is the fade.
+        const stops = measureEdges(levels({ db: -12, seconds: 40 }), HOP)!;
+        expect(stops.bodyEnd).toBeCloseTo(stops.soundingEnd, 6);
+
+        const fade = Array.from({ length: Math.round(10 / HOP) }, (_, index) =>
+            -12 - (index / (10 / HOP)) * 25);
+        const fades = measureEdges([...levels({ db: -12, seconds: 30 }), ...fade], HOP)!;
+        expect(fades.soundingEnd).toBeCloseTo(40, 1);
+        // Some way into the fade the level drops far enough under the track's own average to stop
+        // counting. Everything after it is decay a handover should play OVER rather than inside.
+        expect(fades.bodyEnd).toBeGreaterThan(30);
+        expect(fades.bodyEnd).toBeLessThan(36);
+    });
+
+    it('finds the sounding part between the silence at each end', () => {
+        const edges = measureEdges(
+            levels({ db: -90, seconds: 2 }, { db: -12, seconds: 30 }, { db: -90, seconds: 3 }),
+            HOP,
+        );
+        expect(edges!.leadIn).toBeCloseTo(2, 1);
+        expect(edges!.soundingEnd).toBeCloseTo(32, 1);

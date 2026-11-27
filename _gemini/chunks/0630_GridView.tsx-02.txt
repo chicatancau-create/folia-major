@@ -1,0 +1,101 @@
+import { useCollectionView } from '../../../core/bindings/useCollectionView';
+import { useCommittedQuery } from '../../../core/bindings/useCommittedQuery';
+import { useLibrarySessionQuery } from '../../../core/bindings/useLibrarySessionQuery';
+import { useGridCommandFilter } from '../../../../hooks/useGridCommandFilter';
+import {
+    getLibraryBrowseSession,
+    registerLibrarySessionFlush,
+    useLibraryBrowseSessionStore,
+} from '../../../core/state/useLibraryBrowseSessionStore';
+import { useLocalTrackSortStore } from '../../../core/state/useLocalTrackSortStore';
+
+interface GridViewProps {
+    title: string;
+    subtitle?: string;
+    items?: GridItem[];
+    mode: 'collection' | 'tracks';
+    onBack: () => void;
+    /** 返回按钮：看完了（宿主清会话与布局记录再返回）。 */
+    onDone: () => void;
+    onSelectTrack?: (track: SongResult, queue: SongResult[]) => void;
+    onSelectCollection?: (item: any) => void;
+    onAddTrackToQueue?: (track: SongResult) => void;
+    /** fb3：「留在原处」时正在播放的那首的卡片画成暂停 / 继续（useGridStayPlayback.markFor）；不给就是普通的播放键。 */
+    trackPlaybackMark?: (track: SongResult | undefined) => GridPlaybackMark | null;
+    isLoading?: boolean;
+    theme: Theme;
+    isDaylight: boolean;
+
+    // Optional self-contained collection props
+    collection?: any;
+    onPlayAll?: (songs: SongResult[]) => void;
+    onAddAllToQueue?: (songs: SongResult[], options?: { suppressToast?: boolean }) => number | void;
+    onSelectAlbum?: (albumId: number | string, album?: any, track?: SongResult) => void;
+    onSelectArtist?: (artistId: number | string, artist?: any, track?: SongResult) => void;
+    /**
+     * 曲目的来源：加载、缓存、后台补页、错误与重新拉取都在资源里（见 library/core/services）。
+     * 宿主持有它，切换 renderer 不会重新请求。
+     */
+    resource?: CollectionResource | null;
+    /**
+     * 集合的变更动作控制器（宿主按集合会话持有，见 library/core/services/collectionMutations）：删条目、订阅、
+     * 改名、删除、重扫、导出、加入歌单……都经它，按钮的可见与可点也读它的快照。没有时（性能探针）什么都不支持。
+     */
+    mutations?: CollectionMutationController | null;
+    localSongs?: LocalSong[];
+    onStatusMessage?: (message: StatusMessage) => void;
+    isInteractive?: boolean;
+    /**
+     * Optional shared-element「移形换影」plan. Either way every non-hero card
+     * flies in from outside the viewport toward its grid slot in a distance
+     * sequence; `kind: 'morph'` additionally means the overlay's composite is
+     * currently covering the hero, so the hero stays hidden and dissolves in as
+     * the composite fades, while `kind: 'cascade'` (a push with no covering
+     * composite) must leave the hero visible — hiding it there would just show
+     * an empty slot for 340ms. Absent for every existing caller, so behavior is
+     * unchanged unless the collection morph hands it in.
+     */
+    morphPlan?: CollectionMorphPlan | null;
+    /**
+     * 网格 suite 在 entry.ts 里为集合 surface 声明的动作（宿主经 registry 解析后传入）。命令面板只发布
+     * 声明过的；直接挂 GridView 的探针不传，不过滤。
+     */
+    declaredActions?: LibraryDeclaredActions;
+}
+
+const EMPTY_TRACKS: SongResult[] = [];
+// Card box and hex spacing per container-width breakpoint. Module scope so the memo above
+// reads as "pick a breakpoint, then apply the square-card option" rather than hiding the
+// table inside it.
+const resolveGridViewCardBox = (width: number) => {
+    if (width < 768) {
+        // Mobile/Narrow
+        return {
+            cardWidth: 180,
+            cardHeight: 280,
+            spacingX: 205,
+            spacingY: 270,
+            maxDistance: 420,
+            lodStart: 280,
+            lodEnd: 320,
+        };
+    } else if (width < 1440) {
+        // Desktop
+        return {
+            cardWidth: 220,
+            cardHeight: 330,
+            spacingX: 250,
+            spacingY: 320,
+            maxDistance: 500,
+            lodStart: 340,
+            lodEnd: 385,
+        };
+    } else if (width < 2000) {
+        // Large Desktop
+        return {
+            cardWidth: 250,
+            cardHeight: 375,
+            spacingX: 285,
+            spacingY: 365,
+            maxDistance: 580,
+            lodStart: 400,

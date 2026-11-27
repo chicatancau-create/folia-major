@@ -1,0 +1,92 @@
+    const emit = () => {
+        if (disposed) return;
+        const next = compute(snapshot);
+        if (sameShallow(snapshot, next)) return;
+        snapshot = next;
+        listeners.forEach(listener => listener());
+    };
+
+    // 订阅状态与历史日期都是「有人看才需要」：第一个订阅者到来（或能力后来才出现）时各取一次。
+    const prefetch = () => {
+        if (disposed || listeners.size === 0) return;
+        const { descriptor } = inputs;
+        if (!subscriptionRequested && snapshot.capabilities.subscribe.supported && descriptor.source === 'online') {
+            subscriptionRequested = true;
+            const writes = subscriptionWrites;
+            omni.getSubscriptionStatus(descriptor)
+                .then(status => {
+                    if (disposed || writes !== subscriptionWrites || typeof status !== 'boolean') return;
+                    subscribed = status;
+                    emit();
+                })
+                .catch(error => console.warn('[LibraryUi] Failed to fetch collection subscription status:', error));
+        }
+        if (!historyRequested && snapshot.branches.isDailyRecommendationsCollection) {
+            historyRequested = true;
+            omni.getRecommendationHistoryDates()
+                .then(dates => {
+                    if (disposed) return;
+                    dailyHistoryDates = dates || [];
+                    emit();
+                })
+                .catch(error => console.error('[LibraryUi] Failed to load daily recommendation history dates:', error));
+        }
+    };
+
+    /** 执行时重新判定：快照可能还没跟上最新的输入。 */
+    const currentCapabilities = () => compute(null).capabilities;
+
+    // ---- 删条目 ----
+
+    const removeDaily = async (entry: LibraryEntryRef): Promise<LibraryMutationResult> => {
+        const result = await omni.dislikeSong(entry.track);
+        if (result?.replacement) {
+            const resource = inputs.resource;
+            const tracks = resource?.getSnapshot().tracks ?? [];
+            const index = resolveRawIndex(tracks, entry.entryKey);
+            if (!resource || index < 0) return fail('stale');
+            return resource.replaceTrackAt(index, getPlaybackSongKey(entry.track), result.replacement) ? OK : fail('stale');
+        }
+        if (result?.limitReached) {
+            dailyLimitReached = true;
+            return fail('limit-reached');
+        }
+        return fail('failed');
+    };
+
+    type RemovePlaylistSongs<T> = (playlistId: string, items: T[]) => Promise<void> | void;
+
+    const removeLocal = async (
+        entry: LibraryEntryRef,
+        playlistId: string,
+        removePlaylistSongs: RemovePlaylistSongs<string>,
+    ): Promise<LibraryMutationResult> => {
+        const songId = localPlaylistSongIdOf(entry.track);
+        await removePlaylistSongs(playlistId, [songId]);
+        // 歌单按 songId 删（同一首出现几次都删掉），资源也删掉同 songId 的全部条目。
+        // 本地集合的资源会随曲库刷新换新，所以提交给此刻的那一个。
+        try {
+            await inputs.resource?.removeTracks(track => localPlaylistSongIdOf(track) === songId);
+        } catch (error) {
+            console.warn('[LibraryUi] Failed to commit local playlist removal:', error);
+        }
+        followUp('Refreshing local library', () => inputs.port.local?.refresh?.());
+        return OK;
+    };
+
+    const removeNavidrome = async (
+        entry: LibraryEntryRef,
+        playlistId: string,
+        rawIndex: number,
+        removePlaylistSongs: RemovePlaylistSongs<number>,
+    ): Promise<LibraryMutationResult> => {
+        await removePlaylistSongs(playlistId, [rawIndex]);
+        // 请求期间列表可能变了（重新加载、别的编辑）：那个下标处已经不是这个条目就不动资源。
+        const resource = inputs.resource;
+        const tracks = resource?.getSnapshot().tracks ?? [];
+        if (!resource || entryKeyAtRawIndex(tracks, rawIndex) !== entry.entryKey) return fail('stale');
+        return resource.removeAt(rawIndex, getPlaybackSongKey(entry.track)) ? OK : fail('stale');
+    };
+
+    const removeOnline = async (entry: LibraryEntryRef): Promise<LibraryMutationResult> => {
+        const { descriptor } = inputs;

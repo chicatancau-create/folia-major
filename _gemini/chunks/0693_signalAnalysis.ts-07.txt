@@ -1,0 +1,73 @@
+    /** Where through the blend the two tracks change places, 0..1. */
+    crossover: number;
+    /** The low end changes hands as a step at the crossover instead of crossfading through it. */
+    swapBass: boolean;
+    /** The outgoing track is filtered out of the way as it leaves, not only turned down. */
+    sweepOut: boolean;
+    /** dB the incoming deck's mid and top start bent by, so it arrives wearing the outgoing
+     *  track's tone and returns to its own. Clamped; zero disables the match. */
+    tiltDb: readonly [number, number];
+    points?: number;
+}
+
+/** Three dB curves per deck, in the order [low, mid, high]. */
+export interface BandBlendCurves {
+    out: [Float32Array, Float32Array, Float32Array];
+    in: [Float32Array, Float32Array, Float32Array];
+}
+
+/**
+ * The per-band shape of one blend, on top of the overall gain curve.
+ *
+ * One gain curve for the whole spectrum is what makes a crossfade sound like a crossfade: every
+ * frequency of both tracks is present through the middle of it, so two arrangements, two bass lines and
+ * two sets of cymbals are all stacked at once. Giving each region its own seam is the answer the
+ * literature reaches for too - the ideal version picks a seam per frequency bin by graph cut over a
+ * spectrogram, which needs phase-preserving resynthesis and is not something a browser does to live
+ * audio. Three regions is the same idea at the resolution a pair of shelves and a bell can act on, and
+ * it costs three automation curves.
+ *
+ * What each region does, and why:
+ *
+ * - LOW changes hands at a stroke. Almost all of the mud in an overlap is below 250Hz, where two bass
+ *   lines double the energy, beat against each other and cancel. One track owns it at a time.
+ * - MID crossfades with the overall curve, unshaped. It is where both tracks are recognisable, and the
+ *   region the listener is following the transition in.
+ * - HIGH leaves early on the outgoing side. Rolling the top off a departing track makes it read as
+ *   being pulled away rather than merely turned down, and clears its cymbals out of the way of the
+ *   arriving ones, which are the other thing that stacks badly.
+ *
+ * The incoming deck's mid and top additionally start bent towards the outgoing track's tone and relax
+ * to flat by the crossover: a dull master following a bright one is a step in timbre at the seam, and
+ * this walks it instead.
+ */
+export const buildBandCurves = (request: BandBlendRequest): BandBlendCurves => {
+    const points = request.points ?? 64;
+    const seam = clamp(request.crossover, 0.15, 0.85);
+    const width = Math.max(0.02, Math.min(BASS_SWAP_WIDTH, seam, 1 - seam));
+    const tiltMid = clamp(request.tiltDb[0], -MAX_TILT_DB, MAX_TILT_DB);
+    const tiltHigh = clamp(request.tiltDb[1], -MAX_TILT_DB, MAX_TILT_DB);
+
+    const band = () => [
+        new Float32Array(points), new Float32Array(points), new Float32Array(points),
+    ] as [Float32Array, Float32Array, Float32Array];
+    const out = band();
+    const incoming = band();
+
+    for (let index = 0; index < points; index += 1) {
+        const progress = index / (points - 1);
+        // 0 while the outgoing track still owns the low end, 1 once the incoming one has it.
+        const handover = clamp((progress - (seam - width / 2)) / width, 0, 1);
+        // Nothing at the seam, then accelerating: the top thins out as the track leaves rather
+        // than stepping down the moment the two change places.
+        const leaving = clamp((progress - seam) / Math.max(1e-3, 1 - seam), 0, 1) ** 2;
+        // Full at the start of the blend, gone by the time the two change places.
+        const settling = clamp(1 - progress / Math.max(1e-3, seam), 0, 1);
+
+        if (request.swapBass) {
+            out[0][index] = -BASS_KILL_DB * handover;
+            incoming[0][index] = -BASS_KILL_DB * (1 - handover);
+        }
+        if (request.sweepOut) {
+            out[2][index] = -SWEEP_OUT_HIGH_DB * leaving;
+        }

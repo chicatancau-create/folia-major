@@ -1,0 +1,79 @@
+        runAction: () => false,
+    });
+    // 未登录 / 无账户 / 解析中：墙空着，缝里说原因（平台切换与登录在 B10 的账户位里）。
+    // fb3（用户实测）：未登录时不再显示「先搜几首喜欢的歌试试看」（grid / TUI 仍用 home.guestTitle），缝里只有
+    // 「连接在线平台」入口；登录过期仍要说。
+    const emptyMessage = online.accountView === 'guest'
+        ? (online.needsRelogin ? t('status.loginExpired') : undefined)
+        : online.accountView === 'resolving' ? t('home.loadingLibrary') : list.emptyMessage;
+    // B10：账户位里的平台切换（account-select / account-logout）。
+    const account = useBravaisHomeAccount(accountController, online);
+    const latest = useRef({ homeActions, providerId: online.providerId, onOpenGridView });
+    latest.current = { homeActions, providerId: online.providerId, onOpenGridView };
+    const onOpen = useMemo(() => (card: Parameters<LibraryHomeActionsController['openOnlineCard']>[0]) => {
+        const { homeActions: actions, providerId, onOpenGridView: open } = latest.current;
+        void actions.openOnlineCard(card, providerId, open);
+    }, []);
+    return (
+        <BravaisHomeDirectory
+            {...common}
+            layerKey={`home:${tab}`}
+            source="online"
+            section={tab}
+            items={showList ? list.items : []}
+            isLoading={showList && list.isLoading}
+            emptyMessage={emptyMessage}
+            meta={online.providerLabel}
+            account={account}
+            panelTitle={list.title}
+            onOpen={onOpen}
+            isDirect={isPersonalFmCard}
+        />
+    );
+};
+
+export const BravaisHomeLocal: React.FC<BravaisHomeSourceCommonProps & {
+    meta: string;
+    localSongs: LocalSong[];
+    localPlaylists: LocalPlaylist[];
+    catalog: LibraryLocalCatalogSnapshot;
+    activeRow: number;
+    setActiveRow: (row: LocalHomeRow) => void;
+    treesResource: LibraryLocalDirectoryTreesResource;
+    directoryActions?: LibraryDirectoryBatchController;
+}> = ({ meta, localSongs, localPlaylists, catalog, activeRow, setActiveRow, treesResource, directoryActions, homeActions, onOpenGridView, ...common }) => {
+    const { t } = useTranslation();
+    const playlistFileInputRef = useRef<HTMLInputElement>(null);
+    const directoryTrees = useLocalDirectoryTrees(treesResource, localSongs);
+    const local = useLibraryHomeLocal({ localSongs, localPlaylists, catalog, activeRow });
+    const { snapshot: actionState } = useLibraryHomeActions(homeActions);
+    const batchConfig = useLocalHomeBatchConfig({
+        controller: directoryActions,
+        selectionType: local.batchSelectionType,
+        trees: directoryTrees.trees,
+        reloadTrees: directoryTrees.reload,
+        reloadAllTrees: directoryTrees.reloadAll,
+    });
+    const activeSection = local.activeSection;
+    const localActions = resolveLocalHomeActions(actionState)
+        .filter(action => common.declaredActions.actions.includes(LOCAL_ACTION_IDS[action.id]));
+    const runAction = (id: string) => {
+        if (id === 'import-folder') void homeActions.importFolder();
+        else if (id === 'refresh-folders') void homeActions.refreshFolders();
+        else if (id === 'import-playlist') playlistFileInputRef.current?.click();
+    };
+    const runActionRef = useRef(runAction);
+    runActionRef.current = runAction;
+    const isEmptyLibrary = directoryTrees.loaded && localSongs.length === 0 && directoryTrees.trees.length === 0;
+
+    useLibraryHomeListRegistration({
+        enabled: !isEmptyLibrary,
+        getState: (): LibraryHomeListState => ({
+            tab: 'local',
+            directoryKey: common.directoryKey,
+            hiddenScope: common.hiddenScope,
+            sections: local.sections.map(section => ({ id: section.key, label: section.label, active: section.key === activeSection.key })),
+            items: activeSection.cards,
+            isLoading: false,
+            actions: localActions.map(action => ({ id: action.id, label: t(action.labelKey), disabled: action.disabled })),
+            batchSelectionType: batchConfig ? batchConfig.selectionType : null,

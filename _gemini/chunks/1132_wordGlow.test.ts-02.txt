@@ -1,0 +1,75 @@
+        const filters = active({ ...CUSTOMS[3], activeColor: 'hsl(40 100% 60%)' }).filter as string[];
+        expect(filters[1]).toBe('drop-shadow(0 0 8px hsl(40 100% 60%)) drop-shadow(0 0 16px hsl(40 100% 60%))');
+    });
+
+    it('rounds canvas blur radii only while the switch is on', () => {
+        setGlowBlurQuantized(false);
+        expect(quantizeShadowBlur(19.6)).toBe(19.6);
+
+        setGlowBlurQuantized(true);
+        expect(quantizeShadowBlur(19.6)).toBe(20);
+        expect(quantizeShadowBlur(-3)).toBe(0);
+        expect(quantizeShadowBlur(Number.NaN)).toBe(0);
+        const sweep = new Set(Array.from({ length: 10_000 }, (_, i) => quantizeShadowBlur((i / 10_000) * 60)));
+        expect(sweep.size).toBeLessThanOrEqual(61);
+    });
+
+    it('draws canvas text glow as a drop-shadow filter while the switch is on', () => {
+        const context = { shadowBlur: 0, shadowColor: 'transparent', filter: 'none' } as CanvasRenderingContext2D;
+
+        setGlowBlurQuantized(false);
+        setCanvasTextGlow(context, 12, 'red');
+        expect([context.shadowBlur, context.shadowColor, context.filter]).toEqual([12, 'red', 'none']);
+        clearCanvasTextGlow(context);
+        expect([context.shadowBlur, context.shadowColor]).toEqual([0, 'transparent']);
+
+        setGlowBlurQuantized(true);
+        setCanvasTextGlow(context, 12, 'red');
+        // Canvas shadowBlur is two sigmas, a drop-shadow length one.
+        expect([context.shadowBlur, context.filter]).toEqual([0, 'drop-shadow(0 0 6px red)']);
+        clearCanvasTextGlow(context);
+        expect(context.filter).toBe('none');
+    });
+
+    it('clips glow text to its glow only while the glow is a filter', () => {
+        const calls: string[] = [];
+        const context = {
+            filter: 'none',
+            measureText: () => ({ actualBoundingBoxLeft: 0, actualBoundingBoxRight: 100, actualBoundingBoxAscent: 30, actualBoundingBoxDescent: 10 }),
+            fillText: () => calls.push('fillText'),
+            save: () => calls.push('save'),
+            restore: () => calls.push('restore'),
+            beginPath: () => {},
+            rect: (...args: number[]) => calls.push(`rect ${args.join(',')}`),
+            clip: () => calls.push('clip'),
+        } as unknown as CanvasRenderingContext2D;
+
+        fillGlowText(context, 'a', 10, 50);
+        expect(calls).toEqual(['fillText']);
+
+        calls.length = 0;
+        context.filter = 'drop-shadow(0 0 5px red)';
+        fillGlowText(context, 'a', 10, 50);
+        // Padded by four sigmas plus 4px on every side.
+        expect(calls).toEqual(['save', 'rect -14,-4,148,88', 'clip', 'fillText', 'restore']);
+    });
+
+    it('has no text-shadow keyframes outside the switched glow module', () => {
+        // framer-motion interpolates `textShadow: ['none', '0 0 20px c', ...]` radius and all. The one
+        // place allowed to do it is wordGlow.ts, which only does so while the switch is off.
+        const root = path.resolve(__dirname, '../../../src/components/visualizer');
+        const offenders: string[] = [];
+        const walk = (dir: string) => {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) walk(full);
+                else if (entry.name !== 'wordGlow.ts' && /\.(tsx?|mjs)$/.test(entry.name)
+                    && /textShadow:\s*\[/.test(fs.readFileSync(full, 'utf8'))) {
+                    offenders.push(path.relative(root, full));
+                }
+            }
+        };
+        walk(root);
+        expect(offenders).toEqual([]);
+    });
+});

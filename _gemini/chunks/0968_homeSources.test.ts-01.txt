@@ -1,0 +1,91 @@
+import { describe, expect, it } from 'vitest';
+import type { TFunction } from 'i18next';
+import type { OmniProviderCapabilities, ProviderAccountSummary, ProviderCollection } from '@/types/onlineMusic';
+import {
+    cycleIndex,
+    homeScanPercent,
+    isHomeImportBusy,
+    isOnlineHomeTab,
+    onlineHomeTitleKey,
+    resolveHomeOnlineSource,
+    resolveHomeTabs,
+    resolveLocalUnavailableReason,
+    resolveOnlineHomeLoading,
+    resolveOnlineTabUnavailableReason,
+    translateHomeMessage,
+    translateHomeTabs,
+} from '@/library/core/model/homeSources';
+
+// test/unit/library/core/homeSources.test.ts
+// 首页来源与页签（原 Grid3D 的派生与写在 JSX 里的页签列表）：账户 / 歌单的回退、能力 → 页签可用性与原因、
+// 页签顺序与显示开关、在线加载态、导入的「忙」与扫描百分比。
+
+const t = ((key: string, values?: Record<string, unknown>) => (
+    values ? `${key}(${Object.entries(values).map(([name, value]) => `${name}=${String(value)}`).join(',')})` : key
+)) as unknown as TFunction;
+
+const ALL: OmniProviderCapabilities = {
+    search: true,
+    playback: true,
+    lyrics: true,
+    auth: true,
+    userLibrary: true,
+    playlists: true,
+    albums: true,
+    artists: true,
+    recommendations: true,
+    mutations: true,
+    wordByWordLyrics: true,
+    userAlbums: true,
+};
+const NONE: OmniProviderCapabilities = { ...ALL, userLibrary: false, playlists: false, recommendations: false, userAlbums: false };
+
+const collection = (id: string, type = 'playlist'): ProviderCollection => ({ providerId: 'netease', id, name: id, type });
+const summary = (patch: Partial<ProviderAccountSummary>): ProviderAccountSummary => ({
+    providerId: 'p',
+    displayName: 'Provider P',
+    shortName: 'P',
+    status: 'authenticated',
+    collections: [],
+    ...patch,
+} as ProviderAccountSummary);
+
+const source = (patch: Partial<Parameters<typeof resolveHomeOnlineSource>[0]> = {}) => resolveHomeOnlineSource({
+    providerId: 'p',
+    capabilities: ALL,
+    fallbackLabel: 'fallback',
+    fallbackUser: null,
+    fallbackPlaylists: [],
+    platformAvailable: true,
+    ...patch,
+});
+
+describe('resolveHomeOnlineSource', () => {
+    it('prefers the provider summary: its user, collections and short name', () => {
+        const user = { id: 7, nickname: 'U' };
+        const owned = collection('owned');
+        const online = source({ provider: summary({ user, collections: [owned] }) });
+        expect(online).toMatchObject({ providerId: 'p', providerLabel: 'P', user, collections: [owned], accountView: 'authenticated', needsRelogin: false });
+    });
+
+    it('falls back to the app account and playlists (cloud last) only for netease', () => {
+        const user = { id: 1, nickname: 'N' };
+        const playlists = [collection('a'), collection('b')];
+        const cloud = collection('cloud', 'cloud');
+        const netease = source({ providerId: 'netease', fallbackUser: user, fallbackPlaylists: playlists, fallbackCloud: cloud });
+        expect(netease.user).toBe(user);
+        expect(netease.collections.map(item => item.id)).toEqual(['a', 'b', 'cloud']);
+        expect(netease.providerLabel).toBe('fallback');
+
+        const other = source({ providerId: 'other', fallbackUser: user, fallbackPlaylists: playlists, fallbackCloud: cloud });
+        expect(other.user).toBeNull();
+        expect(other.collections).toEqual([]);
+    });
+
+    it('maps capabilities onto the three online tabs', () => {
+        expect(source({ capabilities: ALL })).toMatchObject({ canUsePlaylists: true, canUseAlbums: true, canUseRadio: true, hasPersonalFmModes: false });
+        expect(source({ capabilities: { ...ALL, userAlbums: false, personalFmModes: true } })).toMatchObject({ canUseAlbums: false, hasPersonalFmModes: true });
+        expect(source({ capabilities: NONE })).toMatchObject({ canUsePlaylists: false, canUseAlbums: false, canUseRadio: false });
+    });
+
+    it('reads the account view and an expired login from the summary', () => {

@@ -1,0 +1,83 @@
+            const id = typeof entry === 'string' ? entry : entry.id;
+            const historyName = typeof entry === 'string'
+                ? await getKugouHistoryName(id)
+                : String(entry.providerData?.historyName || entry.label || id);
+            const response = await requestKugou('everyday_history', {
+                mode: 'song',
+                date: id,
+                history_name: historyName,
+            });
+            return songListOf(response).map(normalizeKugouSong).filter(song => song.id);
+        },
+        async dislikeSong(id) {
+            const response = await requestKugou('personal_fm', {
+                action: 'garbage',
+                hash: String(id),
+                songid: String(id),
+            });
+            const replacement = songListOf(response).map(normalizeKugouSong).find(song => song.id);
+            return replacement ? { replacement } : {};
+        },
+    },
+    mutations: {
+        canAddToPlaylist: canAddToKugouPlaylist,
+        async likeSong(song, liked, context) {
+            syncKugouSessionUser();
+            const userId = getKugouUserId();
+            // 这里静默 return 的话，omni 会把它当成 mutation 成功并翻转 likedSongIds，心形跟着变。
+            if (!userId) {
+                throw new OnlineProviderError('auth-required', 'KuGou session has no user id', 'kugou');
+            }
+            const userIdKey = String(userId);
+            let likedPlaylistRef = kugouLikedPlaylistRefCache.get(userIdKey);
+            if (!likedPlaylistRef) {
+                const playlist = await getKugouLikedPlaylist(userId);
+                const listId = valueOf(playlist, 'listid', 'list_id');
+                if (listId === undefined || listId === null) {
+                    throw new OnlineProviderError(
+                        'invalid-response',
+                        'KuGou liked playlist has no listid',
+                        'kugou',
+                    );
+                }
+                likedPlaylistRef = {
+                    listId,
+                    globalCollectionId: valueOf(playlist, 'global_collection_id', 'globalCollectionId'),
+                };
+                // 库刷新会写这份缓存，mutation 先到的时候也要写，否则每次收藏都要重新拉一次歌单列表。
+                rememberKugouLikedPlaylistRef(userIdKey, likedPlaylistRef);
+            }
+            const { listId, globalCollectionId } = likedPlaylistRef;
+            if (liked) {
+                await requestKugou('playlist_tracks_add', {
+                    listid: String(listId),
+                    data: getKugouTrackAddData(song),
+                });
+                if (globalCollectionId) kugouLikedTrackCache.delete(String(globalCollectionId));
+                return;
+            }
+
+            const targetHash = getKugouTrackHash(song);
+            const cachedLikedFileId = context?.likedFileId;
+            if (cachedLikedFileId !== undefined && String(cachedLikedFileId) !== '') {
+                await requestKugou('playlist_tracks_del', {
+                    listid: String(listId),
+                    fileids: String(cachedLikedFileId),
+                });
+                if (globalCollectionId) removeKugouPlaylistTrackCacheEntry(String(globalCollectionId), targetHash);
+                return;
+            }
+
+            if (!globalCollectionId) {
+                throw new OnlineProviderError(
+                    'invalid-response',
+                    'KuGou liked playlist is missing global_collection_id',
+                    'kugou',
+                );
+            }
+
+            // The song's providerData.fileId belongs to the playlist it was played from. Looking it
+            // up in the liked playlist by hash is required; sending another playlist's row id deletes
+            // whichever liked song happens to share that id.
+            const likedCollectionId = String(globalCollectionId);
+            const findLikedFileId = async (forceRefresh: boolean): Promise<MediaId | undefined> => {

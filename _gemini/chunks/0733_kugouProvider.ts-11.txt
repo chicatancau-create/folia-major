@@ -1,0 +1,93 @@
+    kugouLikedTrackCache.set(globalCollectionId, {
+        // 保留原时间戳：每删一首就续命 10 秒的话，连续操作能让这份缓存永不过期。
+        fetchedAt: cached.fetchedAt,
+        songs: cached.songs.filter(song => getKugouTrackHash(song) !== hash),
+    });
+};
+
+const kugouHistoryNameByDate = new Map<string, string>();
+
+const normalizeKugouHistoryEntries = (response: any): ProviderHistoryEntry[] => {
+    const entries = listOf(response).map((item: any) => ({
+        id: String(valueOf(item, 'date', 'history_name', 'id') || ''),
+        label: String(valueOf(item, 'history_name', 'date', 'name') || ''),
+        providerData: jsonData([['date', valueOf(item, 'date')], ['historyName', valueOf(item, 'history_name')]]),
+    }));
+
+    entries.forEach(entry => {
+        const date = String(entry.providerData?.date || entry.id);
+        const historyName = String(entry.providerData?.historyName || entry.label);
+        if (date && historyName) kugouHistoryNameByDate.set(date, historyName);
+    });
+    return entries;
+};
+
+// Resolves the provider's internal history name when the Omni caller only has a display date.
+const getKugouHistoryName = async (date: string): Promise<string> => {
+    const cached = kugouHistoryNameByDate.get(date);
+    if (cached) return cached;
+
+    const response = await requestKugou('everyday_history', { mode: 'list' });
+    normalizeKugouHistoryEntries(response);
+    return kugouHistoryNameByDate.get(date) || date;
+};
+
+export const kugouProvider: OnlineMusicProvider = {
+    id: 'kugou',
+    displayName: 'KuGou Music',
+    shortName: '酷狗',
+    getAvailability: getKugouTransportAvailability,
+    capabilities: {
+        search: true, playback: true, lyrics: true, auth: true, userLibrary: true,
+        playlists: true, albums: true, artists: true, recommendations: true, mutations: true,
+        wordByWordLyrics: true, userCloud: true, historyRecommendations: true,
+        playlistSubscription: true, playlistTrackMutations: true, likes: true, userAlbums: true,
+    },
+    normalizeSong: normalizeKugouSong,
+    normalizeUser,
+    normalizeCollection,
+    songMetadata: {
+        getSongMetadata(song) {
+            return createProviderSongMetadata(song);
+        },
+    },
+    search: {
+        async searchSongs(query, limit, offset) {
+            const page = Math.floor(offset / limit) + 1;
+            if (!hasKugouAuthenticatedSearchSession()) {
+                const response = await requestKugouAnonymousSearch(
+                    buildKugouLyricSearchQuery(query),
+                    page,
+                    limit,
+                );
+                const rawItems = listOf(response);
+                return pageOfWithRawItemCount(
+                    normalizeKugouSearchSongs(rawItems),
+                    response,
+                    limit,
+                    offset,
+                    rawItems.length,
+                );
+            }
+            const response = await requestKugou('search', { keywords: query, keyword: query, type: 'song', page, pagesize: limit });
+            const rawItems = listOf(response);
+            return pageOfWithRawItemCount(
+                normalizeKugouSearchSongs(rawItems),
+                response,
+                limit,
+                offset,
+                rawItems.length,
+            );
+        },
+    },
+    playback: {
+        async getSongDetail(id) {
+            const response = await requestKugou('audio', { hash: String(id) });
+            const item = listOf(response)[0] ?? dataOf(response);
+            return hashOf(item) ? normalizeKugouSong(item) : null;
+        },
+        async getAudioSource(song, quality) {
+            const sourceRef = song.sourceRef?.kind === 'online' ? song.sourceRef : null;
+            const hash = String(sourceRef?.providerData?.hash || sourceRef?.mediaId || song.kgHash || song.id).toUpperCase();
+            const qualities = sourceRef?.variant === 'cloud' ? [quality] : qualityFallbacks(quality);
+            const albumId = String(sourceRef?.providerData?.albumId || '');

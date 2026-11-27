@@ -1,0 +1,62 @@
+            retryAfterMs: 30000,
+            lastFailure: { failureStage: 'session-issue', failureReason: 'unexpected-error', upstreamHttpStatus: 200 },
+        }, { status: 429 }));
+        const { session } = await createSession();
+
+        await session.start('qq', method).settled;
+
+        expect(session.getSnapshot()).toMatchObject({ phase: 'error', failure: 'start-error', retryCooldownSeconds: 30 });
+        const report = await session.buildDiagnosticReport();
+        expect(report).toContain(`provider: qq (method ${method})`);
+        expect(report).toContain('message="QQMusicApi login_qr_key failed: HTTP 429 (QR login is temporarily backed off)"');
+        expect(report).toContain('httpStatus=429');
+        expect(report).toContain('"failureReason":"local-backoff"');
+        expect(report).toContain('"lastFailure":{"failureStage":"session-issue","failureReason":"unexpected-error","upstreamHttpStatus":200}');
+        expect(String(fetchMock.mock.calls[0][0])).toContain(`channel=${method}`);
+    });
+
+    it('reports the failure stage behind "QR login failed" after the phone confirmed', async () => {
+        fetchMock
+            .mockResolvedValueOnce(Response.json({ code: 200, data: { unikey: 'qr-key' } }))
+            .mockResolvedValueOnce(Response.json({ code: 200, data: { qrimg: 'data:image/png;base64,AAAA' } }))
+            .mockResolvedValueOnce(Response.json({ code: 802, message: 'QR code scanned' }))
+            .mockResolvedValueOnce(Response.json({
+                code: 800,
+                message: 'QR login failed',
+                failureStage: 'credential-exchange',
+                failureReason: 'upstream-rejected',
+                upstreamCode: 1000,
+                retryAfterMs: 30000,
+            }));
+        const { session, manual } = await createSession();
+        await session.start('qq', 'qq').settled;
+
+        await manual.advance(4000);
+
+        expect(session.getSnapshot()).toMatchObject({ phase: 'error', failure: 'check-error', retryCooldownSeconds: 30 });
+        const report = await session.buildDiagnosticReport();
+        expect(report).toContain('state state=scanned polls=1');
+        expect(report).toContain('message="code 800: QR login failed (stage credential-exchange, reason upstream-rejected)"');
+        expect(report).toContain('"upstreamCode":1000');
+    });
+
+    it('says why the account did not load after a confirmed scan, without the session value', async () => {
+        fetchMock
+            .mockResolvedValueOnce(Response.json({ code: 200, data: { unikey: 'qr-key' } }))
+            .mockResolvedValueOnce(Response.json({ code: 200, data: { qrimg: 'data:image/png;base64,AAAA' } }))
+            .mockResolvedValueOnce(Response.json({ code: 803, message: 'Authorization login successful', cookie: 'qqmusic_session=secret-session-token' }))
+            .mockResolvedValueOnce(Response.json({ code: 200, data: {} }));
+        const { session, manual } = await createSession();
+        await session.start('qq', 'qq').settled;
+
+        await manual.advance(2000);
+
+        expect(session.getSnapshot()).toMatchObject({ phase: 'error', failure: 'account-refresh-failed' });
+        const report = await session.buildDiagnosticReport();
+        expect(report).toContain('complete completed=false');
+        expect(report).toContain('last account check:');
+        expect(report).toContain('login_status: the backend does not recognize the stored session');
+        expect(report).toContain('session: backend session stored=yes');
+        expect(report).not.toContain('secret-session-token');
+    });
+});
